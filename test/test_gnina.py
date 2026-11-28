@@ -52,6 +52,7 @@ def test_gnina_docks_1iep(tmp_path):
                 }
             ],
             "output_dir": str(tmp_path),
+            "exhaustiveness": 1,
             "scoring_function": "rescore",
             "vina_cpu": 2,
             "seed": 42,

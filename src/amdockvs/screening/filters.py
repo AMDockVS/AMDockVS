@@ -15,7 +15,7 @@ from functools import lru_cache
 from typing import Any, Callable
 
 from amdockvs.chemistry.descriptors import calculate_basic_descriptors
-from amdockvs.chemistry.filtering import molecule_pains_matches, ro5_violations
+from amdockvs.chemistry.filtering import deferred_fields_for, molecule_pains_matches, ro5_violations
 
 # Descriptor keys a property-range filter may reference (subset of calculate_basic_descriptors).
 PROPERTY_KEYS = (
@@ -36,6 +36,11 @@ class HTPFilterConfig:
 
     def needs_descriptors(self) -> bool:
         return self.max_ro5_violations is not None or bool(self.property_ranges)
+
+    def deferred_fields(self) -> frozenset[str]:
+        """The `DEFERRED_DESCRIPTOR_FIELDS` the Ro5 cap and the ranges read."""
+        ro5 = ("ro5_violations",) if self.max_ro5_violations is not None else ()
+        return deferred_fields_for((*ro5, *self.property_ranges))
 
     def needs_pains(self) -> bool:
         return bool(self.exclude_pains)
@@ -83,12 +88,9 @@ def evaluate_mol(
         return "exclude_smarts", {}, None
     if config.include_smarts and not all(mol.HasSubstructMatch(_smarts_query(p)) for p in config.include_smarts):
         return "include_smarts", {}, None
-    if config.needs_pains() and molecule_pains_matches(mol):
-        return "pains", {}, None
-
     descriptors: dict[str, float | int | None] = {}
-    if want_descriptors:
-        descriptors = calculate_basic_descriptors(mol)
+    if want_descriptors:  # before PAINS: ~25 µs against ~1.5 ms, and it rejects as well
+        descriptors = calculate_basic_descriptors(mol, full=True if want_qsar else config.deferred_fields())
         if config.max_ro5_violations is not None and len(ro5_violations(descriptors)) > config.max_ro5_violations:
             return "ro5", descriptors, None
         range_reject = next(
@@ -97,6 +99,8 @@ def evaluate_mol(
         )
         if range_reject is not None:
             return f"property:{range_reject}", descriptors, None
+    if config.needs_pains() and molecule_pains_matches(mol):
+        return "pains", descriptors, None
 
     qsar_value: float | None = None
     if want_qsar:

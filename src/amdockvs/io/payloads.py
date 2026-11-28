@@ -50,6 +50,9 @@ class ImportPrefilterPolicy(BaseModel):
     # Multi-fragment records: import keeps one fragment and drops the rest. With this on, every
     # *other* distinct organic fragment enters as a molecule of its own.
     split_fragments: bool = False
+    # A library import leaves logP, HBA and rotatable bonds for the descriptor job (a curated one
+    # always has them); with this on, every row gets them at import.
+    all_descriptors: bool = False
     # HTP import-mode extensions: richer pre-materialization filters so huge libraries
     # (tens of millions) are culled while streaming, before any DB row or file is written.
     max_ro5_violations: int | None = Field(default=None, ge=0)
@@ -153,7 +156,7 @@ class ImportPrefilterPolicy(BaseModel):
         """The policy changes what is imported even when it filters nothing, so it must reach the
         materializer: the prep steps, and split_fragments, which adds rows instead of changing the
         kept one."""
-        return bool(self.prep_active() or self.split_fragments)
+        return bool(self.prep_active() or self.split_fragments or self.all_descriptors)
 
     def activity_spec_from_properties(self, source_properties) -> dict[str, Any] | None:
         """Build an activity_spec from an SDF tag (source_properties = [{key, value_text}]).
@@ -230,19 +233,21 @@ class ImportPrefilterPolicy(BaseModel):
             or (self.qsar_model_path and self.qsar_threshold is not None)
         )
 
-    def _htp_config(self):
+    def _htp_config(self, *, with_criteria: bool = True):
+        """Without `with_criteria`, only what `to_criteria` does not judge: for the row import,
+        which applies the criteria itself, so nothing is computed twice."""
         from amdockvs.screening.filters import HTPFilterConfig
 
         ranges = {k: tuple(v) for k, v in (self.property_ranges or {}).items()}
-        if self.max_rotatable_bonds is not None:
+        if with_criteria and self.max_rotatable_bonds is not None:
             ranges.setdefault("rotatable_bonds", (None, float(self.max_rotatable_bonds)))
-        if self.max_heavy_atoms is not None:
+        if with_criteria and self.max_heavy_atoms is not None:
             ranges.setdefault("heavy_atom_count", (None, float(self.max_heavy_atoms)))
         max_ro5 = self.max_ro5_violations
-        if max_ro5 is None and self.require_ro5:
+        if with_criteria and max_ro5 is None and self.require_ro5:
             max_ro5 = 0
         return HTPFilterConfig(
-            exclude_pains=bool(self.exclude_pains),
+            exclude_pains=bool(self.exclude_pains) and with_criteria,
             max_ro5_violations=max_ro5,
             property_ranges=ranges,
             include_smarts=tuple(self.include_smarts),
@@ -267,12 +272,12 @@ class ImportPrefilterPolicy(BaseModel):
 
         return predict
 
-    def mol_filter(self):
+    def mol_filter(self, *, with_criteria: bool = True):
         """Build a single ``passes(mol) -> bool`` predicate with config + QSAR model bound once,
         for the import stream to call per molecule (before any file/DB write)."""
         from amdockvs.screening.filters import evaluate_mol
 
-        config = self._htp_config()
+        config = self._htp_config(with_criteria=with_criteria)
         qsar_predict = self._qsar_predict()
 
         def passes(mol) -> bool:

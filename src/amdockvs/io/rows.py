@@ -15,8 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from amdockvs.chemistry.descriptors import canonical_smiles, inchikey
-from amdockvs.chemistry.filtering import evaluate_small_molecule_filter_values
+from amdockvs.chemistry.descriptors import calculate_basic_descriptors, canonical_smiles, inchikey
+from amdockvs.chemistry.filtering import evaluate_small_molecule_filter_values, molecule_pains_matches
 from amdockvs.chemistry.state import molecule_state_metadata
 from amdockvs.io.import_stats import FILTERED_PROPERTY, NO_VALID_FRAGMENT
 from amdockvs.io.payloads import ImportPrefilterPolicy
@@ -64,18 +64,21 @@ def active_small_molecule_criteria(prefilter: ImportPrefilterPolicy | None, mole
     return prefilter.to_criteria()
 
 
-def small_molecule_filter_values(mol, *, molecule_kind: str, pains: bool = True):
+def small_molecule_filter_values(mol, *, molecule_kind: str, pains: bool = True, full=True):
     if str(molecule_kind or "").strip().lower() != MoleculeType.SMALL_MOLECULE:
         return None
-    return evaluate_small_molecule_filter_values(mol, pains=pains)
+    return evaluate_small_molecule_filter_values(mol, pains=pains, full=full)
 
 
-def htp_mol_filter(prefilter: ImportPrefilterPolicy | None, molecule_kind: str):
+def htp_mol_filter(prefilter: ImportPrefilterPolicy | None, molecule_kind: str, *, with_criteria: bool = True):
     """A ``passes(mol) -> bool`` predicate for HTP import filtering, evaluated on the in-memory
-    mol BEFORE any payload or DB write so huge libraries are culled cheaply. None when inactive."""
+    mol BEFORE any payload or DB write so huge libraries are culled cheaply. None when inactive.
+    Without `with_criteria` it leaves out what the criteria judge (a ligand row applies them)."""
     if prefilter is None or not prefilter.is_active() or not prefilter.applies_to(molecule_kind):
         return None
-    return prefilter.mol_filter()
+    if not with_criteria and not prefilter._htp_active():
+        return None
+    return prefilter.mol_filter(with_criteria=with_criteria)
 
 
 def cull_mol(mol, batch):
@@ -136,27 +139,40 @@ def evaluate_ligand_mol(
     kept_mol = prep_ligand_mol(kept_mol, prefilter)
     report = None
     if criteria is not None:
-        report = small_molecule_filter_values(kept_mol, molecule_kind=molecule_kind, pains=criteria.needs_pains())
-        if report is not None and not report.passes(criteria):
+        # The cheap descriptors first: a molecule they reject never pays for logP or PAINS.
+        report = small_molecule_filter_values(kept_mol, molecule_kind=molecule_kind, pains=False, full=False)
+        if report is not None and not report.passes(criteria.cheap()):
             return None, FILTERED_PROPERTY
+        deferred = criteria.deferred_fields()
+        if report is not None and (criteria.needs_pains() or deferred):
+            report = small_molecule_filter_values(kept_mol, molecule_kind=molecule_kind, pains=criteria.needs_pains(),
+                                                  full=deferred)
+            if not report.passes(criteria):
+                return None, FILTERED_PROPERTY
     return LigandDecision(kept_mol=kept_mol, metadata=resolved_metadata, filter_values=report), None
 
 
-def structure_fields(mol, values=None, *, full: bool = True) -> dict[str, Any]:
+def structure_fields(mol, values=None, *, full: bool = True, all_descriptors: bool | None = None) -> dict[str, Any]:
     """The molecule columns that describe a small molecule's current structure.
 
     Without `full` the PAINS alerts and the identity keys (canonical SMILES, InChIKey) stay None:
     they are ~80 % of the chemistry, and the descriptor job computes them when asked
-    (`alerts=True`). PAINS already in `values` (an import filter asked for them) are kept.
+    (`alerts=True`). Without `all_descriptors` (default: `full`) the costly descriptors stay None
+    too and the descriptor job fills them. What `values` already has (an import filter asked for
+    it) is kept.
     """
-    values = values or evaluate_small_molecule_filter_values(mol, pains=full)
-    if full and values.pains_matches is None:
-        values = evaluate_small_molecule_filter_values(mol)
+    all_descriptors = full if all_descriptors is None else all_descriptors
+    descriptors = values.descriptors if values is not None else None
+    if descriptors is None or (all_descriptors and descriptors.get("logp") is None):
+        descriptors = calculate_basic_descriptors(mol, full=all_descriptors)
+    pains = values.pains_matches if values is not None else None
+    if full and pains is None:
+        pains = molecule_pains_matches(mol)
     state = dict(molecule_state_metadata(mol).get("state") or {})
     return {
         "n_atoms": int(mol.GetNumAtoms() or 0),
-        **{key: values.descriptors.get(key) for key in FRAGMENT_PROPERTY_FIELDS},
-        "pains_matches": None if values.pains_matches is None else list(values.pains_matches),
+        **{key: descriptors.get(key) for key in FRAGMENT_PROPERTY_FIELDS},
+        "pains_matches": None if pains is None else list(pains),
         "has_3d": bool(state.get("has_3d")),
         "has_hs": bool(state.get("has_hs")),
         "conformer_count": int(state.get("conformer_count") or 0),
@@ -176,16 +192,18 @@ def identity_representations(fields: dict[str, Any], **owner: Any) -> list[dict[
             if fields.get(key)]
 
 
-def ligand_row_fields(row: dict[str, Any], decision: LigandDecision) -> dict[str, Any]:
+def ligand_row_fields(row: dict[str, Any], decision: LigandDecision, *, all_descriptors: bool = False) -> dict[str, Any]:
     """Dumps the decision onto the row. Mutates and returns `row`, as the original code did.
 
-    A library (`general`) row gets the cheap fields only; a curated one (reference, activity)
-    gets everything, since it is few and its identity is what activities match on.
+    A library (`general`) row gets the cheap fields only, plus every descriptor with
+    `all_descriptors`; a curated one (reference, activity) gets everything, since it is few and
+    its identity is what activities match on.
     """
     import json
 
     full = str(row.get("usage_class") or MoleculeUsageClass.GENERAL) != MoleculeUsageClass.GENERAL
-    row.update(structure_fields(decision.kept_mol, decision.filter_values, full=full))
+    row.update(structure_fields(decision.kept_mol, decision.filter_values, full=full,
+                                all_descriptors=full or all_descriptors))
     row["extra_data"] = decision.metadata
     row["metadata_json"] = json.dumps(decision.metadata, ensure_ascii=True)
     return row
