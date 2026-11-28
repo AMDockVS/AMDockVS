@@ -101,6 +101,13 @@ def run_docking_chunk(payload: dict, progress_cb=None) -> list[dict]:
         if str(key) not in reserved:
             payload[str(key)] = value
     output_dir = str(payload.get("output_dir") or "").strip()
+    # TODO: on a cluster without a shared disk, the output folder is the job's own (`out/0`), so the
+    # project root below has no `.molsuite/config/amdockvs.toml` and a project-scoped engine path
+    # (docking.<engine>.path) is not seen. What works there: $AMDOCK_<ENGINE> in the executor's
+    # Setup, or the cluster's own global config. Pending:
+    # - send the project-resolved path in the chunk as a plain string (the parent has the runtime);
+    # - fail the pairs when a configured path is unusable instead of falling back to managed/PATH;
+    # - record, with the results, the executable that ran (path + sha256).
     if output_dir:
         set_default_project_root(project_root_from_output_dir(output_dir))
     engine = str(payload.get("engine") or "vina").strip().lower()

@@ -429,6 +429,7 @@ class AMDockVSRuntime(AppRuntime):
     def close_project(self):
         super().close_project()
         self._ligand_store = None
+        set_default_project_root(None)  # a runtime-less app_config() must not read a closed project
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
                 configuration.set_project_root(None)

@@ -30,8 +30,9 @@ def qvina_recipe(runtime=None) -> Recipe:
 
 
 def qvina_command(runtime=None) -> str:
-    """The usable executable. Resolved per chunk, in the worker, so it reads the global config
-    layer (not a project one). Runs the recipe check in a subprocess: keep it off the GUI thread."""
+    """The usable executable. Resolved per chunk, in the worker, where the project layer comes
+    from the default project root the task set. Runs the recipe check in a subprocess: keep it
+    off the GUI thread."""
     state, executable = locate(qvina_recipe(runtime))
     if state != READY:
         raise RuntimeError(
