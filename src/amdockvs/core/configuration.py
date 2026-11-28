@@ -27,6 +27,7 @@ from ms_flow.core.configuration import PydanticConfiguration
 
 from amdockvs.core.constants import MIN_BOX_EDGE
 from amdockvs.core.home import amdock_home
+from amdockvs.core.paths import get_default_project_root
 
 
 MAX_2D_PREVIEW_HEAVY_ATOMS = "max_2d_preview_heavy_atoms"
@@ -580,13 +581,18 @@ def create_contact_map_configuration() -> PydanticConfiguration:
 def app_config(runtime=None) -> AMDockConfiguration:
     """Effective settings as the validated model, for example `app_config(rt).docking.vina.num_modes`.
 
-    Pass the runtime whenever you have one. Only *its* configuration object has the active
-    project's root set, and PydanticConfiguration.set_value writes to the project layer while a
-    project is open — so a standalone read (runtime=None) sees defaults + global overrides only.
+    Pass the runtime whenever you have one: its configuration object is the one the Settings
+    dialog writes to. Without one the project layer comes from the process's default project
+    root: set by the runtime while a project is open, and in a docking worker by
+    `run_docking_chunk`. A process where nothing set it sees defaults + global overrides only.
     """
     configuration = getattr(runtime, "amdock_configuration", None)
     try:
-        return (configuration or create_amdock_configuration()).get_value("")
+        if configuration is None:
+            configuration = create_amdock_configuration()
+            if (root := get_default_project_root()) is not None:
+                configuration.set_project_root(root)
+        return configuration.get_value("")
     except Exception:  # noqa: BLE001 — a hand-edited config file must not take the UI down
         return _PACKAGED_DEFAULT
 
