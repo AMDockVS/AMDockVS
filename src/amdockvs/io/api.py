@@ -25,37 +25,11 @@ from amdockvs.models.docking import box_error
 
 # Chunks in flight beyond one per CPU: 2 per CPU up to this many CPUs, then the share drops
 # toward 1 per CPU, so a big machine or a Ray cluster does not hold 2x its CPUs in RAM.
-_IMPORT_HEADROOM = 16
-
-
-def import_window(cpus: int) -> int:
-    """Import chunks in flight for `cpus` workers: 2x on a small box, toward 1x on a big one.
-    Above the CPU count so compute runs ahead while results are staged (at 1x the chunks
-    waiting to persist fill the window and starve the pool)."""
-    cpus = max(1, int(cpus))
-    return cpus + min(cpus, _IMPORT_HEADROOM)
-
-
-def _executor_cpus(runtime, job, executor_name) -> int:
-    """CPUs of every node of the executor the import goes to; this machine's when unknown."""
-    from ms_flow.engine.tokens import usable_cpus
-
-    try:
-        executor = runtime._run_on(job, executor_name)
-        nodes = runtime.workspace.engine.executor_node_resources(executor, **runtime._asks(executor))
-    except Exception:  # noqa: BLE001 - a fake runtime, an old ms_flow, an executor not up yet
-        nodes = None
-    return sum(int(node[0]) for node in nodes or () if node and node[0]) or usable_cpus()
-
-
-def import_max_inflight(runtime=None, job=None, executor_name=None, max_job_cpu=None) -> int:
-    """Chunks in flight per import job: `imports.max_inflight` when set, else `import_window`
-    of the CPUs the job can use."""
+def import_max_inflight(runtime=None) -> int | None:
+    """Chunks in flight per import job: `imports.max_inflight` when set, else None: ms_flow's
+    default window (two chunks per worker on a small executor, toward one on a big one)."""
     configured = app_config(runtime).imports.max_inflight
-    if configured is not None:
-        return int(configured)
-    cpus = _executor_cpus(runtime, job, executor_name)
-    return import_window(min(cpus, max_job_cpu) if max_job_cpu else cpus)
+    return None if configured is None else int(configured)
 
 
 def default_shard_size(*, runtime=None) -> int:
@@ -119,7 +93,8 @@ class LoaderAPI:
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
-            max_inflight_tasks=import_max_inflight(self.runtime, job_def, executor_name, kwargs.get("max_job_cpu")),
+            max_inflight_tasks=import_max_inflight(self.runtime),
+            grow_window=False,  # chunks of whole records: read ahead no more than the default
             **kwargs,
         )
         if params.get("import_batch_ids"):

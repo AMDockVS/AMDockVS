@@ -219,7 +219,7 @@ class ImportConfiguration(BaseModel):
         le=100_000,
         title="Import tasks in flight",
         description="Upper bound on import tasks dispatched before results are consumed. "
-                    "Empty: 2 per CPU on a small machine, toward 1 per CPU on a big one.",
+                    "Empty: ms_flow's default, 2 per worker on a small executor, toward 1 on a big one.",
     )
     grid_box_metals: list[str] = Field(
         ["ZN", "FE", "MG", "MN", "CU", "CO", "NI"],
