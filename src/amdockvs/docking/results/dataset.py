@@ -243,14 +243,17 @@ def _rows(file_id: int, path: Path, groups: list, names: list[str]) -> pa.Table:
     return table.append_column("_result_shard", pa.array(np.repeat(ids, sizes), pa.int64()))
 
 
+_READ_SHARDS = 256  # of a container read at once (~64k rows): the top's bound tightens between
+
+
 def _key_parts(containers: list[tuple[str, int, Path]], names: list[str], *, newest: bool = True,
                worst: Callable[[], float | None] = lambda: None) -> Iterable[pa.Table]:
     """The summary rows of `containers` (`_key_containers`), a table at a time: each container's,
     then each key's deduplicated repeats. `newest`: one row per (shard, ligand) of a key, the last
     committed. The indexes alone tell which origins repeat across a key's containers (a sealed one
     keeps a shard a later redo replaces), so only those rows are held together for `_newest`; the
-    rest stream a container at a time. `worst()`: the score a row must beat to rank, asked before
-    each container; a shard whose best score (`stat_min`) is worse is not read. Repeats always are:
+    rest stream `_READ_SHARDS` at a time. `worst()`: the score a row must beat to rank, asked before
+    each read; a shard whose best score (`stat_min`) is worse is not read. Repeats always are:
     the newest of them decides. ponytail: containers in their order, not by their best shard; a
     good first one already prunes the rest. ponytail: a key past 256 containers reads each index twice
     (`_INDEXES` keeps 256); its rows still dominate."""
@@ -267,11 +270,13 @@ def _key_parts(containers: list[tuple[str, int, Path]], names: list[str], *, new
         counts = Counter(group.origin for _id, _path, groups in live for group in groups)
         again = []
         for file_id, path, groups in live:
-            bound = worst()
-            once = [group for group in groups if (not newest or counts[group.origin] < 2)
-                    and (bound is None or group.stat_min is None or group.stat_min <= bound)]
-            if once:
-                yield _rows(file_id, path, once, names)
+            once = [group for group in groups if not newest or counts[group.origin] < 2]
+            for at in range(0, len(once), _READ_SHARDS):
+                bound = worst()
+                some = [group for group in once[at:at + _READ_SHARDS]
+                        if bound is None or group.stat_min is None or group.stat_min <= bound]
+                if some:
+                    yield _rows(file_id, path, some, names)
             twice = [group for group in groups if newest and counts[group.origin] > 1]
             if twice:
                 again.append(_rows(file_id, path, twice, names))
