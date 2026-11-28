@@ -145,7 +145,9 @@ def test_the_executors_are_started_from_the_bar_and_kept_in_settings(tmp_path, m
         panel.settings_button.click()
         app.processEvents()
         settings = window._app_widget._settings_dialog.panel
-        assert settings.stack.currentWidget().names.item(0).text() == "local"  # the page of the executors
+        executors = window._app_widget._kept_pages["executors"]
+        assert settings.stack.currentWidget().isAncestorOf(executors)  # the page of the executors
+        assert executors.names.item(0).text() == "local"
         assert {"page:Hosts", "page:Executors"} <= set(settings._pages)
     finally:
         if window is not None:
