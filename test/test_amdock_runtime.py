@@ -222,7 +222,8 @@ def test_loader_api_dispatches_jobs_via_jobdefinition_helpers(monkeypatch, tmp_p
                 "depends_on": None,
                 "max_job_cpu": 3,
                 "total_chunks": 1,
-                "max_inflight_tasks": 32,
+                "max_inflight_tasks": None,  # ms_flow's default window
+                "grow_window": False,
             },
         }
     ]
