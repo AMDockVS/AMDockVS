@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from amdockvs.core.home import amdock_home
@@ -36,10 +37,16 @@ def get_default_project_root() -> Path | None:
     return _DEFAULT_PROJECT_ROOT
 
 
+@lru_cache(maxsize=64)
+def _key_parts(source_file: Path) -> tuple[str, str]:
+    """A file's stem and resolved path, once per file and not once per row (a realpath is a syscall each)."""
+    return re.sub(r"[^a-zA-Z0-9_]+", "_", source_file.stem)[:32].strip("_") or "item", str(source_file.resolve())
+
+
 def molecule_storage_key(kind: str, source_file: Path, source_index: int, variant: str = "") -> str:
     """`variant` distinguishes several molecules born from one source record (split fragments)."""
-    stem = re.sub(r"[^a-zA-Z0-9_]+", "_", source_file.stem)[:32].strip("_") or "item"
-    seed = f"{source_file.resolve()}::{source_index}::{variant}" if variant else f"{source_file.resolve()}::{source_index}"
+    stem, resolved = _key_parts(Path(source_file))
+    seed = f"{resolved}::{source_index}::{variant}" if variant else f"{resolved}::{source_index}"
     digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
     return f"{str(kind).strip().lower()}_{stem}_{int(source_index):09d}_{digest}"
 

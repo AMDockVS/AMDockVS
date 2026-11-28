@@ -27,11 +27,11 @@ from amdockvs.io.payloads import validate_prefilter
 from amdockvs.models.docking import box_error
 
 
-def import_max_inflight(runtime=None) -> int:
-    """Chunks in flight per import job. Must stay comfortably above the CPU count (>=2x) so
-    compute runs ahead while results are staged; at 16 the chunks waiting to persist filled
-    the window and starved the pool. The default, 32, covers a 14-16 CPU box."""
-    return int(app_config(runtime).imports.max_inflight)
+def import_max_inflight(runtime=None) -> int | None:
+    """Chunks in flight per import job: `imports.max_inflight` when set, else None: ms_flow's
+    default window (two chunks per worker on a small executor, toward one on a big one)."""
+    configured = app_config(runtime).imports.max_inflight
+    return None if configured is None else int(configured)
 
 
 def shard_suggest_records(*, runtime=None) -> int:
@@ -106,6 +106,8 @@ class LoaderAPI:
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
+            max_inflight_tasks=import_max_inflight(self.runtime),
+            grow_window=False,  # chunks of whole records: read ahead no more than the default
             **kwargs,
         )
         if params.get("import_batch_ids"):
@@ -186,7 +188,6 @@ class LoaderAPI:
                 max_job_cpu=None if max_job_cpus is None else max(1, int(max_job_cpus)),
                 depends_on=depends_on,
                 total_chunks=_total_import_chunks(normalized_files, batch_size=max(1, int(batch_size))),
-                max_inflight_tasks=import_max_inflight(self.runtime),
             )
         ]
 
@@ -231,7 +232,6 @@ class LoaderAPI:
                 max_job_cpu=None if max_job_cpus is None else max(1, int(max_job_cpus)),
                 depends_on=depends_on,
                 total_chunks=_total_import_chunks(normalized_files, batch_size=max(1, int(batch_size))),
-                max_inflight_tasks=import_max_inflight(self.runtime),
             )
         ]
 
@@ -279,7 +279,6 @@ class LoaderAPI:
                 # ramp=False, like the feed: an over-declared total never completes.
                 total_chunks=_total_import_chunks(normalized_files, batch_size=SHARD_IMPORT_SPAN_RECORDS,
                                                   ramp=False),
-                max_inflight_tasks=import_max_inflight(self.runtime),
             )
         ]
 

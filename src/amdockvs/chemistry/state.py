@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 
@@ -14,7 +15,14 @@ def mol_has_explicit_hs(mol: Any) -> bool:
     """Return whether a molecule contains explicit hydrogen atoms."""
     if mol is None:
         return False
-    return any(atom.GetAtomicNum() == 1 for atom in mol.GetAtoms())
+    return mol.HasSubstructMatch(_hydrogen_query())
+
+
+@lru_cache(maxsize=1)
+def _hydrogen_query():
+    from rdkit import Chem
+
+    return Chem.MolFromSmarts("[#1]")
 
 
 def molecule_state_metadata(mol: Any) -> dict[str, Any]:

@@ -13,6 +13,7 @@ from amdockvs.io.rows import active_small_molecule_criteria, htp_mol_filter
 from amdockvs.core.payloads import series_for, structure_payload
 from amdockvs.core.paths import molecule_storage_key
 from amdockvs.io.transformers.rows import (
+    is_small_molecule_ligand,
     _apply_sdf_activity,
     _build_row,
     _progress_update,
@@ -32,7 +33,7 @@ def _materialize_sdf_rows(
 
     tally = tally if tally is not None else {}
     criteria = active_small_molecule_criteria(batch.prefilter, batch.molecule_kind)
-    htp_passes = htp_mol_filter(batch.prefilter, batch.molecule_kind)
+    htp_passes = htp_mol_filter(batch.prefilter, batch.molecule_kind, with_criteria=not is_small_molecule_ligand(batch))
     total_entries = len(entries)
     for index, entry in enumerate(entries, start=1):
         source_index = int(entry.get("source_index") or 0)

@@ -29,6 +29,7 @@ from amdockvs.core.constants import SERIES_PROPERTIES
 from amdockvs.core.payloads import series_for, structure_payload
 from amdockvs.core.paths import molecule_storage_key
 from amdockvs.io.transformers.rows import (
+    is_small_molecule_ligand,
     _apply_sdf_activity,
     _build_row,
     _progress_update,
@@ -108,7 +109,7 @@ def materialize_multithreaded_sdf_file(
     )
 
     criteria = active_small_molecule_criteria(batch.prefilter, batch.molecule_kind)
-    htp_passes = htp_mol_filter(batch.prefilter, batch.molecule_kind)
+    htp_passes = htp_mol_filter(batch.prefilter, batch.molecule_kind, with_criteria=not is_small_molecule_ligand(batch))
     tally: dict[str, int] = {}
     rows_by_index: dict[int, list[dict[str, Any]]] = {}
     captured = 0

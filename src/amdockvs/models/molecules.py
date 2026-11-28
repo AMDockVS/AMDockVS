@@ -137,9 +137,11 @@ class MoleculeRecord(SQLModel, table=True):
     # None (JSON null) = not computed: a library import leaves it to the descriptor job.
     pains_matches: list[str] | None = Field(default_factory=list, sa_type=JSON)
     # Lipinski violations: arithmetic on mw/logp/hbd/hba (`chemistry.filtering._ro5_violations`),
-    # so SQLite computes it on read and stores nothing. Never written.
+    # so SQLite computes it on read and stores nothing. Never written. NULL while logP/HBA are (a
+    # library import defers them); older projects keep the coalesced form, `evaluable` guards both.
     ro5_violations: int | None = Field(default=None, sa_column=Column(Integer, Computed(
-        "(coalesce(mw, 0) > 500) + (coalesce(logp, 0) > 5) + (coalesce(hbd, 0) > 5) + (coalesce(hba, 0) > 10)",
+        "CASE WHEN logp IS NULL OR hba IS NULL THEN NULL ELSE "
+        "(coalesce(mw, 0) > 500) + (logp > 5) + (coalesce(hbd, 0) > 5) + (hba > 10) END",
         persisted=False)))
     conformer_count: int = Field(default=0)
 

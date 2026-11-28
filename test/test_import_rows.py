@@ -74,3 +74,36 @@ def test_the_optional_prep_runs_before_the_gate_and_lands_in_the_row(tmp_path):
     )
     assert reason is None and decision.kept_mol.GetNumAtoms() == 9
     assert ligand_row_fields({}, decision)["has_hs"] is True
+
+
+def test_a_library_row_defers_the_costly_descriptors_unless_asked():
+    decision, _ = evaluate_ligand_mol(mol=Chem.MolFromSmiles("CCOC(=O)c1ccccc1"), metadata={})
+    slim = ligand_row_fields({}, decision)
+    assert slim["mw"] > 0 and slim["tpsa"] > 0
+    assert slim["logp"] is None and slim["hba"] is None and slim["rotatable_bonds"] is None
+    for row in (ligand_row_fields({}, decision, all_descriptors=True), ligand_row_fields({"usage_class": "reference"}, decision)):
+        assert row["logp"] is not None and row["hba"] == 2 and row["rotatable_bonds"] == 2
+
+
+def test_the_gate_computes_only_the_deferred_descriptors_its_rules_read():
+    policy = ImportPrefilterPolicy(max_rotatable_bonds=32)  # the UI default: must not pay for logP
+    criteria = active_small_molecule_criteria(policy, MoleculeType.SMALL_MOLECULE)
+    assert criteria.deferred_fields() == {"rotatable_bonds"} and not criteria.cheap().rules
+    decision, _ = evaluate_ligand_mol(mol=Chem.MolFromSmiles("CCOC(=O)c1ccccc1"), metadata={}, prefilter=policy,
+                                      criteria=criteria, molecule_kind=MoleculeType.SMALL_MOLECULE)
+    descriptors = decision.filter_values.descriptors
+    assert descriptors["rotatable_bonds"] == 2 and descriptors["logp"] is None
+    assert decision.filter_values.ro5_violations is None
+    ro5 = active_small_molecule_criteria(ImportPrefilterPolicy(require_ro5=True), MoleculeType.SMALL_MOLECULE)
+    assert ro5.deferred_fields() == {"logp", "hba"}
+
+
+def test_the_db_filter_skips_rows_without_the_descriptors_a_rule_reads():
+    from sqlalchemy import and_
+    from sqlalchemy.dialects import sqlite
+
+    from amdockvs.molecules.filtering import evaluable
+
+    ro5 = active_small_molecule_criteria(ImportPrefilterPolicy(require_ro5=True), MoleculeType.SMALL_MOLECULE)
+    sql = str(and_(*evaluable(ro5)).compile(dialect=sqlite.dialect()))
+    assert "logp IS NOT NULL" in sql and "hba IS NOT NULL" in sql and "rotatable_bonds" not in sql

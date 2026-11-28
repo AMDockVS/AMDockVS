@@ -587,6 +587,7 @@ class AMDockVSRuntime(AppRuntime):
         cpu_required: Optional[int] = None,
         max_job_cpu: Optional[int] = None,
         max_inflight_tasks: Optional[int] = None,
+        grow_window: bool = True,
         total_chunks: Optional[int] = None,
         depends_on: Optional[list[str]] = None,
         priority: int = 0,
@@ -635,6 +636,7 @@ class AMDockVSRuntime(AppRuntime):
             total=total,
             cpu=cpu_required,
             window=max_inflight_tasks,
+            **({} if grow_window else {"grow_window": False}),  # ms_flow's default window, never grown
             max_cpu=max_job_cpu,
             priority=priority,
             **({"thread": True} if job.on_thread is not None and job.on_thread(job_params) else {}),
