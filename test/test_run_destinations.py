@@ -74,8 +74,17 @@ def test_a_job_goes_to_an_active_executor_it_can_run_on(tmp_path, monkeypatch):
             runtime._run_on(here, "far")
 
         ms.deactivate("far")
+        from PySide6.QtWidgets import QApplication
+
+        from amdockvs.ui.common.widgets import RunDestinationCombo
+
+        app = QApplication.instance() or QApplication([])
+        shown = RunDestinationCombo(None, runtime)  # open on `local` while a Ray takes this machine
         ms.activate("alone")  # a Ray of this machine: its pool is aside, and every job goes to it
         assert runtime.run_destinations(here) == [("alone", "alone")] and runtime._run_on(here, "compute") == "alone"
+        assert shown.executor_name() == "alone" and shown.currentText() == "alone"
+        shown.deleteLater()
+        app.processEvents()
         ms.deactivate("alone")
         ms.deactivate("local")
         with pytest.raises(RuntimeError, match="no active executor runs `import` now"):
