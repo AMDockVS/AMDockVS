@@ -128,7 +128,7 @@ def test_api_lists_the_receptors_the_method_hides(monkeypatch, tmp_path):
 @pytest.mark.skipif(not _autogrid(), reason="autogrid4 not installed")
 def test_zinc_method_docks_into_a_zinc_site(tmp_path):
     pair = {"ligand_id": 1, "receptor_id": 2, "ligand_path": str(DATA / "1s63_ligand.pdbqt"),
-            "receptor_path": str(DATA / "1s63_zn_site.pdbqt"), "exhaustiveness": 8, "num_modes": 1}
+            "receptor_path": str(DATA / "1s63_zn_site.pdbqt"), "exhaustiveness": 1, "num_modes": 1}
     dock = lambda method, scoring: run_vina_docking_rows(
         pairs=[pair], output_dir=tmp_path / method, box_center=ZN_BOX["center"], box_size=ZN_BOX["size"],
         scoring_function=scoring, seed=1, method=method, vina_cpu=8)

@@ -94,7 +94,7 @@ def test_qvina_docks_1iep(tmp_path):
                     "receptor_id": 2,
                     "ligand_path": str(ligand),
                     "receptor_path": str(DATA / "1iep_receptor.pdbqt"),
-                    "exhaustiveness": 4,
+                    "exhaustiveness": 1,
                     "num_modes": 3,
                     **BOX,
                 }

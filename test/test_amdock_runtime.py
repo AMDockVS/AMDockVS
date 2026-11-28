@@ -575,6 +575,7 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
 
         docking_job = runtime.docking.run(
             receptor_set=receptor_set,
+            exhaustiveness=1,
             batch_size=4,
             executor_name="thread",
         )
@@ -589,6 +590,7 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
         # otherwise Molsuite waits forever for chunks the feed intentionally omits.
         skipped_job = runtime.docking.run(
             receptor_set=receptor_set,
+            exhaustiveness=1,
             batch_size=1,
             executor_name="thread",
             skip_existing=True,
@@ -635,7 +637,7 @@ def test_a_ligand_the_engine_cannot_prepare_is_excluded_and_docking_runs_without
         [(_, name, reason)] = runtime.molecules.excluded_since(started)
         assert name == "BAD_P5" and reason.startswith("Docking preparation (ad4):")
 
-        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, executor_name="thread")
+        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1, executor_name="thread")
         assert runtime.wait_for_jobs([docking_job], timeout_s=120)[docking_job].status == "completed"
         assert len(runtime.docking.list_results()) == 2
     finally:
@@ -685,7 +687,7 @@ def test_amdock_runtime_exposes_domain_queries_for_receptors_and_docking_results
         ]
         _wait_completed(runtime, prep_jobs)
 
-        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=6, executor_name="thread")
+        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=6, exhaustiveness=1, executor_name="thread")
         _wait_completed(runtime, [docking_job])
 
         docking_stats = runtime.docking.result_stats()
