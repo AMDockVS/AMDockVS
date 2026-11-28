@@ -145,11 +145,18 @@ class ImportPrepareForm(QWidget):
         layout.addRow(self.add_hs)
         layout.addRow(self.gen_3d)
         layout.addRow(self.canonical_tautomer)
+        self.all_descriptors = _checkbox("Compute all descriptors (logP, HBA, rotatable bonds)", checked=False)
+        self.all_descriptors.setToolTip(
+            "They are ~90 % of the descriptor cost, so a library import leaves them to the descriptor "
+            "job. A filter that needs them offers that job."
+        )
         layout.addRow(self.split_fragments)
+        layout.addRow(self.all_descriptors)
 
     def contribute(self, policy: dict[str, Any]) -> None:
         policy.update(
             {
+                "all_descriptors": self.all_descriptors.isChecked(),
                 "add_hs": self.add_hs.isChecked(),
                 "gen_3d": self.gen_3d.isChecked(),
                 "canonical_tautomer": self.canonical_tautomer.isChecked(),

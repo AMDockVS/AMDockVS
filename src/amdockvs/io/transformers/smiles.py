@@ -10,6 +10,7 @@ from amdockvs.io.rows import active_small_molecule_criteria, htp_mol_filter
 from amdockvs.core.payloads import series_for, structure_payload
 from amdockvs.core.paths import molecule_storage_key
 from amdockvs.io.transformers.rows import (
+    is_small_molecule_ligand,
     _source_properties_from_mapping,
     _apply_sdf_activity,
     _build_row,
@@ -29,7 +30,7 @@ def _materialize_smiles_rows(
 
     tally = tally if tally is not None else {}
     criteria = active_small_molecule_criteria(batch.prefilter, batch.molecule_kind)
-    htp_passes = htp_mol_filter(batch.prefilter, batch.molecule_kind)
+    htp_passes = htp_mol_filter(batch.prefilter, batch.molecule_kind, with_criteria=not is_small_molecule_ligand(batch))
     total_entries = len(entries)
     config = dict(batch.parse_config or {})
     for index, entry in enumerate(entries, start=1):

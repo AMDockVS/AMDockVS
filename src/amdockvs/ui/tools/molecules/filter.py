@@ -507,7 +507,7 @@ class MoleculeFilterWidget(QWidget):
     def _on_counts(self, plan: dict[str, Any], counts: dict[str, int]) -> None:
         self.apply_filter_button.setEnabled(True)
         self._update_summary(plan["action"], counts)
-        if counts["skipped"] and plan["criteria"].needs_pains() and self._offer_pains(plan, counts["skipped"]):
+        if counts["skipped"] and self._offer_missing(plan, counts["skipped"]):
             return
         if counts["evaluable"] == 0:
             QMessageBox.information(self, "Apply Molecule Filter", "No evaluable molecules were found in the selected scope.")
@@ -539,19 +539,28 @@ class MoleculeFilterWidget(QWidget):
             compact=True,
         )
 
-    def _offer_pains(self, plan: dict[str, Any], skipped: int) -> bool:
-        """A library import leaves PAINS uncomputed. True when the job that computes it was started."""
+    def _offer_missing(self, plan: dict[str, Any], skipped: int) -> bool:
+        """A library import leaves PAINS, logP, HBA and rotatable bonds uncomputed. True when the
+        job(s) that compute what the criteria need were started."""
+        criteria = plan["criteria"]
+        full, pains = bool(criteria.deferred_fields()), criteria.needs_pains()
+        if not (full or pains):
+            return False
+        what = " and ".join(n for n, need in (("logP/HBA/rotatable bonds", full), ("PAINS", pains)) if need)
         answer = QMessageBox.question(
             self,
             "Apply Molecule Filter",
-            f"{skipped} molecule(s) in this scope may have no PAINS computed yet.\n\n"
+            f"{skipped} molecule(s) in this scope may have no {what} computed yet.\n\n"
             "Compute it now? Apply the filter again when the job ends.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
         if answer != QMessageBox.Yes:
             return False
-        self.runtime.qsar.compute_descriptors(molecule_set=plan["scope"], only_missing=True, alerts=True)
+        if full:
+            self.runtime.qsar.compute_descriptors(molecule_set=plan["scope"], only_missing=True)
+        if pains:
+            self.runtime.qsar.compute_descriptors(molecule_set=plan["scope"], only_missing=True, alerts=True)
         return True
 
     def _on_applied(self, plan: dict[str, Any], counts: dict[str, int], result) -> None:

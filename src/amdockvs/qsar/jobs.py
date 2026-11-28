@@ -121,7 +121,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     elif params.only_missing and params.alerts:
         resolved["pains_matches"] = "null"
     elif params.only_missing:
-        resolved["mw__is_null"] = True
+        resolved["logp__is_null"] = True  # logP: the last a library import defers
 
     has_3d_filter = filters.pop("has_3d", None)
     if has_3d_filter is not None:

@@ -181,3 +181,16 @@ def test_a_preparation_of_a_ligand_outside_the_run_is_left_alone(tmp_path):
             assert [int(row.molecule_id) for row in session.exec(select(LigandPrep)).all()] == [other_id]
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_the_fast_fragment_and_hydrogen_checks_answer_as_before():
+    from rdkit import Chem
+
+    from amdockvs.chemistry.state import mol_has_explicit_hs
+    from amdockvs.molecules.fragments import single_ligand_component
+
+    cases = {"CCO": True, "CCO.[Na+]": False, "[Na+]": False, "C[Hg]C": False, "O": False, "C": False, "CC": True,
+             "c1ccccc1B(O)O": True}
+    assert {s: single_ligand_component(Chem.MolFromSmiles(s)) for s in cases} == cases
+    assert not mol_has_explicit_hs(Chem.MolFromSmiles("CCO"))
+    assert mol_has_explicit_hs(Chem.AddHs(Chem.MolFromSmiles("CCO")))

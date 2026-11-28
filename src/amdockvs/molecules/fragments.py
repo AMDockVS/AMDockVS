@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Mapping
 
 from amdockvs.chemistry.descriptors import canonical_smiles as _canonical_smiles
@@ -9,11 +10,16 @@ _ORGANIC_ATOMIC_NUMBERS = {
 }
 
 
+@lru_cache(maxsize=1)
+def _metal_query():
+    from rdkit import Chem
+
+    return Chem.MolFromSmarts("[" + ";".join(f"!#{n}" for n in sorted({0, *_ORGANIC_ATOMIC_NUMBERS})) + "]")
+
+
 def _has_metal_atoms(mol) -> bool:
-    return any(
-        atom.GetAtomicNum() > 0 and atom.GetAtomicNum() not in _ORGANIC_ATOMIC_NUMBERS
-        for atom in mol.GetAtoms()
-    )
+    """An atom that is not organic nor a dummy; one C++ substructure match, not a Python loop."""
+    return mol.HasSubstructMatch(_metal_query())
 
 
 def _is_simple_ion(mol) -> bool:
@@ -52,7 +58,11 @@ def single_ligand_component(mol) -> bool:
     Index-only, so most of a library skips the split, the re-sanitization and the SMILES."""
     from rdkit import Chem
 
-    return len(Chem.GetMolFrags(mol)) == 1 and _component_role(mol) == "fragment"
+    if len(Chem.GetMolFrags(mol)) != 1:
+        return False
+    if mol.GetNumHeavyAtoms() > 2:  # never a lone proton nor a simple ion: only a metal can stop it
+        return not _has_metal_atoms(mol)
+    return _component_role(mol) == "fragment"
 
 
 def largest_ligand_fragment(mol):
