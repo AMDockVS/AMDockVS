@@ -106,7 +106,8 @@ class RunDestinationCombo(QComboBox):
     """Where to send this job: one of the executors that are active, the default one first.
 
     They are started and stopped in the Executors panel, so the list is read again each time
-    this is shown or opened; what was chosen stays chosen while it is still offered.
+    this is shown or opened, and when a job is sent: what was chosen stays chosen while it is
+    still offered (a Ray that takes this machine puts its pool aside, and the Ray is offered).
     """
 
     def __init__(self, parent: QWidget, runtime) -> None:
@@ -137,6 +138,7 @@ class RunDestinationCombo(QComboBox):
         super().showPopup()
 
     def executor_name(self) -> str:
+        self.reload()  # an executor started or stopped while this stayed open
         return str(self.currentData() or DEFAULT_LOCAL_CPU_EXECUTOR)
 
 
