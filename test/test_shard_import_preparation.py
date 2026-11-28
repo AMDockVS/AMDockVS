@@ -119,6 +119,7 @@ def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path
     job = runtime.docking.prepare_ligand_shards(executor_name="thread")
     state = runtime.wait_for_jobs([job], timeout_s=120)[job]
     assert str(state.status).endswith("completed"), state
+    assert runtime.measure_job(job) == {"done": 10, "total": 10, "unit": "ligands"}  # the monitor's rate
     prepared = sorted(iter_prepared_shards(runtime.workspace.project_db, engine="ad4"), key=lambda row: row["base_id"])
     assert [row["id"] for row in prepared] == [row["id"] for row in rows]
     assert len({row["prepared_path"] for row in prepared}) == 1
