@@ -121,7 +121,7 @@ def _finalize_ligand_row_from_mol(
             Chem.MolToSmiles(kept), "smi", stored.series)
     else:
         share_current(row, structure_payload(Chem.MolToMolBlock(kept), "sdf"))
-    return ligand_row_fields(row, decision), None
+    return ligand_row_fields(row, decision, all_descriptors=bool(getattr(prefilter, "all_descriptors", False))), None
 
 def _progress_update(progress_cb: Callable[[float], None] | None, completed: int, total: int) -> None:
     if progress_cb is None or total <= 0:

@@ -76,8 +76,11 @@ def criteria_conditions(criteria: SmallMoleculeFilterCriteria) -> list:
 
 
 def evaluable(criteria: SmallMoleculeFilterCriteria) -> list:
-    """Rows the criteria can judge; the rest are counted as skipped, never as failing."""
-    return [EVALUABLE, PAINS_KNOWN] if criteria.needs_pains() else [EVALUABLE]
+    """Rows the criteria can judge; the rest are counted as skipped, never as failing. A library
+    import leaves logP/HBA/rotatable bonds NULL until the descriptor job runs (`F.RO5_VIOLATIONS`
+    counts logP and HBA), so a rule on them skips those rows instead of reading 0."""
+    conds = [EVALUABLE, PAINS_KNOWN] if criteria.needs_pains() else [EVALUABLE]
+    return conds + [getattr(M, f).is_not(None) for f in sorted(criteria.deferred_fields())]
 
 
 def scope_conditions(project_db, scope) -> list:

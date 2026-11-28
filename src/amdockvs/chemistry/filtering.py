@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Mapping
 
-from amdockvs.chemistry.descriptors import calculate_basic_descriptors
+from amdockvs.chemistry.descriptors import DEFERRED_DESCRIPTOR_FIELDS, calculate_basic_descriptors
 from amdockvs.core.constants import STATUS_FLAG_PAINS, STATUS_FLAG_RO5_VIOLATION
 
 SMALL_MOLECULE_FILTER_TYPE = "small_molecule"
@@ -148,11 +148,32 @@ class SmallMoleculeFilterCriteria:
     def needs_pains(self) -> bool:
         return any(rule.field == SmallMoleculeFilterField.PAINS_MATCHES for rule in self.rules)
 
+    def deferred_fields(self) -> frozenset[str]:
+        """The `DEFERRED_DESCRIPTOR_FIELDS` the rules read; Ro5 counts logP and HBA."""
+        return deferred_fields_for(rule.field for rule in self.rules)
+
+    def cheap(self) -> "SmallMoleculeFilterCriteria":
+        """The rules the cheap descriptors judge: what to reject on before paying for the rest."""
+        return SmallMoleculeFilterCriteria(rules=tuple(
+            rule for rule in self.rules
+            if rule.field not in _NEEDS_FULL and rule.field != SmallMoleculeFilterField.PAINS_MATCHES))
+
+
+_NEEDS_FULL = frozenset((*DEFERRED_DESCRIPTOR_FIELDS, SmallMoleculeFilterField.RO5_VIOLATIONS))
+
+
+def deferred_fields_for(fields) -> frozenset[str]:
+    """Which `DEFERRED_DESCRIPTOR_FIELDS` judging `fields` (descriptor names) needs."""
+    fields = set(fields)
+    if SmallMoleculeFilterField.RO5_VIOLATIONS in fields:
+        fields |= {SmallMoleculeFilterField.LOGP, SmallMoleculeFilterField.HBA}
+    return frozenset(fields.intersection(DEFERRED_DESCRIPTOR_FIELDS))
+
 
 @dataclass(frozen=True)
 class SmallMoleculeFilterValues:
     pains_matches: tuple[str, ...] | None  # None: not computed (it is the costly part)
-    ro5_violations: tuple[str, ...]
+    ro5_violations: tuple[str, ...] | None  # None: logP and HBA not computed
     descriptors: dict[str, float | int | None]
     n_atoms: int
 
@@ -301,13 +322,14 @@ def build_small_molecule_prefilter_rules(
     return tuple(rules)
 
 
-def evaluate_small_molecule_filter_values(mol, *, pains: bool = True) -> SmallMoleculeFilterValues:
-    """Descriptors, Ro5 and, with `pains`, the PAINS alerts: ~3/4 of the cost of the whole call."""
+def evaluate_small_molecule_filter_values(mol, *, pains: bool = True, full=True) -> SmallMoleculeFilterValues:
+    """Descriptors, Ro5 and, with `pains`, the PAINS alerts: ~3/4 of the cost of the whole call.
+    `full` as in `calculate_basic_descriptors`; Ro5 stays None without logP and HBA."""
     pains_matches = molecule_pains_matches(mol) if pains else None
-    descriptors = calculate_basic_descriptors(mol)
+    descriptors = calculate_basic_descriptors(mol, full=full)
     return SmallMoleculeFilterValues(
         pains_matches=pains_matches,
-        ro5_violations=_ro5_violations(descriptors),
+        ro5_violations=None if descriptors["logp"] is None or descriptors["hba"] is None else _ro5_violations(descriptors),
         descriptors=descriptors,
         n_atoms=int(mol.GetNumAtoms()),
     )

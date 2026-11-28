@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Collection
 
 from amdockvs.chemistry.structures import mol_from_bytes
 
@@ -31,17 +32,26 @@ BASIC_DESCRIPTOR_FIELDS = (
 )
 
 
-def calculate_basic_descriptors(mol) -> dict[str, float | int]:
+# The costly three: logP ~160 µs, rotatable bonds ~65 and HBA ~27 of the ~280 µs all thirteen
+# take. A library import leaves them None unless a filter needs them; the descriptor job fills them.
+DEFERRED_DESCRIPTOR_FIELDS = ("logp", "hba", "rotatable_bonds")
+
+
+def calculate_basic_descriptors(mol, *, full: bool | Collection[str] = True) -> dict[str, float | int | None]:
+    """The thirteen `BASIC_DESCRIPTOR_FIELDS`. `full` says which `DEFERRED_DESCRIPTOR_FIELDS` to
+    compute: True all, False none, or their names; the rest are None."""
     from rdkit import Chem
     from rdkit.Chem import Descriptors
 
+    deferred = DEFERRED_DESCRIPTOR_FIELDS if full is True else (full or ())
+
     return {
         "mw": float(Descriptors.MolWt(mol)),
-        "logp": float(Descriptors.MolLogP(mol)),
+        "logp": float(Descriptors.MolLogP(mol)) if "logp" in deferred else None,
         "hbd": int(Descriptors.NumHDonors(mol)),
-        "hba": int(Descriptors.NumHAcceptors(mol)),
+        "hba": int(Descriptors.NumHAcceptors(mol)) if "hba" in deferred else None,
         "tpsa": float(Descriptors.TPSA(mol)),
-        "rotatable_bonds": int(Descriptors.NumRotatableBonds(mol)),
+        "rotatable_bonds": int(Descriptors.NumRotatableBonds(mol)) if "rotatable_bonds" in deferred else None,
         "fragment_count": int(len(Chem.GetMolFrags(mol, asMols=False, sanitizeFrags=False))),
         "ring_count": int(Descriptors.RingCount(mol)),
         "aromatic_ring_count": int(Descriptors.NumAromaticRings(mol)),
@@ -161,6 +171,7 @@ def calculate_descriptor_rows(items: list[dict], *, fingerprint: dict | None = N
 __all__ = [
     "calculate_alert_rows",
     "BASIC_DESCRIPTOR_FIELDS",
+    "DEFERRED_DESCRIPTOR_FIELDS",
     "calculate_basic_descriptors",
     "calculate_descriptor_rows",
     "calculate_rdkit2d_descriptors",

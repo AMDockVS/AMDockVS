@@ -1,5 +1,6 @@
 """`molecules.ro5_violations` is a VIRTUAL generated column: SQLite's count must be the
-Python rule's (`_ro5_violations`), NULL descriptors included."""
+Python rule's (`_ro5_violations`), NULL descriptors included; NULL while logP or HBA is (a library
+import defers them)."""
 import itertools
 
 from ms_flow.core.database import ProjectStore
@@ -19,5 +20,6 @@ def test_sql_count_matches_the_python_rule(tmp_path):
             got = session.exec(select(MoleculeRecord.ro5_violations).order_by(MoleculeRecord.id)).all()
     finally:
         ProjectStore.clear_cached_stores()
-    want = [len(_ro5_violations({"mw": mw, "logp": logp, "hbd": hbd, "hba": hba})) for mw, logp, hbd, hba in cases]
+    want = [None if logp is None or hba is None else len(_ro5_violations({"mw": mw, "logp": logp, "hbd": hbd, "hba": hba}))
+            for mw, logp, hbd, hba in cases]
     assert got == want
