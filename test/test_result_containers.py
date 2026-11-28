@@ -209,3 +209,29 @@ def test_the_top_n_streams_containers_and_dedups_a_redo_across_sealed_ones(tmp_p
         assert len(dataset.hit_refs(db, keys=["k"], top_n=4)["payloads"]) <= 4  # metas of the winners only
     finally:
         db.disconnect()
+
+
+def test_the_top_n_skips_a_shard_whose_best_score_cannot_rank(tmp_path, monkeypatch):
+    """Each summary shard holds its best score (`stat_min`): once the top is full, a shard that
+    cannot beat its worst is never read."""
+    from ms_flow.core.data import catalog, shard
+
+    from amdockvs.docking.results import dataset
+
+    monkeypatch.setattr(catalog, "MAX_SHARDS", 1)  # a container per docked shard
+    db = _project(tmp_path)
+    try:
+        a, b = _library(db, tmp_path / "library")
+        _docked(db, tmp_path / "results", key="k", shard_id=a, run=1, scores={0: -9.0, 1: -8.0})
+        _docked(db, tmp_path / "results", key="k", shard_id=b, run=1, scores={0: -5.0, 1: -4.0})
+        read = []
+        read_rows = shard.read_rows
+        monkeypatch.setattr(shard, "read_rows", lambda path, shards, *x: read.append(len(shards)) or read_rows(path, shards, *x))
+        assert _ranked(db, "k") == [(a, 0, -9.0), (a, 1, -8.0), (b, 0, -5.0), (b, 1, -4.0)]
+        assert read == [1, 1]
+        read.clear()
+        refs = dataset.select_hit_refs(db, keys=["k"], top_n=2)
+        assert [(r["_shard_id"], r["ligand_id"]) for r in refs] == [(a, 0), (a, 1)]
+        assert read == [1]  # b's best, -5, cannot beat -8
+    finally:
+        db.disconnect()

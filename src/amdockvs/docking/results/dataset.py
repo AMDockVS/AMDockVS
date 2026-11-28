@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import pyarrow as pa
 
@@ -180,8 +180,10 @@ class ResultFragmentWriter:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_table(payload_part(self.path), pa.Table.from_pylist(self._rows, schema=PAYLOAD_SCHEMA))
+        # The scores a ranking can pick (`_best`): what lets it skip the shard (`_key_parts`).
+        scores = [row["score"] for row in self._rows if row.get("score") is not None and row["has_pose"]]
         write_table(self.path, pa.Table.from_pylist(self._rows, schema=SUMMARY_SCHEMA), meta=self.metadata,
-                    **self._shard)
+                    stat_min=min(scores, default=None), stat_max=max(scores, default=None), **self._shard)
 
 
 def result_metadata(path: str | Path) -> dict[str, Any]:
@@ -241,13 +243,19 @@ def _rows(file_id: int, path: Path, groups: list, names: list[str]) -> pa.Table:
     return table.append_column("_result_shard", pa.array(np.repeat(ids, sizes), pa.int64()))
 
 
-def _key_parts(containers: list[tuple[str, int, Path]], names: list[str], *,
-               newest: bool = True) -> Iterable[pa.Table]:
+_READ_SHARDS = 256  # of a container read at once (~64k rows): the top's bound tightens between
+
+
+def _key_parts(containers: list[tuple[str, int, Path]], names: list[str], *, newest: bool = True,
+               worst: Callable[[], float | None] = lambda: None) -> Iterable[pa.Table]:
     """The summary rows of `containers` (`_key_containers`), a table at a time: each container's,
     then each key's deduplicated repeats. `newest`: one row per (shard, ligand) of a key, the last
     committed. The indexes alone tell which origins repeat across a key's containers (a sealed one
     keeps a shard a later redo replaces), so only those rows are held together for `_newest`; the
-    rest stream a container at a time. ponytail: a key past 256 containers reads each index twice
+    rest stream `_READ_SHARDS` at a time. `worst()`: the score a row must beat to rank, asked before
+    each read; a shard whose best score (`stat_min`) is worse is not read. Repeats always are:
+    the newest of them decides. ponytail: containers in their order, not by their best shard; a
+    good first one already prunes the rest. ponytail: a key past 256 containers reads each index twice
     (`_INDEXES` keeps 256); its rows still dominate."""
     from collections import Counter
 
@@ -263,8 +271,12 @@ def _key_parts(containers: list[tuple[str, int, Path]], names: list[str], *,
         again = []
         for file_id, path, groups in live:
             once = [group for group in groups if not newest or counts[group.origin] < 2]
-            if once:
-                yield _rows(file_id, path, once, names)
+            for at in range(0, len(once), _READ_SHARDS):
+                bound = worst()
+                some = [group for group in once[at:at + _READ_SHARDS]
+                        if bound is None or group.stat_min is None or group.stat_min <= bound]
+                if some:
+                    yield _rows(file_id, path, some, names)
             twice = [group for group in groups if newest and counts[group.origin] > 1]
             if twice:
                 again.append(_rows(file_id, path, twice, names))
@@ -389,7 +401,11 @@ def _ranked(project_db, *, keys: Iterable[str], filters: Mapping[str, Any] | Non
     containers = _key_containers(project_db, keys)
     names = list(dict.fromkeys([*SUMMARY_COLUMNS, *UNIQUE_BY]))
     best, seen = None, 0
-    for part in _key_parts(containers, names):
+
+    def worst() -> float | None:  # pruning a shard above it changes no place left: ties stay in order
+        return None if best is None or best.num_rows < cap else best["score"][-1].as_py()
+
+    for part in _key_parts(containers, names, worst=worst):
         part = part.append_column("_at", pa.array(np.arange(seen, seen + part.num_rows), pa.int64()))
         seen += part.num_rows
         part = _best(_filtered(part, normalized_filters), cap)
