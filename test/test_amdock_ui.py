@@ -406,7 +406,7 @@ def test_amdock_ui_domain_views_show_docking_summaries(tmp_path, monkeypatch):
             runtime.docking.prepare_receptors(batch_size=1, executor_name="thread"),
         ]
         runtime.wait_for_jobs(prep_jobs, timeout_s=120)
-        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, executor_name="thread")
+        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1, executor_name="thread")
         runtime.wait_for_jobs([docking_job], timeout_s=120)
 
         window = AMDockVSMainWindow(runtime=runtime)

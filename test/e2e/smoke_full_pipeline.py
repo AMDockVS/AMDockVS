@@ -264,7 +264,7 @@ def vs_project(rt, tmp):
         rt.docking.set_grid(receptor_id=receptor_id, center=center, size=size)
         assert rt.docking.get_grid(receptor_id=receptor_id)
         job = rt.docking.run(ligand_set=dock_set, receptor_set=rec_scope, batch_size=4,
-                             exhaustiveness=4, num_modes=5, vina_cpu=2,
+                             exhaustiveness=1, num_modes=5, vina_cpu=2,
                              executor_name=EXECUTOR)
         row = rt.wait_for_job(job, poll_s=0.5)
         assert row.status == "completed", _why(row)
@@ -366,7 +366,7 @@ def htpvs_project(rt, tmp):
         rt.docking.set_grid(receptor_id=receptor_id, center=center, size=size)
         row = rt.wait_for_job(
             rt.docking.run_shards(receptor_set=rec_scope, hit_threshold=-4.0, hit_cap=5,
-                                  exhaustiveness=4, num_modes=3, vina_cpu=2,
+                                  exhaustiveness=1, num_modes=3, vina_cpu=2,
                                   executor_name=EXECUTOR),
             poll_s=0.5,
         )

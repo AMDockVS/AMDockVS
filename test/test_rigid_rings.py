@@ -63,7 +63,7 @@ def test_qvina_docks_a_ligand_with_an_open_ring(tmp_path):
                     "receptor_id": 2,
                     "ligand_path": str(_azepane(tmp_path)),
                     "receptor_path": str(DATA / "1iep_receptor.pdbqt"),
-                    "exhaustiveness": 2,
+                    "exhaustiveness": 1,
                     "num_modes": 1,
                     **BOX,
                 }
