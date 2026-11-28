@@ -165,3 +165,9 @@ def test_global_docking_defaults_live_in_the_model_and_carry_to_new_projects(tmp
     fresh = create_amdock_configuration()  # the next session
     fresh.set_project_root(tmp_path / "new_project")
     assert fresh.get_value("docking.gnina.num_modes") == 20
+
+
+def test_the_import_window_runs_2_per_cpu_on_a_small_box_toward_1_on_a_big_one():
+    from amdockvs.io.api import import_window
+
+    assert [import_window(cpus) for cpus in (1, 14, 16, 64, 256)] == [2, 28, 32, 80, 272]

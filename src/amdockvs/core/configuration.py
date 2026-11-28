@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import tomllib
-from typing import Literal
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -213,12 +213,13 @@ class PreparationConfiguration(BaseModel):
 class ImportConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    max_inflight: int = Field(
-        32,
+    max_inflight: Optional[int] = Field(
+        None,
         ge=1,
-        le=1_000,
+        le=100_000,
         title="Import tasks in flight",
-        description="Upper bound on import tasks dispatched before results are consumed.",
+        description="Upper bound on import tasks dispatched before results are consumed. "
+                    "Empty: 2 per CPU on a small machine, toward 1 per CPU on a big one.",
     )
     grid_box_metals: list[str] = Field(
         ["ZN", "FE", "MG", "MN", "CU", "CO", "NI"],
@@ -537,7 +538,6 @@ DEFAULT_P2RANK_BATCH_SIZE = _PACKAGED_DEFAULT.binding_sites.p2rank.batch_size
 DEFAULT_TEMPERATURE_K = _PACKAGED_DEFAULT.docking.temperature
 DEFAULT_LIGAND_BATCH_SIZE = _PACKAGED_DEFAULT.preparation.ligands_per_task
 DEFAULT_DOCKING_BATCH_SIZE = _PACKAGED_DEFAULT.docking.vina.batch_size
-DEFAULT_IMPORT_MAX_INFLIGHT = _PACKAGED_DEFAULT.imports.max_inflight
 # Chunks batched into one sink write. Flushing every chunk made the writer the bottleneck
 # and starved the worker pool; job specs are built at import time, so this is a constant.
 DEFAULT_OUTPUT_FLUSH_EVERY = 16
@@ -599,7 +599,6 @@ __all__ = [
     "DEFAULT_DIVERSITY_SAMPLE_LIMIT",
     "DEFAULT_DOCKING_BATCH_SIZE",
     "DEFAULT_HIT_SAFETY_CAP",
-    "DEFAULT_IMPORT_MAX_INFLIGHT",
     "DEFAULT_INLINE_RUN_LIMIT",
     "DEFAULT_LIGAND_BATCH_SIZE",
     "DEFAULT_MOLECULES_PER_CPU",
