@@ -51,17 +51,27 @@ def _has_3d(mol) -> bool:
     return any(bool(mol.GetConformer(index).Is3D()) for index in range(mol.GetNumConformers()))
 
 
-def _with_3d(mols: Sequence[Any]) -> list[Any]:
+# A task's progress is told this often, in molecules: often enough for a shard's minute to move,
+# not so often that a fast step pays for it. ponytail: a count, not a clock.
+_TELL_EVERY = 20
+
+
+def _missing_3d(mols: Sequence[Any]) -> list[int]:
+    return [index for index, mol in enumerate(mols) if mol is not None and not _has_3d(mol)]
+
+
+def _with_3d(mols: Sequence[Any], progress=None) -> list[Any]:
     """Embed the ones that have no conformer, leave the ones that do exactly as they are.
 
     A library imported as SMILES has no coordinates and Meeko refuses without them. Re-embedding
     the whole batch instead would throw away the conformer an earlier chemistry pass produced.
+    `progress` is told how far the embedding is, from 0 to 1.
     """
-    missing = [index for index, mol in enumerate(mols) if mol is not None and not _has_3d(mol)]
+    missing = _missing_3d(mols)
     if not missing:
         return list(mols)
     out = list(mols)
-    embedded = run_pipeline([out[index] for index in missing], [("generate_3d", {})])
+    embedded = run_pipeline([out[index] for index in missing], [("generate_3d", {})], progress=progress)
     for index, mol in zip(missing, embedded):
         out[index] = mol
     return out
@@ -82,26 +92,39 @@ def prepare_ligand_shard(
     shard: int | None = None,
     scope: int | None = None,
     origin: int | None = None,
+    progress=None,
 ) -> dict[str, int]:
     """Every molecule of one shard as PDBQT text, in one derived file of one group: the same ids,
     ``origin`` = the source shard's id. A molecule that fails is dropped with its reason (a
     dropped row of the container). No db, no per-ligand file. `shard`: the shard's number inside
-    `shard_in` (`shard_number`), None = the whole file."""
+    `shard_in` (`shard_number`), None = the whole file. `progress` takes a percentage, like a
+    task's `progress_cb`: a molecule embedded and a molecule prepared are one step each, told
+    every `_TELL_EVERY` of them and at the end."""
     if str(engine).strip().lower() != "ad4":
         raise ValueError(f"Unsupported shard preparation engine: {engine}")
     source = Path(shard_in).expanduser().resolve()
     with Shard.open(source, shard=shard) as opened:
         like = Group(opened.base_id, opened.slot_count, 0, None)
     record_ids, mols = read_shard(source, shard)
-    if ensure_3d:
-        mols = _with_3d(mols)
+    embed = len(_missing_3d(mols)) if ensure_3d else 0
+    steps = max(1, embed + len(mols))
+    told = [0.0]
+
+    def tell(done: float) -> None:  # every _TELL_EVERY molecules, and the last one
+        if progress is not None and (done - told[0] >= _TELL_EVERY or done >= steps > told[0]):
+            told[0] = done
+            progress(100.0 * done / steps)
+
+    if embed:
+        mols = _with_3d(mols, progress=lambda done: tell(done * embed))
 
     out_path = Path(shard_out).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     written = failed = 0
     with PartWriter(out_path, kind=ShardKind.PDBQT, like=like, scope=scope, origin=origin,
                     meta={"prepared_engine": engine}) as writer:
-        for id_, mol in zip(record_ids, mols):
+        for at, (id_, mol) in enumerate(zip(record_ids, mols)):
+            tell(embed + at)
             if mol is None or isinstance(mol, Exception):
                 writer.drop(id_, _reason(mol) if isinstance(mol, Exception) else "unreadable record")
                 failed += 1
@@ -114,6 +137,7 @@ def prepare_ligand_shard(
                 continue
             writer.add(id_, text.encode("utf-8"))
             written += 1
+    tell(steps)
     return {"n_input": len(record_ids), "n_records": written, "n_failed": failed}
 
 

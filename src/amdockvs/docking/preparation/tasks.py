@@ -91,15 +91,16 @@ def prepare_ligand_shards(payload: dict, progress_cb=None):
     if profile.prepare_shard is None:
         raise ValueError(f"Preparation profile '{engine}' does not support sharded libraries.")
     rows: list[dict[str, Any]] = []
-    for index, shard in enumerate(list(payload.get("shards") or [])):
+    shards = list(payload.get("shards") or [])
+    for index, shard in enumerate(shards):
         source = Path(str(shard["shard_path"])).expanduser().resolve()
         name = f"{int(shard['shard_id'])}-{uuid4().hex[:8]}{source.suffix}"
         output_path = Path(str(shard["output_dir"])).expanduser().resolve() / name
         profile.prepare_shard(source, output_path, engine=engine, shard=shard.get("shard"),
-                              scope=shard.get("import_batch_id"), origin=int(shard["shard_id"]))
+                              scope=shard.get("import_batch_id"), origin=int(shard["shard_id"]),
+                              progress=None if progress_cb is None
+                              else (lambda pct, index=index: progress_cb((index + pct / 100.0) / len(shards) * 100.0)))
         if output_path.is_file():
             rows.append(file_row(output_path, role=str(payload["role"]),
                                  generation_id=shard.get("generation_id"), part=shard.get("part")))
-        if progress_cb is not None:
-            progress_cb(((index + 1) / max(1, len(payload["shards"]))) * 100.0)
     return rows

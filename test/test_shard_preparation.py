@@ -60,3 +60,15 @@ def test_a_step_that_only_writes_a_file_gets_read_and_the_file_deleted(tmp_path)
     result = SimpleNamespace(payload="", artifact=SimpleNamespace(path=written))
     assert result_text(result) == "ATOM x\n"
     assert not written.exists()
+
+
+def test_a_shard_tells_its_progress_every_few_molecules_and_at_the_end(tmp_path):
+    from amdockvs.docking.preparation.shards import _TELL_EVERY
+
+    smiles = tuple("C" * (1 + n % 5) + "O" for n in range(30))  # 30 to embed, then 30 to prepare
+    told = []
+    prepare_ligand_shard(_smiles_shard(tmp_path / "shard_0.arrows", smiles), tmp_path / "out.arrows",
+                         progress=told.append)
+    steps = 2 * len(smiles)
+    assert told == sorted(told) and told[-1] == 100.0
+    assert len(told) <= steps // _TELL_EVERY + 1 and len(told) >= 2, told

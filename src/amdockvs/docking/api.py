@@ -89,6 +89,7 @@ from amdockvs.docking.results.tables import receptor_progress
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
     PrepareLigandShardsJobParams,
+    _shards_to_prepare,
     prepare_ligand_shards_job,
     prepare_ligands_job,
     prepare_receptors_job,
@@ -569,13 +570,19 @@ class DockingAPI:
             file_ids=None if file_ids is None else [int(value) for value in file_ids],
             run=uuid4().hex[:12],
         )
-        return self.runtime.submit_job(
+        # Listed once: the job's chunks, and the ligands they hold for the monitor's rate.
+        sizes = [int(row["n_records"]) for row in _shards_to_prepare(params, {"project_db": self._project_db()})]
+        job_id = self.runtime.submit_job(
             prepare_ligand_shards_job,
             params=params.model_dump(mode="python"),
             executor_name=executor_name,
             depends_on=depends_on,
             priority=SHARDS_PRIORITY,
+            total_chunks=max(1, len(sizes)),
         )
+        if sizes:  # ponytail: a shard counts as the mean of them when it ends; exact at the end
+            self.runtime.track_chunk_items(job_id, sum(sizes), -(-sum(sizes) // len(sizes)), unit="ligands")
+        return job_id
 
     def run_shards(
             self,
