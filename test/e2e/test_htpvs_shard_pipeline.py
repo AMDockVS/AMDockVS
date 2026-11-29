@@ -72,8 +72,11 @@ def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypat
         for row in done:
             output = Path(row["path"])
             assert output.is_file()
-            assert output.parent.name.startswith("gen_")
-            assert output.parent.name.endswith("_standardize+generate_3d+minimize")
+            if strata:
+                assert output.parent.parent.relative_to(runtime.active_context.path).as_posix() == "datos/ligandos/v1"
+            else:
+                assert output.parent.name.startswith("gen_")
+                assert output.parent.name.endswith("_standardize+generate_3d+minimize")
         assert not set(row["path"] for row in done) & set(row["path"] for row in shards)
         # 3D is what the pipeline was asked for, so the shard now carries conformers...
         from amdockvs.chemistry.shards import read_shard
@@ -93,7 +96,10 @@ def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypat
         assert again.status == "completed"
         chained = list(store.iter_rows(shard_scope_spec()))
         assert len(chained) == 9 and store.record_count() == 60
-        assert all(Path(row["path"]).parent.name.endswith("_standardize") for row in chained)
+        if strata:
+            assert all(Path(row["path"]).parent.parent.name == "v1" for row in chained)
+        else:
+            assert all(Path(row["path"]).parent.name.endswith("_standardize") for row in chained)
         assert not any(Path(row["path"]).exists() for row in shards)
         assert {row.id: row.strata_id for row in runtime.shards.molecule_index().page(0, 60)} == ids
     finally:

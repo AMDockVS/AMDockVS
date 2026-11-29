@@ -337,14 +337,20 @@ class PrepareLigandShardsJobSpec(JobSpec):
         from uuid import uuid4
 
         from ms_flow.core.data import catalog
+        from ms_flow.strata_layout import for_project
 
         parsed = PrepareLigandShardsJobParams(**params)
         project_db = dict(config or {}).get("project_db")
         role = prepared_role(parsed.engine)
         todo = list(_shards_to_prepare(parsed, config))
+        layout = for_project(project_db)
+        collection = layout.root(role) if layout else None
+        staging = (layout.directory.parent / "tmp" / "preparation" / collection.parent.name
+                   if collection is not None else None)
+        folders = {row["path"]: staging or prepared_dir(row["path"], parsed.engine) for row in todo}
         # What a dead run published but never registered goes first. ponytail: a second prep job
         # of the same family running now would lose its unregistered files; the UI runs one.
-        for folder in {prepared_dir(row["path"], parsed.engine) for row in todo}:
+        for folder in set(folders.values()):
             catalog.sweep(project_db, folder)
         emitted, run = False, parsed.run or uuid4().hex[:12]  # no run: a caller that is not the API
         for row in todo:
@@ -354,8 +360,7 @@ class PrepareLigandShardsJobSpec(JobSpec):
                 "shard_path": worker_file(row["path"]),
                 "shard": shard_number(row),
                 "generation_id": row["generation_id"],
-                # Beside the input, in a folder named after the engine.
-                "output_dir": worker_output_dir(prepared_dir(row["path"], parsed.engine)),
+                "output_dir": worker_output_dir(folders[row["path"]]),
                 "import_batch_id": row["scope"],
                 "shard_index": int(row["shard_index"]),
                 "part": f"{run}:{int(row['id'])}",

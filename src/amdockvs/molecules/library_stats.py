@@ -45,6 +45,7 @@ def library_stats(project_db, shards_root: str | Path | None = None) -> LibraryS
     from ms_flow.core.data import catalog
     from ms_flow.core.data.catalog import active_generation_id
     from ms_flow.core.database.project_models import CatalogFile, ShardGeneration
+    from ms_flow.strata_layout import for_project
 
     from amdockvs.models import ScreeningTarget
     from amdockvs.molecules.storage import prepared_counts
@@ -66,6 +67,10 @@ def library_stats(project_db, shards_root: str | Path | None = None) -> LibraryS
                    func.coalesce(func.sum(ScreeningTarget.hits), 0))
         ).one()
     root = Path(shards_root) if shards_root else None
+    layout = for_project(project_db)
+    disk_bytes = _folder_bytes(root) if root is not None and root.is_dir() else 0
+    if layout and (root is None or not layout.directory.is_relative_to(root)):
+        disk_bytes += _folder_bytes(layout.directory)
     return LibraryStats(
         ligands=int(ligands),
         shards=int(shards),
@@ -77,7 +82,7 @@ def library_stats(project_db, shards_root: str | Path | None = None) -> LibraryS
         receptors_docked=int(receptors),
         ligands_docked=int(docked),
         hits=int(hits),
-        disk_bytes=_folder_bytes(root) if root is not None and root.is_dir() else 0,
+        disk_bytes=disk_bytes,
     )
 
 

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import accumulate
 from operator import attrgetter
 from pathlib import Path
 
 from ms_flow.core.data import catalog, container
+from ms_flow.core.data.exclusions import active_exclusions
 from ms_flow.core.data.shard import read_rows
 from ms_flow.query import QuerySpec, db_pages
 from ms_flow.strata import RecordRange, RecordRanges, record_id as resolve_id
@@ -108,25 +111,42 @@ class _MoleculeShard:
 
 
 class ShardMoleculeIndex:
-    """Snapshot of the active local shards, with cumulative counts for direct scrollbar jumps."""
+    """Container counts first, with bounded lazy indexes for the containers visited."""
 
     def __init__(self, project_db) -> None:
-        shards = [row for row in catalog.shards(project_db) if row["n_records"]]
+        self._db = project_db
+        self._cuts = active_exclusions(project_db)
+        self._ranges = RecordRanges(project_db)
+        self._containers = [
+            row for row in catalog.files(project_db, catalog.shard_spec(
+                location="", status__in=list(catalog.READABLE),
+            )) if row["n_shards"] and row["n_active"]
+        ]
+        self._container_ends = list(accumulate(row["n_active"] for row in self._containers))
+        self.total = self._container_ends[-1] if self._container_ends else 0
+        self._load = lru_cache(maxsize=8)(self._load_container)
+
+    def _load_container(self, index):
+        file = self._containers[index]
+        spec = catalog.shard_spec(id=file["id"], generation_id=file["generation_id"], role=file["role"])
+        physical = catalog.shards(self._db, spec, whole=True)
+        shards = [row for row in self._cuts.narrow(
+            row for row in physical if not file["n_rows"] or row["shard_index"] < file["n_rows"]
+        ) if row["n_records"]]
+        scopes = {row["scope"] for row in shards if row["scope"] is not None}
         batches = {
             row["id"]: (row["source"], row["format"])
-            for row in db_pages(project_db, QuerySpec(
-                table=TABLE_IMPORT_BATCHES, fields=("id", "source", "format")))
-        } if shards else {}
-        formats = {}
-        self._ranges = RecordRanges(project_db)
-        self._by_scope: dict[int, list[_MoleculeShard]] = {}
-        self._shards: list[_MoleculeShard] = []
+            for row in db_pages(self._db, QuerySpec(
+                table=TABLE_IMPORT_BATCHES, fields=("id", "source", "format"),
+                filters={"id__in": sorted(scopes)},
+            ))
+        } if scopes else {}
+        info, _ = container.read_index_table(file["path"])
+        stored_format = FORMAT_FOR_KIND.get((info.get("app") or {}).get("kind"), "")
+        items = []
+        by_scope = defaultdict(list)
         for row in shards:
             path = row["path"]
-            if path not in formats:
-                info, _ = container.read_index_table(path)
-                formats[path] = FORMAT_FOR_KIND.get((info.get("app") or {}).get("kind"), "")
-            stored_format = formats[path]
             source, input_format = batches.get(row["scope"], (path, stored_format))
             ids = row.get("record_ids")
             scope = row["scope"]
@@ -136,14 +156,15 @@ class ShardMoleculeIndex:
                 input_format or stored_format, stored_format, array("Q", ids) if ids is not None else None,
                 row["base_id"], row["slot_count"], ranges,
             )
-            self._shards.append(item)
+            items.append(item)
             if ranges:
-                self._by_scope.setdefault(scope, []).append(item)
-        for group in self._by_scope.values():
+                by_scope[scope].append(item)
+        ends = list(accumulate(shard.count for shard in items))
+        if (ends[-1] if ends else 0) != file["n_active"]:
+            raise ValueError("The container changed. Reload the molecule list.")
+        for group in by_scope.values():
             group.sort(key=attrgetter("base_id"))
-        # Offsets span the whole library. Each shard carries the container path it belongs to.
-        self._ends = list(accumulate(shard.count for shard in self._shards))
-        self.total = self._ends[-1] if self._ends else 0
+        return items, ends, by_scope
 
     def by_strata_id(self, identifier: int) -> ShardMolecule | None:
         """Find an active molecule, or None for an unfilled or excluded position."""
@@ -151,24 +172,37 @@ class ShardMoleculeIndex:
         if source is None:
             return None
         scope, local_id = source
-        group = self._by_scope.get(scope, ())
-        index = bisect_right(group, local_id, key=attrgetter("base_id")) - 1
-        if index < 0:
-            return None
-        shard = group[index]
-        if local_id >= shard.base_id + shard.slot_count:
-            return None
-        rows = shard.read(0, 1, local_id=local_id)
-        return rows[0] if rows else None
+        prefix = str(scope)
+        for index, file in enumerate(self._containers):
+            if file["scopes"] and prefix not in file["scopes"].split(","):
+                continue
+            _, _, by_scope = self._load(index)
+            group = by_scope.get(scope, ())
+            position = bisect_right(group, local_id, key=attrgetter("base_id")) - 1
+            if position >= 0:
+                shard = group[position]
+                if local_id < shard.base_id + shard.slot_count:
+                    rows = shard.read(0, 1, local_id=local_id)
+                    if rows:
+                        return rows[0]
+        return None
 
     def page(self, offset: int, size: int) -> list[ShardMolecule]:
+        if offset < 0:
+            raise ValueError("negative molecule offset")
         rows = []
-        index = bisect_right(self._ends, offset)
-        while index < len(self._shards) and len(rows) < size:
-            start = self._ends[index - 1] if index else 0
+        at = bisect_right(self._container_ends, offset)
+        while at < len(self._containers) and len(rows) < size:
+            start = self._container_ends[at - 1] if at else 0
             local = offset - start
-            take = min(size - len(rows), self._ends[index] - offset)
-            rows.extend(self._shards[index].read(local, take))
-            offset += take
-            index += 1
+            items, ends, _ = self._load(at)
+            index = bisect_right(ends, local)
+            while index < len(items) and len(rows) < size:
+                shard_start = ends[index - 1] if index else 0
+                take = min(size - len(rows), ends[index] - local)
+                rows.extend(items[index].read(local - shard_start, take))
+                offset += take
+                local += take
+                index += 1
+            at += 1
         return rows

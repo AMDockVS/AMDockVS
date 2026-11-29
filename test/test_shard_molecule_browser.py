@@ -77,6 +77,25 @@ def test_ipc_pages_keep_import_identity_and_exclusions(library):
     assert library.shards.molecule_index().total == 0
 
 
+def test_open_reads_only_counts_and_pages_open_their_containers(library, monkeypatch):
+    db = library.workspace.project_db
+    first, second = list(catalog.files(db))
+    original = catalog.shards
+    opened = []
+
+    def read(project, spec, **options):
+        opened.append(spec.filters["id"])
+        return original(project, spec, **options)
+
+    monkeypatch.setattr(catalog, "shards", read)
+    index = library.shards.molecule_index()
+    assert index.total == 5 and opened == []
+    assert index.page(4, 1)[0].name == "Delta"
+    assert opened == [second["id"]]
+    assert [row.name for row in index.page(2, 2)] == ["Alpha", "Beta"]
+    assert opened == [second["id"], first["id"]]
+
+
 @pytest.mark.ui
 def test_browse_table_loads_and_searches_shard_rows(library, monkeypatch):
     from PySide6.QtCore import QEvent

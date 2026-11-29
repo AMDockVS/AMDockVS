@@ -175,6 +175,10 @@ def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path
     assert [row["id"] for row in prepared] == [row["id"] for row in rows]
     assert len({row["prepared_path"] for row in prepared}) == 1
     path = Path(prepared[0]["prepared_path"])
+    if strata:
+        project = runtime.active_context.path
+        assert path.parent.parent.relative_to(project).as_posix() == "datos/ligandos/preparados/ad4/v1"
+        assert not list((project / "datos").rglob("prepared_ad4"))
     assert all(row["part"] for row in container.read_index(path)[1])
     assert sorted(p.name for p in path.parent.iterdir() if p.suffix != ".lock") == [path.name, path.name + ".index"]
     seen = []
