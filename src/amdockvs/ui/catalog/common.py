@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
+from threading import Lock
 from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -73,6 +74,7 @@ class _PreviewReady(QObject):
 PREVIEW_READY = _PreviewReady()
 _PREVIEW_CACHE_SIZE = 1024
 _depiction_pool = None
+_depiction_pool_lock = Lock()
 
 
 def _depict(data: bytes, kind: str, **options) -> str:
@@ -86,15 +88,26 @@ def _depict(data: bytes, kind: str, **options) -> str:
     from amdockvs.chemistry.depiction import molecule_svg_for_payload
     from amdockvs.core.pool import spawn_pool
 
-    if _depiction_pool is None:
-        _depiction_pool = spawn_pool(1)  # exits with the app, even one that is killed
-    pool = _depiction_pool
+    with _depiction_pool_lock:
+        if _depiction_pool is None:
+            _depiction_pool = spawn_pool(1)  # exits with the app, even one that is killed
+        pool = _depiction_pool
     try:
         return pool.submit(molecule_svg_for_payload, data, kind, **options).result()
     except BrokenProcessPool:
-        if _depiction_pool is pool:
-            _depiction_pool = None
+        with _depiction_pool_lock:
+            if _depiction_pool is pool:
+                _depiction_pool = None
         raise
+
+
+def shutdown_depiction_pool() -> None:
+    """Release workers and queue semaphores after the GUI's reads have drained."""
+    global _depiction_pool
+    with _depiction_pool_lock:
+        pool, _depiction_pool = _depiction_pool, None
+    if pool is not None:
+        pool.shutdown()
 
 
 class MoleculePreviews:
