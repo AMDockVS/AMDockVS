@@ -33,7 +33,7 @@ from amdockvs.io.loaders import (
 )
 from amdockvs.io.parsers import count_import_records
 from amdockvs.io.payloads import ImportPrefilterPolicy, MultithreadedSDFImportPayload
-from amdockvs.io.shards import shard_import_writer
+from amdockvs.io.shards import _ID_LIMIT, STRATA_BLOCK, fan_out, shard_import_writer
 from amdockvs.core.worker_io import worker_output_dir
 from amdockvs.models import (
     BindingSite,
@@ -423,6 +423,7 @@ class ShardLigandsParams(LoadFileParams):
     batch_size: int = Field(ge=1, le=MAX_SHARD_RECORDS)
     generation_id: int | None = None  # the generation the shards go into
     run: str = ""  # fixed at submit: the parts of a resumed job are the ones it committed
+    strata_capacities: dict[int, int] | None = None
 
 
 def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[dict]:
@@ -431,6 +432,15 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
     from uuid import uuid4
 
     params = dict(params or {})
+    estimates = params.get("strata_capacities")
+    if estimates is not None:
+        from ms_flow.strata import reserve
+
+        estimates = {int(scope): int(size) for scope, size in estimates.items()}
+        db = (config or {})["project_db"]
+        policy = params.get("prefilter")
+        width = fan_out(ImportPrefilterPolicy.model_validate(policy) if policy else None)
+        reserved = {}
     shard_dir = dict(dict(config or {}).get("project_resources") or {})[RESOURCE_SHARDS]["path"]
     run = str(params.get("run") or uuid4().hex[:12])
     params_map = {
@@ -444,6 +454,15 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
         chunk["part"] = {"dir": worker_output_dir(shard_dir), "generation_id": params.get("generation_id"),
                          "shard_records": int(params["batch_size"]),
                          "id": f"{run}:{chunk.get('import_batch_id')}:{chunk.get('span_first_index')}"}
+        if estimates is not None:
+            scope = int(chunk["import_batch_id"])
+            needed = (chunk["span_first_index"] + chunk["span_count"]) * width
+            stop = reserved.get(scope, 0)
+            if not stop or needed > stop:
+                reserved[scope] = reserve(db, scope, max(needed, estimates.get(scope, 0), 1),
+                                         block_size=STRATA_BLOCK if stop else 1, limit=_ID_LIMIT)
+            if not chunk["span_count"]:
+                chunk["part"]["strata_capacity"] = reserved[scope]
         yield chunk
 
 

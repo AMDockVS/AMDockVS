@@ -41,7 +41,7 @@ def _library(folder: Path, name: str, smiles) -> Path:
     return path
 
 
-def _job(rt, files, *, run="r1", shard_size=4, prefilter=None):
+def _job(rt, files, *, run="r1", shard_size=4, prefilter=None, strata=False):
     """(params, config, chunks) of the import, as the job would plan them."""
     db = rt.workspace.project_db
     gen = catalog.active_generation_id(db)  # an import writes into the active one, as the API does
@@ -52,6 +52,8 @@ def _job(rt, files, *, run="r1", shard_size=4, prefilter=None):
               "import_batch_ids": register_batches(db, files, kind="shards")}
     if prefilter:
         params["prefilter"] = prefilter
+    if strata:
+        params["strata_capacities"] = {}
     config = {"project_db": db, "project_resources": rt.workspace.get_project_resource_map()}
     return params, config, list(jobs.shard_ligand_chunks(params, config))
 
@@ -78,34 +80,42 @@ def _imported(db):
         return sorted(int(b.n_imported) for b in session.exec(select(ImportBatch)).all())
 
 
-def test_ids_do_not_depend_on_completion_order(make_runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
+def test_ids_do_not_depend_on_completion_order(make_runtime, tmp_path, monkeypatch, strata):
     monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 3)
     files = [_library(tmp_path / "src", "a.smi", SMILES), _library(tmp_path / "src", "b.smi", SMILES[:7])]
     seen = []
     for name, order in (("forward", 1), ("backward", -1)):
         rt = make_runtime(name)
-        params, config, chunks = _job(rt, files)
+        params, config, chunks = _job(rt, files, strata=strata)
         assert len(chunks) == 4 + 3
         _commit(params, config, [write_ligand_span(chunk) for chunk in chunks[::order]])
         records, ranges = _records(rt.workspace.project_db)
         # the batches are numbered alike in both projects: compare by file
-        seen.append(([(r[1], r[2]) for r in records], ranges))
+        ids = sorted((row.id, row.strata_id) for row in rt.shards.molecule_index().page(0, 20))
+        seen.append(([(r[1], r[2]) for r in records], ranges, ids))
         assert sorted(r[1] for r in records if r[0] == records[0][0]) == list(range(10))  # id = ordinal (F = 1)
     assert seen[0] == seen[1]
 
 
-def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
+def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monkeypatch, strata):
     monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 3)
     rt = make_runtime()
     db = rt.workspace.project_db
-    params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", SMILES)])
+    params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", SMILES)], strata=strata)
     _commit(params, config, [write_ligand_span(chunk) for chunk in chunks[:2]], finish=False)  # killed
     assert len(_records(db)[0]) == 6
     # the resumed job runs every task again (the in-flight ones, and some done ones): same part ids
-    _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
+    ids = {row.id: row.strata_id for row in rt.shards.molecule_index().page(0, 20)}
+    resumed = jobs.shard_ligand_chunks(params, config)
+    _commit(params, config, [write_ligand_span(chunk) for chunk in resumed])
     records, _ranges = _records(db)
     assert [r[1] for r in records] == list(range(10))
     assert _imported(db) == [10]
+    current = {row.id: row.strata_id for row in rt.shards.molecule_index().page(0, 20)}
+    assert {key: current[key] for key in ids} == ids
+    assert set(current.values()) == (set(range(1, 11)) if strata else {None})
     shard_dir = Path(rt.get_project_resource_path(RESOURCE_SHARDS))
     assert not [p for p in shard_dir.iterdir() if p.name.startswith(".part-")]  # no part is left behind
 

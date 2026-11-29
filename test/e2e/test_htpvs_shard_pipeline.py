@@ -29,7 +29,8 @@ def _make_sdf(path: Path, count: int, prefix: str):
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
+def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypatch, strata):
     pytest.importorskip("rdkit")
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -42,7 +43,7 @@ def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypat
         runtime.create_project(name="htp", folder=tmp_path / "project")
         store = ShardStore(runtime.workspace.project_db)
         assert not runtime.has_shards()  # nothing imported yet
-        job_ids = runtime.loader.shard_ligands(files, executor_name="thread", shard_size=8)
+        job_ids = runtime.loader.shard_ligands(files, executor_name="thread", shard_size=8, strata=strata)
         final = runtime.wait_for_jobs(job_ids, timeout_s=240, poll_s=0.05)
         assert all(row.status == "completed" for row in final.values())
 
@@ -50,6 +51,8 @@ def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypat
         assert len(shards) == 9  # 3 files x 20 molecules, 8 per shard -> 3 shards each
         assert store.record_count() == 60
         assert all(Path(row["path"]).is_file() for row in shards)
+        ids = {row.id: row.strata_id for row in runtime.shards.molecule_index().page(0, 60)}
+        assert set(ids.values()) == (set(range(1, 61)) if strata else {None})
 
         # The whole point of the mode: no ligand ever became a row.
         assert runtime.molecules.count(runtime.molecules.select(role="ligand")) == 0
@@ -92,5 +95,6 @@ def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypat
         assert len(chained) == 9 and store.record_count() == 60
         assert all(Path(row["path"]).parent.name.endswith("_standardize") for row in chained)
         assert not any(Path(row["path"]).exists() for row in shards)
+        assert {row.id: row.strata_id for row in runtime.shards.molecule_index().page(0, 60)} == ids
     finally:
         runtime.shutdown()

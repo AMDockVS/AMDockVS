@@ -68,7 +68,7 @@ def cold(folder: Path) -> None:
             os.close(fd)
 
 
-def bench(smi: Path, size: int, root: Path) -> dict:
+def bench(smi: Path, size: int, root: Path, *, strata: bool = False) -> dict:
     from ms_flow.core.data import catalog
 
     from amdockvs.docking.results.dataset import hit_refs, load_hits, result_roles
@@ -84,8 +84,11 @@ def bench(smi: Path, size: int, root: Path) -> dict:
         rt.create_project(name="bench", folder=d / "project")
         db = rt.workspace.project_db
         t = time.perf_counter()
-        rt.wait_for_jobs(list(rt.loader.shard_ligands([str(smi)], shard_size=size)), timeout_s=3600)
-        res = {"shard_size": size, "import_s": round(time.perf_counter() - t, 2)}
+        states = rt.wait_for_jobs(list(rt.loader.shard_ligands([str(smi)], shard_size=size, strata=strata)),
+                                 timeout_s=3600)
+        assert all(str(row.status).endswith("completed") for row in states.values()), states
+        res = {"mode": "strata" if strata else "ipc", "shard_size": size,
+               "import_s": round(time.perf_counter() - t, 2)}
         key, folder = "bench", d / "project" / "docking" / "results" / "bench"
         parts = folder / "parts"
         parts.mkdir(parents=True)
@@ -135,9 +138,10 @@ def main() -> None:
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sizes", nargs="+", type=int, default=[64, 128, 256, 512, 1024])
+    ap.add_argument("--strata", action="store_true")
     a = ap.parse_args()
     for size in a.sizes:
-        r = bench(a.smi, size, a.root)
+        r = bench(a.smi, size, a.root, strata=a.strata)
         print(json.dumps(r), flush=True)
         with a.out.open("a") as fh:
             fh.write(json.dumps(r) + "\n")

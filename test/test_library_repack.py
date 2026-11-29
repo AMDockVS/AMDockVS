@@ -28,20 +28,24 @@ def _usable(db):
                                                              range(row["base_id"], row["base_id"] + row["slot_count"])))
 
 
-def test_a_repacked_library_keeps_its_ligands_and_the_old_one_comes_back(runtime, tmp_path):
-    from ms_flow.core.data import catalog, exclusions
+@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
+def test_a_repacked_library_keeps_its_ligands_and_the_old_one_comes_back(runtime, tmp_path, strata):
+    from ms_flow.core.data import catalog, container
+    from amdockvs.molecules.storage import ShardStore
 
     source = tmp_path / "lib.smi"
     source.write_text("".join(f"{'C' * (i + 1)}O mol{i}\n" for i in range(12)))
     states = runtime.wait_for_jobs(list(runtime.loader.shard_ligands([str(source)], executor_name="thread",
-                                                                     shard_size=4)), timeout_s=60)
+                                                                     shard_size=4, strata=strata)), timeout_s=60)
     assert all(str(state.status).endswith("completed") for state in states.values()), states
     db = runtime.workspace.project_db
     old = catalog.active_generation_id(db)
-    [scope] = {row["scope"] for row in catalog.shards(db)}
-    exclusions.exclude(db, {scope: [i for i in range(12) if i % 3]}, reason="filter")
+    rows = runtime.shards.molecule_index().page(0, 20)
+    ShardStore(db).exclude([row.id for row in rows if int(row.name[3:]) % 3], reason="filter")
     before = _usable(db)
     assert before == [0, 3, 6, 9] and len(list(catalog.shards(db))) == 3
+    before_ids = {row.id: row.strata_id for row in runtime.shards.molecule_index().page(0, 20)}
+    assert sorted(value for value in before_ids.values() if value is not None) == ([1, 4, 7, 10] if strata else [])
 
     assert runtime.loader.repack_offer() is None
     job = runtime.loader.repack_library(executor_name="thread")
@@ -49,6 +53,22 @@ def test_a_repacked_library_keeps_its_ligands_and_the_old_one_comes_back(runtime
     assert str(state.status).endswith("completed"), state
     new = catalog.active_generation_id(db)
     assert new != old and len(list(catalog.shards(db))) == 1 and _usable(db) == before
+    index = runtime.shards.molecule_index()
+    assert {row.id: row.strata_id for row in index.page(0, 20)} == before_ids
+    if strata:
+        assert index.by_strata_id(2) is None
+        assert index.by_strata_id(7).name == "mol6"
+
+    # Rebuild only the physical indexes. Public IDs still resolve from the logical catalogue.
+    for row in catalog.files(db):
+        info, shards = container.read_index(row["path"])
+        container.index_path(row["path"]).unlink()
+        assert container.rebuild_index(row["path"], app=info["app"]) == len(shards)
+    project_id = runtime.active_context.id
+    runtime.close_project()
+    runtime.open_project(project_id)
+    db = runtime.workspace.project_db
+    assert {row.id: row.strata_id for row in runtime.shards.molecule_index().page(0, 20)} == before_ids
 
     listed = {row["id"]: row for row in runtime.loader.library_generations()}
     assert listed[new]["active"] and listed[old]["kept"] and listed[old]["records"] == 12

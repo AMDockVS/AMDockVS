@@ -51,7 +51,8 @@ class _ShardQuery(QueryBuilder):
             elif spec.op == FilterOperator.NEQ:
                 rows = [row for row in rows if getattr(row, spec.field) != spec.value]
         for sort in reversed(self.active_sorts):
-            rows = sorted(rows, key=attrgetter(sort.field), reverse=sort.descending)
+            field = "display_id" if sort.field == "id" else sort.field
+            rows = sorted(rows, key=attrgetter(field), reverse=sort.descending)
         return rows
 
     def cursor_of(self, row):
@@ -125,7 +126,7 @@ class _ShardMoleculeTable(SmartTableView):
 
         def load():
             rows = index.page(offset, size) if ordered is None else ordered[offset:offset + size]
-            return [{"__raw__": row, "id": row.id, "name": row.name, "usage_class": row.usage_class,
+            return [{"__raw__": row, "id": row.display_id, "name": row.name, "usage_class": row.usage_class,
                      "container_id": row.container_id, "shard_index": row.shard_index,
                      "source": row.source, "format": row.format} for row in rows]
 

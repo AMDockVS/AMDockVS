@@ -36,14 +36,15 @@ def _sdf(path, *items):
     return path
 
 
-def _shard(runtime, path, **prefilter):
+def _shard(runtime, path, *, strata=None, **prefilter):
     """[(format, raw record)] of everything the import stored."""
     from ms_flow.core.data import catalog
     from ms_flow.core.data.shard import Shard
 
     from amdockvs.io.shards import FORMAT_FOR_KIND, shard_number
 
-    jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", prefilter=prefilter or None)
+    jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", prefilter=prefilter or None,
+                                       strata=strata)
     states = runtime.wait_for_jobs(list(jobs), timeout_s=60)
     assert all(str(state.status).endswith("completed") for state in states.values()), states
     rows = [(row["path"], shard_number(row)) for row in catalog.shards(runtime.workspace.project_db, whole=True)]
@@ -84,11 +85,59 @@ def test_canonical_tautomer_on_smiles_stays_smiles(runtime, tmp_path):
     assert records == [("smiles", f"{expected} enol")]
 
 
-def test_split_fragments_stores_each_real_component(runtime, tmp_path):
+@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
+def test_split_fragments_stores_each_real_component(runtime, tmp_path, strata):
     # Two organic components of comparable size: the second one is kept as its own record.
     source = _sdf(tmp_path / "salts.sdf", ("c1ccccc1O.c1ccncc1C", "pair", {}))
-    names = sorted(mol.GetProp("_Name") for mol in _mols(_shard(runtime, source, split_fragments=True)))
+    names = sorted(mol.GetProp("_Name") for mol in _mols(_shard(runtime, source, split_fragments=True, strata=strata)))
     assert names == ["pair", "pair [frag02]"]
+    rows = runtime.shards.molecule_index().page(0, 10)
+    assert [row.strata_id for row in rows] == ([1, 2] if strata else [None, None])
+
+
+def test_strata_extends_an_underestimated_import_in_blocks(runtime, tmp_path, monkeypatch):
+    from ms_flow.strata import RecordRanges
+    from amdockvs.io import api, jobs
+
+    monkeypatch.setattr(api, "count_import_records", lambda *_args, **_kw: 1)
+    monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 2)
+    monkeypatch.setattr(jobs, "STRATA_BLOCK", 4)
+    source = tmp_path / "long.smi"
+    source.write_text("".join(f"CCO item{i}\n" for i in range(9)))
+    extra = tmp_path / "extra.smi"
+    extra.write_text("CCN extra\n")
+
+    for path in (source, extra):
+        submitted = runtime.loader.shard_ligands([path], executor_name="thread", strata=True)
+        states = runtime.wait_for_jobs(submitted, timeout_s=60)
+        assert all(state.status == "completed" for state in states.values()), states
+
+    ranges = RecordRanges(runtime.workspace.project_db)
+    source_scope, _ = ranges.source(1)
+    assert [(r.start, r.stop) for r in ranges.for_scope(source_scope)] == [(0, 2), (2, 6), (6, 10)]
+    index = runtime.shards.molecule_index()
+    assert index.by_strata_id(9).name == "item8"
+    assert index.by_strata_id(10) is None
+    assert index.by_strata_id(11).name == "extra"
+
+
+def test_strata_reserves_unspanned_outputs_before_publishing(runtime, tmp_path, monkeypatch):
+    from amdockvs.io import formats, shards
+    from ms_flow.strata import RecordRanges
+
+    source = tmp_path / "one.mol"
+    source.write_text(Chem.MolToMolBlock(Chem.MolFromSmiles("CCO")))
+    monkeypatch.setattr(formats, "read_mols", lambda _: iter([Chem.MolFromSmiles("CCO"), Chem.MolFromSmiles("CCN")]))
+    monkeypatch.setattr(shards, "STRATA_BLOCK", 4)
+    jobs = runtime.loader.shard_ligands([source], executor_name="thread", strata=True)
+    states = runtime.wait_for_jobs(jobs, timeout_s=60)
+    assert all(state.status == "completed" for state in states.values()), states
+    index = runtime.shards.molecule_index()
+    assert index.total == 2
+    assert index.by_strata_id(1) and index.by_strata_id(2)
+    ranges = RecordRanges(runtime.workspace.project_db)
+    scope, _ = ranges.source(1)
+    assert [(r.start, r.stop) for r in ranges.for_scope(scope)] == [(0, 1), (1, 5)]
 
 
 def test_without_preparation_the_raw_record_is_kept(runtime, tmp_path):
@@ -97,7 +146,8 @@ def test_without_preparation_the_raw_record_is_kept(runtime, tmp_path):
     assert _shard(runtime, source) == [("smiles", "OCC ethanol")]
 
 
-def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path):
+@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
+def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path, strata):
     """Three logical shards in one Parquet file: each prepares only its own id range, and the
     per-task parts are appended to one container as they arrive, no merge pass."""
     from pathlib import Path
@@ -109,12 +159,13 @@ def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path
 
     source = tmp_path / "lib.smi"
     source.write_text("".join(f"{'C' * (i + 1)}O mol{i}\n" for i in range(10)))
-    jobs = runtime.loader.shard_ligands([str(source)], executor_name="thread", shard_size=4)
+    jobs = runtime.loader.shard_ligands([str(source)], executor_name="thread", shard_size=4, strata=strata)
     states = runtime.wait_for_jobs(list(jobs), timeout_s=60)
     assert all(str(state.status).endswith("completed") for state in states.values()), states
     rows = sorted(catalog.shards(runtime.workspace.project_db, whole=True), key=lambda row: row["base_id"])
     assert [row["n_records"] for row in rows] == [4, 4, 2]
     assert len({row["path"] for row in rows}) == 1
+    before = runtime.shards.molecule_index().page(0, 10)
 
     job = runtime.docking.prepare_ligand_shards(executor_name="thread")
     state = runtime.wait_for_jobs([job], timeout_s=120)[job]
@@ -135,6 +186,8 @@ def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path
         assert ids and all(lo <= i < hi for i in ids)
         seen += ids
     assert seen == list(range(10))
+    assert runtime.shards.molecule_index().page(0, 10) == before
+    assert [row.strata_id for row in before] == (list(range(1, 11)) if strata else [None] * 10)
 
 
 def test_a_resumed_prep_makes_the_same_part_ids(runtime, tmp_path, monkeypatch):

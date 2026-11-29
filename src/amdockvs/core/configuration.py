@@ -269,6 +269,11 @@ class ShardStorageConfiguration(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    strata_ids: bool = Field(
+        False, title="Strata IDs for new imports",
+        description="Reserve compact project IDs for new IPC ligand batches.",
+    )
+
     max_bytes: int = Field(
         256 * 1024 * 1024,
         ge=1024 * 1024,

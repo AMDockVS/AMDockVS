@@ -310,6 +310,7 @@ def _stored_record(mol, stored_format: str) -> str:
 
 # Ids a record may take: its own and its fragments' (ordinal * F + k). F = 1 without fan-out.
 FAN_OUT = 8
+STRATA_BLOCK = 65_536  # Local positions reserved when an input grows beyond its estimate.
 _ID_LIMIT = 1 << _RECORD_BITS  # a record id fits the low half of `shard_key`
 
 
@@ -362,8 +363,11 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
                 continue
             for k, text in enumerate(texts):
                 writer.add(ordinal * width + k, text.encode("utf-8"), source_index=ordinal)
-    return [file_row(path, part=str(part["id"]), role=SOURCE, generation_id=part["generation_id"])
-            | {"import_batch_id": batch.import_batch_id}]
+    receipt = file_row(path, part=str(part["id"]), role=SOURCE, generation_id=part["generation_id"])
+    receipt["import_batch_id"] = batch.import_batch_id
+    if "strata_capacity" in part and end * width > part["strata_capacity"]:
+        receipt["strata_stop"] = end * width
+    return [receipt]
 
 
 def _over_the_bits(path, records: int, width: int) -> str:
@@ -390,6 +394,17 @@ class ShardImportWriter:
         receipts = [list(result or []) for result in results]
         self._batches.update(int(r["import_batch_id"]) for group in receipts for r in group
                              if r.get("import_batch_id") is not None)
+        extra = {}
+        for group in receipts:
+            for receipt in group:
+                if stop := receipt.get("strata_stop"):
+                    scope = int(receipt["import_batch_id"])
+                    extra[scope] = max(stop, extra.get(scope, 0))
+        if extra:
+            from ms_flow.strata import reserve
+
+            for scope, stop in extra.items():
+                reserve(self._project_db, scope, stop, block_size=STRATA_BLOCK, limit=_ID_LIMIT)
         self._sink.write([group for group in receipts if group])
 
     def handle(self, chunk_id: str, result: Any) -> None:

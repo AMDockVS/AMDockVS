@@ -55,13 +55,14 @@ def _checked_prefilter(prefilter: Mapping[str, Any] | None) -> dict[str, Any] | 
     return dict(prefilter)
 
 
-def _refuse_over_the_id_bits(files: list[Path], prefilter) -> None:
+def _local_id_capacities(files: list[Path], prefilter) -> dict[str, int]:
     """A record id is its ordinal times F (`io.shards.fan_out`) and fits 32 bits: a source with
     more records cannot be imported as one batch. The count is the cheap estimate; the worker
     checks the exact ordinals too."""
     from amdockvs.io.payloads import ImportPrefilterPolicy
 
     width = fan_out(ImportPrefilterPolicy.model_validate(prefilter) if prefilter else None)
+    capacities = {}
     for file_path in files:
         try:
             records = count_import_records(file_path, approx=True)
@@ -69,6 +70,8 @@ def _refuse_over_the_id_bits(files: list[Path], prefilter) -> None:
             continue
         if records * width > _ID_LIMIT:
             raise ValueError(_over_the_bits(file_path, records, width))
+        capacities[str(file_path)] = records * width
+    return capacities
 
 
 def _total_import_chunks(files: list[Path], *, batch_size: int, ramp: bool = True) -> int:
@@ -246,6 +249,7 @@ class LoaderAPI:
         prefilter: Mapping[str, Any] | None = None,
         temporary_files: Iterable[PathLike] | None = None,
         force: bool = False,
+        strata: bool | None = None,
     ) -> list[str]:
         """The `htpvs` import: split the library into shards, materialize nothing.
 
@@ -268,7 +272,12 @@ class LoaderAPI:
         }
         if prefilter := _checked_prefilter(prefilter):
             params["prefilter"] = prefilter
-        _refuse_over_the_id_bits(normalized_files, prefilter)
+        capacities = _local_id_capacities(normalized_files, prefilter)
+        use_strata = app_config(self.runtime).shards.strata_ids if strata is None else strata
+        if use_strata:
+            params["strata_capacities"] = {
+                batch_id: capacities.get(path, 0) for path, batch_id in params["import_batch_ids"].items()
+            }
         params["run"] = uuid4().hex[:12]  # a resume of this job finds the parts it committed
         return [
             self._submit_job(

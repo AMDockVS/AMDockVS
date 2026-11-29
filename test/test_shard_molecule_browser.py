@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from time import monotonic
 
 import pytest
@@ -8,8 +9,8 @@ from ms_flow.core.data import catalog
 from amdockvs.molecules.storage import ShardStore
 
 
-@pytest.fixture
-def library(tmp_path, monkeypatch):
+@pytest.fixture(params=[False, True], ids=["ipc", "strata"])
+def library(tmp_path, monkeypatch, request):
     from amdockvs.runtime import AMDockVSRuntime
 
     for key in ("HOME", "MOLSUITE_HOME", "AMDOCK_HOME"):
@@ -23,7 +24,8 @@ def library(tmp_path, monkeypatch):
         second = tmp_path / "second.smi"
         second.write_text("CCN Beta\nCCCCC Delta\n")
         def import_file(path):
-            jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", shard_size=2)
+            jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", shard_size=2,
+                                                strata=request.param)
             states = runtime.wait_for_jobs(jobs, timeout_s=60)
             assert all(str(state.status).endswith("completed") for state in states.values()), states
 
@@ -45,6 +47,11 @@ def test_ipc_pages_keep_import_identity_and_exclusions(library):
     assert index.total == 5
     assert {row.name for row in rows} == {"Zebra", "first_1", "Alpha", "Beta", "Delta"}
     assert len({row.id for row in rows}) == 5
+    if rows[0].strata_id is not None:
+        assert [row.strata_id for row in rows] == [1, 2, 3, 4, 5]
+        assert all(index.by_strata_id(row.strata_id) == row for row in rows)
+    else:
+        assert index.by_strata_id(1) is None
     assert index.page(1, 3) == rows[1:4]
     boundary_page = index.page(2, 2)
     assert [(row.container_id, row.shard_index) for row in boundary_page] == [
@@ -58,7 +65,10 @@ def test_ipc_pages_keep_import_identity_and_exclusions(library):
     store = ShardStore(project_db)
     zebra = next(row for row in rows if row.name == "Zebra")
     store.exclude([zebra.id], reason="test")
+    (cut,) = (Path(library.active_context.path) / "exclusions").iterdir()
+    assert cut.suffix == (".arrow" if zebra.strata_id is not None else ".parquet")
     filtered = library.shards.molecule_index()
+    assert filtered.by_strata_id(1) is None
     assert filtered.total == 4
     assert filtered.page(0, 256) == [row for row in rows if row.id != zebra.id]
     assert filtered.page(1, 2) == boundary_page
@@ -94,6 +104,8 @@ def test_browse_table_loads_and_searches_shard_rows(library, monkeypatch):
         widget.resize(800, 200)
         widget.show()
         wait_until(lambda: widget.table.record_total == 5)
+        wait_until(lambda: model.get_raw_object(0) is not None)
+        assert model.get_row_data(0)["id"] == model.get_raw_object(0).display_id
         assert name.searchable and name.filterable and name.sortable
         widget.table._apply_column_search("name", "alp")
         wait_until(lambda: widget.table.record_total == 1)

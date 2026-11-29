@@ -108,12 +108,15 @@ class ShardStore:
         """Leave records out by `io.shards.shard_key`, without touching a shard: the cut is a
         sidecar ms_flow keeps. Its artifact id (to undo it), None when nothing was cut."""
         from amdockvs.io.shards import split_shard_key
+        from ms_flow.strata import RecordRanges
 
         by_batch: dict[int, list[int]] = {}
         for key in keys:
             batch, record_id = split_shard_key(key)
             by_batch.setdefault(int(batch), []).append(int(record_id))
-        return exclude(self.project_db, by_batch, reason=reason, producer_job_id=producer_job_id)
+        ranges = RecordRanges(self.project_db)
+        return exclude(self.project_db, by_batch, reason=reason, producer_job_id=producer_job_id,
+                       ipc_sidecar=any(ranges.for_scope(scope) for scope in by_batch))
 
     def record_count(self, spec: QuerySpec | None = None, *, whole: bool = False) -> int:
         """How many molecules those shards hold, without opening a single file."""
