@@ -6,7 +6,7 @@ from operator import attrgetter
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
-from ms_components.ms_table import FilterOperator, SmartTableView
+from ms_components.ms_table import AlignHint, ColumnDef, ColumnKind, FilterOperator, SmartTableView
 from ms_components.ms_table.query_builder import QueryBuilder
 
 from amdockvs.io.shards import SHARD_RECORDS
@@ -19,6 +19,7 @@ QUERY_BYTE_LIMIT = 16 << 20
 _EMPTY = "No active molecules in readable local containers."
 _LOADING = "Loading molecules…"
 _TEXT_FIELDS = {"name", "source", "format"}
+_SORT_FIELDS = _TEXT_FIELDS | {"id", "container_id", "shard_index"}
 
 
 def _query_rows(index):
@@ -75,7 +76,7 @@ class _ShardMoleculeTable(SmartTableView):
         for column in self._config.columns:
             text = column.field in _TEXT_FIELDS
             column.searchable = column.filterable = queryable and text
-            column.sortable = queryable and (text or column.field == "id")
+            column.sortable = queryable and column.field in _SORT_FIELDS
         self._sync_header()
         self.refresh()
 
@@ -125,6 +126,7 @@ class _ShardMoleculeTable(SmartTableView):
         def load():
             rows = index.page(offset, size) if ordered is None else ordered[offset:offset + size]
             return [{"__raw__": row, "id": row.id, "name": row.name, "usage_class": row.usage_class,
+                     "container_id": row.container_id, "shard_index": row.shard_index,
                      "source": row.source, "format": row.format} for row in rows]
 
         def ready(rows):
@@ -146,7 +148,6 @@ class ShardMoleculesWidget(QWidget):
     def __init__(self, *, runtime, parent=None):
         super().__init__(parent)
         self.runtime = runtime
-        self._file_id = None
         self._request = 0
         self._show_first = True
         layout = QVBoxLayout(self)
@@ -160,9 +161,15 @@ class ShardMoleculesWidget(QWidget):
 
         previews = MoleculePreviews(runtime, owner=self)
         config = _ligand_table_config(runtime=runtime)
-        config.columns = [column for column in config.columns if column.field in {
-            "id", PREVIEW_2D_COLUMN_FIELD, "name", "usage_class", "source", "format",
-        }]
+        columns = {column.field: column for column in config.columns}
+        columns["container_id"] = ColumnDef("container_id", label="Container ID", width=120,
+                                            align=AlignHint.RIGHT, kind=ColumnKind.INTEGER)
+        columns["shard_index"] = ColumnDef("shard_index", label="Shard", width=80,
+                                           align=AlignHint.RIGHT, kind=ColumnKind.INTEGER)
+        config.columns = [columns[field] for field in (
+            "id", PREVIEW_2D_COLUMN_FIELD, "name", "usage_class",
+            "container_id", "shard_index", "source", "format",
+        )]
         for column in config.columns:
             column.expr = None
         config.column_by_field("id").width = 125
@@ -186,30 +193,24 @@ class ShardMoleculesWidget(QWidget):
         self.table.refresh_clicked.connect(self.refresh)
         PREVIEW_READY.ready.connect(self.table.repaint_rows)
         layout.addWidget(self.table)
-
-    def set_file(self, file_id: int | None) -> None:
-        if self._request and self._file_id == file_id:
-            return
-        self._file_id = file_id
-        self.table.set_index(None, None)
         self.refresh()
 
     def refresh(self) -> None:
         self._request += 1
-        request, file_id = self._request, self._file_id
+        request = self._request
         self._show_first = True
         self._status.setText("Loading the shard index…")
         self.table.set_empty_state(_LOADING)
 
         def load():
-            index = self.runtime.shards.molecule_index(file_id=file_id)
+            index = self.runtime.shards.molecule_index()
             return index, _query_rows(index)
 
         def ready(result):
             if request != self._request:
                 return
             index, queryable_rows = result
-            label = "All local source containers" if file_id is None else f"Container #{file_id}"
+            label = "All local source containers"
             if queryable_rows is None:
                 label += (f" · Search, filters and sorting require at most {QUERY_ROW_LIMIT:,} "
                           f"molecules and {QUERY_BYTE_LIMIT >> 20} MiB of structure data.")

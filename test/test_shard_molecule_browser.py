@@ -4,7 +4,7 @@ from time import monotonic
 
 import pytest
 
-from amdockvs.io.shards import split_shard_key
+from ms_flow.core.data import catalog
 from amdockvs.molecules.storage import ShardStore
 
 
@@ -22,46 +22,49 @@ def library(tmp_path, monkeypatch):
         first.write_text("CCO Zebra\nCCCC\nCC Alpha\n")
         second = tmp_path / "second.smi"
         second.write_text("CCN Beta\nCCCCC Delta\n")
-        jobs = runtime.loader.shard_ligands(
-            [str(first), str(second)], executor_name="thread", shard_size=2)
-        states = runtime.wait_for_jobs(list(jobs), timeout_s=60)
-        assert all(str(state.status).endswith("completed") for state in states.values()), states
+        def import_file(path):
+            jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", shard_size=2)
+            states = runtime.wait_for_jobs(jobs, timeout_s=60)
+            assert all(str(state.status).endswith("completed") for state in states.values()), states
+
+        import_file(first)
+        project_db = runtime.workspace.project_db
+        (container,) = catalog.files(project_db)
+        catalog.seal(project_db, container["id"])
+        import_file(second)
         yield runtime
     finally:
         runtime.shutdown()
 
 
 def test_ipc_pages_keep_import_identity_and_exclusions(library):
-    from ms_flow.core.data import catalog
-
+    project_db = library.workspace.project_db
+    first, second = catalog.files(project_db)
     index = library.shards.molecule_index()
     rows = index.page(0, 10)
     assert index.total == 5
     assert {row.name for row in rows} == {"Zebra", "first_1", "Alpha", "Beta", "Delta"}
     assert len({row.id for row in rows}) == 5
     assert index.page(1, 3) == rows[1:4]
+    boundary_page = index.page(2, 2)
+    assert [(row.container_id, row.shard_index) for row in boundary_page] == [
+        (first["id"], 1), (second["id"], 0),
+    ]
     assert index.page(4, 256) == rows[4:]
     assert index.page(5, 256) == []
     assert all(row.format == "smiles" and row.structure[1] == "smi" for row in rows)
     assert all(row.source.endswith(("/first.smi", "/second.smi")) for row in rows)
 
-    store = ShardStore(library.workspace.project_db)
+    store = ShardStore(project_db)
     zebra = next(row for row in rows if row.name == "Zebra")
     store.exclude([zebra.id], reason="test")
     filtered = library.shards.molecule_index()
     assert filtered.total == 4
     assert filtered.page(0, 256) == [row for row in rows if row.id != zebra.id]
-    batch, _ = split_shard_key(zebra.id)
-    shard = next(row for row in store.iter_rows(catalog.shard_spec(scope=batch), whole=True)
-                 if row["base_id"] == 0)
-    file_index = library.shards.molecule_index(file_id=shard["file_id"])
-    assert zebra.id not in {row.id for row in file_index.page(0, 256)}
-    assert file_index.total > 0
-    project_db = library.workspace.project_db
+    assert filtered.page(1, 2) == boundary_page
     generation = catalog.create_generation(project_db, step="test", folder=library.active_context.path)
     catalog.activate_generation(project_db, generation, keep_previous=True)
     assert library.shards.molecule_index().total == 0
-    assert library.shards.molecule_index(file_id=shard["file_id"]).page(0, 256) == file_index.page(0, 256)
 
 
 @pytest.mark.ui
@@ -90,7 +93,6 @@ def test_browse_table_loads_and_searches_shard_rows(library, monkeypatch):
     try:
         widget.resize(800, 200)
         widget.show()
-        widget.set_file(None)
         wait_until(lambda: widget.table.record_total == 5)
         assert name.searchable and name.filterable and name.sortable
         widget.table._apply_column_search("name", "alp")
@@ -112,6 +114,13 @@ def test_browse_table_loads_and_searches_shard_rows(library, monkeypatch):
         wait_until(lambda: widget.table.record_total == 5 and not name.searchable)
         assert not name.filterable and not name.sortable
         assert "at most 4" in widget._status.text()
+        first, second = catalog.files(library.workspace.project_db)
+        widget.table.view.verticalScrollBar().setValue(3)
+        wait_until(lambda: model.get_raw_object(3) is not None)
+        assert model.get_row_data(2)["container_id"] == first["id"]
+        assert model.get_row_data(2)["shard_index"] == 1
+        assert model.get_row_data(3)["container_id"] == second["id"]
+        assert model.get_row_data(3)["shard_index"] == 0
     finally:
         widget.close()
         widget.deleteLater()
@@ -121,14 +130,14 @@ def test_browse_table_loads_and_searches_shard_rows(library, monkeypatch):
 
 
 @pytest.mark.ui
-def test_shards_opens_the_library_and_selected_container(library, monkeypatch):
+def test_the_library_opens_directly_in_a_sharded_project(library, monkeypatch):
     from PySide6.QtCore import QEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
     from amdockvs.ui.common.async_query import drain_async_reads
     from amdockvs.ui.main_window import AMDockVSMainWindow
-    from amdockvs.ui.view_ids import SHARDS_VIEW_ID, SHARD_MOLECULES_VIEW_ID
+    from amdockvs.ui.view_ids import SHARD_MOLECULES_VIEW_ID
 
     app = QApplication.instance() or QApplication(["amdockvs-shards-entry-test"])
     monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
@@ -136,21 +145,20 @@ def test_shards_opens_the_library_and_selected_container(library, monkeypatch):
     window = AMDockVSMainWindow(runtime=library)
     try:
         window.show()
-        inventory = window.open_or_focus_view(SHARDS_VIEW_ID)
-        container = inventory.table.view.model().get_raw_object(0)
-        assert container.n_active == 5
-        inventory.table._config.toolbar_left[0].on_click([])
         browser = window.central_widget.open_view(SHARD_MOLECULES_VIEW_ID)
         assert browser is not None
+        assert window.central_widget.current_view_id() == SHARD_MOLECULES_VIEW_ID
         deadline = monotonic() + 5
         while browser.table.record_total != 5 and monotonic() < deadline:
             QTest.qWait(5)
         assert browser.table.record_total == 5
         assert browser._status.text() == "All local source containers"
-        inventory.table.row_double_clicked.emit(container)
-        while not browser._status.text().startswith("Container #") and monotonic() < deadline:
-            QTest.qWait(5)
-        assert browser._status.text() == f"Container #{container.id}"
+        action = window.views.catalog_actions[SHARD_MOLECULES_VIEW_ID]
+        assert action.isVisible()
+        action.trigger()
+        assert window.central_widget.open_view(SHARD_MOLECULES_VIEW_ID) is None
+        action.trigger()
+        assert window.central_widget.current_view_id() == SHARD_MOLECULES_VIEW_ID
     finally:
         window.close()
         window.deleteLater()

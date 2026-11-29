@@ -53,7 +53,10 @@ def test_shard_molecule_loads_its_structure_without_a_volume_payload(viewer_scen
     viewer, window, cmd = viewer_scene
     selections = []
     window.aux = SimpleNamespace(show_catalog_selection_details=lambda *args: selections.append(args))
-    molecule = ShardMolecule(2**32, "ethanol", "source.smi", "smiles", (b"CCO ethanol", "smi"), "source.arrows")
+    molecule = ShardMolecule(
+        2**32, "ethanol", "source.smi", "smiles", (b"CCO ethanol", "smi"), "source.arrows",
+        container_id=1, shard_index=0,
+    )
     viewer.show_shard_molecule(molecule)
 
     name = f"shard_ligand_{molecule.id}"

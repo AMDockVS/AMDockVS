@@ -32,12 +32,12 @@ class ShardAPI:
             raise FileNotFoundError(path)
         return Shard.open(path, shard=shard_number(row))
 
-    def molecule_index(self, *, file_id: int | None = None):
-        """A read-only browser over the active library or a selected source container."""
+    def molecule_index(self):
+        """A read-only browser over the active library's local IPC containers."""
         from amdockvs.molecules.shard_browser import ShardMoleculeIndex
 
         self.runtime._require_active_project()
-        return ShardMoleculeIndex(self.runtime.workspace.project_db, file_id=file_id)
+        return ShardMoleculeIndex(self.runtime.workspace.project_db)
 
 
 __all__ = ["ShardAPI", "shard_file_name", "shard_number"]

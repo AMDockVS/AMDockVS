@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ms_flow.core.data import catalog, container
 from ms_flow.core.data.shard import read_rows
-from ms_flow.query import QuerySpec, db_pages, db_rows
+from ms_flow.query import QuerySpec, db_pages
 
 from amdockvs.core.constants import TABLE_IMPORT_BATCHES
 from amdockvs.core.vocab import FileFormat, MoleculeUsageClass
@@ -24,6 +24,8 @@ class ShardMolecule:
     format: str
     structure: tuple[bytes, str]
     container_path: str
+    container_id: int
+    shard_index: int
 
     is_ligand = True
     usage_class = MoleculeUsageClass.GENERAL
@@ -36,8 +38,8 @@ class ShardMolecule:
 @dataclass(frozen=True, slots=True)
 class _MoleculeShard:
     path: str
+    container_id: int
     number: int
-    shard_id: int
     count: int
     scope: int | None
     source: str
@@ -78,21 +80,23 @@ class _MoleculeShard:
                 source_index = row.get("source_index")
                 name = f"{stem}_{source_index if source_index is not None else record_id}"
             # AMDock source shards have an import scope. Unscoped files still need disjoint UI ids.
-            key = (shard_key(self.scope, record_id) if self.scope is not None
-                   else (1 << 64) + (self.shard_id << 32) + record_id)
-            rows.append(ShardMolecule(key, name, self.source, self.input_format, (data, kind), self.path))
+            if self.scope is not None:
+                key = shard_key(self.scope, record_id)
+            else:
+                shard_id = catalog.shard_id(self.container_id, self.number)
+                key = (1 << 64) + (shard_id << 32) + record_id
+            rows.append(ShardMolecule(
+                key, name, self.source, self.input_format, (data, kind),
+                self.path, self.container_id, self.number,
+            ))
         return rows
 
 
 class ShardMoleculeIndex:
     """Snapshot of the active local shards, with cumulative counts for direct scrollbar jumps."""
 
-    def __init__(self, project_db, *, file_id: int | None = None) -> None:
-        spec = catalog.shard_spec()
-        if file_id is not None:
-            files = db_rows(project_db, catalog.TABLE, fields=("generation_id",), filters={"id": file_id})
-            spec = catalog.shard_spec(id=file_id, generation_id=files[0]["generation_id"] if files else None)
-        shards = list(catalog.shards(project_db, spec))
+    def __init__(self, project_db) -> None:
+        shards = [row for row in catalog.shards(project_db) if row["n_records"]]
         batches = {
             row["id"]: (row["source"], row["format"])
             for row in db_pages(project_db, QuerySpec(
@@ -109,9 +113,10 @@ class ShardMoleculeIndex:
             source, input_format = batches.get(row["scope"], (path, stored_format))
             ids = row.get("record_ids")
             self._shards.append(_MoleculeShard(
-                path, row["shard_index"], row["id"], row["n_records"], row["scope"], source or path,
+                path, row["file_id"], row["shard_index"], row["n_records"], row["scope"], source or path,
                 input_format or stored_format, stored_format, array("Q", ids) if ids is not None else None,
             ))
+        # Offsets span the whole library. Each shard carries the container path it belongs to.
         self._ends = list(accumulate(shard.count for shard in self._shards))
         self.total = self._ends[-1] if self._ends else 0
 

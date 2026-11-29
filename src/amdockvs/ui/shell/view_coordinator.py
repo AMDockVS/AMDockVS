@@ -184,8 +184,8 @@ class ViewCoordinator:
     def sync_catalog_availability(self) -> None:
         """Which catalog tables this project has anything to say with.
 
-        Refreshed on project open and after every finished job: a shard import is what
-        brings the Shards button.
+        Refreshed on project open and after every finished job. A shard import brings the
+        Shard Molecules and Shards buttons.
 
         Never a rename: a table always means the same thing. Shards only exist in a project
         whose library was imported sharded, so its button is absent everywhere else. Ligands
@@ -193,14 +193,14 @@ class ViewCoordinator:
         a campaign — but in a sharded project it is greyed until one of those exists, because
         the screening library is *not* in it and its empty state would offer the wrong import.
         """
-        shards_action = self.catalog_actions.get(SHARDS_VIEW_ID)
         ligands_action = self.catalog_actions.get(LIGANDS_VIEW_ID)
         sharded, ligand_rows = self._library_shape()
-        if shards_action is not None:
-            shards_action.setVisible(sharded)
-            if not sharded:
-                self.w.central_widget.close_view(SHARDS_VIEW_ID)
-                self.w.central_widget.close_view(SHARD_MOLECULES_VIEW_ID)
+        for view_id in (SHARDS_VIEW_ID, SHARD_MOLECULES_VIEW_ID):
+            action = self.catalog_actions.get(view_id)
+            if action is not None:
+                action.setVisible(sharded)
+                if not sharded:
+                    self.w.central_widget.close_view(view_id)
         if ligands_action is not None:
             ligands_action.setEnabled(bool(ligand_rows) or not sharded)
         self._sync_contextual_chrome()

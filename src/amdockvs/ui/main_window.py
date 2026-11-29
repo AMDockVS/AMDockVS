@@ -48,6 +48,7 @@ from amdockvs.ui.view_ids import (
     RECEPTOR_VIEW_ID,
     REDOCKING_VIEW_ID,
     SHARDS_VIEW_ID,
+    SHARD_MOLECULES_VIEW_ID,
     WORKFLOW_VIEW_ID,
 )
 
@@ -276,8 +277,7 @@ class AMDockVSMainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
 
     def _open_default_views(self) -> None:
-        """Open the tabs that have data; in front goes the first of Docking Results, QSAR
-        Analysis, Receptors, Ligands, Shards that opened. An empty project opens Receptors."""
+        """Open the available catalogs and prefer results, then the sharded library."""
         # Activity opens on its own measurements, not on the models: the data a model is trained
         # against is there before any model exists, and is what you go back to between models.
         # open_view() only returns the tab if it already exists; opening is open_or_focus_view().
@@ -285,6 +285,7 @@ class AMDockVSMainWindow(QMainWindow):
         has_data = {  # in tab-bar order
             RECEPTOR_VIEW_ID: self.runtime.molecules.has_receptors(),
             LIGANDS_VIEW_ID: ligand_rows,
+            SHARD_MOLECULES_VIEW_ID: sharded,
             SHARDS_VIEW_ID: sharded,
             LIGAND_ACTIVITY_VIEW_ID: self.runtime.qsar.has_activities(),
             QSAR_ANALYSIS_VIEW_ID: bool(self.runtime.qsar.list_models()),
@@ -295,7 +296,7 @@ class AMDockVSMainWindow(QMainWindow):
         for view_id in opened:
             self.open_or_focus_view(view_id)
         front = (COMPLEXES_VIEW_ID, QSAR_ANALYSIS_VIEW_ID, LIGAND_ACTIVITY_VIEW_ID,
-                 RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, SHARDS_VIEW_ID)
+                 SHARD_MOLECULES_VIEW_ID, RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, SHARDS_VIEW_ID)
         self.open_or_focus_view(next(v for v in front if v in opened))
 
     def resizeEvent(self, event):

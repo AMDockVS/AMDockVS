@@ -1,9 +1,8 @@
-"""Inventory of the IPC library, with entry points to browse its molecules."""
+"""Inventory of the IPC library's containers."""
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QMessageBox
-from ms_flow.core.data.catalog import READABLE, SOURCE
+from ms_flow.core.data.catalog import SOURCE
 from ms_flow.core.database.project_models import CatalogFile
 
 from amdockvs.ui.catalog.common import BoundTableWidget, batch_columns
@@ -17,7 +16,6 @@ from ms_components.ms_table import (
     SortSpec,
     TableConfig,
     TableLoadMode,
-    ToolbarAction,
 )
 from amdockvs.ui.view_ids import SHARDS_VIEW_ID, SHARD_MOLECULES_VIEW_ID
 
@@ -72,37 +70,14 @@ class ShardsWidget(BoundTableWidget):
     live_refresh_ms = 2000  # an import fills its files: watch them
 
     def __init__(self, *, runtime, parent=None):
-        config = _shard_table_config()
-        config.toolbar_left = [ToolbarAction(
-            label="Browse library", on_click=lambda _rows: self._open_molecules(),
-            tooltip="Browse molecules in all active local source containers.",
-        )]
-        config.context_menu_actions = {"Browse molecules": self._browse_selected_file}
         super().__init__(
             runtime=runtime,
-            config=config,
+            config=_shard_table_config(),
             empty_text="Open or create a project to inspect its shards.",
             parent=parent,
         )
         if self.table is not None:
             self.table.row_clicked.connect(self._show_shard_details)
-            self.table.row_double_clicked.connect(self._browse_file)
-
-    def _browse_selected_file(self, rows) -> None:
-        if len(rows) == 1:
-            self._browse_file(rows[0])
-        else:
-            QMessageBox.information(self, "Browse molecules", "Select one container to browse.")
-
-    def _browse_file(self, file) -> None:
-        if file.status not in READABLE or file.location or file.role != SOURCE:
-            QMessageBox.information(self, "Browse molecules", "Choose a ready or sealed local source container.")
-            return
-        self._open_molecules(file.id)
-
-    def _open_molecules(self, file_id: int | None = None) -> None:
-        view = self.window().open_or_focus_view(SHARD_MOLECULES_VIEW_ID)
-        view.set_file(file_id)
 
     def _load_object_in_pymol(self, obj) -> None:
         self._show_shard_details(obj)

@@ -253,6 +253,8 @@ class CatalogDetailsView(QWidget):
             "ID": molecule.id,
             "Name": molecule.name,
             "Usage": molecule.usage_class,
+            "Container ID": molecule.container_id,
+            "Shard": molecule.shard_index,
             "Source": molecule.source,
             "Format": molecule.format,
         })
