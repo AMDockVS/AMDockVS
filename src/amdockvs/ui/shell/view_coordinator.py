@@ -21,7 +21,7 @@ from amdockvs.ui.registry import (
 )
 from amdockvs.ui.resources.icons import icon as load_icon
 from ms_components.ms_dockwidget.widget import Region
-from amdockvs.ui.view_ids import LIGANDS_VIEW_ID, SHARDS_VIEW_ID, WORKFLOW_VIEW_ID
+from amdockvs.ui.view_ids import LIGANDS_VIEW_ID, SHARDS_VIEW_ID, SHARD_MOLECULES_VIEW_ID, WORKFLOW_VIEW_ID
 
 
 class ViewCoordinator:
@@ -200,6 +200,7 @@ class ViewCoordinator:
             shards_action.setVisible(sharded)
             if not sharded:
                 self.w.central_widget.close_view(SHARDS_VIEW_ID)
+                self.w.central_widget.close_view(SHARD_MOLECULES_VIEW_ID)
         if ligands_action is not None:
             ligands_action.setEnabled(bool(ligand_rows) or not sharded)
         self._sync_contextual_chrome()

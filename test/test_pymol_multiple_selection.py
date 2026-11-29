@@ -47,6 +47,23 @@ def viewer_scene(monkeypatch):
         app.processEvents()
 
 
+def test_shard_molecule_loads_its_structure_without_a_volume_payload(viewer_scene):
+    from amdockvs.molecules.shard_browser import ShardMolecule
+
+    viewer, window, cmd = viewer_scene
+    selections = []
+    window.aux = SimpleNamespace(show_catalog_selection_details=lambda *args: selections.append(args))
+    molecule = ShardMolecule(2**32, "ethanol", "source.smi", "smiles", (b"CCO ethanol", "smi"), "source.arrows")
+    viewer.show_shard_molecule(molecule)
+
+    name = f"shard_ligand_{molecule.id}"
+    assert cmd.get_names("objects") == [name]
+    assert cmd.count_atoms(name) == 3
+    viewer.show_shard_molecule(molecule)
+    assert cmd.count_states(name) == 1
+    assert selections == [("shard_molecule", molecule)] * 2
+
+
 def test_shift_click_accumulates_only_within_the_current_table(viewer_scene, monkeypatch):
     from amdockvs.models import MoleculeRecord
     from amdockvs.ui.catalog.common import project_table

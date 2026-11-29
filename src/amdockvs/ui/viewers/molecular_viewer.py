@@ -57,7 +57,7 @@ class MolecularViewerController(QObject):
         self.w = window
         self.grid_preview_enabled = True
         self._request = 0  # single selection keeps only the latest read; multiple selection keeps all
-        self._loaded: dict[str, int] = {}  # PyMOL object name → payload id it was loaded from
+        self._loaded: dict[str, int | tuple[str, int]] = {}  # object name → stored structure identity
         self._pending_poses: dict[str, object] = {}  # pose object → ticket of its read in flight
         if isinstance(window, QWidget):
             self._table_input = TableInteraction(window)
@@ -609,6 +609,13 @@ class MolecularViewerController(QObject):
             orient=True,
         )
 
+    def show_shard_molecule(self, molecule) -> None:
+        self.w.aux.show_catalog_selection_details("shard_molecule", molecule)
+        self._show_molecule(
+            molecule, source="stored", object_prefix="shard_ligand", orient=True,
+            structure=molecule.structure,
+        )
+
     def show_plddt(self, molecule, payload_id: int | None = None) -> None:
         if molecule is None:
             return
@@ -660,9 +667,11 @@ class MolecularViewerController(QObject):
         orient: bool,
         then=None,
         payload_id: int | None = None,
+        structure: tuple[bytes, str] | None = None,
     ) -> None:
-        payload_id = payload_id or self._structure_id(molecule, str(source or "").strip().lower())
-        if not payload_id:
+        identity = (molecule.preview_key if structure is not None
+                    else payload_id or self._structure_id(molecule, str(source or "").strip().lower()))
+        if not identity:
             log = _log.warning if getattr(molecule, "has_3d", False) else _log.debug
             log("Molecule %s has no %s structure stored", getattr(molecule, "id", None), source)
             return
@@ -670,7 +679,7 @@ class MolecularViewerController(QObject):
         if dock is None or getattr(dock, "cmd", None) is None:
             return
         object_name = f"{object_prefix}_{getattr(molecule, 'id', 'selected')}"
-        if self._already_shown(object_name, payload_id):
+        if self._already_shown(object_name, identity):
             dock.show()
             if then is not None:
                 then(molecule)
@@ -682,7 +691,7 @@ class MolecularViewerController(QObject):
                 dock.show()
                 prepare_scene(dock, object_name)
                 load_structure(cmd, found["structure"], object_name)
-                self._loaded[object_name] = payload_id
+                self._loaded[object_name] = identity
                 if bool(getattr(molecule, "is_ligand", False)):
                     context_kind = "ligand"
                     context_role = "ligand"
@@ -736,7 +745,10 @@ class MolecularViewerController(QObject):
             if then is not None:
                 then(molecule)
 
-        self._read({"structure": payload_id}, lambda found: show(found) if "structure" in found else None)
+        if structure is not None:
+            show({"structure": structure})
+        else:
+            self._read({"structure": identity}, lambda found: show(found) if "structure" in found else None)
 
     def show_binding_site(self, molecule, site) -> None:
         dock = self.w.pymol_dock

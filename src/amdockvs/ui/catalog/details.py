@@ -247,6 +247,20 @@ class CatalogDetailsView(QWidget):
         self.json_text.setPlainText(json.dumps(header, indent=2, ensure_ascii=False, default=str))
         self._sync_actions()
 
+    def show_shard_molecule(self, molecule) -> None:
+        self.clear_details()
+        self._add_section("Summary", {
+            "ID": molecule.id,
+            "Name": molecule.name,
+            "Usage": molecule.usage_class,
+            "Source": molecule.source,
+            "Format": molecule.format,
+        })
+        self.json_text.setPlainText(json.dumps({
+            "container": molecule.container_path,
+            "stored_format": molecule.structure[1],
+        }, indent=2, ensure_ascii=False))
+
     def clear_details(self) -> None:
         self._current_kind = ""
         self._current_molecule = None

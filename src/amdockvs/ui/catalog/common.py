@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
+from threading import Lock
 from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -76,6 +77,7 @@ class _PreviewReady(QObject):
 PREVIEW_READY = _PreviewReady()
 _PREVIEW_CACHE_SIZE = 1024
 _depiction_pool = None
+_depiction_pool_lock = Lock()
 
 
 def _depict(data: bytes, kind: str, **options) -> str:
@@ -89,14 +91,16 @@ def _depict(data: bytes, kind: str, **options) -> str:
     from amdockvs.chemistry.depiction import molecule_svg_for_payload
     from amdockvs.core.pool import spawn_pool
 
-    if _depiction_pool is None:
-        _depiction_pool = spawn_pool(1)  # exits with the app, even one that is killed
-    pool = _depiction_pool
+    with _depiction_pool_lock:
+        if _depiction_pool is None:
+            _depiction_pool = spawn_pool(1)  # exits with the app, even one that is killed
+        pool = _depiction_pool
     try:
         return pool.submit(molecule_svg_for_payload, data, kind, **options).result()
     except BrokenProcessPool:
-        if _depiction_pool is pool:
-            _depiction_pool = None
+        with _depiction_pool_lock:
+            if _depiction_pool is pool:
+                _depiction_pool = None
         raise
 
 
@@ -105,8 +109,9 @@ class MoleculePreviews:
     depiction yet paints empty while the bytes are read and drawn off the GUI thread; the cell
     repaints when `PREVIEW_READY` fires. Payload ids are never reused: a cached depiction is never stale."""
 
-    def __init__(self, runtime) -> None:
+    def __init__(self, runtime, *, owner: QObject | None = None) -> None:
         self._runtime = runtime
+        self._owner = owner
         self._svgs: OrderedDict[tuple, str] = OrderedDict()
         self._pending: set[tuple] = set()
 
@@ -116,22 +121,26 @@ class MoleculePreviews:
         payload_id = molecule_payload_id(_row_raw_object(row_data) or row_data)
         if not payload_id:
             return ""
+        return self.paint_structure(int(payload_id))
+
+    def paint_structure(self, identity, structure: tuple[bytes, str] | None = None) -> str:
         max_heavy_atoms = self._runtime.amdock_configuration.get_value(MAX_2D_PREVIEW_HEAVY_ATOMS_PATH)
         theme = detect_preview_theme()
-        key = (int(payload_id), theme, int(max_heavy_atoms))
+        key = (identity, theme, int(max_heavy_atoms))
         if key in self._svgs:
             self._svgs.move_to_end(key)
             return self._svgs[key]
         if key not in self._pending:
             self._pending.add(key)
-            store = payload_store(self._runtime)
+            store = payload_store(self._runtime) if structure is None else None
 
             def draw() -> str:
-                data = store.get(key[0])
-                kind = store.kinds([key[0]]).get(key[0], "")
+                data, kind = (structure if structure is not None else
+                              (store.get(identity), store.kinds([identity]).get(identity, "")))
                 return _depict(data, kind, theme=theme, max_heavy_atoms=key[2])
 
-            run_async(draw, lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""))
+            run_async(draw, lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""),
+                      owner=self._owner)
         return ""
 
     def _landed(self, key: tuple, svg: str) -> None:
