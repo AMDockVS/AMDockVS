@@ -104,6 +104,15 @@ def _depict(data: bytes, kind: str, **options) -> str:
         raise
 
 
+def shutdown_depiction_pool() -> None:
+    """Release workers and queue semaphores after the GUI's reads have drained."""
+    global _depiction_pool
+    with _depiction_pool_lock:
+        pool, _depiction_pool = _depiction_pool, None
+    if pool is not None:
+        pool.shutdown()
+
+
 class MoleculePreviews:
     """2D depictions for a table's preview column. Painting must not wait, so a cell with no
     depiction yet paints empty while the bytes are read and drawn off the GUI thread; the cell
