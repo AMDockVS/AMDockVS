@@ -26,7 +26,7 @@ def configure_strata_storage(project_db) -> None:
     configure_collections(project_db, {
         "source": "ligandos", "prepared": "ligandos/preparados", "summary": "docking/resumen",
         "payload": "docking/poses", "properties": "propiedades", "receptor_models": "receptores/modelos",
-        "prediction": "qsar/predicciones",
+        "prediction": "qsar/predicciones", "clustering": "diversidad/agrupamientos",
     }, directory="datos")
 
     mib = 1 << 20

@@ -15,6 +15,7 @@ datos/
   receptores/modelos/v1/0000/…
   qsar/modelos/v1/0000/…
   qsar/predicciones/<modelo>/v1/0000/…
+  diversidad/agrupamientos/<revisión>/v1/0000/…
 ```
 
 Hay hasta 128 nombres de contenedor por carpeta numerada. Cada contenedor puede tener hasta 4.096 shards o 4 GiB de datos comprimidos dentro de los límites del escritor existente. El contador de nombres pertenece a la colección. `v1` identifica el formato físico. El catálogo conserva las generaciones, el estado y los conteos por archivo. El índice Arrow del contenedor conserva los offsets y demás datos de cada shard. Los archivos anteriores siguen abriendo desde sus rutas registradas. Los resultados remotos que conserva el ejecutor de campañas mantienen su almacenamiento actual.
@@ -34,4 +35,4 @@ La colección admite **hasta 4 filas o 2 MiB de binario sin comprimir** por shar
 
 Los proyectos que ya tenían volúmenes pueden convertirlos desde el resumen del proyecto en **Structure storage → Migrate volume payloads**. La migración puede reanudarse y conserva los IDs de los modelos y sus referencias. La conversión conserva los archivos antiguos en disco para permitir una comprobación antes de limpiar volúmenes sin referencias. Con una copia de `t4` se compararon los SHA-256 de los 4.481 payloads por ID antes y después.
 
-Esta entrega cubre datos binarios de estructuras, preparados, poses, propiedades importadas, fingerprints, bloques de descriptores y modelos QSAR. Las predicciones de bibliotecas por shards se escriben como una colección IPC por modelo. Las tablas de datos del VS clásico y las salidas guardadas de clustering todavía requieren migración.
+Esta entrega cubre datos binarios de estructuras, preparados, poses, propiedades importadas, fingerprints, bloques de descriptores y modelos QSAR. Las predicciones de bibliotecas por shards se escriben como una colección IPC por modelo. Los gráficos de clustering y los rankings de sus miembros se guardan como tablas IPC versionadas. Las tablas de datos del VS clásico, las predicciones QSAR sobre filas, las mediciones de actividad y las asignaciones de clustering que todavía consulta SQL conservan su persistencia anterior.

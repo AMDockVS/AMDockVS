@@ -6,7 +6,6 @@ A promotion is idempotent on (batch, record id): done again it finds its rows.
 from __future__ import annotations
 
 from bisect import bisect_left
-from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from pydantic import BaseModel, Field
@@ -35,21 +34,18 @@ class PromoteJobParams(BaseModel):
     fp_type: str = ""
 
 
-def _sidecar(project_db, run_id: str) -> Path:
-    return Path(project_db.db_path).expanduser().resolve().parent / "clustering_runs" / f"{run_id}.parquet"
-
-
 def _wanted(project_db, params: PromoteJobParams) -> dict[int, dict[int, int | None]]:
     """{batch: {record id: cluster id}}."""
     pairs: Iterable[tuple[int, int | None]] = ((int(key), None) for key in params.keys)
     if not params.keys and params.cluster_run_id:
-        import pyarrow.parquet as pq
+        from amdockvs.diversity.snapshots import read
 
         # A run over shards keeps its members by reference: no sidecar, no representatives.
-        table = pq.read_table(_sidecar(project_db, params.cluster_run_id),
-                              columns=["molecule_id", "cluster_id", "is_centroid"]).to_pydict()
-        pairs = ((int(key), int(cluster)) for key, cluster, centroid
-                 in zip(table["molecule_id"], table["cluster_id"], table["is_centroid"]) if centroid)
+        frame = read(project_db, params.cluster_run_id, columns=["molecule_id", "cluster_id", "is_centroid"])
+        if frame is None:
+            raise FileNotFoundError(f"Clustering snapshot {params.cluster_run_id} is missing")
+        pairs = ((int(key), int(cluster)) for key, cluster, centroid in frame.itertuples(index=False, name=None)
+                 if centroid)
     wanted: dict[int, dict[int, int | None]] = {}
     for key, cluster in pairs:
         batch, record_id = split_shard_key(key)

@@ -23,7 +23,9 @@ def test_a_run_id_in_use_is_refused_before_anything_is_written(tmp_path, monkeyp
         runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], executor_name="thread"), timeout_s=120)
         _completed(runtime, runtime.diversity.cluster_job(
             method="bitbirch", threshold=0.35, cluster_run_id="collision", num_cpus=1, executor_name="thread"))
-        sidecar = runtime.diversity._project_root() / "clustering_runs" / "collision.parquet"
+        root = runtime.active_context.path
+        sidecar, = (root / "datos/diversidad/agrupamientos").glob("collision-*/v1/*/*.arrows")
+        assert not list((root / "clustering_runs").rglob("*.parquet"))
         before = (runtime.diversity.get_run("collision"), sidecar.read_bytes())
 
         submitted = []

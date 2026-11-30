@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 from unittest import mock
 
-import pandas as pd
 import pytest
 
 pytest.importorskip("PySide6")
@@ -217,8 +216,11 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         assert not view.amount_spin.isEnabled() and view.rank_combo.findData("pIC50") >= 0
         view.apply_button.click()  # this run was saved without member rankings: it says so
         _wait(app, lambda: bool(errors) and "cluster again" in errors[0])
-        sidecar = runtime.diversity._project_root() / "clustering_runs" / f"{run_id}.parquet"
-        pd.read_parquet(sidecar).assign(similarity=[1.0, 0.5, 1.0, 0.5], centrality=float("nan")).to_parquet(sidecar)
+        from amdockvs.diversity import snapshots
+
+        db = runtime.workspace.project_db
+        frame = snapshots.read(db, run_id).assign(similarity=[1.0, 0.5, 1.0, 0.5], centrality=float("nan"))
+        snapshots.write(db, run_id, frame)
         view.apply_button.click()  # lowest and highest of two members: both
         _wait(app, lambda: view.table.item(0, 1).text() == "4")
         # Apply replaces the data of the already-selected Representatives row.

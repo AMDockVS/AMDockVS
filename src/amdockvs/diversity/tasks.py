@@ -52,9 +52,9 @@ def cluster_molecules_task(payload: dict) -> dict | list:
     rep_indices = pick_representatives(labels, similarity, per_cluster=per_cluster)
     centroids = set(rep_indices)
     # Compute the 2-D PCA graph NOW (we already hold the fingerprints + labels) and persist it to the
-    # run's parquet sidecar, so viewing the saved result never recomputes anything — the plot + cluster
+    # run's Arrow table, so viewing the saved result never recomputes anything — the plot + cluster
     # sizes are read straight back. Best-effort: a sidecar failure must not lose the clustering rows.
-    _write_graph_sidecar(
+    parts = _write_graph_sidecar(
         output_dir=str(payload.get("output_dir") or ""),
         run_id=str(payload.get("cluster_run_id") or ""),
         x_matrix=x_matrix, molecule_ids=molecule_ids, labels=labels, centroids=centroids,
@@ -79,10 +79,11 @@ def cluster_molecules_task(payload: dict) -> dict | list:
     # Fingerprints are derivable: they are deleted at the end so no run leaves 256 B/mol behind.
     for key in ("fp_path", "ids_path"):
         Path(str(payload.get(key) or "")).unlink(missing_ok=True)
-    # The sidecar is named beside the rows: a result names a file for it to come back from a disk
-    # that is not this one.
-    sidecar = Path(str(payload.get("output_dir") or "")) / f"{payload.get('cluster_run_id') or ''}.parquet"
-    return {"rows": rows, "sidecar": str(sidecar)}
+    from ms_flow.core.data.container import index_path
+
+    return {"rows": rows, "run_id": str(payload.get("cluster_run_id") or ""),
+            "graph_parts": [str(part) for part in parts],
+            "sidecars": [str(index_path(part)) for part in parts]}
 
 
 @task(
@@ -121,21 +122,20 @@ def shard_fingerprints_task(payload: dict) -> dict:
 def _write_graph_sidecar(
     *, output_dir: str, run_id: str, x_matrix, molecule_ids: list[int], labels, centroids: set,
     similarity=None, centrality=None,
-) -> None:
+) -> list[Path]:
     """Write the run's chemical-universe graph (x, y, molecule_id, cluster_id, is_centroid) and each
     member's rankings (similarity, centrality: what representatives are picked from later) to
-    ``<project_root>/clustering_runs/<run_id>.parquet``. The PCA basis is fitted on a sub-sample and
+    Arrow parts. The PCA basis is fitted on a sub-sample and
     every point projected onto it (cheap). Computed here, once, so the GUI never recomputes it."""
     if not output_dir or not run_id:
-        return
+        return []
     try:
         import random
 
         import numpy as np
         import pandas as pd
-        from ms_flow.core.data import tables
-
         from amdockvs.diversity.clustering import fit_project_2d, project_2d_onto
+        from amdockvs.diversity.snapshots import stage
 
         n = len(molecule_ids)
         # sample straight off range(): materialising n boxed ints just to draw 2000 of them was
@@ -160,8 +160,6 @@ def _write_graph_sidecar(
         # The axes' explained variance travels in the file's own metadata, so registering the run
         # can label the saved plot with what this projection actually captured.
         frame.attrs["evr"] = [float(value) for value in list(_evr)[:2]]
-        out_dir = Path(output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        tables.write(out_dir / f"{run_id}.parquet", frame)
+        return stage(output_dir, frame)
     except Exception:  # noqa: BLE001 — the graph is a nicety; never fail the clustering over it
-        pass
+        return []

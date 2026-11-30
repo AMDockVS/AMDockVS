@@ -233,10 +233,15 @@ def _assignments(params, project):
     A run over shards writes none here: its representatives are library records, and the
     promotion job chained after this one makes them rows (`DiversityAPI.cluster_job`)."""
     sink = writer(table_sink(model=ClusteringResult, write_mode="bulk"), project)
-    shards = bool(dict(params).get("shards"))
+    parsed = SelectionClusterJobParams.model_validate(params)
 
     def write(results) -> None:
-        sink.write([] if shards else [result["rows"] for result in results])
+        from amdockvs.diversity.snapshots import publish
+
+        for result in results:
+            if result and result["graph_parts"]:
+                publish(project, result["run_id"], result["graph_parts"])
+        sink.write([] if parsed.shards else [result["rows"] for result in results if result])
 
     return SimpleNamespace(tables=sink.tables, write=write)
 
@@ -329,7 +334,7 @@ def cluster_molecules_job(params: dict, config: dict | None = None) -> Iterator[
         "per_cluster": parsed.per_cluster,
         "num_processes": parsed.num_processes,
         "cluster_run_id": run_id,
-        "output_dir": worker_output_dir(Path(project_root or ".") / "clustering_runs"),
+        "output_dir": worker_output_dir(run_dir),
         "fp_type": _fp_type_for_radius(parsed.fp_radius),
         "by_reference": parsed.shards,
     }
