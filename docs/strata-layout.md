@@ -4,6 +4,9 @@ AMDockVS configura las colecciones al abrir o crear un proyecto. Los nuevos cont
 
 ```text
 project.db
+containers/
+  receptors/v1/0000/c000001.arrows
+  receptors/v1/0000/c000001.arrows.index
 datos/
   ligandos/v1/0000/c000001.arrows
   ligandos/v1/0000/c000001.arrows.index
@@ -12,7 +15,6 @@ datos/
   docking/resumen/<clave>/v1/0000/…
   docking/poses/<clave>/v1/0000/…
   propiedades/…
-  receptores/modelos/v1/0000/…
   qsar/modelos/v1/0000/…
   qsar/predicciones/<modelo>/v1/0000/…
   diversidad/agrupamientos/<revisión>/v1/0000/…
@@ -29,9 +31,11 @@ PYTHONPATH=src:../ms_flow/src python test/benchmarks/bench_strata_open.py \
 
 ## Receptores y migración
 
-El catálogo conserva la relación entre el receptor, su modelo y la referencia de estructura. El padre publica las estructuras en `datos/receptores/modelos` y cada estructura completa ocupa una fila. El visor y los jobs leen la estructura por su ID de payload. El índice IPC localiza el shard.
+El catálogo conserva la relación entre el receptor, su modelo y la referencia de estructura. El padre publica los contenedores nuevos en `containers/receptors` y reutiliza la estructura ya comprimida por el worker. Cada estructura completa ocupa una fila. El visor y los jobs leen la estructura por su ID de payload. El índice IPC localiza el shard. Los contenedores registrados en `datos/receptores/modelos` se leen desde sus rutas originales.
 
 La colección admite **hasta 4 filas o 2 MiB de binario sin comprimir** por shard. Una estructura mayor se publica sola. El padre puede agrupar modelos de tareas distintas en una publicación porque cada fila lleva su ID de payload explícito. El catálogo conserva la procedencia individual.
+
+Con los 1.111 PDB de `amdockvs_tests/proteins`, las medianas de tres importaciones con el executor local fueron **10,38 s** en SQLite y volúmenes, **15,99 s** en Strata original y **11,74 s** al reutilizar la compresión del worker y agrupar las escrituras. Las tres rutas dieron el mismo hash de las estructuras originales y activas por nombre. La medición abarca la importación y deja fuera la previsualización de la interfaz. El Monitor recibe el total al empezar cuando cada archivo corresponde a una tarea. Para lotes de ese tipo, la importación puede mantener hasta 96 tareas en vuelo si los 96 archivos más grandes suman como máximo 192 MiB y el proyecto usa el ajuste automático.
 
 Los proyectos que ya tenían volúmenes pueden convertirlos desde el resumen del proyecto en **Structure storage → Migrate volume payloads**. La migración puede reanudarse y conserva los IDs de los modelos y sus referencias. La conversión conserva los archivos antiguos en disco para permitir una comprobación antes de limpiar volúmenes sin referencias. Con una copia de `t4` se compararon los SHA-256 de los 4.481 payloads por ID antes y después.
 

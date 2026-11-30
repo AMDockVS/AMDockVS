@@ -25,14 +25,14 @@ def configure_strata_storage(project_db) -> None:
 
     configure_collections(project_db, {
         "source": "ligandos", "prepared": "ligandos/preparados", "summary": "docking/resumen",
-        "payload": "docking/poses", "properties": "propiedades", "receptor_models": "receptores/modelos",
+        "payload": "docking/poses", "properties": "propiedades",
         "prediction": "qsar/predicciones", "clustering": "diversidad/agrupamientos",
     }, directory="datos")
 
     mib = 1 << 20
     configure_payloads(project_db, {
         "default": ("recursos", 64, 8 * mib),
-        "receptors": ("receptores/modelos", 4, 2 * mib),
+        "receptors": ("receptors", 4, 2 * mib, "containers"),
         "molecules": ("ligandos/estructuras", 256, 4 * mib),
         "prepared": ("preparados/estructuras", 64, 4 * mib),
         "poses": ("docking/poses-individuales", 64, 4 * mib),

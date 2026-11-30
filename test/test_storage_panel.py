@@ -91,7 +91,7 @@ def test_storage_panel_migrates_legacy_payload_ids(tmp_path, monkeypatch):
         app.processEvents()
         assert any("Moved 1 payloads into Strata" in label.text() for label in dlg.findChildren(QLabel))
         assert db.payloads.get(identifier) == b"legacy structure"
-        assert list((runtime.active_context.path / "datos/receptores/modelos").rglob("*.arrows"))
+        assert list((runtime.active_context.path / "containers/receptors").rglob("*.arrows"))
         assert list((runtime.active_context.path / "volumes").glob("*.vol"))
         dlg.close()
     finally:

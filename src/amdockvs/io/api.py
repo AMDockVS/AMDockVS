@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from heapq import nlargest
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
@@ -23,8 +24,12 @@ from amdockvs.io.parsers import count_import_records
 from amdockvs.io.shards import _ID_LIMIT, SHARD_RECORDS, _over_the_bits, fan_out
 from amdockvs.core.vocab import ImportKind
 from amdockvs.io.batches import register_batches, stamp_job
+from amdockvs.io.formats import normalized_suffix
 from amdockvs.io.payloads import validate_prefilter
 from amdockvs.models.docking import box_error
+
+_RECEPTOR_WINDOW = 96
+_RECEPTOR_WINDOW_SOURCE_BYTES = 192 << 20
 
 
 def import_max_inflight(runtime=None) -> int | None:
@@ -104,13 +109,13 @@ class LoaderAPI:
         **kwargs,
     ) -> str:
         self.runtime._require_active_project()
+        kwargs.setdefault("max_inflight_tasks", import_max_inflight(self.runtime))
         job_id = job_def.submit_with_options(
             self.runtime,
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
-            max_inflight_tasks=import_max_inflight(self.runtime),
-            grow_window=False,  # chunks of whole records: read ahead no more than the default
+            grow_window=False,  # retain the chosen limit on whole records in flight
             **kwargs,
         )
         if params.get("import_batch_ids"):
@@ -479,6 +484,17 @@ class LoaderAPI:
         }
         if effective_prefilter is not None:
             params["prefilter"] = effective_prefilter
+        # The receptor feed emits one task per structure file, including invalid PDBs.
+        # SDF and FASTA can emit zero or several. Leave their total to the feed.
+        total = len(normalized_files) if all(normalized_suffix(p) not in {".sdf", ".fasta"}
+                                             for p in normalized_files) else None
+        window = import_max_inflight(self.runtime)
+        if window is None and total is not None and total >= _RECEPTOR_WINDOW:
+            # Give the delivery thread room to batch durable appends even with a full worker pool.
+            # Keep the default for sets with large structures and honor an explicit setting.
+            largest = nlargest(_RECEPTOR_WINDOW, (path.stat().st_size for path in normalized_files))
+            if sum(largest) <= _RECEPTOR_WINDOW_SOURCE_BYTES:
+                window = _RECEPTOR_WINDOW
         return [
             self._submit_job(
                 load_receptors_file_job,
@@ -486,6 +502,8 @@ class LoaderAPI:
                 executor_name=executor_name,
                 max_job_cpu=None if max_job_cpus is None else max(1, int(max_job_cpus)),
                 depends_on=depends_on,
+                total_chunks=total,
+                max_inflight_tasks=window,
             )
         ]
 
