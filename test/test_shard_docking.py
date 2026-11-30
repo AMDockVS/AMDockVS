@@ -1030,7 +1030,9 @@ def test_a_forced_off_target_stage_keeps_the_ligands_it_never_docked_again(tmp_p
     ligands outside the Top-N behind it."""
     from sqlmodel import select
 
-    from amdockvs.docking.results.dataset import docked_pairs, off_target_selection
+    from ms_flow.core.data import catalog
+
+    from amdockvs.docking.results.dataset import docked_pairs, off_target_selection, summary_role
     from amdockvs.models import DockingResultRecord, MoleculeRecord, ScreeningTarget
     from amdockvs.core.vocab import TargetState
     from amdockvs.runtime import AMDockVSRuntime
@@ -1052,7 +1054,7 @@ def test_a_forced_off_target_stage_keeps_the_ligands_it_never_docked_again(tmp_p
 
         old_run = _run(project_db, "run-library", protocol_hash="proto-off")
         library_key = _key(off_target_id, protocol_hash="proto-off")
-        whole = _docked(  # the whole library against the off-target receptor
+        _docked(  # the whole library against the off-target receptor
             project_db, tmp_path, key=library_key, shard_id=shard_id, receptor_id=off_target_id,
             docking_run_id=old_run, ligand_ids=(0, 1),
         )
@@ -1105,7 +1107,8 @@ def test_a_forced_off_target_stage_keeps_the_ligands_it_never_docked_again(tmp_p
         # The whole-shard rows stay under their own key: the subset never covered them.
         assert docked_pairs(project_db, [library_key]) == {(old_run, shard_id)}
         assert docked_pairs(project_db, [off_key]) == {(new_run, shard_id)}
-        assert list(whole.glob("summary_*.arrows"))
+        summaries = list(catalog.files(project_db, catalog.shard_spec(role=summary_role(library_key))))
+        assert summaries and all(Path(row["path"]).is_file() for row in summaries)
         assert targets == [old_run, new_run]
         # Only the pair it docked again was replaced; the ligand outside the Top-N keeps its row.
         assert results == sorted([(old_run, left_out), (new_run, picked)])

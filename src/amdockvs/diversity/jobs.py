@@ -124,7 +124,7 @@ def stored_fingerprints_for_ids(project_db, molecule_ids: list[int], *, radius: 
         rows = db_rows(
             project_db,
             TABLE_FINGERPRINTS,
-            fields=("molecule_id", "fp_binary"),
+            fields=("molecule_id", "fp_binary", "payload_id"),
             filters={
                 "fp_type": _fp_type_for_radius(radius),
                 "nbits": int(nbits),
@@ -132,9 +132,11 @@ def stored_fingerprints_for_ids(project_db, molecule_ids: list[int], *, radius: 
                 "molecule_id__in": chunk,
             },
         )
+        payload_ids = [row["payload_id"] for row in rows if row["payload_id"] is not None]
+        payloads = project_db.payloads.get_many(payload_ids) if payload_ids else {}
         for row in rows:
-            if row.get("fp_binary"):
-                out[int(row["molecule_id"])] = row["fp_binary"]
+            if data := payloads.get(row["payload_id"], row["fp_binary"]):
+                out[int(row["molecule_id"])] = data
     return out
 
 

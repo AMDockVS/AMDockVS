@@ -8,7 +8,7 @@ from typing import Any, Iterator
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
-from ms_flow.sinks import graph_sink
+from ms_flow.sinks import catalog_sink, graph_sink
 from amdockvs.core.jobs import job
 from amdockvs.qsar.tasks import (
     _ALERT_COLUMNS,
@@ -75,7 +75,7 @@ DESCRIPTOR_GRAPH_OUTPUT = graph_sink(
         {
             "name": "fingerprints",
             "model": FingerprintRecord,
-            "columns": ["molecule_id", "fp_type", "nbits", "radius", "fp_binary"],
+            "columns": ["molecule_id", "fp_type", "nbits", "radius", "fp_binary", "payload_id"],
             "write_mode": "upsert",
             "conflict_keys": ["molecule_id", "fp_type", "nbits", "radius"],
             "validate_model": False,
@@ -83,7 +83,7 @@ DESCRIPTOR_GRAPH_OUTPUT = graph_sink(
         {
             "name": "descriptor_blocks",
             "model": DescriptorBlockRecord,
-            "columns": ["molecule_id", "block", "values_json"],
+            "columns": ["molecule_id", "block", "values_json", "payload_id"],
             "write_mode": "upsert",
             "conflict_keys": ["molecule_id", "block"],
             "validate_model": False,
@@ -229,6 +229,8 @@ def calculate_molecule_alerts_job(params: dict, config: dict | None = None) -> I
 class ShardPredictJobParams(BaseModel):
     model_path: str
     output_dir: str
+    model_id: int = Field(ge=1)
+    run: str
 
 
 @job(
@@ -237,10 +239,11 @@ class ShardPredictJobParams(BaseModel):
     params_model=ShardPredictJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
+    output_spec=catalog_sink(),
+    store_results=False,
 )
 def predict_shards_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    """One shard per chunk, each scored into its own file: the predictions of a library stay
-    beside it, by reference, until a cut promotes the best of them."""
+    """Each scored shard is published to the collection of its QSAR model."""
     parsed = ShardPredictJobParams(**params)
     project_db = dict(config or {}).get("project_db")
     if project_db is None:
@@ -251,6 +254,9 @@ def predict_shards_job(params: dict, config: dict | None = None) -> Iterator[dic
             "shard": shard_number(row),
             "record_ids": row.get("record_ids"),  # what the exclusions left of it
             "shard_id": int(row["id"]),
+            "generation_id": row["generation_id"],
+            "role": f"prediction:{parsed.model_id}",
+            "part": f"{parsed.run}:{int(row['id'])}",
             "import_batch_id": row.get("scope"),
             "model_path": worker_file(parsed.model_path),
             "output_dir": worker_output_dir(parsed.output_dir),
@@ -260,7 +266,6 @@ def predict_shards_job(params: dict, config: dict | None = None) -> Iterator[dic
 class TrainJobParams(BaseModel):
     """`data_path`: the labeled, split molecules (`build.train` writes it); `specs`: one per model."""
     data_path: str
-    output_dir: str
     feature_kind: str
     feature_names: list[str] = Field(default_factory=list)
     fp_radius: int = 2
@@ -316,13 +321,13 @@ def train_models_job(params: dict, config: dict | None = None) -> Iterator[dict]
     with project_db.get_session() as session:
         kept, rows, names = design_matrix(
             session, split["ids"].tolist(), kind=parsed.feature_kind, names=parsed.feature_names,
-            fp_radius=parsed.fp_radius, fp_nbits=parsed.fp_nbits,
+            fp_radius=parsed.fp_radius, fp_nbits=parsed.fp_nbits, project_db=project_db,
         )
         is_test = dict(zip(split["ids"].tolist(), split["is_test"].tolist()))
         train_ids = [mid for mid in kept if not is_test[mid]]
         # the applicability domain is measured in the model's own bits, else in ECFP4
         ad_radius, ad_nbits = (parsed.fp_radius, parsed.fp_nbits) if parsed.feature_kind == "ecfp4" else (2, 2048)
-        ad_fps = fingerprint_matrix(session, train_ids, radius=ad_radius, nbits=ad_nbits)
+        ad_fps = fingerprint_matrix(session, train_ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db)
     if len(kept) < 2:
         raise ValueError(f"Only {len(kept)} of {split['ids'].size} labeled molecules have {parsed.feature_kind} "
                          "features; a model needs at least two.")
@@ -340,7 +345,7 @@ def train_models_job(params: dict, config: dict | None = None) -> Iterator[dict]
         ad_radius=ad_radius, ad_nbits=ad_nbits,
     )
     for spec in parsed.specs:
-        yield {"data_path": worker_file(data_path), "spec": spec, "output_dir": worker_output_dir(parsed.output_dir)}
+        yield {"data_path": worker_file(data_path), "spec": spec}
 
 
 class PredictRowsJobParams(DescriptorJobParams):

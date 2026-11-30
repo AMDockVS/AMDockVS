@@ -21,7 +21,7 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
         dlg = QDialog()
         layout = _storage_section(dlg, runtime)
         dlg.setLayout(layout)
-        text = next(w for w in dlg.findChildren(QLabel) if w.text() in ("Reading…",) or "volume" in w.text())
+        text = next(w for w in dlg.findChildren(QLabel) if w.text() == "Reading…" or "Strata container" in w.text())
         buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
 
         def wait(fragment: str) -> str:
@@ -40,7 +40,7 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
                 app.processEvents()
                 time.sleep(0.01)
 
-        assert "1 volume(s)" in wait("volume") and "Healthy" in text.text()
+        assert "1 Strata container(s)" in wait("Strata container") and "Healthy" in text.text()
         buttons["Check"].click()
         assert not buttons["Compact"].isEnabled()  # one job at a time
         wait("Healthy")
@@ -53,7 +53,47 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
         assert said().endswith("Repair: cleared 1 leftover item(s).")
         buttons["Compact"].click()
         settle()
-        assert "volume(s)" in text.text() and "  Compact: " in said()
+        assert "0 Strata container(s)" in text.text() and "  Compact: " in said()
+    finally:
+        runtime.shutdown()
+
+
+def test_storage_panel_migrates_legacy_payload_ids(tmp_path, monkeypatch):
+    from amdockvs import AMDockVSRuntime
+
+    from PySide6.QtCore import QThreadPool
+    from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton
+    from ms_flow.payloads import Payload
+
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.ui.shell.project_summary import _storage_section
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="legacy", folder=tmp_path / "project")
+        db = runtime.workspace.project_db
+        with db.get_session() as session:
+            session.connection().exec_driver_sql("DELETE FROM ms_project_meta WHERE key='strata_payload_storage'")
+            (identifier,) = db.payloads.put(session, [Payload(b"legacy structure", "pdb", "receptors")])
+            session.commit()
+        configure_strata_storage(db)
+
+        dlg = QDialog()
+        dlg.setLayout(_storage_section(dlg, runtime))
+        button = next(b for b in dlg.findChildren(QPushButton) if b.text() == "Migrate volume payloads")
+        QThreadPool.globalInstance().waitForDone()
+        app.processEvents()
+        assert not button.isHidden() and button.isEnabled()
+        button.click()
+        QThreadPool.globalInstance().waitForDone()
+        app.processEvents()
+        assert any("Moved 1 payloads into Strata" in label.text() for label in dlg.findChildren(QLabel))
+        assert db.payloads.get(identifier) == b"legacy structure"
+        assert list((runtime.active_context.path / "datos/receptores/modelos").rglob("*.arrows"))
+        assert list((runtime.active_context.path / "volumes").glob("*.vol"))
+        dlg.close()
     finally:
         runtime.shutdown()
 

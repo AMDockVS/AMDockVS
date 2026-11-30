@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from sqlmodel import func, select
 
@@ -35,7 +36,7 @@ class PredictMixin:
         scope = self._qsar_scope(molecule_set)
         params = PredictRowsJobParams(
             batch_size=batch_size, only_missing=False, model_id=model_id,
-            model_path=str(self._project_root() / record.model_path),
+            model_path=str(self._model_file(record)),
             molecule_filters={**dict(scope.filters or {}), "excluded": False},
             molecule_set_id=scope.source_set_id,
         )
@@ -77,19 +78,17 @@ class PredictMixin:
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
     ) -> str:
-        """``predict`` over the library's shards, as a job at ``SHARDS_PRIORITY``. Every shard
-        is scored into a file of its own, keyed by ``io.shards.shard_key``; nothing enters the
-        database until ``promote_shard_predictions`` cuts it. Scoring again overwrites each
-        shard's file. Returns the job id."""
+        """Score the library into the model's collection using the source shard's record keys."""
         self.runtime._require_active_project()
         model_id = self._model_id(model)
         with self.runtime.workspace.project_db.get_session() as session:
             record = session.get(QSARModelRecord, model_id)
             if record is None:
                 raise ValueError(f"Unknown QSAR model id: {model_id}")
+        run = uuid4().hex
         params = ShardPredictJobParams(
-            model_path=str(self._project_root() / record.model_path),
-            output_dir=str(self._shard_predictions_dir(model_id)),
+            model_path=str(self._model_file(record)),
+            output_dir=str(self._project_root() / "tmp" / "qsar" / run), model_id=model_id, run=run,
         )
         return self.runtime.submit_job(
             predict_shards_job, params=params.model_dump(mode="python"), executor_name=executor_name,

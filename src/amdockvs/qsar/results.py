@@ -22,17 +22,25 @@ class ResultsMixin:
         ponytail: the whole frame in RAM (~24 B/molecule, 2.4 GB at 10^8); a per-file top-N
         before the concat when a library gets there."""
         import pandas as pd
+        from ms_flow.core.data.catalog import shard_spec, shards
+        from ms_flow.core.data.shard import read_rows
 
         from amdockvs.io.shards import shard_key
 
         self.runtime._require_active_project()
-        directory = self._shard_predictions_dir(self._model_id(model))
+        model_id = self._model_id(model)
+        directory = self._shard_predictions_dir(model_id)
+        db = self.runtime.workspace.project_db
+        latest = {row["origin"]: row for row in shards(db, shard_spec(role=f"prediction:{model_id}"), whole=True)}
         frames = []
-        for row in ShardStore(self.runtime.workspace.project_db).iter_rows(batch_size=1000):
-            path = directory / f"{int(row['id'])}.parquet"
-            if not path.is_file():
-                continue
-            frame = pd.read_parquet(path)
+        for row in ShardStore(db).iter_rows(batch_size=1000):
+            if stored := latest.get(row["id"]):
+                frame = read_rows(stored["path"], [stored["shard_index"]]).to_pandas()
+            else:
+                path = directory / f"{int(row['id'])}.parquet"
+                if not path.is_file():
+                    continue
+                frame = pd.read_parquet(path)
             if row.get("record_ids") is not None:  # the exclusions left this shard partial
                 batch = row.get("scope")
                 frame = frame[frame["key"].isin({shard_key(batch, rid) for rid in row["record_ids"]})]

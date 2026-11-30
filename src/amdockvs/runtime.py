@@ -15,9 +15,12 @@ from amdockvs.core.constants import (
     AMDOCKVS_SCOPE_ID,
     RESOURCE_DOCKING_RESULTS,
     RESOURCE_QSAR_MODELS,
+    TABLE_DESCRIPTOR_BLOCKS,
     TABLE_DOCKING_RESULTS,
+    TABLE_FINGERPRINTS,
     TABLE_INTERACTION_RESULTS,
     TABLE_MOLECULES,
+    TABLE_PAYLOADS,
     TABLE_QSAR_MODEL_MEMBERS,
     TABLE_QSAR_MODELS,
     TABLE_QSAR_PREDICTIONS,
@@ -350,6 +353,9 @@ class AMDockVSRuntime(AppRuntime):
         # as long as the build takes (~seconds per million rows). Run it off-thread if that bites.
         ensure_molecule_indexes(self.workspace.project_db)
         ensure_codes(self.workspace.project_db)
+        from amdockvs.project.storage import configure_strata_storage
+
+        configure_strata_storage(self.workspace.project_db)
         # Built once per project: a feed asks the runtime where the ligands are, it does not ask
         # the mode — there is no mode to ask.
         self._ligand_store = DbStore(self.workspace.project_db)
@@ -383,6 +389,9 @@ class AMDockVSRuntime(AppRuntime):
              "UPDATE {table} SET input_key = 'legacy:' || COALESCE(receptor_payload_id, 0)"),
             # NULL on an older row: it was prepared before preparation had anything to report.
             (TABLE_RECEPTOR_PREPS, "warnings", "VARCHAR", None),
+            (TABLE_DESCRIPTOR_BLOCKS, "payload_id", f"INTEGER REFERENCES {TABLE_PAYLOADS}(id)", None),
+            (TABLE_FINGERPRINTS, "payload_id", f"INTEGER REFERENCES {TABLE_PAYLOADS}(id)", None),
+            (TABLE_QSAR_MODELS, "model_payload_id", f"INTEGER REFERENCES {TABLE_PAYLOADS}(id)", None),
         )
         with self.workspace.project_db.get_session() as session:
             conn = session.connection()
@@ -392,6 +401,8 @@ class AMDockVSRuntime(AppRuntime):
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
                     if backfill:
                         conn.exec_driver_sql(backfill.format(table=table))
+                if columns and column.endswith("payload_id"):
+                    conn.exec_driver_sql(f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} ON {table} ({column})")
             session.commit()
 
     def _rebuild_qsar_tables(self) -> None:
@@ -449,6 +460,15 @@ class AMDockVSRuntime(AppRuntime):
         return repair_if_idle(
             self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
         )
+
+    def migrate_payload_storage(self) -> int:
+        """Publish legacy project payloads in Strata with their existing IDs."""
+        from ms_flow.strata_payloads import migrate
+
+        self._require_active_project()
+        if self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
+            raise RuntimeError("Jobs are running. Migrate storage once they end.")
+        return migrate(self.workspace.project_db)
 
     def merge_containers(self) -> int:
         """The project's small containers (and those with retired shards) merged into few, role by

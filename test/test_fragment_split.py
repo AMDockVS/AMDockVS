@@ -126,7 +126,7 @@ def test_sibling_rows_do_not_duplicate_the_records_sdf_tags(tmp_path):
     tags belong in it once, not once per sibling."""
     import io
 
-    import pyarrow.parquet as pq
+    import pyarrow.ipc as ipc
 
     from amdockvs.io.transformers.materializers import offload_source_properties
 
@@ -136,7 +136,7 @@ def test_sibling_rows_do_not_duplicate_the_records_sdf_tags(tmp_path):
         {"source_index": 0, "source_properties": list(tags)},  # the split fragment
     ]
     payload = offload_source_properties(rows)
-    table = pq.read_table(io.BytesIO(payload.data)).to_pydict()
+    table = ipc.open_stream(io.BytesIO(payload.data)).read_all().to_pydict()
     assert list(zip(table["source_index"], table["key"], table["value"])) == [(0, "IC50", "12.5")]
 
 

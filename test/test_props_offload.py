@@ -23,7 +23,7 @@ def test_offload_round_trip(tmp_path: Path):
         _row(1, {"MW": "18.02", "Name": "water"}),
     ]
     payload = offload_source_properties(rows)
-    assert (payload.kind, payload.series) == ("parquet", SERIES_PROPERTIES)
+    assert (payload.kind, payload.series) == ("arrow", SERIES_PROPERTIES)
     # rows are stripped and share ONE payload, so the sink stores the batch's tags once
     for row in rows:
         assert row["source_properties"] == []

@@ -270,7 +270,7 @@ class ShardStorageConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     strata_ids: bool = Field(
-        False, title="Strata IDs for new imports",
+        True, title="Strata IDs for new imports",
         description="Reserve compact project IDs for new IPC ligand batches.",
     )
 

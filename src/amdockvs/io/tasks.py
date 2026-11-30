@@ -16,10 +16,6 @@ from amdockvs.io.transformers import (
 )
 
 
-# Offload SDF tags to one parquet payload per batch instead of persisting ~34 rows/mol into the
-# project DB. Env-toggle so it can be A/B'd; default on (props are load-on-demand).
-
-
 @task(
     name="amdock_materialize_import_batch",
     description="Parse a raw import batch and materialize a graph payload for project storage.",

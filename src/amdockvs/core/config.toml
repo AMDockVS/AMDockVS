@@ -60,7 +60,7 @@ batch_size = 32
 autobatch = 128
 
 [shards]
-strata_ids = false
+strata_ids = true
 keep_history = false
 max_bytes = 268435456
 suggest_records = 500000

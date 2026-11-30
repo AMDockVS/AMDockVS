@@ -166,7 +166,7 @@ def materialize_multithreaded_sdf_file(
     return [row for _, rows in sorted(rows_by_index.items(), key=lambda item: item[0]) for row in rows]
 
 def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
-    """Move the heavy per-molecule SDF tags out of the graph payload into one parquet payload
+    """Move the heavy per-molecule SDF tags out of the graph payload into one Arrow payload
     for the batch, load-on-demand. source_properties are ~34 rows/mol (~97% of all import
     rows) and are almost never viewed and never used hot — persisting them into the
     project DB is what makes the single sqlite writer the import bottleneck.
@@ -178,7 +178,7 @@ def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
     src_idx: list[int] = []
     keys: list[str] = []
     vals: list[str] = []
-    # Split fragments repeat their parent's tags under the same source_index; the parquet holds
+    # Split fragments repeat their parent's tags under the same source_index; the stream holds
     # the record's tags once, and both rows read them back through it.
     seen: set[tuple[int, str]] = set()
     for row in rows:
@@ -195,10 +195,14 @@ def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
     if not src_idx:
         return None
 
-    from ms_flow.core.data import tables
+    import pyarrow as pa
+    import pyarrow.ipc as ipc
 
-    data = tables.to_bytes({"source_index": src_idx, "key": keys, "value": vals})
-    payload = structure_payload(data, "parquet", SERIES_PROPERTIES)
+    table = pa.table({"source_index": src_idx, "key": keys, "value": vals})
+    buffer = pa.BufferOutputStream()
+    with ipc.new_stream(buffer, table.schema) as writer:
+        writer.write_table(table)
+    payload = structure_payload(buffer.getvalue().to_pybytes(), "arrow", SERIES_PROPERTIES)
     for row in rows:
         row["source_properties"] = []
         row["properties_payload_id"] = payload

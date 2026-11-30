@@ -58,9 +58,22 @@ def test_a_file_with_no_atoms_is_not_a_molecule(runtime, tmp_path, name, role, k
 
 
 def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path):
+    from ms_flow.core.data.container import read_index
+    from sqlmodel import select
+
+    from amdockvs.models import MoleculeRecord
+
     good_a, bad, good_b = tmp_path / "a.pdb", tmp_path / "invalid.pdb", tmp_path / "b.pdb"
     good_a.write_text(RICH_PDB)
     bad.write_text(BAD["invalid.pdb"])
     good_b.write_text(RICH_PDB)
     rows = _rows(runtime, "receptor", [good_a, bad, good_b], batch_size=1)
     assert sorted(rows) == [("a", 4), ("b", 4)]
+    db = runtime.workspace.project_db
+    project = runtime.active_context.path
+    path, = (project / "datos/receptores/modelos/v1/0000").glob("*.arrows")
+    assert max(row["n_records"] for row in read_index(path)[1]) <= 4
+    assert not list((project / "volumes").glob("*.vol"))
+    with db.get_session() as session:
+        stored = session.exec(select(MoleculeRecord.stored_payload_id).where(MoleculeRecord.is_receptor)).all()
+    assert all(data == RICH_PDB.encode() for data in db.payloads.get_many(stored).values())

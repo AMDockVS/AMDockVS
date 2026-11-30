@@ -47,10 +47,6 @@ WITHOUT_SINK = {
         "writes no rows: workers pack transport shards on disk; the handler only lists their "
         "names for the campaign manifest."
     ),
-    "amdock_qsar_predict_shards_job": (
-        "writes no rows: the scores stay in a parquet per shard, by reference, until "
-        "promote_shard_predictions turns a cut of them into rows."
-    ),
 }
 
 

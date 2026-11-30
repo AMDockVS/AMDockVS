@@ -16,6 +16,7 @@ import numpy as np
 
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.core.normalize import PathLike
+from amdockvs.core.payloads import payload_store, structure_payload
 from amdockvs.core.vocab import ReprType
 from amdockvs.models import MoleculeRecord, MoleculeRepresentation, QSARModelMemberRecord, QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
@@ -23,7 +24,7 @@ from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
 from amdockvs.qsar.activities import _structural_keys_from_row
 from amdockvs.qsar.features import fingerprint_matrix, rdkit2d_blocks
 from amdockvs.qsar.jobs import TrainJobParams, train_models_job
-from amdockvs.qsar.modeling import load_model, require_sklearn, save_model, supported_algorithms
+from amdockvs.qsar.modeling import load_model, model_bytes, require_sklearn, supported_algorithms
 from amdockvs.qsar.splitters import NEEDS_STRUCTURES, SPLITTERS, assign_split, molecule_groups
 from amdockvs.qsar.training import feature_type_of
 
@@ -219,10 +220,11 @@ class BuildMixin:
 
         # every model stores its applicability domain in ECFP bits (its own, or ECFP4 for rdkit2d)
         ad_radius, ad_nbits = (fp_radius, fp_nbits) if kind == "ecfp4" else (2, 2048)
-        with self.runtime.workspace.project_db.get_session() as session:
-            have = set(fingerprint_matrix(session, ids, radius=ad_radius, nbits=ad_nbits))
+        project_db = self.runtime.workspace.project_db
+        with project_db.get_session() as session:
+            have = set(fingerprint_matrix(session, ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db))
             if kind == "rdkit2d":
-                have &= set(rdkit2d_blocks(session, ids))
+                have &= set(rdkit2d_blocks(session, ids, project_db=project_db))
         missing = [mid for mid in ids if mid not in have]
         if missing:
             request["descriptor_job_id"] = self.runtime.qsar.compute_descriptors(
@@ -242,7 +244,7 @@ class BuildMixin:
         else:
             feature_names = []
         params = TrainJobParams(
-            data_path=str(data_path), output_dir=str(self._artifact_path("x").parent), feature_kind=kind,
+            data_path=str(data_path), feature_kind=kind,
             feature_names=feature_names, fp_radius=int(fp_radius), fp_nbits=int(fp_nbits), specs=specs,
         )
         request["job_id"] = self.runtime.submit_job(
@@ -278,9 +280,10 @@ class BuildMixin:
         raise ValueError("The training job finished without storing the model.")
 
     def _store_artifact(self, session, record: QSARModelRecord, fitted) -> QSARModelRecord:
-        artifact = self._artifact_path(f"model_{int(record.id or 0)}.joblib")
-        save_model(artifact, fitted)
-        record.model_path = str(artifact.relative_to(self._project_root()))
+        (record.model_payload_id,) = payload_store(self.runtime).put(
+            session, [structure_payload(model_bytes(fitted), "joblib", "qsar_models")],
+        )
+        record.model_path = ""
         session.add(record)
         session.commit()
         session.refresh(record)
@@ -341,12 +344,12 @@ class BuildMixin:
             for mid in {int(m.molecule_id) for m in members} - set(keys):  # a library row has no identity yet
                 keys[mid] = _structural_keys_from_row(self.runtime.workspace.project_db,
                                                       session.get(MoleculeRecord, mid))[1]
-            row = record.model_dump(exclude={"id", "model_path", "created_at"})
+            row = record.model_dump(exclude={"id", "model_path", "model_payload_id", "created_at"})
             rows = [{**m.model_dump(exclude={"model_id", "molecule_id"}), "inchikey": keys.get(int(m.molecule_id))}
                     for m in members]
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("bundle.json", json.dumps({"format": BUNDLE_FORMAT, "model": row, "members": rows}))
-            bundle.write(self._project_root() / record.model_path, "model.joblib")
+            bundle.write(self._model_file(record), "model.joblib")
         return out
 
     def import_model(self, *, path: PathLike, name: str = "") -> dict[str, Any]:

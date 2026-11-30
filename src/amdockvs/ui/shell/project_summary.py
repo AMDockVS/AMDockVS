@@ -69,10 +69,13 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
     row = QHBoxLayout()
     check, repair, compact = QPushButton("Check"), QPushButton("Repair"), QPushButton("Compact")
     repair.setToolTip("Delete structures no row points to any more, empty volumes and orphan files. Not while jobs run.")
+    migrate = QPushButton("Migrate volume payloads")
+    migrate.setToolTip("Copy payloads from legacy volumes into Arrow containers and keep their IDs.")
+    migrate.hide()
     transport = QPushButton("Clear queue files")
     transport.setToolTip("Delete the ligands packed for a cluster's queue. A canceled or failed docking there can "
                          "no longer be resumed; dock it again and what is docked is skipped. Not while jobs run.")
-    buttons = (check, repair, compact, transport)
+    buttons = (check, repair, compact, migrate, transport)
     for button in buttons:  # equal shares of the full width: both edges line up with the rows above
         row.addWidget(button, 1)
     layout.addLayout(row)
@@ -99,6 +102,7 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
         if open_[0]:
             stats, said = answer if isinstance(answer, tuple) else (answer, "")
             text.setText(stats.summary())
+            migrate.setVisible(stats.legacy_volumes > 0)
             done(said)
 
     def fail(exc) -> None:
@@ -143,9 +147,14 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
         return storage_stats(store), (f"Clear queue files: freed {size}." if freed
                                       else "Clear queue files: there were none.")
 
+    def migrated() -> tuple:
+        count = runtime.migrate_payload_storage()
+        return storage_stats(store), f"Moved {count:,} payloads into Strata."
+
     check.clicked.connect(lambda: run(checked, "Checking every structure…"))
     repair.clicked.connect(lambda: run(repaired, "Repairing…"))
     compact.clicked.connect(lambda: run(compacted, "Compacting…"))
+    migrate.clicked.connect(lambda: run(migrated, "Migrating payloads…"))
     transport.clicked.connect(lambda: run(cleared, "Clearing queue files…"))
     run(lambda: storage_stats(store), "Reading…")
     return layout

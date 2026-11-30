@@ -11,15 +11,14 @@ from amdockvs.core.constants import (
     TABLE_DESCRIPTOR_VECTORS,
     TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
+    TABLE_PAYLOADS,
 )
 # Centralised vocabulary - re-exported so existing imports keep working.
 from amdockvs.core.vocab import FingerprintType
 
 
 class DescriptorBlockRecord(SQLModel, table=True):
-    """A named block of descriptors for one molecule, stored as an inspectable JSON dict
-    {name: value}. Referenceable by (molecule_id, block) — 'basic', 'rdkit2d', 'mordred'.
-    ~5 KB/molecule for the 200-wide RDKit block, so it lives in the DB rather than a sidecar."""
+    """Catalog entry for a named block of descriptors of one molecule."""
 
     __tablename__ = TABLE_DESCRIPTOR_BLOCKS
     __table_args__ = (UniqueConstraint("molecule_id", "block"),)
@@ -28,6 +27,7 @@ class DescriptorBlockRecord(SQLModel, table=True):
     molecule_id: int = Field(foreign_key=f"{TABLE_MOLECULES}.id", index=True)
     block: str = Field(index=True)
     values_json: dict = Field(default_factory=dict, sa_type=JSON)
+    payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
 
 
 
@@ -71,6 +71,6 @@ class FingerprintRecord(SQLModel, table=True):
     nbits: int = Field(default=2048)  # e.g. 1024, 2048
     radius: int | None = Field(default=None)  # e.g. 2, 3 (or None for MACCS)
 
-    # The raw binary vector (BLOB)
-    fp_binary: bytes = Field()
+    fp_binary: bytes = Field(default=b"")  # legacy entries
+    payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
 

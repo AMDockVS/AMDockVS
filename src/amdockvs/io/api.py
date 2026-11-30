@@ -275,16 +275,6 @@ class LoaderAPI:
         capacities = _local_id_capacities(normalized_files, prefilter)
         use_strata = app_config(self.runtime).shards.strata_ids if strata is None else strata
         if use_strata:
-            from ms_flow.strata_layout import configure
-
-            configure(self.runtime.workspace.project_db, {
-                "source": "ligandos",
-                "prepared": "ligandos/preparados",
-                "summary": "docking/resumen",
-                "payload": "docking/poses",
-                "properties": "propiedades",
-                "receptor_models": "receptores/modelos",
-            }, directory="datos")
             params["strata_capacities"] = {
                 batch_id: capacities.get(path, 0) for path, batch_id in params["import_batch_ids"].items()
             }

@@ -1,4 +1,4 @@
-"""Structures as payloads: the bytes live in the project's volumes (ms_flow.payloads), a row keeps
+"""Structures as payloads: the bytes live in Strata (ms_flow.payloads), a catalog row keeps
 `<role>_payload_id`, and the payload's `kind` is its format ("sdf", "pdb", "pdbqt"...).
 
 A task returns `structure_payload(...)` in its row and the sink stores it; a reader asks the

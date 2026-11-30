@@ -4,11 +4,13 @@ No SQL and no job declaration here: a worker loads this module and nothing of `j
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from amdockvs.chemistry.descriptors import calculate_alert_rows, calculate_descriptor_rows
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.core.jobs import task
+from amdockvs.core.payloads import structure_payload
 from amdockvs.io.rows import identity_representations
 
 
@@ -95,13 +97,15 @@ def _domain(mols, fitted):
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def predict_shard_task(payload: dict) -> dict:
-    """One shard's predictions as `<shard id>.parquet` (key, value, confidence), keyed by
+    """One shard's predictions as an IPC part (key, value, confidence), keyed by
     `io.shards.shard_key`: the library is scored without a row of it in the database. A record
     that does not parse, or whose features cannot be computed, is left unscored."""
     from pathlib import Path
 
     import numpy as np
-    from ms_flow.core.data import tables
+    import pyarrow as pa
+    from ms_flow.core.data.catalog import file_row
+    from ms_flow.core.data.shard import write_table
 
     from amdockvs.chemistry.shards import read_shard
     from amdockvs.io.shards import shard_key
@@ -124,9 +128,9 @@ def predict_shard_task(payload: dict) -> dict:
         values = fitted.predict(x_matrix)
         confidence = fitted.predict_confidence(x_matrix)
         positive_probability = fitted.predict_positive_probability(x_matrix)
-    out = Path(str(payload["output_dir"])) / f"{int(payload['shard_id'])}.parquet"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tables.write(out, {
+    shard_id = int(payload["shard_id"])
+    out = Path(str(payload["output_dir"])) / f"{shard_id}.arrows"
+    table = pa.table({
         "key": np.asarray(keys, dtype=np.int64),
         "value": np.asarray(values, dtype=float),
         "confidence": np.full(len(keys), np.nan) if confidence is None else np.asarray(confidence, dtype=float),
@@ -134,7 +138,9 @@ def predict_shard_task(payload: dict) -> dict:
                                  else np.asarray(positive_probability, dtype=float)),
         "ad_similarity": np.asarray([np.nan if v is None else v for v in _domain(mols, fitted)], dtype=float),
     })
-    return {"path": str(out), "count": len(keys)}
+    part = payload["part"]
+    write_table(out, table, origin=shard_id, part=part)
+    return file_row(out, role=payload["role"], generation_id=payload["generation_id"], part=part)
 
 
 @task(
@@ -144,13 +150,10 @@ def predict_shard_task(payload: dict) -> dict:
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def train_model_task(payload: dict) -> dict:
-    """One model of a train job: the design matrix comes by file, shared by every model of the job;
-    the fitted model is written beside the others, named by its identity."""
-    from pathlib import Path
-
+    """Fit one model from the design matrix of the job and return its serialized state."""
     import numpy as np
 
-    from amdockvs.qsar.modeling import save_model
+    from amdockvs.qsar.modeling import model_bytes
     from amdockvs.qsar.training import train_on_arrays
 
     data = np.load(str(payload["data_path"]), allow_pickle=False)
@@ -164,12 +167,10 @@ def train_model_task(payload: dict) -> dict:
     if "ad_fp" in data and data["ad_fp"].size:
         fitted.ad_fingerprints = data["ad_fp"]
         fitted.ad_fp_radius, fitted.ad_fp_nbits = int(data["ad_radius"]), int(data["ad_nbits"])
-    out = Path(str(payload["output_dir"])) / f"model_{spec['identity'][:16]}.joblib"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    save_model(out, fitted)
     ref = f"model::{spec['identity']}"
     return {
-        "qsar_models": [{**record, "model_path": str(out), "$ref": ref}],
+        "qsar_models": [{**record, "model_payload_id": structure_payload(model_bytes(fitted), "joblib", "qsar_models"),
+                         "$ref": ref}],
         "qsar_model_members": [{**member, "model_ref": ref} for member in members],
     }
 
@@ -236,8 +237,11 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
                 "fp_type": row["fp_type"],
                 "nbits": int(row["fp_nbits"]),
                 "radius": int(row["fp_radius"]),
-                "fp_binary": row["fp_binary"],
+                "fp_binary": b"",
+                "payload_id": structure_payload(row["fp_binary"], "bits", "fingerprints"),
             })
         if row.get("rdkit2d"):
-            blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": row["rdkit2d"]})
+            blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": {},
+                           "payload_id": structure_payload(json.dumps(row["rdkit2d"], separators=(",", ":")),
+                                                           "json", "descriptors")})
     return {"molecules": molecules, "fingerprints": fingerprints, "descriptor_blocks": blocks}

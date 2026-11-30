@@ -18,6 +18,7 @@ from sqlmodel import select
 
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_QSAR_MODELS
+from amdockvs.core.payloads import payload_file
 from amdockvs.core.vocab import ReprType
 from amdockvs.models import (
     ActivityRecord,
@@ -84,7 +85,8 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
         block or the Morgan fingerprint. Only reads; the descriptor job computes them."""
         ids = [int(r.id or 0) for r in ligands]
         used, rows, names = design_matrix(session, ids, kind=feature_kind, names=features,
-                                          fp_radius=fp_radius, fp_nbits=fp_nbits)
+                                          fp_radius=fp_radius, fp_nbits=fp_nbits,
+                                          project_db=self.runtime.workspace.project_db)
         return used, rows, names, len(ids) - len(used)
 
     @staticmethod
@@ -186,9 +188,9 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
             fp_nbits=nbits,
         )
 
-    @staticmethod
-    def _fingerprint_matrix(session, ligand_ids, *, radius: int, nbits: int) -> dict[int, np.ndarray]:
-        return fingerprint_matrix(session, ligand_ids, radius=radius, nbits=nbits)
+    def _fingerprint_matrix(self, session, ligand_ids, *, radius: int, nbits: int) -> dict[int, np.ndarray]:
+        return fingerprint_matrix(session, ligand_ids, radius=radius, nbits=nbits,
+                                  project_db=self.runtime.workspace.project_db)
 
     def list_descriptors(self) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
@@ -209,8 +211,13 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
         record = session.get(QSARModelRecord, self._model_id(model))
         if record is None:
             raise ValueError(f"Unknown QSAR model id: {self._model_id(model)}")
-        fitted = load_model(self._project_root() / record.model_path)
+        fitted = load_model(self._model_file(record))
         return record, fitted
+
+    def _model_file(self, record: QSARModelRecord) -> Path:
+        if record.model_payload_id:
+            return payload_file(self.runtime, record.model_payload_id)
+        return self._project_root() / record.model_path
 
     def _ligand_mol(self, session, rec):
         """An RDKit mol for a ligand: from its stored structure, else its canonical SMILES."""

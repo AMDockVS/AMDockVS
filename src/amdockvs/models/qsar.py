@@ -11,6 +11,7 @@ from amdockvs.models.codes import code_field
 from amdockvs.core.constants import (
     TABLE_LIGAND_ACTIVITIES,
     TABLE_MOLECULES,
+    TABLE_PAYLOADS,
     TABLE_QSAR_MODEL_MEMBERS,
     TABLE_QSAR_MODELS,
     TABLE_QSAR_PREDICTIONS,
@@ -75,7 +76,7 @@ class LigandActivity(SQLModel, table=True):
 class QSARModel(SQLModel, table=True):
     """
     A trained or externally loaded QSAR model: the registry row. The fitted model itself lives on
-    disk at ``model_path`` (a file or a directory, whatever its ``engine`` writes).
+    Strata as ``model_payload_id``. Earlier artifacts have a ``model_path``.
 
     source:
         "trained"   — trained within AMDock using ligand_activities
@@ -110,7 +111,8 @@ class QSARModel(SQLModel, table=True):
     test_roc_auc: float | None = Field(default=None)
     cv_mcc: float | None       = Field(default=None)
 
-    model_path: str   = Field(default="")   # serialized model file or directory (relative)
+    model_path: str = Field(default="")
+    model_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
     metrics: dict     = Field(default_factory=dict, sa_type=JSON)
 
     created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime)

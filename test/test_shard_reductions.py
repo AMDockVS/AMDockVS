@@ -95,6 +95,9 @@ def test_qsar_scores_the_shards_by_reference_and_promotes_the_cut(runtime, tmp_p
     before = set(_ligands(runtime))
 
     _completed(runtime, runtime.qsar.predict_shards(model=model, executor_name="thread"))
+    project = runtime.active_context.path
+    assert list((project / "datos/qsar/predicciones" / str(model.id)).rglob("*.arrows"))
+    assert not list((project / "models").rglob("*.parquet"))
     frame = runtime.qsar.shard_predictions(model=model)
     assert len(frame) == len(LIBRARY) and all(is_shard_key(k) for k in frame["key"])
     assert np.allclose(sorted(frame["value"]), rows)  # the features a shard computes are the rows'
