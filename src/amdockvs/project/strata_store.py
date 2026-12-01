@@ -764,36 +764,15 @@ class StrataMoleculeStore:
                     out_ids[orig_idx] = mid
         return out_ids
 
-    def _state_map(self) -> tuple[dict[int, dict[str, Any]], set[int]]:
-        """Return ``(latest_live_state_by_id, deleted_ids)`` from ``molecule_state``."""
-        col_name = self.state.name
-        ver = catalog.active_version_id(self.db, col_name)
-        if ver is None:
-            return {}, set()
-        tables = []
-        for crow in catalog.files(self.db, catalog.shard_spec(role=col_name, generation_id=ver)):
-            info, entries = container.read_index(crow["path"])
-            live = [e for e in entries if not e["retired"]]
-            if live:
-                tables.append(container.read_table(crow["path"], info, live))
-        if not tables:
-            return {}, set()
-        combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
-        latest: dict[int, tuple[int, bool, dict[str, Any]]] = {}
-        for row in combined.to_pylist():
-            mid = int(row["id"])
-            seq = int(row.get("__seq") or 0)
-            prev = latest.get(mid)
-            if prev is None or seq >= prev[0]:
-                latest[mid] = (seq, bool(row.get("__deleted", False)), row)
-        live_map: dict[int, dict[str, Any]] = {}
-        deleted: set[int] = set()
-        for mid, (_seq, is_del, row) in latest.items():
-            if is_del:
-                deleted.add(mid)
-            else:
-                live_map[mid] = row
-        return live_map, deleted
+    def _state_map(self) -> tuple[pa.Table | None, pa.Array | None]:
+        """``(latest live state rows, deleted ids)`` of ``molecule_state``, in Arrow (None: none)."""
+        latest = self.state.read_latest(tombstones=True)
+        if not latest.num_rows:
+            return None, None
+        gone = pc.fill_null(latest["__deleted"], False)
+        live = latest.filter(pc.invert(gone)).drop_columns(["__deleted"])
+        deleted = latest.filter(gone)["id"].combine_chunks().cast(pa.int64())
+        return (live if live.num_rows else None), (deleted if len(deleted) else None)
 
     def update(self, patches: Sequence[Mapping[str, Any]]) -> int:
         """Apply sparse field updates to existing molecules via ``molecule_state`` DeltaCollection."""
@@ -929,9 +908,7 @@ class StrataMoleculeStore:
 
         if overlays is None:
             overlays = (*self._state_map(), active_role_overrides(self.db))
-        state_map, deleted_ids, overrides = overlays
-        state = pa.Table.from_pylist(list(state_map.values()), schema=MOLECULE_STATE_SCHEMA) if state_map else None
-        deleted = pa.array(sorted(deleted_ids), type=pa.int64()) if deleted_ids else None
+        state, deleted, overrides = overlays
         # Overrides are keyed by sequential id; sidecars written before that hold entity ids.
         by_id = {k: v for k, v in overrides.items() if not is_entity_id(k)}
         by_entity = {k: v for k, v in overrides.items() if is_entity_id(k)}
@@ -1122,11 +1099,19 @@ class StrataMoleculeStore:
         role_mask_any: int | None = None,
         molecule_types: Sequence[str] | None = None,
         include_excluded: bool = True,
+        columns: Sequence[str] | None = None,
     ) -> pa.Table:
-        """Read live molecules into Arrow without converting every cell to Python."""
+        """Read live molecules into Arrow without converting every cell to Python. ``columns``:
+        only these (plus the id and role columns); None: all."""
         batches = list(self._molecule_batches(role_mask_any=role_mask_any, molecule_types=molecule_types,
-                                              include_excluded=include_excluded))
-        return pa.concat_tables(batches) if batches else MOLECULE_TABLE_SCHEMA.empty_table()
+                                              include_excluded=include_excluded, columns=columns))
+        if batches:
+            return pa.concat_tables(batches)
+        if columns is None:
+            return MOLECULE_TABLE_SCHEMA.empty_table()
+        names = dict.fromkeys((*columns, "id", "entity_id", "role_mask", "is_ligand", "is_receptor",
+                               "is_reference", "ro5_violations"))
+        return pa.schema([MOLECULE_TABLE_SCHEMA.field(n) for n in names]).empty_table()
 
     def count(
         self,

@@ -57,7 +57,9 @@ class MoleculePageIndex:
     def _apply_changes(self, files):
         # Recount only shards where a delta can change membership in the requested view.
         state, deleted, roles = self.overlays
-        changes = set(deleted | set(state) if {"usage_class", "excluded"} & self.filters.keys() else deleted)
+        changes = set(deleted.to_pylist()) if deleted is not None else set()
+        if state is not None and {"usage_class", "excluded"} & self.filters.keys():
+            changes.update(state["id"].to_pylist())
         role_changes = defaultdict(set)
         if {"is_ligand", "is_receptor"} & self.filters.keys():
             for identifier in roles:

@@ -50,6 +50,7 @@ from amdockvs.models import (
     ScreeningTarget,
 )
 from amdockvs.project.strata_store import (
+    MOLECULE_TABLE_SCHEMA,
     ActivityStore,
     BindingSiteStore,
     ComplexStore,
@@ -185,14 +186,32 @@ def is_strata_model(model_class: type | None) -> bool:
     return tname in STRATA_TABLES
 
 
-def _load_strata_arrow_table(project_db, table_name: str) -> tuple[pa.Table, str | None]:
-    """Return ``(arrow_table, optional_view_select_sql)`` for a Strata dataset."""
+_MOLECULE_ALIASES = {"pains_matches": ("pains_matches_json", "COALESCE(pains_matches_json, 'null')"),
+                     "extra_data": ("extra_data_json", "extra_data_json")}
+
+
+def _molecule_columns(sql: str) -> list[str] | None:
+    """The ``amd_molecules`` columns ``sql`` names; None when it may take them all (a ``*``).
+    ponytail: any word equal to a column name counts, so it may load a column it does not need."""
+    if re.search(r"SELECT\s+(?:DISTINCT\s+)?\*|,\s*\*|\bamd_molecules\.\*", sql, re.I):
+        return None
+    for alias in re.findall(r"\bamd_molecules\s+(?:AS\s+)?([A-Za-z_]\w*)", sql, re.I):
+        if re.search(rf"\b{alias}\.\*", sql, re.I):
+            return None
+    words = {w.lower() for w in re.findall(r"[A-Za-z_]\w*", sql)}
+    names = [n for n in MOLECULE_TABLE_SCHEMA.names if n in words]
+    return names + [src for alias, (src, _expr) in _MOLECULE_ALIASES.items() if alias in words and src not in names]
+
+
+def _load_strata_arrow_table(project_db, table_name: str, sql: str = "") -> tuple[pa.Table, str | None]:
+    """Return ``(arrow_table, optional_view_select_sql)`` for a Strata dataset. ``sql``: the query
+    it is loaded for; given, ``amd_molecules`` loads only the columns it names."""
     if table_name == "amd_molecules":
-        tbl = StrataMoleculeStore(project_db).table(include_excluded=True)
-        return tbl, (
-            "SELECT *, COALESCE(pains_matches_json, 'null') AS pains_matches, "
-            "extra_data_json AS extra_data FROM __raw_amd_molecules"
-        )
+        tbl = StrataMoleculeStore(project_db).table(include_excluded=True,
+                                                     columns=_molecule_columns(sql) if sql else None)
+        extra = "".join(f", {expr} AS {alias}" for alias, (src, expr) in _MOLECULE_ALIASES.items()
+                        if src in tbl.column_names)
+        return tbl, f"SELECT *{extra} FROM __raw_amd_molecules"
     if table_name == "amd_molecule_models":
         return MoleculeModelStore(project_db).table(), None
     if table_name == "amd_molecule_representations":
@@ -298,7 +317,7 @@ def open_strata_duckdb(
     try:
         for tname in sorted(needed):
             if tname in STRATA_TABLES:
-                tbl, view_sql = _load_strata_arrow_table(store, tname)
+                tbl, view_sql = _load_strata_arrow_table(store, tname, sql)
                 if view_sql is not None:
                     con.register(f"__raw_{tname}", tbl)
                     con.execute(f"CREATE VIEW {tname} AS {view_sql}")

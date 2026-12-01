@@ -493,6 +493,58 @@ def bench_incremental_commits(n_commits: int = 1000) -> dict[str, float]:
         }
 
 
+def bench_delta_reads(n_rows: int = 200_000, batch: int = 10_000) -> dict[str, float]:
+    """DeltaCollection reads (P1): ``n_rows`` docking-result-like rows upserted in ``batch``-row
+    commits, 1 % of them updated again; full, key and filtered reads, cold and warm (ms)."""
+    import numpy as np
+
+    from ms_flow.core.data import overlays
+    from ms_flow.strata import DeltaCollection
+
+    schema = pa.schema([("id", pa.int64()), ("molecule_id", pa.int64()), ("run_id", pa.int64()),
+                        ("score", pa.float64()), ("extra_json", pa.string())])
+    out: dict[str, float] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        db = ProjectStore.open_at(Path(tmp) / "project.db", storage_mode="strata")
+        dc = DeltaCollection(db, "bench_results", schema=schema, key=("id",), records_per_shard=4096)
+        rng = np.random.default_rng(0)
+        t0 = time.perf_counter()
+        for start in range(0, n_rows, batch):
+            ids = np.arange(start, min(n_rows, start + batch), dtype=np.int64)
+            dc.upsert(pa.table({"id": ids, "molecule_id": ids // 4, "run_id": ids % 7, "score": rng.normal(-7, 1, len(ids)),
+                                "extra_json": pa.array(['{"pose": 1}'] * len(ids))}, schema=schema))
+        again = rng.choice(n_rows, n_rows // 100, replace=False).astype(np.int64)
+        dc.upsert(pa.table({"id": again, "molecule_id": again // 4, "run_id": again % 7, "score": np.zeros(len(again)),
+                            "extra_json": pa.array(["{}"] * len(again))}, schema=schema))
+        out["write_s"] = time.perf_counter() - t0
+
+        def ms(fn, repeat=5):
+            best = float("inf")
+            for _ in range(repeat):
+                t = time.perf_counter()
+                fn()
+                best = min(best, time.perf_counter() - t)
+            return best * 1000
+
+        key = int(again[0])
+        overlays._LIVE.clear()
+        t = time.perf_counter()
+        full = dc.read_latest()
+        out["full_cold_ms"] = (time.perf_counter() - t) * 1000
+        assert full.num_rows == n_rows
+        out["full_warm_ms"] = ms(dc.read_latest)
+        out["get_warm_ms"] = ms(lambda: dc.read_latest(filters={"id": key}))
+        out["page_warm_ms"] = ms(lambda: dc.read_latest(filters={"run_id": 3, "molecule_id": list(range(0, n_rows // 4, 997))}))
+
+        def cold_get():
+            overlays._LIVE.clear()
+            dc.read_latest(filters={"id": key})
+        out["get_cold_ms"] = ms(cold_get)
+        out["containers"] = len(dc._containers(catalog.active_version_id(db, "bench_results")))
+        db.disconnect()
+    return out
+
+
 def main() -> None:
     report = {
         "payloads_large_400_pdbs": bench_payloads_large(),
@@ -506,4 +558,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if sys.argv[1:2] == ["delta"]:  # python bench_strata_v2.py delta [n_rows ...]
+        for n in [int(a) for a in sys.argv[2:]] or [200_000]:
+            print(n, json.dumps(bench_delta_reads(n), indent=2))
+    else:
+        main()

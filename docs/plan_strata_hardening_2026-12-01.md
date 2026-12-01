@@ -136,20 +136,35 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
 
 ## P1 · Reads
 
-- [ ] M1.1 `DeltaCollection.read_latest`: latest-wins with `np.lexsort` over (key, `__seq`) +
+- [x] M1.1 `DeltaCollection.read_latest`: latest-wins with `np.lexsort` over (key, `__seq`) +
       last-of-group mask, tombstones dropped vectorized, filters applied with Arrow compute.
       Measured on 1M rows: Python loop 0.46 s → lexsort 0.037 s.
-- [ ] M1.2 Zone maps: the container index already has `stat_min`/`stat_max` (unused).
+      Built as: sort by `__seq` descending, `group_by(key).first(row)` (any key type, nulls
+      included), take in stored order. AMDockVS `StrataMoleculeStore._state_map` had its own
+      per-row loop: now `molecule_state.read_latest(tombstones=True)` in Arrow.
+- [x] M1.2 Zone maps: the container index already has `stat_min`/`stat_max` (unused).
       Generalize to per-column min/max for columns the collection declares
       (`collection_schema`); the writer fills them per shard; readers skip shards whose range
       misses the filter. Key columns of DeltaCollections are always declared.
-- [ ] M1.3 Cache: per-collection Arrow table cache keyed by a catalog commit counter
+      Built (narrower): `stat_min`/`stat_max` = range of the **first key column** when it is a
+      number (widened one ulp); a filter on it (scalar or set, bisect) skips shards. Per-column
+      zones for other columns not built: every point read filters on the first key column.
+- [x] M1.3 Cache: per-collection Arrow table cache keyed by a catalog commit counter
       (bumped in the same transaction as each publish). Invalidate per collection, not global.
-- [ ] M1.4 `strata_query.py`: `open_strata_duckdb` loads only the columns a query references
+      Built without a counter: the signature is the version's catalog rows `(id, path, n_rows,
+      n_retired, created_at)`; a grown container is read from where the cache stopped, a new one
+      whole, anything else reloads. LRU, `MSFLOW_DELTA_CACHE_MB` (512). Never read or filled
+      inside a publication. Reads stop at the catalog's `n_rows` (an unpublished tail is unseen).
+- [x] M1.4 `strata_query.py`: `open_strata_duckdb` loads only the columns a query references
       and pushes simple filters into the Strata read; reuse the cache instead of a new DuckDB
       materialization per page. Keep the `StrataQueryBuilder` signatures (30 call sites).
-- [ ] `DockingResultStore.get(id)` and similar point reads go through the pruned path.
-- [ ] Bench before/after at 200k and 1M; record the numbers in the Log.
+      Built: DeltaCollection tables come from the cache (DuckDB registers them zero-copy and
+      pushes filters itself); `amd_molecules`, the one table read from disk per query, loads only
+      the columns the SQL names (all on a `*`).
+- [x] `DockingResultStore.get(id)` and similar point reads go through the pruned path
+      (they call `read_latest(filters={"id": ...})`: warm = cache, cold = zone-pruned).
+- [x] Bench before/after at 200k and 1M; record the numbers in the Log
+      (`python test/benchmarks/bench_strata_v2.py delta 200000 1000000`).
 
 ## P2 · Writes
 
@@ -192,3 +207,24 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
   (`test_runner.py` alone 10/10); AMDockVS 1629 passed / 23 skipped / 1 env failure (stale
   dist version in `test_manifest_uses_distribution_version`). Not committed yet. P0 complete;
   next P1 (M1.1 vectorized latest-wins).
+- 2026-12-01: M0.3 committed (ms_flow 9d56419, AMDockVS 2d6a459).
+- 2026-12-01: P1 done. Bench `bench_delta_reads` (docking-result-like rows, 10k-row commits,
+  1 % updated again; ms, best of 5):
+
+  | rows | read | before | after |
+  |---|---|---|---|
+  | 200k | full, cold | 182 | 62 |
+  | 200k | full, warm | 162 | 0.5 |
+  | 200k | `get(id)`, warm | 161 | 0.7 |
+  | 200k | filtered page, warm | 160 | 1.9 |
+  | 200k | `get(id)`, cold | 157 | 4.2 |
+  | 1M | full, cold | 937 | 310 |
+  | 1M | full, warm | 865 | 0.7 |
+  | 1M | `get(id)`, warm | 878 | 1.2 |
+  | 1M | filtered page, warm | 876 | 8.4 |
+  | 1M | `get(id)`, cold (101 containers) | 860 | 44 |
+
+  Targets met (get < 5 ms, page < 50 ms warm). Cold get is bound by one index per container:
+  P2's fewer containers lower it.
+  Suites: ms_flow 562 passed / 2 skipped; AMDockVS 1630 passed / 23 skipped / 1 failed
+  (`test_manifest_uses_distribution_version`, stale installed version metadata only).
