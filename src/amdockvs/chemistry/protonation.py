@@ -144,17 +144,18 @@ def _dimorphite(entries: Sequence[tuple[int, Any]], *, ph: float) -> dict[int, A
     from dimorphite_dl import protonate_smiles
     from rdkit import Chem
 
-    smiles = [Chem.MolToSmiles(Chem.RemoveHs(molecule)) for _entity_id, molecule in entries]
-    protonated = protonate_smiles(
-        smiles,
-        ph_min=float(ph),
-        ph_max=float(ph),
-        precision=0.0,
-        max_variants=1,
-    )
     results: dict[int, Any] = {}
-    for (entity_id, _source), value in zip(entries, protonated):
-        molecule = Chem.MolFromSmiles(str(value))
+    for entity_id, source in entries:
+        # One call per ligand, at no extra cost: Dimorphite leaves out a SMILES it cannot read, so
+        # one call for the whole set gave every ligand after it the next one's answer.
+        protonated = protonate_smiles(
+            [Chem.MolToSmiles(Chem.RemoveHs(source))],
+            ph_min=float(ph),
+            ph_max=float(ph),
+            precision=0.0,
+            max_variants=1,
+        )
+        molecule = Chem.MolFromSmiles(str(protonated[0])) if protonated else None
         if molecule is not None:
             results[entity_id] = molecule
     return results
