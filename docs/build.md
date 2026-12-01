@@ -38,6 +38,9 @@ after conformer generation when both are enabled.
 Choose a method and, for methods that predict protonation states, a **pH**:
 
 - **Dimorphite-DL** assigns a single pH-dependent state using protonation rules.
+  It is the fast choice for large libraries. Its rules treat each group on its
+  own, so it often deprotonates phenols and protonates both nitrogens of a
+  piperazine; check the molecules you keep with pKasso.
 - **OpenBabel** performs pH-dependent protonation through its command-line tool.
 - **pKasso** selects the most probable state at the chosen pH. Choose
   **MolGpKa (fast)** or **MolGpKa + Uni-pKa (precise)**, set the thread count,
