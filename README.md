@@ -31,6 +31,8 @@ Valdés-Tresanco, M.S., Valdés-Tresanco, M.E., Valiente, P.A. and Moreno E.
 Vina and Autodock4**. _Biology Direct_, 2020 15, 12.
 [https://doi.org/10.1186/s13062-020-00267-2](https://doi.org/10.1186/s13062-020-00267-2)
 
+[![Citation Badge](https://img.shields.io/endpoint?color=22CDA8&url=https%3A%2F%2Fapi.juleskreuer.eu%2Fcitation-badge.php%3Fdoi%3D10.1186%2Fs13062-020-00267-2%26shield)](https://juleskreuer.eu/projects/citation-badge)
+
 <br clear="right">
 
 ## What you can do
@@ -47,11 +49,11 @@ Use the desktop interface for interactive work or the
 - **Run docking.** Use AutoDock Vina, QuickVina 2, gnina, AutoDock-GPU, or Uni-Dock
   through Docking Studio, with background job monitoring.
 - **Inspect your results.** Browse scores and poses, view complexes in PyMOL, and
-  explore protein–ligand contacts in 2D.
+  explore protein-ligand contacts in 2D.
 - **Work with activity data.** Train and evaluate QSAR models, then predict
   activities for other compounds.
 
-![Docking Studio with ranked poses and a selected protein–ligand complex in PyMOL](docs/images/AMDockVS_docking_studio_results.png)
+![Docking Studio with ranked poses and a selected protein-ligand complex in PyMOL](docs/images/AMDockVS_docking_studio_results.png)
 
 ## Get started
 
