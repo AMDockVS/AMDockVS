@@ -48,7 +48,6 @@ from amdockvs.ui.view_ids import (
     RECEPTOR_VIEW_ID,
     REDOCKING_VIEW_ID,
     SHARDS_VIEW_ID,
-    SHARD_MOLECULES_VIEW_ID,
     WORKFLOW_VIEW_ID,
 )
 
@@ -284,8 +283,7 @@ class AMDockVSMainWindow(QMainWindow):
         sharded, ligand_rows = self.views._library_shape()
         has_data = {  # in tab-bar order
             RECEPTOR_VIEW_ID: self.runtime.molecules.has_receptors(),
-            LIGANDS_VIEW_ID: ligand_rows,
-            SHARD_MOLECULES_VIEW_ID: sharded,
+            LIGANDS_VIEW_ID: sharded or ligand_rows,
             SHARDS_VIEW_ID: sharded,
             LIGAND_ACTIVITY_VIEW_ID: self.runtime.qsar.has_activities(),
             QSAR_ANALYSIS_VIEW_ID: bool(self.runtime.qsar.list_models()),
@@ -295,8 +293,8 @@ class AMDockVSMainWindow(QMainWindow):
         opened = [view_id for view_id, present in has_data.items() if present] or [RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID]
         for view_id in opened:
             self.open_or_focus_view(view_id)
-        front = (COMPLEXES_VIEW_ID, QSAR_ANALYSIS_VIEW_ID, LIGAND_ACTIVITY_VIEW_ID,
-                 SHARD_MOLECULES_VIEW_ID, RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, SHARDS_VIEW_ID)
+        catalogs = (LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID) if sharded else (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID)
+        front = (COMPLEXES_VIEW_ID, QSAR_ANALYSIS_VIEW_ID, LIGAND_ACTIVITY_VIEW_ID, *catalogs, SHARDS_VIEW_ID)
         self.open_or_focus_view(next(v for v in front if v in opened))
 
     def resizeEvent(self, event):
@@ -430,7 +428,8 @@ class AMDockVSMainWindow(QMainWindow):
             "QMenuBar { font-weight: 600; }"
         )
 
-        from amdockvs.ui.catalog.molecules import import_ligands_from_file, import_receptors_from_file
+        from amdockvs.ui.catalog.ligands import import_ligands_from_file
+        from amdockvs.ui.catalog.receptors import import_receptors_from_file
 
         file_menu = menu_bar.addMenu("&File")
         file_menu.addAction(load_icon("catalog.svg"), "Projects…", self._app_widget.open_projects)

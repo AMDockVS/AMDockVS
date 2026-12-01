@@ -77,17 +77,20 @@ def _project(tmp_path, monkeypatch):
 
     from ms_flow.core.database.project import ProjectStore
     from payload_seed import seed_payload
+    from strata_seed import strata_add
 
     from amdockvs.models import LigandActivity, MoleculeRecord
     from amdockvs.molecules.api import MoleculeAPI
 
     db = ProjectStore.open_at(tmp_path / "project.db")
     imported = seed_payload(db, Chem.MolToMolBlock(_phenol_3d()).encode(), "sdf")
-    with db.get_session() as s:
-        s.add(MoleculeRecord(id=1, name="phenol", is_ligand=True, molecule_type="small_molecule",
-                             stored_payload_id=imported, current_payload_id=imported))
-        s.add(LigandActivity(molecule_id=1, value=5.0))
-        s.commit()
+    mol = strata_add(
+        db,
+        MoleculeRecord(name="phenol", is_ligand=True, molecule_type="small_molecule",
+                       stored_payload_id=imported, current_payload_id=imported),
+    )
+    assert mol.id == 1
+    strata_add(db, LigandActivity(molecule_id=mol.id, value=5.0))
     runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=db), _require_active_project=lambda: None)
     return MoleculeAPI(runtime), Chem.MolToMolBlock(_flat(Chem.AddHs(Chem.MolFromSmiles("c1ccccc1N")))), imported
 
@@ -119,28 +122,28 @@ def test_replacing_drops_the_activity_and_keeps_the_original(tmp_path, monkeypat
 
 @pytest.mark.parametrize("copy", [True, False])
 def test_edit_clears_results_only_when_replacing(tmp_path, monkeypatch, copy):
-    from sqlmodel import select
+    from strata_seed import strata_add
 
     from amdockvs.models import DockingResultRecord, DockingRun, FingerprintRecord, MoleculeRecord
+    from amdockvs.project.strata_store import DockingResultStore, FingerprintStore
 
     api, drawn, imported = _project(tmp_path, monkeypatch)
     db = api.runtime.workspace.project_db
-    with db.get_session() as session:
-        session.add(MoleculeRecord(id=2, name="receptor", is_receptor=True))
-        session.add(DockingRun(id=1, engine="vina"))
-        session.commit()
-        session.add(DockingResultRecord(receptor_molecule_id=2, ligand_molecule_id=1, docking_run_id=1))
-        session.add(FingerprintRecord(molecule_id=1, fp_type="morgan", fp_binary=b"fingerprint"))
-        session.commit()
+    rec = strata_add(db, MoleculeRecord(name="receptor", is_receptor=True))
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina"),
+        DockingResultRecord(receptor_molecule_id=rec.id, ligand_molecule_id=1, docking_run_id=1),
+        FingerprintRecord(molecule_id=1, fp_type="morgan", fp_binary=b"fingerprint"),
+    )
 
     # Reading for the editor and applying the same compound leave all results intact.
     assert api.edit(1, api.molblock(1)) is None
     assert api.dependents(1) == {"activities": 1, "docking results": 1}
     edited_id = api.edit(1, drawn, copy=copy)
     assert (edited_id != 1) is copy
-    with db.get_session() as session:
-        assert len(session.exec(select(DockingResultRecord)).all()) == int(copy)
-        assert len(session.exec(select(FingerprintRecord)).all()) == int(copy)
+    assert len(DockingResultStore(db).list()) == int(copy)
+    assert len(FingerprintStore(db).list()) == int(copy)
     assert api.get(1).stored_payload_id == imported
     assert api.dependents(1) == ({"activities": 1, "docking results": 1} if copy else {})
 
@@ -161,31 +164,27 @@ def test_editing_again_releases_the_earlier_edit_but_never_the_import(tmp_path, 
 
 
 def test_select_fragment_cuts_it_from_the_original_and_keeps_the_activity(tmp_path, monkeypatch):
-    from sqlmodel import select
-
-    from amdockvs.models import LigandActivity, MoleculeRecord, MoleculeRepresentation
-    from amdockvs.molecules.fragments import ligand_fragments
     from payload_seed import seed_payload
+    from strata_seed import strata_update_molecule
+
+    from amdockvs.molecules.fragments import ligand_fragments
+    from amdockvs.project.strata_store import ActivityStore, MoleculeRepresentationStore
 
     api, _drawn, imported = _project(tmp_path, monkeypatch)
     db = api.runtime.workspace.project_db
     salt = Chem.AddHs(Chem.MolFromSmiles("Oc1ccccc1.CC(=O)O"))
     salted = seed_payload(db, Chem.MolToMolBlock(salt).encode(), "sdf")
     fragmentation, _mols = ligand_fragments(salt)
-    with db.get_session() as s:
-        row = s.get(MoleculeRecord, 1)
-        row.stored_payload_id = row.current_payload_id = salted
-        row.extra_data = {"fragmentation": fragmentation}
-        s.add(row)
-        s.commit()
+    strata_update_molecule(
+        db, 1, stored_payload_id=salted, current_payload_id=salted,
+        extra_data={"fragmentation": fragmentation},
+    )
 
     other = next(c for c in fragmentation["components"] if c["fragment_index"] != fragmentation["selected_fragment_index"])
     row = api.select_fragment(1, other["fragment_index"])
 
     assert row.stored_payload_id == salted and row.current_payload_id != salted
-    with db.get_session() as s:
-        smiles = s.get(MoleculeRepresentation, (1, "smiles_canonical")).value
+    smiles = MoleculeRepresentationStore(db).list(molecule_id=1, repr_type="smiles_canonical")[0]["value"]
     assert smiles == other["smiles"] == "CC(=O)O"
     assert row.extra_data["fragmentation"]["selected_fragment_index"] == other["fragment_index"]
-    with db.get_session() as s:
-        assert len(s.exec(select(LigandActivity)).all()) == 1  # measured on the imported compound
+    assert len(ActivityStore(db).list()) == 1  # measured on the imported compound

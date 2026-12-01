@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from amdockvs.docking.engines.programs import VINA_PROGRAM
-from amdockvs.ui.view_ids import LIGANDS_VIEW_ID, SHARDS_VIEW_ID
+from amdockvs.ui.view_ids import LIGANDS_VIEW_ID
 
 class ScopePanel:
     """Molecule-scope resolver for the docking tool.
@@ -49,11 +49,7 @@ class ScopePanel:
         return "reference" if str(run_kind or "") == "redocking" else "general"
 
     def _focus_ligand_view(self) -> None:
-        """Follow the experiment: switching to redocking swaps Shards for Ligands under you.
-
-        Only while standing on the ligand step — anywhere else the tab the user is reading is
-        theirs, not the step's.
-        """
+        """Keep the native Ligands catalog in view during the ligand step."""
         if self.stepper.current_index != self._PREP_STEP["ligand"]:
             return
         opener = getattr(self.window(), "open_or_focus_view", None)
@@ -63,18 +59,16 @@ class ScopePanel:
     def _sharded_library_message(self, action: str) -> str:
         """Why this step refuses, in the caller's words ("prepared" / "docked")."""
         return (
-            "This project's screening library is sharded on disk, so there are no ligand rows "
-            f"here. A sharded library is {action} as a campaign, over whole shards."
+            f"The screening collection is {action} as a campaign, over whole shards."
         )
 
     def _ligand_view_id(self) -> str:
         """The catalog table that holds this experiment's ligands."""
-        return SHARDS_VIEW_ID if self._ligand_scope_is_sharded() else LIGANDS_VIEW_ID
+        return LIGANDS_VIEW_ID
 
     @property
     def _selected_ligand_ids(self) -> list[int]:
-        # A sharded scope's table lists shards, not molecules: its row ids are not molecule
-        # ids and narrowing by them would silently dock the wrong thing.
+        # Library jobs take shard scopes; selected catalog IDs only narrow materialized entities.
         if self._ligand_scope_is_sharded():
             return []
         widget = self._catalog_ligand_widget()

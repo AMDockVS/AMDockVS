@@ -5,7 +5,9 @@ from sqlmodel import delete, select
 
 from amdockvs.io.batches import DuplicateImportError, duplicate_imports, library_names
 from amdockvs.models import ImportBatch, MoleculeRecord
+from amdockvs.project.strata_store import StrataMoleculeStore
 from amdockvs.runtime import AMDockVSRuntime
+from strata_seed import strata_add, strata_all_molecules
 
 
 @pytest.fixture
@@ -25,17 +27,16 @@ def test_a_file_is_counted_and_not_imported_twice(runtime, tmp_path):
 
     with project_db.get_session() as session:
         (batch,) = session.exec(select(ImportBatch)).all()
-        molecules = session.exec(select(MoleculeRecord)).all()
-    assert (batch.n_records, batch.n_imported, batch.format, batch.kind) == (3, 3, "smiles", "rows")
+    assert strata_all_molecules(project_db) == []
+    assert (batch.n_records, batch.n_imported, batch.format, batch.kind) == (3, 3, "smiles", "shards")
     assert batch.job_id and batch.extra["context"] == "general"
-    assert {m.import_batch_id for m in molecules} == {batch.id}
+    assert len(runtime.shards.molecule_index().page(0, 10)) == 3
     assert library_names(project_db) == {batch.id: "lib"}
 
     with pytest.raises(DuplicateImportError):
         runtime.loader.load_ligands([library])
     runtime.wait_for_jobs(runtime.loader.load_ligands([library], force=True), timeout_s=300)
-    with project_db.get_session() as session:
-        assert len(session.exec(select(MoleculeRecord)).all()) == 6
+    assert len(runtime.shards.molecule_index().page(0, 10)) == 6
 
     # A file that grew since is a partial import, not a duplicate: it goes in without force.
     library.write_text("CCO a\nCCN b\nCCC c\nCCCC d\n")
@@ -55,10 +56,10 @@ def test_shards_count_into_their_batch(runtime, tmp_path):
 def test_deleted_molecules_can_be_imported_again(runtime, tmp_path):
     library = tmp_path / "deleted.smi"
     library.write_text("CCO a\nCCN b\nCCC c\n")
-    runtime.wait_for_jobs(runtime.loader.load_ligands([library]), timeout_s=300)
+    runtime.wait_for_jobs(runtime.loader.load_ligands([library], primary_context="reference"), timeout_s=300)
     project_db = runtime.workspace.project_db
+    molecules = strata_all_molecules(project_db)
     with project_db.get_session() as session:
-        molecules = session.exec(select(MoleculeRecord)).all()
         batch = session.exec(select(ImportBatch)).one()
 
     # A partial deletion still leaves molecules that a reimport would duplicate.
@@ -71,9 +72,9 @@ def test_deleted_molecules_can_be_imported_again(runtime, tmp_path):
     with project_db.get_session() as session:
         historical = session.get(ImportBatch, batch.id)
         assert (historical.n_records, historical.n_imported) == (3, 3)
-    runtime.wait_for_jobs(runtime.loader.load_ligands([library]), timeout_s=300)
+    runtime.wait_for_jobs(runtime.loader.load_ligands([library], primary_context="reference"), timeout_s=300)
+    assert len(strata_all_molecules(project_db)) == 3
     with project_db.get_session() as session:
-        assert len(session.exec(select(MoleculeRecord)).all()) == 3
         assert len(session.exec(select(ImportBatch)).all()) == 2
     assert runtime.loader.duplicate_imports([library]) == [str(library.resolve())]
 
@@ -103,24 +104,22 @@ def test_reference_ligands_do_not_count_as_existing_receptors(runtime, tmp_path)
     source.write_text("\n".join(atoms + [line for line in ligand if line.startswith("HETATM")] + ["END", ""]))
     runtime.wait_for_jobs(runtime.loader.load_receptors([source], build_specs=False), timeout_s=300)
     project_db = runtime.workspace.project_db
-    with project_db.get_session() as session:
-        molecules = session.exec(select(MoleculeRecord)).all()
-        receptor = next(m for m in molecules if m.is_receptor)
-        reference = next(m for m in molecules if m.usage_class == "reference")
+    molecules = strata_all_molecules(project_db)
+    receptor = next(m for m in molecules if m.is_receptor)
+    reference = next(m for m in molecules if m.usage_class == "reference")
     assert runtime.loader.duplicate_imports([source]) == [str(source.resolve())]
 
     # Simulate a project where an earlier deletion left only its reference ligand.
-    with project_db.get_session() as session:
-        session.add(MoleculeRecord(
+    strata_add(
+        project_db,
+        MoleculeRecord(
             name="orphaned reference", is_ligand=True, usage_class="reference",
             import_batch_id=reference.import_batch_id,
-        ))
-        session.commit()
+        ),
+    )
     assert runtime.molecules.delete([receptor.id]) == 1
     assert runtime.loader.duplicate_imports([source]) == []
-    with project_db.get_session() as session:
-        assert session.get(MoleculeRecord, reference.id) is None
-        assert len(session.exec(select(MoleculeRecord)).all()) == 1
+    assert StrataMoleculeStore(project_db).get(reference.id) is None
+    assert len(strata_all_molecules(project_db)) == 1
     runtime.wait_for_jobs(runtime.loader.load_receptors([source], build_specs=False), timeout_s=300)
-    with project_db.get_session() as session:
-        assert len(session.exec(select(MoleculeRecord).where(MoleculeRecord.is_receptor)).all()) == 1
+    assert len([m for m in strata_all_molecules(project_db) if m.is_receptor]) == 1

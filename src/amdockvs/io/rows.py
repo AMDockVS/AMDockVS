@@ -20,27 +20,10 @@ from amdockvs.chemistry.filtering import evaluate_small_molecule_filter_values, 
 from amdockvs.chemistry.state import molecule_state_metadata
 from amdockvs.io.import_stats import FILTERED_PROPERTY, NO_VALID_FRAGMENT
 from amdockvs.io.payloads import ImportPrefilterPolicy
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.core.rows import sanitize_molecule_extra_data
 from amdockvs.core.vocab import MoleculeType, MoleculeUsageClass, ReprType
 from amdockvs.molecules.fragments import largest_ligand_fragment, ligand_fragments, single_ligand_component
-
-# Descriptor columns of a small molecule, computed on the structure it keeps.
-FRAGMENT_PROPERTY_FIELDS = (
-    "mw",
-    "logp",
-    "hbd",
-    "hba",
-    "tpsa",
-    "rotatable_bonds",
-    "fragment_count",
-    "ring_count",
-    "aromatic_ring_count",
-    "hetero_atom_count",
-    "heavy_atom_count",
-    "formal_charge",
-    "fraction_csp3",
-)
-
 
 @dataclass(frozen=True)
 class LigandDecision:
@@ -171,7 +154,7 @@ def structure_fields(mol, values=None, *, full: bool = True, all_descriptors: bo
     state = dict(molecule_state_metadata(mol).get("state") or {})
     return {
         "n_atoms": int(mol.GetNumAtoms() or 0),
-        **{key: descriptors.get(key) for key in FRAGMENT_PROPERTY_FIELDS},
+        **{key: descriptors.get(key) for key in BASIC_DESCRIPTOR_FIELDS},
         "pains_matches": None if pains is None else list(pains),
         "has_3d": bool(state.get("has_3d")),
         "has_hs": bool(state.get("has_hs")),
@@ -210,7 +193,6 @@ def ligand_row_fields(row: dict[str, Any], decision: LigandDecision, *, all_desc
 
 
 __all__ = [
-    "FRAGMENT_PROPERTY_FIELDS",
     "LigandDecision",
     "active_small_molecule_criteria",
     "cull_mol",

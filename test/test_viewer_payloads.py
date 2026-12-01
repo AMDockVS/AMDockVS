@@ -130,6 +130,25 @@ def test_a_structure_already_shown_is_not_read_again():
     assert len(reads) == 2  # same name, other structure
 
 
+def test_overlapping_catalog_reads_load_the_structure_once():
+    from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
+
+    cmd = _Cmd()
+    cmd.get_viewport = lambda: (400, 300)
+    viewer = MolecularViewerController(SimpleNamespace(pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None)))
+    pending = []
+    viewer._read = lambda ids, then: pending.append(then)
+    molecule = SimpleNamespace(id=5, current_payload_id=11)
+
+    viewer.show_molecule(molecule, "current")
+    viewer.show_molecule(molecule, "current")
+    assert len(pending) == 2
+    for show in pending:
+        show({"structure": (b"ATOM receptor\n", "pdb")})
+
+    assert cmd.loaded == [(b"ATOM receptor\n", "pdb", "molecule_5")]
+
+
 @pytest.mark.parametrize("has_3d", [False, True])
 def test_missing_coordinates_only_warn_when_a_structure_was_expected(caplog, has_3d):
     from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController

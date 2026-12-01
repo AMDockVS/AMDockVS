@@ -7,17 +7,21 @@ from pathlib import Path
 import sys
 
 import pytest
-from sqlmodel import select
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from amdockvs.core.constants import SERIES_POSES
 from amdockvs.core.payloads import payload_store, read_structure, structure_payload
 from amdockvs.docking.results.repository import docking_run_id
-from amdockvs.screening.materialize import HitGate, ingest_hits
-from amdockvs.models import DockingResult, ImportBatch, MoleculeModel, MoleculeRecord, MoleculeRepresentation
-from amdockvs.molecules.storage import ShardStore
+from amdockvs.models import ImportBatch, MoleculeRecord
+from amdockvs.project.strata_store import (
+    DockingResultStore,
+    MoleculeModelStore,
+    MoleculeRepresentationStore,
+)
 from amdockvs.runtime import AMDockVSRuntime
+from amdockvs.screening.materialize import HitGate, ingest_hits
+from strata_seed import strata_add, strata_all_molecules
 
 
 @pytest.fixture
@@ -26,9 +30,7 @@ def project(tmp_path):
     rt.create_project(name="hits", folder=tmp_path)
     assert docking_run_id(rt.workspace.project_db, run_id="run-1", engine="vina", run_kind="screening",
                           protocol={}) == 1  # the run every `hit_rows` row points to
-    with rt.workspace.project_db.get_session() as session:  # the library every hit comes from
-        session.add(ImportBatch(id=1, source="/data/library.smi", quick_hash="x"))
-        session.commit()
+    strata_add(rt.workspace.project_db, ImportBatch(id=1, source="/data/library.smi", quick_hash="x"))
     yield rt
     rt.close_project()
 
@@ -61,9 +63,8 @@ def test_cap_binds_before_a_permissive_threshold(project):
     project_db = project.workspace.project_db
     ingest_hits(project_db, hit_rows(40), gate=gate)
     ingest_hits(project_db, hit_rows(40), gate=gate)  # incremental: the count carries over
-    with project_db.get_session() as session:
-        assert len(session.exec(select(MoleculeRecord)).all()) == 10
-        assert len(session.exec(select(DockingResult)).all()) == 10
+    assert len(strata_all_molecules(project_db)) == 10
+    assert len(DockingResultStore(project_db).list()) == 10
     assert gate.full
 
 
@@ -76,12 +77,14 @@ def test_threshold_binds_before_the_cap(project):
 def test_light_payload_keeps_smiles_and_pose_but_no_descriptors(project):
     project_db = project.workspace.project_db
     ingest_hits(project_db, hit_rows(1), gate=HitGate(cap=5))
-    with project_db.get_session() as session:
-        molecule = session.exec(select(MoleculeRecord)).one()
-        result = session.exec(select(DockingResult)).one()
-        assert session.get(MoleculeRepresentation, (molecule.id, "smiles_isomeric")).value == "CCO"
-        assert molecule.logp is None and molecule.heavy_atom_count is None
-        assert not session.exec(select(MoleculeModel)).all()
+    [molecule] = strata_all_molecules(project_db)
+    [result] = [DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()]
+    [smiles_repr] = MoleculeRepresentationStore(project_db).list(
+        molecule_id=molecule.id, repr_type="smiles_isomeric"
+    )
+    assert smiles_repr["value"] == "CCO"
+    assert molecule.logp is None and molecule.heavy_atom_count is None
+    assert not MoleculeModelStore(project_db).list()
     # The pose is the hit's only 3D: one payload, held by the molecule and by its result.
     assert molecule.current_payload_id is None and molecule.stored_payload_id == result.pose_payload_id
     assert read_structure(project_db, result.pose_payload_id) == ("pose 0\n", "pdbqt")
@@ -92,45 +95,36 @@ def test_light_payload_keeps_smiles_and_pose_but_no_descriptors(project):
 def test_full_payload_brings_descriptors_and_conformers(project):
     project_db = project.workspace.project_db
     ingest_hits(project_db, hit_rows(1), gate=HitGate(cap=5), payload="full")
-    with project_db.get_session() as session:
-        molecule = session.exec(select(MoleculeRecord)).one()
-        assert molecule.logp == 1.23 and molecule.heavy_atom_count == 3
-        (model,) = session.exec(select(MoleculeModel)).all()
+    [molecule] = strata_all_molecules(project_db)
+    assert molecule.logp == 1.23 and molecule.heavy_atom_count == 3
+    (model,) = [MoleculeModelStore.to_record(r) for r in MoleculeModelStore(project_db).list()]
     assert read_structure(project_db, model.payload_id) == ("model 0\n", "sdf")
 
 
-def test_a_cap_is_not_optional(project):
+def test_a_cap_is_not_optional():
     with pytest.raises(ValueError):
         HitGate(cap=0)
-    with pytest.raises(ValueError, match="HitGate"):
-        ShardStore(project.workspace.project_db).materialize(hit_rows(1))
-
-
-def test_shard_store_materializes_through_its_gate(project):
-    store = ShardStore(project.workspace.project_db, gate=HitGate(cap=2))
-    assert len(store.materialize(hit_rows(5))) == 2
-    assert store.materialize(hit_rows(5)) == []
 
 
 def test_off_target_results_reuse_the_reference_hit_molecule(project):
     project_db = project.workspace.project_db
-    with project_db.get_session() as session:
-        receptors = [
-            MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
-            for name in ("reference", "off-target")
-        ]
-        session.add_all(receptors)
-        session.commit()
-        receptor_ids = [int(row.id) for row in receptors]
+    receptors = [
+        MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
+        for name in ("reference", "off-target")
+    ]
+    strata_add(project_db, receptors)
+    receptor_ids = [int(row.id) for row in receptors]
     reference = hit_rows(1, receptor_id=receptor_ids[0])
     off_target = hit_rows(1, receptor_id=receptor_ids[1])
     ingest_hits(project_db, reference, gate=HitGate(cap=1), reuse_existing=True)
     ingest_hits(project_db, off_target, gate=HitGate(cap=1), reuse_existing=True)
     ingest_hits(project_db, off_target, gate=HitGate(cap=1), reuse_existing=True)  # retry is idempotent
 
-    with project_db.get_session() as session:
-        molecules = session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True))).all()
-        results = session.exec(select(DockingResult).order_by(DockingResult.receptor_molecule_id)).all()
+    molecules = [m for m in strata_all_molecules(project_db) if m.is_ligand]
+    results = sorted(
+        (DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()),
+        key=lambda row: row.receptor_molecule_id,
+    )
     assert len(molecules) == 1
     assert [row.receptor_molecule_id for row in results] == receptor_ids
     assert {row.ligand_molecule_id for row in results} == {molecules[0].id}

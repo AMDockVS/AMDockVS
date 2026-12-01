@@ -27,6 +27,7 @@ from ms_flow.core.data.shard import SUFFIX, Group, PartWriter
 from amdockvs.core.constants import ShardKind
 
 from amdockvs.io.parsers import iter_record_span
+from amdockvs.io.loaders import verify_source_version
 from amdockvs.io.payloads import ImportBatchPayload
 from amdockvs.io.rows import cull_mol, htp_mol_filter
 from amdockvs.core.vocab import FileFormat
@@ -331,6 +332,9 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
     payload = dict(payload)
     part = dict(payload.pop("part"))
     batch = ImportBatchPayload.model_validate(payload)
+    version = part.get("source_version")
+    if version is not None:
+        verify_source_version(batch.file_path, version)
     width = fan_out(batch.prefilter)
     spanned = batch.span_count > 0 and batch.span_offset >= 0
     first = batch.span_first_index if spanned else None
@@ -338,6 +342,8 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
     if end is not None and end * width > _ID_LIMIT:
         raise ValueError(_over_the_bits(batch.file_path, end, width))
     (group,) = filter_ligand_span(payload)
+    if version is not None:
+        verify_source_version(batch.file_path, version)
     records = group["records"]
     if not records:
         return []

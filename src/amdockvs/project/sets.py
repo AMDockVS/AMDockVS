@@ -3,13 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
-from sqlalchemy import update as sql_update
-from sqlmodel import delete, select
-
 from ms_flow.query import QuerySpec
 
 from amdockvs.core.constants import TABLE_LIGAND_PREPS, TABLE_MOLECULE_SET_MEMBERS, TABLE_RECEPTOR_PREPS
-from amdockvs.models import MoleculeRecord, SetItemRecord, SetRecord
+from amdockvs.models import SetRecord
+from amdockvs.project.strata_store import MoleculeSetStore, StrataMoleculeStore
 
 
 @dataclass(frozen=True)
@@ -60,53 +58,31 @@ def _normalize_ids(values: Iterable[int | str]) -> list[int]:
     return resolved
 
 
-def _sync_molecule_in_set_flags(session, molecule_ids: Iterable[int | str]) -> None:
+def _sync_molecule_in_set_flags(project_db, molecule_ids: Iterable[int | str]) -> None:
     affected_ids = _normalize_ids(molecule_ids)
     if not affected_ids:
         return
-    remaining_rows = session.exec(
-        select(SetItemRecord.molecule_id)
-        .where(SetItemRecord.molecule_id.in_(affected_ids))
-        .distinct()
-    ).all()
-    remaining_ids = {int(value) for value in remaining_rows}
-    session.exec(
-        sql_update(MoleculeRecord)
-        .where(MoleculeRecord.id.in_(affected_ids))
-        .values(in_set=False)
-    )
-    if remaining_ids:
-        session.exec(
-            sql_update(MoleculeRecord)
-            .where(MoleculeRecord.id.in_(sorted(remaining_ids)))
-            .values(in_set=True)
-        )
+    all_members = MoleculeSetStore(project_db).all_member_ids()
+    patches = [{"id": mid, "in_set": (mid in all_members)} for mid in affected_ids]
+    StrataMoleculeStore(project_db).update(patches)
 
 
 def sync_all_molecule_in_set_flags(project_db) -> None:
-    with project_db.get_session() as session:
-        member_rows = session.exec(select(SetItemRecord.molecule_id).distinct()).all()
-        member_ids = sorted({int(value) for value in member_rows if int(value) > 0})
-        current_rows = session.exec(
-            select(MoleculeRecord.id).where(MoleculeRecord.in_set.is_(True))
-        ).all()
-        current_ids = {int(value) for value in current_rows if int(value) > 0}
-        target_ids = set(member_ids)
-        ids_to_false = sorted(current_ids - target_ids)
-        ids_to_true = sorted(target_ids - current_ids)
-        if ids_to_false:
-            session.exec(
-                sql_update(MoleculeRecord)
-                .where(MoleculeRecord.id.in_(ids_to_false))
-                .values(in_set=False)
-            )
-        if ids_to_true:
-            session.exec(
-                sql_update(MoleculeRecord)
-                .where(MoleculeRecord.id.in_(ids_to_true))
-                .values(in_set=True)
-            )
-        session.commit()
+    all_members = MoleculeSetStore(project_db).all_member_ids()
+    mstore = StrataMoleculeStore(project_db)
+    current_in_set = {
+        int(row["id"])
+        for row in mstore.iter_molecules(include_excluded=True, columns=("id", "in_set"))
+        if row.get("in_set")
+    }
+    ids_to_false = sorted(current_in_set - all_members)
+    ids_to_true = sorted(all_members - current_in_set)
+    patches = [
+        *({"id": mid, "in_set": False} for mid in ids_to_false),
+        *({"id": mid, "in_set": True} for mid in ids_to_true),
+    ]
+    if patches:
+        mstore.update(patches)
 
 
 def create_set(
@@ -121,16 +97,13 @@ def create_set(
 ) -> SetRef:
     if str(entity_kind or "").strip().lower() != "molecule":
         raise NotImplementedError("Only molecule sets are supported by the current schema.")
-    with project_db.get_session() as session:
-        record = SetRecord(
-            name=str(name or "").strip() or "unnamed_set",
-            purpose=str(kind or "").strip() or "custom",
-            description="",
-        )
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-        return SetRef(id=int(record.id or 0), entity_kind="molecule", kind="snapshot" if is_snapshot else "dynamic")
+    set_id = MoleculeSetStore(project_db).create(
+        name=str(name or "").strip() or "unnamed_set",
+        entity_ids=(),
+        purpose=str(kind or "").strip() or "custom",
+        description="",
+    )
+    return SetRef(id=int(set_id), entity_kind="molecule", kind="snapshot" if is_snapshot else "dynamic")
 
 
 def replace_set_items(project_db, set_ref: SetRef | int, *, entity_kind: str, entity_ids: Iterable[int | str]) -> SetRef:
@@ -138,16 +111,10 @@ def replace_set_items(project_db, set_ref: SetRef | int, *, entity_kind: str, en
         raise NotImplementedError("Only molecule sets are supported by the current schema.")
     set_id = int(set_ref.id if isinstance(set_ref, SetRef) else set_ref)
     item_ids = _normalize_ids(entity_ids)
-    with project_db.get_session() as session:
-        previous_ids = session.exec(
-            select(SetItemRecord.molecule_id)
-            .where(SetItemRecord.set_id == set_id)
-        ).all()
-        session.exec(delete(SetItemRecord).where(SetItemRecord.set_id == set_id))
-        for entity_id in item_ids:
-            session.add(SetItemRecord(set_id=set_id, molecule_id=int(entity_id)))
-        _sync_molecule_in_set_flags(session, list(previous_ids) + item_ids)
-        session.commit()
+    store = MoleculeSetStore(project_db)
+    previous_ids = store.members(set_id)
+    store.replace(set_id, item_ids)
+    _sync_molecule_in_set_flags(project_db, list(previous_ids) + item_ids)
     return SetRef(id=set_id, entity_kind="molecule", kind="snapshot")
 
 
@@ -166,13 +133,7 @@ def create_snapshot_set(
 
 def list_set_ids(project_db, set_ref: SetRef | MoleculeSetRef | ComplexSetRef | int) -> list[int]:
     set_id = int(set_ref.id if hasattr(set_ref, "id") else set_ref)
-    with project_db.get_session() as session:
-        rows = session.exec(
-            select(SetItemRecord.molecule_id)
-            .where(SetItemRecord.set_id == set_id)
-            .order_by(SetItemRecord.molecule_id)
-        ).all()
-    return [int(value) for value in rows]
+    return sorted(int(v) for v in MoleculeSetStore(project_db).members(set_id))
 
 
 def get_set(project_db, set_ref: SetRef | MoleculeSetRef | ComplexSetRef | int) -> SetRecord | None:
@@ -221,11 +182,6 @@ def list_molecule_set_ids(project_db, set_ref: MoleculeSetRef | int) -> list[int
     return list_set_ids(project_db, set_ref)
 
 
-# --- scope subqueries --------------------------------------------------------
-# Membership and preparation state live in other tables. They are declared as single-column
-# QuerySpec and injected as `id__in_subquery` / `id__not_in_subquery`, so the database resolves
-# them. Nothing of library size is ever built in Python (and `IN (?,?,...)` caps at 250k anyway).
-
 def molecule_set_spec(set_id: int) -> QuerySpec:
     return QuerySpec(
         table=TABLE_MOLECULE_SET_MEMBERS,
@@ -243,8 +199,6 @@ def prepared_molecules_spec(*, role_type: str, engine: str, is_ready: bool = Tru
         fields=("receptor_molecule_id" if receptor else "molecule_id",),
         filters={
             "family": str(engine).strip().lower(),
-            # The plain rigid row: a receptor is ready when that one is, whatever its
-            # per-site flexible preparations did.
             **({"binding_site_id": 0} if receptor else {}),
             **({f"{payload}__is_not_null": True} if is_ready else {"error__is_not_null": True}),
         },

@@ -253,7 +253,9 @@ def test_an_unknown_force_field_never_falls_back_to_uff_in_the_worker():
     for name in ("mmff", "UFF", " Mmff "):
         assert minimize_ligand_molecule(mol, forcefield=name).GetNumConformers() == 1
 
-def test_build_writes_the_built_structures_descriptors_back_to_the_row():
+def test_build_writes_the_built_structures_descriptors_back_to_the_row(tmp_path):
+    from ms_flow.core.database import ProjectStore
+
     from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS, calculate_basic_descriptors
     from amdockvs.chemistry.jobs import CHEMISTRY_GRAPH_OUTPUT
     from amdockvs.chemistry.service import transform_ligand_rows
@@ -272,9 +274,13 @@ def test_build_writes_the_built_structures_descriptors_back_to_the_row():
     assert molecule["formal_charge"] == 0
     assert molecule["n_atoms"] == 8
     assert set(BASIC_DESCRIPTOR_FIELDS) | {"n_atoms"} <= set(molecule)
-    nodes = CHEMISTRY_GRAPH_OUTPUT.meta["graph"]["nodes"]
-    columns = next(node for node in nodes if node["name"] == "molecules")["columns"]
-    assert set(molecule) <= set(columns)
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        handler = CHEMISTRY_GRAPH_OUTPUT({}, {"project_db": store})
+        columns = handler.nodes["molecules"]["columns"]
+        assert set(molecule) <= set(columns)
+    finally:
+        ProjectStore.clear_cached_stores()
 
 
 def test_progress_climbs_through_every_step_and_ends_at_one():

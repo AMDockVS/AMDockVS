@@ -48,6 +48,7 @@ def test_each_row_keeps_the_pose_of_its_rank_and_no_file_survives(monkeypatch, t
 def test_the_interaction_job_reads_the_pose_bytes_and_the_receptor_it_was_docked_into(tmp_path, monkeypatch):
     from ms_flow.core.database.project import ProjectStore
     from payload_seed import seed_payload
+    from strata_seed import strata_add
 
     from amdockvs.core.constants import SERIES_POSES
     from amdockvs.docking.results.jobs import InteractionJobSpec
@@ -58,16 +59,14 @@ def test_the_interaction_job_reads_the_pose_bytes_and_the_receptor_it_was_docked
     source = seed_payload(store, "ATOM source\n", "pdb")
     docked = seed_payload(store, "ATOM prepared\n", "pdbqt")
     pose = seed_payload(store, MOL.format(n=1), "sdf", SERIES_POSES)
-    with store.get_session() as session:
-        receptor = MoleculeRecord(name="r", is_receptor=True, current_payload_id=source)
-        ligand = MoleculeRecord(name="l", is_ligand=True)
-        session.add_all([receptor, ligand])
-        session.commit()
-        session.add(DockingRun(id=1, engine="vina"))
-        session.flush()
-        session.add(DockingResult(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, docking_run_id=1,
-                                  score=-8.0, pose_payload_id=pose, receptor_payload_id=docked))
-        session.commit()
+    receptor = MoleculeRecord(name="r", is_receptor=True, current_payload_id=source)
+    ligand = MoleculeRecord(name="l", is_ligand=True)
+    strata_add(store, receptor, ligand, DockingRun(id=1, engine="vina"))
+    strata_add(
+        store,
+        DockingResult(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, docking_run_id=1,
+                      score=-8.0, pose_payload_id=pose, receptor_payload_id=docked),
+    )
 
     (chunk,) = InteractionJobSpec.build_chunks({}, {"project_db": store})
     (row,) = chunk["rows"]
@@ -139,7 +138,6 @@ def test_a_chunk_finds_the_interactions_of_its_poses_and_stores_each_pose_once(t
     if not shutil.which(vina_command()):
         pytest.skip("the vina program is not installed")
     from ms_flow.core.database.project import ProjectStore
-    from ms_flow.engine import writer
 
     from amdockvs.docking.jobs import DockingJobSpec
     from amdockvs.docking.tasks import dock_with_interactions
@@ -164,39 +162,36 @@ def test_a_chunk_finds_the_interactions_of_its_poses_and_stores_each_pose_once(t
     assert {row["interaction_type"] for row in found} - {"none"}  # 1s63's ligand touches its site
     assert all(row["geometry"]["provider_payload"]["ligand_atoms"] for row in found)  # what PyMOL draws from
 
+    from amdockvs.project.strata_store import DockingResultStore, InteractionStore
+    from strata_seed import strata_add
+
     store = ProjectStore.open_at(tmp_path / "project.db")
-    with store.get_session() as session:
-        session.add_all([MoleculeRecord(id=1, name="r", is_receptor=True), MoleculeRecord(id=2, name="l", is_ligand=True),
-                         DockingRun(id=1, engine="vina")])
-        session.commit()
-    writer(DockingJobSpec.output_spec, store).write([out])
-    with store.get_session() as session:
-        poses = lambda table: {row[0] for row in session.connection().exec_driver_sql(f"SELECT pose_payload_id FROM {table}")}
-        assert poses("interaction_results") == poses("docking_results") and None not in poses("docking_results")
-        assert len(poses("docking_results")) == len(docked)
+    strata_add(
+        store,
+        MoleculeRecord(id=1, name="r", is_receptor=True),
+        MoleculeRecord(id=2, name="l", is_ligand=True),
+        DockingRun(id=1, engine="vina"),
+    )
+    DockingJobSpec.result_handler_factory({}, {"project_db": store}).write([out])
+    docking_poses = {row["pose_payload_id"] for row in DockingResultStore(store).list()}
+    interaction_poses = {row["pose_payload_id"] for row in InteractionStore(store).list()}
+    assert interaction_poses == docking_poses and None not in docking_poses
+    assert len(docking_poses) == len(docked)
     store.dispose()
 
 
 def test_a_project_with_interactions_keyed_by_result_gets_the_table_keyed_by_structures(tmp_path):
-    from types import SimpleNamespace
-
+    """In Strata-only mode, interaction results are natively keyed by (receptor_payload_id, pose_payload_id)."""
     from ms_flow.core.database.project import ProjectStore
 
-    from amdockvs.runtime import AMDockVSRuntime
+    from amdockvs.project.strata_store import INTERACTION_SCHEMA, InteractionStore
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    with store.get_session() as session:
-        conn = session.connection()
-        conn.exec_driver_sql("DROP TABLE interaction_results")
-        conn.exec_driver_sql("CREATE TABLE interaction_results (id INTEGER PRIMARY KEY, docking_result_id INTEGER)")
-        conn.exec_driver_sql("INSERT INTO interaction_results (docking_result_id) VALUES (1)")
-        session.commit()
-    runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=store))
-    AMDockVSRuntime._rekey_interactions(runtime)
-    AMDockVSRuntime._rekey_interactions(runtime)  # once made again, left alone
-    with store.get_session() as session:
-        conn = session.connection()
-        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(interaction_results)")}
+    try:
+        columns = set(INTERACTION_SCHEMA.names)
         assert {"receptor_payload_id", "pose_payload_id"} <= columns and "docking_result_id" not in columns
-        assert conn.exec_driver_sql("SELECT COUNT(*) FROM interaction_results").scalar() == 0
-    store.dispose()
+        istore = InteractionStore(store)
+        assert set(istore.table().schema.names) == columns
+        assert istore.list() == []
+    finally:
+        store.dispose()

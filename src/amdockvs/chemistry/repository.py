@@ -2,15 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Iterator, Mapping, Sequence
 
-from sqlalchemy import func, select
-
-from ms_flow.query import QuerySpec, db_pages
+from ms_flow.query import QuerySpec
 
 from amdockvs.core.constants import TABLE_MOLECULES
 from amdockvs.core.vocab import ReprType
-from amdockvs.models import MoleculeModel, MoleculeRepresentation
-from amdockvs.molecules.storage import as_store
 from amdockvs.project.sets import molecule_set_spec
+from amdockvs.project.strata_query import strata_pages
+from amdockvs.project.strata_store import MoleculeRepresentationStore
 
 
 _ROW_FIELDS = (
@@ -26,12 +24,6 @@ def scope_spec(
     fields: tuple[str, ...] = _ROW_FIELDS,
     require_structure: bool = True,
 ) -> QuerySpec:
-    """The scope of a chemistry job, fully declared: it is the tool's only WHERE.
-
-    Counting and iterating are not chemistry-specific — they are `db_count` / `db_pages` over
-    this spec. Both coming from here is what keeps `total_chunks` and the feed from disagreeing.
-    `require_structure=False` is structure prediction: sequence-only proteins have no structure yet.
-    """
     scope_filters = dict(filters or {})
     limit = scope_filters.pop("_limit", None)
     scope_filters.setdefault("excluded", False)
@@ -52,17 +44,17 @@ def scope_spec(
 
 
 def iter_ligand_rows(
-    source,
+    project_db,
     *,
     ligand_set_id: int | None = None,
     filters: Mapping[str, Any] | None = None,
     fields: tuple[str, ...] = _ROW_FIELDS,
     batch_size: int = 128,
 ) -> Iterator[dict[str, Any]]:
-    """`source` is the ligand store, or the project db (which is what `vs` means)."""
-    yield from as_store(source).iter_rows(
+    yield from strata_pages(
+        project_db,
         scope_spec(role_flag="is_ligand", molecule_set_id=ligand_set_id, filters=filters, fields=fields),
-        batch_size=max(1, int(batch_size)),
+        page_size=max(1, int(batch_size)),
     )
 
 
@@ -74,7 +66,7 @@ def iter_receptor_rows(
     fields: tuple[str, ...] = _ROW_FIELDS,
     batch_size: int = 32,
 ) -> Iterator[dict[str, Any]]:
-    yield from db_pages(
+    yield from strata_pages(
         project_db,
         scope_spec(role_flag="is_receptor", molecule_set_id=receptor_set_id, filters=filters, fields=fields),
         page_size=max(1, int(batch_size)),
@@ -85,16 +77,22 @@ def sequences_by_molecule_ids(project_db, molecule_ids: Sequence[int]) -> dict[i
     normalized_ids = sorted({int(item) for item in molecule_ids if int(item) > 0})
     if not normalized_ids:
         return {}
-    with project_db.get_session() as session:
-        rows = session.exec(
-            select(MoleculeRepresentation.molecule_id, MoleculeRepresentation.value)
-            .where(MoleculeRepresentation.repr_type == ReprType.SEQUENCE_AA)
-            .where(MoleculeRepresentation.molecule_id.in_(normalized_ids))
-        ).all()
-    return {int(molecule_id): str(value or "") for molecule_id, value in rows}
+    rows = MoleculeRepresentationStore(project_db).list(
+        molecule_ids=normalized_ids, repr_type=ReprType.SEQUENCE_AA
+    )
+    identifiers = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
+    payloads = project_db.payloads.get_many(identifiers) if identifiers else {}
+    return {
+        int(r["molecule_id"]): payloads[int(r["payload_id"])].decode()
+        if r.get("payload_id") is not None
+        else str(r.get("value") or "")
+        for r in rows
+    }
 
 
 __all__ = [
     "iter_ligand_rows",
     "iter_receptor_rows",
+    "scope_spec",
+    "sequences_by_molecule_ids",
 ]

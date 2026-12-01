@@ -5,7 +5,7 @@ from pathlib import Path
 import tomllib
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ms_components.ms_monitor.config import MonitorConfig
 from ms_components.palettes import THEMES
@@ -269,10 +269,12 @@ class ShardStorageConfiguration(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    strata_ids: bool = Field(
-        True, title="Strata IDs for new imports",
-        description="Reserve compact project IDs for new IPC ligand batches.",
-    )
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_old_import_options(cls, values):
+        if isinstance(values, dict):
+            return {key: value for key, value in values.items() if key not in {"strata_ids", "suggest_records"}}
+        return values
 
     max_bytes: int = Field(
         256 * 1024 * 1024,
@@ -280,14 +282,6 @@ class ShardStorageConfiguration(BaseModel):
         le=2 * 1024 * 1024 * 1024 - 1,
         title="Max shard size (bytes)",
         description="Hard ceiling for one shard file; a source larger than this is split.",
-    )
-
-    suggest_records: int = Field(
-        500_000,
-        ge=1,
-        le=1_000_000_000,
-        title="Suggest shards above (molecules)",
-        description="Queued molecules above which the importer proposes sharding instead of a materialized import.",
     )
 
     hit_cap: int = Field(
@@ -537,7 +531,6 @@ DEFAULT_DOCKING_BATCH_SIZE = _PACKAGED_DEFAULT.docking.vina.batch_size
 # and starved the worker pool; job specs are built at import time, so this is a constant.
 DEFAULT_OUTPUT_FLUSH_EVERY = 16
 DEFAULT_SHARD_MAX_BYTES = _PACKAGED_DEFAULT.shards.max_bytes
-DEFAULT_SHARD_SUGGEST_RECORDS = _PACKAGED_DEFAULT.shards.suggest_records
 DEFAULT_HIT_SAFETY_CAP = _PACKAGED_DEFAULT.shards.hit_cap
 DEFAULT_INLINE_RUN_LIMIT = _PACKAGED_DEFAULT.diversity.inline_run_limit
 DEFAULT_MOLECULES_PER_CPU = _PACKAGED_DEFAULT.diversity.molecules_per_cpu
@@ -602,7 +595,6 @@ __all__ = [
     "DEFAULT_P2RANK_BATCH_SIZE",
     "DEFAULT_P2RANK_PROFILE",
     "DEFAULT_SHARD_MAX_BYTES",
-    "DEFAULT_SHARD_SUGGEST_RECORDS",
     "DEFAULT_TEMPERATURE_K",
     "DiversityConfiguration",
     "DockingConfiguration",

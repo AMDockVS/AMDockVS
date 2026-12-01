@@ -19,10 +19,12 @@ RESOURCE_SHARDS = "shards"
 # Shortest docking-box edge (Å) anywhere: below it a drug-sized ligand cannot turn in the box.
 MIN_BOX_EDGE = 8.0
 
-TABLE_MOLECULES = "molecules"
-TABLE_IMPORT_BATCHES = "import_batches"
+TABLE_CODES = "amd_codes"
+TABLE_COLLECTIONS = "ms_collections"
+TABLE_MOLECULES = "amd_molecules"
+TABLE_IMPORT_BATCHES = "amd_import_batches"
 TABLE_PAYLOADS = "ms_payloads"  # ms_flow's; app columns `<role>_payload_id` reference it
-# Payload series: payloads with the same lifetime share volumes (ms_flow.payloads).
+# Payload series: payloads with the same lifetime share volumes/containers (ms_flow.payloads).
 SERIES_MOLECULES = "molecules"  # ligand structures, stored + current, and their models
 SERIES_RECEPTORS = "receptors"  # receptor structures, stored + current, and their models
 SERIES_PREPARED = "prepared"  # engine inputs (PDBQT), re-made when the structure changes
@@ -30,36 +32,31 @@ SERIES_POSES = "poses"  # docking poses (SDF)
 SERIES_REFERENCES = "references"  # frozen complex references, never rewritten
 SERIES_AUX = "aux"  # sidecars (ESMFold PAE)
 SERIES_PROPERTIES = "properties"  # imported SDF tags, one Arrow stream per import batch
-TABLE_MOLECULE_REPRESENTATIONS = "molecule_representations"
-TABLE_MOLECULE_MODELS = "molecule_models"
-TABLE_BINDING_SITES = "binding_sites"
-TABLE_RECEPTOR_PREPS = "receptor_preps"
-TABLE_LIGAND_PREPS = "ligand_preps"
-TABLE_DOCKING_RUNS = "docking_runs"
-TABLE_DOCKING_RESULTS = "docking_results"
-TABLE_INTERACTION_RESULTS = "interaction_results"
-TABLE_DESCRIPTOR_SCHEMAS = "descriptor_schemas"
-TABLE_DESCRIPTOR_VECTORS = "descriptor_vector_records"
-TABLE_DESCRIPTOR_BLOCKS = "descriptor_blocks"
-TABLE_FINGERPRINTS = "fingerprint_records"
-TABLE_MOLECULE_SETS = "molecule_sets"
-TABLE_MOLECULE_SET_MEMBERS = "molecule_set_members"
-TABLE_LIGAND_ACTIVITIES = "ligand_activities"
-TABLE_COMPLEXES = "complexes"
-TABLE_QSAR_DATASETS = "qsar_datasets"
-TABLE_QSAR_DATASET_ITEMS = "qsar_dataset_items"
-TABLE_QSAR_MODELS = "qsar_models"
-TABLE_QSAR_MODEL_MEMBERS = "qsar_model_members"
-TABLE_QSAR_PREDICTIONS = "qsar_predictions"
-TABLE_SIMILARITY_RESULTS = "similarity_results"
-TABLE_CLUSTERING_RESULTS = "clustering_results"
-TABLE_SCREENING_TARGETS = "screening_targets"
+TABLE_MOLECULE_REPRESENTATIONS = "amd_molecule_representations"
+TABLE_MOLECULE_MODELS = "amd_molecule_models"
+TABLE_BINDING_SITES = "amd_binding_sites"
+TABLE_RECEPTOR_PREPS = "amd_receptor_preps"
+TABLE_LIGAND_PREPS = "amd_ligand_preps"
+TABLE_DOCKING_RUNS = "amd_docking_runs"
+TABLE_DOCKING_RESULTS = "amd_docking_results"
+TABLE_INTERACTION_RESULTS = "amd_interaction_results"
+TABLE_DESCRIPTOR_BLOCKS = "amd_descriptor_blocks"
+TABLE_FINGERPRINTS = "amd_fingerprint_records"
+TABLE_MOLECULE_SETS = "amd_molecule_sets"
+TABLE_MOLECULE_SET_MEMBERS = "amd_molecule_set_members"
+TABLE_LIGAND_ACTIVITIES = "amd_ligand_activities"
+TABLE_COMPLEXES = "amd_complexes"
+TABLE_QSAR_MODELS = "amd_qsar_models"
+TABLE_QSAR_MODEL_MEMBERS = "amd_qsar_model_members"
+TABLE_QSAR_PREDICTIONS = "amd_qsar_predictions"
+TABLE_CLUSTERING_RUNS = "amd_clustering_runs"
+TABLE_CLUSTERING_RESULTS = "amd_clustering_results"
+TABLE_SCREENING_TARGETS = "amd_screening_targets"
 
 # Deprecated aliases kept temporarily while non-model consumers are migrated.
 TABLE_REPRESENTATIONS = TABLE_MOLECULE_REPRESENTATIONS
 TABLE_SETS = TABLE_MOLECULE_SETS
 TABLE_SET_ITEMS = TABLE_MOLECULE_SET_MEMBERS
-TABLE_DESCRIPTORS = TABLE_DESCRIPTOR_VECTORS
 TABLE_RESULTS = TABLE_DOCKING_RESULTS
 TABLE_ACTIVITIES = TABLE_LIGAND_ACTIVITIES
 

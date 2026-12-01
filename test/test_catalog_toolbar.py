@@ -28,7 +28,6 @@ from amdockvs.ui.view_ids import (
     LIGAND_ACTIVITY_VIEW_ID,
     MOLECULES_VIEW_ID,
     SHARDS_VIEW_ID,
-    SHARD_MOLECULES_VIEW_ID,
 )
 
 
@@ -54,20 +53,18 @@ def _coordinator(*, sharded: bool = False, ligand_rows: int = 0) -> ViewCoordina
     return coordinator
 
 
-def test_sharded_project_shows_shards_and_greys_an_empty_ligands():
-    """The screening library is not in the Ligands table, so its empty state would lie."""
+def test_sharded_project_shows_shards_and_keeps_unified_ligands_enabled():
+    """Ligands browses both catalog rows and Strata screening library shards directly."""
     coordinator = _coordinator(sharded=True, ligand_rows=0)
     actions = coordinator.catalog_actions
     assert actions[SHARDS_VIEW_ID].isVisible()
-    assert actions[SHARD_MOLECULES_VIEW_ID].isVisible()
-    assert not actions[LIGANDS_VIEW_ID].isEnabled()
-    # No renaming, ever: a table means the same thing in every project.
+    assert actions[LIGANDS_VIEW_ID].isEnabled()
     assert actions[LIGANDS_VIEW_ID].text() == "Ligands"
     assert actions[MOLECULES_VIEW_ID].isVisible()
     assert actions[LIGAND_ACTIVITY_VIEW_ID].isVisible()
 
 
-def test_reference_ligands_light_the_ligands_table_up():
+def test_reference_ligands_keep_ligands_table_enabled():
     """Cocrystals (redocking, QSAR) and promoted hits are rows, shards or not."""
     coordinator = _coordinator(sharded=True, ligand_rows=3)
     assert coordinator.catalog_actions[LIGANDS_VIEW_ID].isEnabled()
@@ -76,9 +73,8 @@ def test_reference_ligands_light_the_ligands_table_up():
 def test_no_shards_table_without_a_sharded_library():
     coordinator = _coordinator()
     assert not coordinator.catalog_actions[SHARDS_VIEW_ID].isVisible()
-    assert not coordinator.catalog_actions[SHARD_MOLECULES_VIEW_ID].isVisible()
     assert coordinator.catalog_actions[LIGANDS_VIEW_ID].isEnabled()
-    assert coordinator.w.central_widget.closed == [SHARDS_VIEW_ID, SHARD_MOLECULES_VIEW_ID]
+    assert coordinator.w.central_widget.closed == [SHARDS_VIEW_ID]
 
 
 def test_complexes_button_lives_only_while_its_tab_is_open():
@@ -102,8 +98,8 @@ def test_shards_button_survives_its_tab_closing():
 
 
 def test_shards_sits_beside_ligands():
-    """The library and the ligand rows it stands in for are neighbours, not ends of the bar apart."""
+    """The library container inventory sits next to Ligands, not ends of the bar apart."""
     order = [view_id for _label, view_id, _icon in CATALOG_TABLES]
     ligand_index = order.index(LIGANDS_VIEW_ID)
-    assert order[ligand_index + 1:ligand_index + 3] == [SHARD_MOLECULES_VIEW_ID, SHARDS_VIEW_ID]
+    assert order[ligand_index + 1] == SHARDS_VIEW_ID
     assert SHARDS_VIEW_ID not in {view_id for _label, view_id, _icon in CONTEXTUAL_VIEWS}

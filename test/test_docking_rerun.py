@@ -14,9 +14,15 @@ from amdockvs.docking.rerun import DockingProtocolConflictError, resolved_protoc
 from amdockvs.docking.results.repository import docking_run_id
 from amdockvs.docking.submission import DockingSubmissionService
 from amdockvs.models import DockingRun, DockingResultRecord, MoleculeRecord, ScreeningTarget
+from amdockvs.project.strata_store import (
+    DockingResultStore,
+    ScreeningTargetStore,
+    StrataMoleculeStore,
+)
 from ms_flow.core.data.catalog import shard_id as catalog_shard_id
 from ms_flow.core.database.project_models import CatalogFile
 from amdockvs.molecules.scopes import MoleculeScope
+from strata_seed import strata_add, strata_update_molecule
 from test_docking_skip_existing import _project
 
 
@@ -28,10 +34,13 @@ def _fixture(tmp_path, monkeypatch):
         run = session.get(DockingRun, 1)
         run.run_id, run.protocol, run.protocol_hash, run.protocol_label = "old", old, old["hash"], "Vina exh=8"
         session.add(run)
-        for molecule in session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand == True)).all():
-            molecule.has_3d, molecule.molecule_type = True, "small_molecule"
-            session.add(molecule)
         session.commit()
+    mstore = StrataMoleculeStore(store)
+    mstore.update([
+        {"id": int(molecule.id), "has_3d": True, "molecule_type": "small_molecule"}
+        for molecule in mstore.iter_records()
+        if molecule.is_ligand
+    ])
     api = DockingAPI(SimpleNamespace(
         workspace=SimpleNamespace(project_db=store), _require_active_project=lambda: None, is_queue=lambda _name: False,
         track_chunk_items=lambda *_a, **_k: None,
@@ -46,8 +55,7 @@ def _fixture(tmp_path, monkeypatch):
 
 
 def _results(store):
-    with store.get_session() as session:
-        return list(session.exec(select(DockingResultRecord)).all())
+    return [DockingResultRecord(**row) for row in DockingResultStore(store).list()]
 
 
 def _docked_shard(store, tmp_path, *, protocol_hash: str, receptor_id: int = 1) -> str:
@@ -62,11 +70,17 @@ def _docked_shard(store, tmp_path, *, protocol_hash: str, receptor_id: int = 1) 
         writer.add(result_row({"ligand_molecule_id": 1, "receptor_molecule_id": receptor_id,
                                "score": -9.0}, smiles="C", engine="vina"))
     with store.get_session() as session:
-        session.add(CatalogFile(id=1, path="source.mshard", n_shards=1, n_records=5, n_active=5))
-        session.add(ScreeningTarget(docking_run_id=1, receptor_molecule_id=receptor_id,
-                                    engine="vina", state_keys=key))
+        cfile = CatalogFile(path="source.mshard", n_shards=1, n_records=5, n_active=5)
+        session.add(cfile)
         session.commit()
-    record_docked(store, key=key, shard_id=catalog_shard_id(1, 0), result_path=str(path))
+        session.refresh(cfile)
+        file_id = int(cfile.id)
+    strata_add(
+        store,
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=receptor_id,
+                        engine="vina", state_keys=key),
+    )
+    record_docked(store, key=key, shard_id=catalog_shard_id(file_id, 0), result_path=str(path))
     return key
 
 
@@ -121,16 +135,16 @@ def test_confirmed_change_deletes_old_docking_and_restarts_all_pairs(tmp_path, m
         docking_run_id(store, run_id="redocking", engine="vina", run_kind="redocking", protocol={"hash": "test"}),
         docking_run_id(store, run_id="other-program", engine="qvina", run_kind="screening", protocol={"hash": "qvina"}),
     ]
-    with store.get_session() as session:
-        session.add_all(DockingResultRecord(docking_run_id=run, receptor_molecule_id=1, ligand_molecule_id=3)
-                        for run in other_runs)
-        session.add(ScreeningTarget(docking_run_id=1, receptor_molecule_id=1, ligands_total=50))
-        session.commit()
+    strata_add(
+        store,
+        *(DockingResultRecord(docking_run_id=run, receptor_molecule_id=1, ligand_molecule_id=3)
+          for run in other_runs),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=1, ligands_total=50),
+    )
     api.run(program="vina", exhaustiveness=1, num_modes=3, replace_existing=True,
             output_dir=tmp_path / "out", batch_size=8, box_center=(0, 0, 0), box_size=(12, 12, 12))
     assert {row.docking_run_id for row in _results(store)} == set(other_runs)
-    with store.get_session() as session:
-        assert session.exec(select(ScreeningTarget)).all() == []
+    assert ScreeningTargetStore(store).list() == []
     assert calls[0]["total_chunks"] == 13  # all 100 pairs, rather than the previous 70 pending.
     assert calls[0]["params"]["engine_config"]["exhaustiveness"] == 1
     assert calls[0]["params"]["engine_config"]["num_modes"] == 3
@@ -175,9 +189,10 @@ def test_shard_replacement_clears_the_done_set_and_result_files(tmp_path, monkey
     api.run_shards(program="vina", exhaustiveness=1, replace_existing=True,
                    output_dir=tmp_path / "out", hit_threshold=0, hit_cap=5)
     assert _results(store) == [] and not fragment.exists()
+    assert ScreeningTargetStore(store).list() == []
     with store.get_session() as session:
-        assert session.exec(select(ScreeningTarget)).all() == []
-        assert len(session.exec(select(CatalogFile)).all()) == 1  # the library file, not its results
+        source_files = session.exec(select(CatalogFile).where(CatalogFile.role == "source")).all()
+        assert len(source_files) == 1  # the library file, not its results
     assert _done_shards(store, key) == set()
     # The docking beside the table's jobs, below them; its Top-N after it.
     assert len(calls) == 2 and calls[0]["priority"] == -1 and calls[1]["depends_on"] == ["job"]
@@ -186,9 +201,8 @@ def test_shard_replacement_clears_the_done_set_and_result_files(tmp_path, monkey
 
 def test_shard_results_alone_are_enough_to_detect_a_configuration_change(tmp_path, monkeypatch):
     api, store, old, _calls = _fixture(tmp_path, monkeypatch)
-    with store.get_session() as session:
-        session.exec(delete(DockingResultRecord))
-        session.commit()
+    rstore = DockingResultStore(store)
+    rstore.delete([int(row["id"]) for row in rstore.list()])
     _docked_shard(store, tmp_path, protocol_hash=old["hash"])
     with pytest.raises(DockingProtocolConflictError):
         api.check_protocol(program="vina", engine_config={"exhaustiveness": 1})

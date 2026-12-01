@@ -65,7 +65,10 @@ def export_pose_files(parent, runtime, objects) -> None:
 
 def export_molecules(parent, runtime, objects) -> None:
     """The selected molecules' structures (ligands, receptors) as a ZIP of files in their format."""
-    items = [(o.name, molecule_payload_id(o)) for o in objects or () if molecule_payload_id(o)]
+    items = []
+    for molecule in objects or ():
+        if source := getattr(molecule, "structure", None) or molecule_payload_id(molecule):
+            items.append((molecule.name, source))
     if not items:
         QMessageBox.information(parent, "Export structures", "Select at least one molecule to export.")
         return

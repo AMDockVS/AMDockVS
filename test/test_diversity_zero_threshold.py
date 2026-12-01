@@ -22,7 +22,7 @@ def test_a_zero_threshold_run_matches_its_one_cluster_preview(tmp_path, monkeypa
         runtime.create_project(name="zero_threshold", folder=tmp_path / "project")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\nCCCC c\nc1ccccc1 d\nCC(=O)O e\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], executor_name="thread"), timeout_s=120)
+        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], primary_context="reference", executor_name="thread"), timeout_s=120)
 
         preview = runtime.diversity.analyze(method="bitbirch", threshold=0.0)
         assert len(set(preview.labels)) == 1  # the preview: one cluster

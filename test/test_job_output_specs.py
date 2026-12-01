@@ -12,40 +12,12 @@ import pkgutil
 import amdockvs
 from amdockvs.core.jobs import JobDefinition
 
-# Why each one has no sink. If one gains one, this test fails and its line must be deleted.
+# Why each one has no sink or result_handler_factory. If one gains one, this test fails and its line must be deleted.
 WITHOUT_SINK = {
     "amdock_diagram_job": "writes no rows: it leaves PNG/SVG on disk.",
-    "amdock_shard_ligands_job": (
-        "declares a result_handler_factory instead: ShardImportWriter commits the parts workers "
-        "wrote to the shard catalog, then counts each batch from it. A table sink cannot commit "
-        "a container part."
-    ),
-    "amdock_shard_chemistry_job": (
-        "declares a result_handler_factory instead: ShardGenerationWriter writes the rows into "
-        "a generation nothing reads yet and flips the active pointer once, at the end. The "
-        "upsert-on-(source, shard_index) sink it replaced repointed the inventory one chunk at "
-        "a time, so a job that died mid-run left half the library on the new step."
-    ),
-    "amdock_dock_shards_job": (
-        "declares a result_handler_factory instead: ShardHitWriter holds the hit gate, which "
-        "counts across chunks and decides which scored ligands become molecules at all. A sink "
-        "would write every pose back, which is what the sharded mode exists to prevent."
-    ),
     "amdock_shard_fingerprints_job": (
         "writes no rows: each shard's fingerprints go to .npy files the clustering job that "
         "depends on it reads and deletes."
-    ),
-    "amdock_shard_top_n_job": (
-        "declares a result_handler_factory instead: TopNWriter ingests the ranked hits a worker "
-        "read and compressed; the rows go through the docking ingest, not a table sink."
-    ),
-    "amdock_promote_records_job": (
-        "declares a result_handler_factory instead: PromotionWriter inserts the molecules a worker "
-        "parsed, once each by (batch, record id), and the clustering rows of the ones a run lacks."
-    ),
-    "amdock_pack_rows_job": (
-        "writes no rows: workers pack transport shards on disk; the handler only lists their "
-        "names for the campaign manifest."
     ),
 }
 
@@ -63,4 +35,7 @@ def _job_definitions() -> dict[str, JobDefinition]:
 def test_every_job_declares_a_sink_or_is_whitelisted():
     jobs = _job_definitions()
     assert jobs, "no JobDefinition was found: the module walk is broken."
-    assert {name for name, job in jobs.items() if job.output_spec is None} == set(WITHOUT_SINK)
+    assert {
+        name for name, job in jobs.items()
+        if job.output_spec is None and job.result_handler_factory is None
+    } == set(WITHOUT_SINK)

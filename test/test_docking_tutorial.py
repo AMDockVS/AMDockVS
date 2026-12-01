@@ -244,16 +244,16 @@ def test_existing_project_opens_tabs_for_its_shards_and_results(practice):
     assert window.central_widget.open_view(LIGANDS_VIEW_ID) is not None
     assert window.central_widget.open_view(SHARDS_VIEW_ID) is None
     assert window.central_widget.open_view(COMPLEXES_VIEW_ID) is None
-    with runtime.workspace.project_db.get_session() as session:
-        session.add_all([
-            CatalogFile(id=1, path="example.mshard", n_shards=1, n_records=1, n_active=1),
-            DockingRun(id=1, engine="vina", protocol_hash="test"),
-            MoleculeRecord(id=1, name="Receptor", is_receptor=True),
-            MoleculeRecord(id=2, name="Ligand", is_ligand=True),
-        ])
-        session.flush()
-        session.add(DockingResultRecord(docking_run_id=1, receptor_molecule_id=1, ligand_molecule_id=2, score=-7.0))
-        session.commit()
+    from strata_seed import strata_add
+
+    strata_add(
+        runtime.workspace.project_db,
+        CatalogFile(id=1, path="example.mshard", n_shards=1, n_records=1, n_active=1),
+        DockingRun(id=1, engine="vina", protocol_hash="test"),
+        MoleculeRecord(id=1, name="Receptor", is_receptor=True),
+        MoleculeRecord(id=2, name="Ligand", is_ligand=True),
+        DockingResultRecord(docking_run_id=1, receptor_molecule_id=1, ligand_molecule_id=2, score=-7.0),
+    )
     window.views.sync_catalog_availability()
     window._open_default_views()
     assert window.central_widget.open_view(SHARDS_VIEW_ID) is not None
@@ -281,7 +281,8 @@ def test_sharded_project_without_ligand_rows_opens_shards_instead(practice):
     second.show()
     app.processEvents()
     assert second.central_widget.open_view(SHARDS_VIEW_ID) is not None
-    assert second.central_widget.open_view(LIGANDS_VIEW_ID) is None
+    # In Strata mode, Ligands opens directly over sharded libraries as well.
+    assert second.central_widget.open_view(LIGANDS_VIEW_ID) is not None
     assert second.central_widget.open_view(COMPLEXES_VIEW_ID) is None
     second.close()
     app.processEvents()
@@ -393,10 +394,13 @@ def test_tutorial_steps_wait_for_successful_jobs_and_prepared_data(practice, mon
     from amdockvs.models import MoleculeRecord
 
     def seed(role):
-        with runtime.workspace.project_db.get_session() as session:
-            session.add(MoleculeRecord(name=role, molecule_type="protein" if role == "receptor" else "small_molecule",
-                                       is_receptor=role == "receptor", is_ligand=role == "ligand", n_atoms=30))
-            session.commit()
+        from strata_seed import strata_add
+
+        strata_add(
+            runtime.workspace.project_db,
+            MoleculeRecord(name=role, molecule_type="protein" if role == "receptor" else "small_molecule",
+                           is_receptor=role == "receptor", is_ligand=role == "ligand", n_atoms=30),
+        )
 
     submit_import(tutorial, "receptor", ["rec-1", "rec-2"], monkeypatch)
     tutorial._job_finished("unrelated", "completed")
@@ -501,11 +505,13 @@ def test_tutorial_steps_wait_for_successful_jobs_and_prepared_data(practice, mon
 def test_preparing_before_activating_the_box_can_recover(practice, monkeypatch):
     app, runtime, window, _messages = practice
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     tutorial = start_simple_docking_tutorial(window)
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True))
-        session.commit()
+    strata_add(
+        runtime.workspace.project_db,
+        MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True),
+    )
     tutorial.receptor_loaded.emit()
     wait_until(app, lambda: tutorial.controller.current_step.id == "load-ligand")
     tutorial.ligand_loaded.emit()
@@ -547,15 +553,13 @@ def test_preparing_before_activating_the_box_can_recover(practice, monkeypatch):
 def test_another_molecules_box_does_not_satisfy_the_tutorial(practice):
     app, runtime, window, _messages = practice
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     tutorial = start_simple_docking_tutorial(window)
-    with runtime.workspace.project_db.get_session() as session:
-        receptor = MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True)
-        ligand = MoleculeRecord(name="SAR405", molecule_type="small_molecule", is_ligand=True)
-        session.add_all([receptor, ligand])
-        session.commit()
-        session.refresh(ligand)
-        ligand_id = int(ligand.id)
+    receptor = MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True)
+    ligand = MoleculeRecord(name="SAR405", molecule_type="small_molecule", is_ligand=True)
+    strata_add(runtime.workspace.project_db, receptor, ligand)
+    ligand_id = int(ligand.id)
     runtime.binding_sites.save_site(molecule_id=ligand_id, center=tuple(tutorial.example["grid_center"]),
                                     size=tuple(tutorial.example["grid_size"]), set_active=True)
     tutorial._grid_changed()
@@ -709,19 +713,22 @@ def test_import_finishing_while_on_the_previous_step_is_not_lost(practice, monke
     tutorial = start_simple_docking_tutorial(window)
     import amdockvs.ui.docking_tutorial as module
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     monkeypatch.setattr(module, "run_async", lambda fn, done, on_error=None: done(fn()))
     submit_import(tutorial, "receptor", ["rec"], monkeypatch)
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(MoleculeRecord(name="receptor", molecule_type="protein", is_receptor=True, n_atoms=30))
-        session.commit()
+    strata_add(
+        runtime.workspace.project_db,
+        MoleculeRecord(name="receptor", molecule_type="protein", is_receptor=True, n_atoms=30),
+    )
     tutorial._job_finished("rec", "completed")
     wait_until(app, lambda: tutorial.controller.current_step.id == "load-ligand")
     submit_import(tutorial, "ligand", ["lig"], monkeypatch)
     tutorial.controller.back()
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(MoleculeRecord(name="ligand", molecule_type="small_molecule", is_ligand=True, n_atoms=30))
-        session.commit()
+    strata_add(
+        runtime.workspace.project_db,
+        MoleculeRecord(name="ligand", molecule_type="small_molecule", is_ligand=True, n_atoms=30),
+    )
     tutorial._job_finished("lig", "completed")
     assert tutorial.controller.current_step.id == "load-receptor"
     tutorial.controller.next()

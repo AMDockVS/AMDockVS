@@ -3,11 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
-from ms_flow.query import db_pages
+from amdockvs.project.strata_query import strata_pages as db_pages
 
 from amdockvs.docking.preparation.jobs import scope_spec
 from amdockvs.models import BindingSite, MoleculeRecord, ReceptorPrep
 from amdockvs.ui.tools.binding_sites.box import GridBoxSettingDockWidget
+from strata_seed import strata_add
 from test_receptor_missing_3d import _answer_dialog, _settle, receptor_studio  # noqa: F401 - shared fixture
 
 
@@ -16,19 +17,35 @@ def box_scene(receptor_studio, monkeypatch):
     scene = receptor_studio
     store = scene.runtime.workspace.project_db
     payload = scene.runtime.molecules.get(scene.ids[0]).current_payload_id
-    with store.get_session() as session:
-        rows = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True,
-                               has_3d=True, current_payload_id=payload)
-                for name in ("no box", "inactive box", "undefined box", "outside scope")]
-        session.add_all(rows)
-        session.commit()
-        for row in rows:
-            session.refresh(row)
-        scene.no_box, scene.inactive, scene.undefined, scene.outside = [row.id for row in rows]
-        session.add(BindingSite(molecule_id=scene.inactive, name="Saved box", is_active=False,
-                                center_x=0, center_y=0, center_z=0, size_x=20, size_y=20, size_z=20))
-        session.add(BindingSite(molecule_id=scene.undefined, name="Incomplete box", is_active=True))
-        session.commit()
+    rows = strata_add(
+        store,
+        [
+            MoleculeRecord(
+                name=name,
+                molecule_type="protein",
+                is_receptor=True,
+                has_3d=True,
+                current_payload_id=payload,
+            )
+            for name in ("no box", "inactive box", "undefined box", "outside scope")
+        ],
+    )
+    scene.no_box, scene.inactive, scene.undefined, scene.outside = [row.id for row in rows]
+    strata_add(
+        store,
+        BindingSite(
+            molecule_id=scene.inactive,
+            name="Saved box",
+            is_active=False,
+            center_x=0,
+            center_y=0,
+            center_z=0,
+            size_x=20,
+            size_y=20,
+            size_z=20,
+        ),
+        BindingSite(molecule_id=scene.undefined, name="Incomplete box", is_active=True),
+    )
     scene.selected = [scene.ids[0], scene.ids[1], scene.no_box, scene.inactive, scene.undefined]
     scene.window.selection.set("receptor", scene.selected)
     monkeypatch.setattr(scene.studio, "_ask_missing_receptor_3d", lambda *_args: "continue")
@@ -37,10 +54,13 @@ def box_scene(receptor_studio, monkeypatch):
 
 def _mark_prepared(scene):
     payload = scene.runtime.molecules.get(scene.ids[0]).current_payload_id
-    with scene.runtime.workspace.project_db.get_session() as session:
-        for molecule_id in [scene.ids[0], scene.no_box, scene.inactive, scene.undefined]:
-            session.add(ReceptorPrep(receptor_molecule_id=molecule_id, family="ad4", rigid_payload_id=payload))
-        session.commit()
+    strata_add(
+        scene.runtime.workspace.project_db,
+        [
+            ReceptorPrep(receptor_molecule_id=molecule_id, family="ad4", rigid_payload_id=payload)
+            for molecule_id in [scene.ids[0], scene.no_box, scene.inactive, scene.undefined]
+        ],
+    )
 
 
 def test_continue_counts_missing_inactive_and_undefined_boxes_but_prepares_all_3d(box_scene):

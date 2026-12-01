@@ -176,16 +176,13 @@ def test_receptor_cofactors_names_what_preparation_would_leave_out(tmp_path, mon
         patch.setattr(type(runtime.docking), "_receptor_cofactor_codes", no_structure_reads)
         assert runtime.docking.receptor_cofactors() == found
 
-    # A receptor with no record (made some other way) is read instead, and still counted.
-    from amdockvs.models import MoleculeRecord
+    from amdockvs.project.strata_store import StrataMoleculeStore
 
-    with runtime.workspace.project_db.get_session() as session:
-        record = session.get(MoleculeRecord, next(iter(found)))
-        extra = dict(record.extra_data)
-        extra["structure"] = {key: value for key, value in extra["structure"].items() if key != "components"}
-        record.extra_data = extra
-        session.add(record)
-        session.commit()
+    mstore = StrataMoleculeStore(runtime.workspace.project_db)
+    record = mstore.get(next(iter(found)))
+    extra = dict(record.extra_data)
+    extra["structure"] = {key: value for key, value in extra["structure"].items() if key != "components"}
+    mstore.update([{"id": int(record.id), "extra_data": extra}])
     assert runtime.docking.receptor_cofactors() == found
 
 

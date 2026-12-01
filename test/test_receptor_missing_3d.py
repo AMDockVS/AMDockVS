@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
-from ms_flow.query import db_pages
+from amdockvs.project.strata_query import strata_pages as db_pages
 
 from amdockvs.docking.preparation.jobs import scope_spec
 from amdockvs.models import BindingSite, MoleculeRecord
@@ -31,20 +31,35 @@ def receptor_studio(tmp_path, monkeypatch):
         runtime.create_project(name="receptor_3d", folder=tmp_path / "project", description="")
         store = runtime.workspace.project_db
         payload = seed_payload(store, "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n", "pdb")
-        with store.get_session() as session:
-            rows = [
-                MoleculeRecord(name=name, molecule_type="protein", is_receptor=True,
-                               has_3d=has_3d, current_payload_id=payload if has_3d else None)
+        from strata_seed import strata_add
+
+        rows = strata_add(
+            store,
+            [
+                MoleculeRecord(
+                    name=name,
+                    molecule_type="protein",
+                    is_receptor=True,
+                    has_3d=has_3d,
+                    current_payload_id=payload if has_3d else None,
+                )
                 for name, has_3d in [("structured", True), ("sequence", False), ("outside scope", False)]
-            ]
-            session.add_all(rows)
-            session.commit()
-            for row in rows:
-                session.refresh(row)
-            ids = [row.id for row in rows]
-            session.add(BindingSite(molecule_id=ids[0], is_active=True,
-                                    center_x=0, center_y=0, center_z=0, size_x=20, size_y=20, size_z=20))
-            session.commit()
+            ],
+        )
+        ids = [row.id for row in rows]
+        strata_add(
+            store,
+            BindingSite(
+                molecule_id=ids[0],
+                is_active=True,
+                center_x=0,
+                center_y=0,
+                center_z=0,
+                size_x=20,
+                size_y=20,
+                size_z=20,
+            ),
+        )
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
         window.selection.set("receptor", ids[:2])
@@ -158,29 +173,41 @@ def test_escape_keeps_the_existing_skip_path_for_an_all_sequence_scope(receptor_
 
 @pytest.mark.parametrize("box_state", ["missing", "inactive", "undefined", "active"])
 def test_prepared_receptors_stay_selectable_until_their_box_is_ready(receptor_studio, box_state):
-    from sqlmodel import select
     from amdockvs.models import ReceptorPrep
+    from amdockvs.project.strata_query import strata_query_rows
+    from amdockvs.project.strata_store import BindingSiteStore, StrataMoleculeStore
+    from strata_seed import strata_add
 
     scene = receptor_studio
     store = scene.runtime.workspace.project_db
-    with store.get_session() as session:
-        receptor = session.get(MoleculeRecord, scene.ids[0])
-        session.add(ReceptorPrep(receptor_molecule_id=int(receptor.id), family="ad4",
-                                 rigid_payload_id=receptor.current_payload_id))
-        site = session.exec(select(BindingSite).where(BindingSite.molecule_id == receptor.id)).one()
-        if box_state == "missing":
-            session.delete(site)
-        elif box_state == "inactive":
-            site.is_active = False
-            session.add(site)
-        elif box_state == "undefined":
-            site.size_x = None
-            session.add(site)
-        session.commit()
+    receptor = StrataMoleculeStore(store).get(scene.ids[0])
+    strata_add(
+        store,
+        ReceptorPrep(
+            receptor_molecule_id=int(receptor.id),
+            family="ad4",
+            rigid_payload_id=receptor.current_payload_id,
+        ),
+    )
+    bs_store = BindingSiteStore(store)
+    (site,) = bs_store.list_records(molecule_id=int(receptor.id))
+    if box_state == "missing":
+        bs_store.delete([int(site.id)])
+    elif box_state == "inactive":
+        site.is_active = False
+        bs_store.upsert([site.model_dump(mode="python")])
+    elif box_state == "undefined":
+        site.size_x = None
+        bs_store.upsert([site.model_dump(mode="python")])
     clause = scene.studio._unprepared_clause("receptor")
     assert clause is not None
-    with store.get_session() as session:
-        shown = session.exec(select(MoleculeRecord.id).where(clause)).all()
+    rows = strata_query_rows(
+        store,
+        f"SELECT main.id FROM amd_molecules AS main WHERE {clause.sql}",
+        clause.params,
+        tables=clause.tables,
+    )
+    shown = [int(r["id"]) for r in rows]
     assert (scene.ids[0] in shown) == (box_state != "active")
     assert scene.ids[1] in shown  # an unprepared row remains visible
 

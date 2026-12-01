@@ -9,10 +9,10 @@ from itertools import batched
 import json
 
 import numpy as np
-from sqlmodel import select
+from ms_flow.core.database import resolve_project_store
 
-from amdockvs.models import DescriptorBlockRecord, FingerprintRecord
 from amdockvs.models.descriptors import FingerprintType
+from amdockvs.project.strata_store import DescriptorBlockStore, FingerprintStore
 
 
 def _with_features(rows, project_db):
@@ -22,27 +22,43 @@ def _with_features(rows, project_db):
         yield from ((row, payloads.get(row.payload_id)) for row in group)
 
 
+def _resolve_db(session_or_db, project_db):
+    return resolve_project_store(project_db if project_db is not None else session_or_db)
+
+
 def fingerprint_matrix(session, ids, *, radius: int, nbits: int, project_db=None) -> dict[int, np.ndarray]:
     """molecule_id -> 0/1 vector unpacked from the stored Morgan bitstring bytes (no RDKit)."""
+    db = _resolve_db(session, project_db)
     fp_type = FingerprintType.ECFP6 if int(radius) >= 3 else FingerprintType.ECFP4
-    statement = (
-        select(FingerprintRecord)
-        .where(FingerprintRecord.fp_type == fp_type)
-        .where(FingerprintRecord.nbits == int(nbits))
-        .where(FingerprintRecord.radius == int(radius))
+    id_list = None if ids is None else [int(i) for i in ids]
+    if id_list is not None and not id_list:
+        return {}
+    raw_rows = FingerprintStore(db).list(
+        molecule_ids=id_list,
+        fp_type=fp_type,
+        nbits=int(nbits),
+        radius=int(radius),
     )
-    if ids is not None:
-        statement = statement.where(FingerprintRecord.molecule_id.in_([int(i) for i in ids]))
-    return {int(rec.molecule_id): np.frombuffer(raw if raw is not None else rec.fp_binary, dtype=np.uint8) - ord("0")
-            for rec, raw in _with_features(session.exec(statement), project_db)}
+    records = [FingerprintStore.to_record(r) for r in raw_rows]
+    return {
+        int(rec.molecule_id): np.frombuffer(raw if raw is not None else rec.fp_binary, dtype=np.uint8) - ord("0")
+        for rec, raw in _with_features(records, db)
+    }
 
 
 def rdkit2d_blocks(session, ids, *, project_db=None) -> dict[int, dict[str, float]]:
     """{molecule_id: {descriptor: value}} for the molecules whose RDKit 2D block is stored."""
-    rows = session.exec(select(DescriptorBlockRecord).where(DescriptorBlockRecord.block == "rdkit2d")
-                        .where(DescriptorBlockRecord.molecule_id.in_([int(i) for i in ids] or [0])))
-    return {int(r.molecule_id): json.loads(raw) if raw is not None else dict(r.values_json)
-            for r, raw in _with_features(rows, project_db) if raw is not None or r.values_json}
+    db = _resolve_db(session, project_db)
+    id_list = [int(i) for i in ids]
+    if not id_list:
+        return {}
+    raw_rows = DescriptorBlockStore(db).list(molecule_ids=id_list, block="rdkit2d")
+    records = [DescriptorBlockStore.to_record(r) for r in raw_rows]
+    return {
+        int(r.molecule_id): json.loads(raw) if raw is not None else dict(r.values_json)
+        for r, raw in _with_features(records, db)
+        if raw is not None or r.values_json
+    }
 
 
 def design_matrix(session, ids, *, kind: str, names, fp_radius: int, fp_nbits: int, project_db=None):

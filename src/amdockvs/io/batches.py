@@ -64,25 +64,54 @@ def duplicate_imports(project_db, files: Iterable[str | Path]) -> list[str]:
     Batch counters describe import history, so they survive deletion of the imported records.
     History alone must not prevent importing a deleted file again.
     """
+    from amdockvs.project.strata_query import strata_query_rows
+
     digests = {f: quick_hash(f) for f in map(resolved_path, files)}
-    role = func.coalesce(ImportBatch.extra["role"].as_string(), "")
-    read: dict[str, int] = {}
+    if not digests:
+        return []
+    unique_hashes = list(set(digests.values()))
+    batches: list[ImportBatch] = []
+    shard_batches: set[int] = set()
     with project_db.get_session() as session:
-        for part in _chunks(list(set(digests.values()))):
-            read.update(session.execute(
-                select(ImportBatch.quick_hash, func.max(ImportBatch.n_records))
-                .where(col(ImportBatch.quick_hash).in_(part))
-                .where(or_(
-                    select(MoleculeRecord.id)
-                    .where(MoleculeRecord.import_batch_id == ImportBatch.id)
-                    # A receptor batch also contains cocrystal reference ligands. Those
-                    # alone do not mean the receptor is still present after deletion.
-                    .where(or_(role != "receptor", MoleculeRecord.is_receptor.is_(True)))
-                    .exists(),
-                    select(CatalogFile.id).where(_holds_batch(ImportBatch.id)).exists(),
-                ))
-                .group_by(ImportBatch.quick_hash)
-            ).all())
+        for part in _chunks(unique_hashes):
+            batches.extend(
+                session.execute(
+                    select(ImportBatch).where(col(ImportBatch.quick_hash).in_(part))
+                ).scalars().all()
+            )
+        if batches:
+            # Find which batch IDs are still referenced by any ms_containers.scopes
+            scope_rows = session.execute(select(CatalogFile.scopes)).scalars().all()
+            for raw_scopes in scope_rows:
+                for token in str(raw_scopes or "").split(","):
+                    token = token.strip()
+                    if token.isdigit():
+                        shard_batches.add(int(token))
+    if not batches:
+        return []
+
+    batch_ids = [int(b.id) for b in batches if b.id is not None]
+    ph = ", ".join("?" for _ in batch_ids)
+    mol_presence = strata_query_rows(
+        project_db,
+        f"SELECT import_batch_id, BOOL_OR(is_receptor) AS has_receptor "
+        f"FROM amd_molecules WHERE import_batch_id IN ({ph}) GROUP BY import_batch_id",
+        batch_ids,
+    )
+    by_batch = {int(r["import_batch_id"]): bool(r["has_receptor"]) for r in mol_presence if r.get("import_batch_id") is not None}
+
+    read: dict[str, int] = {}
+    for b in batches:
+        bid = int(b.id)
+        role = str((b.extra or {}).get("role") or "")
+        alive = False
+        if bid in shard_batches:
+            alive = True
+        elif bid in by_batch:
+            alive = True if role != "receptor" else by_batch[bid]
+        if alive:
+            prev = read.get(b.quick_hash, 0)
+            read[b.quick_hash] = max(prev, int(b.n_records or 0))
     return [f for f, d in digests.items() if d in read and int(read[d]) >= count_import_records(f)]
 
 
@@ -162,18 +191,34 @@ def stamp_job(project_db, batch_ids: Iterable[int], job_id: str) -> None:
 def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool) -> None:
     """Count what each batch wrote. A completed job read the whole file; one that stopped read
     up to its last written record — a floor, which is all `duplicate_imports` needs."""
+    from amdockvs.project.strata_query import strata_query_rows
+
+    bmap = dict(batch_ids or {})
+    if not bmap:
+        return
+    ids = [int(bid) for bid in bmap.values() if bid is not None]
+    counts_by_batch: dict[int, tuple[int, int | None]] = {}
+    if ids:
+        ph = ", ".join("?" for _ in ids)
+        for row in strata_query_rows(
+            project_db,
+            f"SELECT import_batch_id, COUNT(*) AS cnt, MAX(source_index) AS last_idx "
+            f"FROM amd_molecules WHERE import_batch_id IN ({ph}) GROUP BY import_batch_id",
+            ids,
+        ):
+            bid = row.get("import_batch_id")
+            if bid is not None:
+                counts_by_batch[int(bid)] = (int(row["cnt"] or 0), row["last_idx"])
+
     with project_db.get_session() as session:
-        for path, batch_id in dict(batch_ids or {}).items():
+        for path, batch_id in bmap.items():
             batch = session.get(ImportBatch, int(batch_id))
             if batch is None:
                 continue
             if batch.kind == ImportKind.SHARDS:
                 written, last = batch.n_imported, None  # counted from the catalog (`set_imported`)
             else:
-                written, last = session.execute(
-                    select(func.count(), func.max(MoleculeRecord.source_index))
-                    .where(MoleculeRecord.import_batch_id == batch.id)
-                ).one()
+                written, last = counts_by_batch.get(int(batch.id), (0, None))
             batch.n_imported = int(written or 0)
             if completed and Path(path).is_file():
                 batch.n_records = count_import_records(path)
@@ -183,10 +228,17 @@ def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool)
 
 
 def batch_field(model, name: str):
-    """A column of the row's import batch, as a correlated scalar subquery (catalog columns).
-    A catalog file holds the shards of many batches: its first one, and ``(+N)`` for the rest."""
+    """A column of the row's import batch, as a StrataExpr (for Strata models) or a correlated
+    SQLAlchemy scalar subquery (for SQLite CatalogFile).
+    """
     if model is not CatalogFile:
-        return select(getattr(ImportBatch, name)).where(ImportBatch.id == model.import_batch_id).scalar_subquery()
+        from amdockvs.project.strata_query import StrataExpr
+
+        col_name = "source" if name == "source" else "format"
+        return StrataExpr(
+            f"(SELECT b.{col_name} FROM amd_import_batches b WHERE b.id = main.import_batch_id LIMIT 1)",
+            tables=("amd_import_batches",),
+        )
     scopes = model.scopes
     listed = scopes + literal(",")
     first = cast(func.substr(listed, 1, func.instr(listed, ",") - 1), String)

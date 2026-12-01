@@ -18,8 +18,9 @@ from ms_flow.core.data import catalog, states
 from sqlmodel import select
 
 from amdockvs.docking.results.dataset import DONE_KIND, payload_part, result_roles
-from amdockvs.models import DockingRun, ScreeningTarget
+from amdockvs.models import DockingRun
 from amdockvs.core.vocab import TargetState
+from amdockvs.project.strata_store import ScreeningTargetStore
 
 
 def plan_targets(
@@ -30,16 +31,7 @@ def plan_targets(
     ligands_total: int,
     engine: str = "",
 ) -> int:
-    """One row per scheduled receptor. Idempotent: re-planning a run updates its plan.
-
-    A receptor may bring `ligands_done`: how many of the run's OWN ligands were already docked
-    when it was planned (what "Skip pairs already docked" takes out of its work). Docked counts
-    from there, so it speaks of the selection and of nothing else. It may also bring its own
-    `ligands_total`, which is what a receptor docked in several of its sites needs: its work is
-    the library once per site.
-
-    One row per receptor, whatever its sites: progress is the receptor's, summed over them, and
-    `state_keys` names the key of each of them (`state_key`), which is where its results are."""
+    """One row per scheduled receptor. Idempotent: re-planning a run updates its plan."""
     rows: dict[int, dict[str, Any]] = {}
     for receptor in receptors:
         receptor_id = int(receptor.get("receptor_id") or 0)
@@ -53,24 +45,29 @@ def plan_targets(
             merged.setdefault("state_keys", set()).add(str(receptor["state_key"]))
     if not rows:
         return 0
-    with project_db.get_session() as session:
-        for receptor_id, receptor in rows.items():
-            existing = session.exec(
-                select(ScreeningTarget).where(
-                    ScreeningTarget.docking_run_id == int(docking_run_id),
-                    ScreeningTarget.receptor_molecule_id == receptor_id,
-                )
-            ).first() or ScreeningTarget(docking_run_id=int(docking_run_id), receptor_molecule_id=receptor_id)
-            existing.receptor_name = str(receptor.get("receptor_name") or existing.receptor_name)
-            existing.engine = str(engine or existing.engine)
-            existing.ligands_total = int(receptor.get("ligands_total") or ligands_total)
-            if receptor.get("ligands_done") is not None:
-                existing.ligands_done = int(receptor["ligands_done"])
-            if receptor.get("state_keys"):
-                existing.state_keys = ",".join(sorted(receptor["state_keys"] | set(filter(None, existing.state_keys.split(",")))))
-            existing.state = TargetState.SCHEDULED
-            session.add(existing)
-        session.commit()
+    store = ScreeningTargetStore(project_db)
+    existing_map = {
+        int(r["receptor_entity_id"]): r
+        for r in store.list(docking_run_id=int(docking_run_id))
+    }
+    upserts = []
+    for receptor_id, receptor in rows.items():
+        prev = existing_map.get(receptor_id, {})
+        prev_keys = set(filter(None, str(prev.get("state_keys") or "").split(",")))
+        merged_keys = sorted(receptor.get("state_keys", set()) | prev_keys)
+        upserts.append({
+            "docking_run_id": int(docking_run_id),
+            "receptor_entity_id": receptor_id,
+            "receptor_name": str(receptor.get("receptor_name") or prev.get("receptor_name") or ""),
+            "engine": str(engine or prev.get("engine") or ""),
+            "ligands_total": int(receptor.get("ligands_total") or ligands_total),
+            "ligands_done": int(receptor["ligands_done"]) if receptor.get("ligands_done") is not None else int(prev.get("ligands_done") or 0),
+            "hits": int(prev.get("hits") or 0),
+            "imported": int(prev.get("imported") or 0),
+            "state_keys": ",".join(merged_keys),
+            "state": TargetState.SCHEDULED,
+        })
+    store.upsert(upserts)
     return len(rows)
 
 
@@ -78,54 +75,56 @@ def advance_target(project_db, *, docking_run_id: int, receptor_id: int, scored:
                    imported: int = 0) -> None:
     """One chunk came back for this receptor. Additive, so a crash-resume cannot double-count
     what it never wrote. `imported` alone is the top-N landing as rows at the end: no state change."""
-    with project_db.get_session() as session:
-        row = session.exec(
-            select(ScreeningTarget).where(
-                ScreeningTarget.docking_run_id == int(docking_run_id),
-                ScreeningTarget.receptor_molecule_id == int(receptor_id),
-            )
-        ).first()
-        if row is None:
-            return
-        row.ligands_done += max(0, int(scored))
-        row.hits += max(0, int(hits))
-        row.imported += max(0, int(imported))
-        if scored or hits:
-            row.state = TargetState.RUNNING
-        session.add(row)
-        session.commit()
+    store = ScreeningTargetStore(project_db)
+    found = store.list(docking_run_id=int(docking_run_id), receptor_entity_id=int(receptor_id))
+    if not found:
+        return
+    row = dict(found[0])
+    row["ligands_done"] = int(row.get("ligands_done") or 0) + max(0, int(scored))
+    row["hits"] = int(row.get("hits") or 0) + max(0, int(hits))
+    row["imported"] = int(row.get("imported") or 0) + max(0, int(imported))
+    if scored or hits:
+        row["state"] = TargetState.RUNNING
+    store.upsert([row])
 
 
 def finish_run(project_db, *, docking_run_id: int | None) -> None:
     """The campaign closed: every receptor of this run is done, however far it got."""
-    with project_db.get_session() as session:
-        for row in session.exec(select(ScreeningTarget).where(ScreeningTarget.docking_run_id == docking_run_id)).all():
-            row.state = TargetState.DONE
-            session.add(row)
-        session.commit()
+    if docking_run_id is None:
+        return
+    store = ScreeningTargetStore(project_db)
+    rows = [{**r, "state": TargetState.DONE} for r in store.list(docking_run_id=int(docking_run_id))]
+    if rows:
+        store.upsert(rows)
 
 
 def reopen_run(project_db, *, docking_run_id: int | None) -> None:
     """A stopped run submitted again (Resume): its receptors that stopped are scheduled again."""
-    with project_db.get_session() as session:
-        for row in session.exec(select(ScreeningTarget).where(
-                ScreeningTarget.docking_run_id == docking_run_id,
-                ScreeningTarget.state.in_((TargetState.CANCELED, TargetState.FAILED)))).all():
-            row.state = TargetState.SCHEDULED
-            session.add(row)
-        session.commit()
+    if docking_run_id is None:
+        return
+    store = ScreeningTargetStore(project_db)
+    rows = [
+        {**r, "state": TargetState.SCHEDULED}
+        for r in store.list(docking_run_id=int(docking_run_id), states=(TargetState.CANCELED, TargetState.FAILED))
+    ]
+    if rows:
+        store.upsert(rows)
 
 
 def stop_run(project_db, *, docking_run_id: int | None, state: str) -> None:
     """Expose a terminal job failure/cancellation in the campaign rows."""
     if state not in (TargetState.CANCELED, TargetState.FAILED):
         raise ValueError(f"Unsupported stopped campaign state: {state}")
-    with project_db.get_session() as session:
-        for row in session.exec(select(ScreeningTarget).where(ScreeningTarget.docking_run_id == docking_run_id)).all():
-            if row.state not in (TargetState.DONE, TargetState.FAILED, TargetState.CANCELED):
-                row.state = state
-                session.add(row)
-        session.commit()
+    if docking_run_id is None:
+        return
+    store = ScreeningTargetStore(project_db)
+    rows = [
+        {**r, "state": state}
+        for r in store.list(docking_run_id=int(docking_run_id))
+        if r.get("state") not in (TargetState.DONE, TargetState.FAILED, TargetState.CANCELED)
+    ]
+    if rows:
+        store.upsert(rows)
 
 
 def done_shards(project_db, key: str, *, narrowed_by: str = "") -> set[int]:
@@ -137,16 +136,7 @@ def done_shards(project_db, key: str, *, narrowed_by: str = "") -> set[int]:
 def record_docked(project_db, *, key: str, shard_id: int, result_path: str = "", part: str = "",
                   narrowed_by: str = "", generation_id: int | None = None, force: bool = False,
                   writer=None, done_ids=None, failed_ids=None) -> bool:
-    """One shard docked for `key`: its two result parts (`result_path`, the summary, and the payload
-    beside it) committed into the key's containers, then the shard into the done-set (that order: a
-    crash in between docks it again, and `part` — the run's id of this task — makes the commit of a
-    replay a no-op). False when it was already recorded — a replay — and nothing is written; `force`
-    (a forced re-dock, whose shards are done already) records it anyway. `writer`: the parent's
-    `PairWriter` of the key, kept open over a run; one of its own (the parts' folder's parent) without.
-    `done_ids`/`failed_ids`: the shard's ligands docked and not, as the worker named them; without
-    them the shard counts done with unknown ligand counts.
-
-    The done-set is held per process by `states` (read whole once, then its new pieces)."""
+    """One shard docked for `key`."""
     from uuid import uuid4
 
     path = Path(str(result_path or ""))
@@ -181,41 +171,48 @@ def record_docked(project_db, *, key: str, shard_id: int, result_path: str = "",
 
 def target_keys(project_db, docking_run_ids: Iterable[int], *, receptor_id: int | None = None) -> set[str]:
     """The keys the targets of these runs docked under (of one receptor, with `receptor_id`)."""
-    statement = select(ScreeningTarget.state_keys).where(
-        ScreeningTarget.docking_run_id.in_([int(run) for run in docking_run_ids]))
-    if receptor_id is not None:
-        statement = statement.where(ScreeningTarget.receptor_molecule_id == int(receptor_id))
-    with project_db.get_session() as session:
-        return {key for keys in session.exec(statement).all() for key in str(keys or "").split(",") if key}
+    run_ids = [int(run) for run in docking_run_ids]
+    if not run_ids:
+        return set()
+    rows = ScreeningTargetStore(project_db).list(
+        docking_run_ids=run_ids,
+        receptor_entity_id=int(receptor_id) if receptor_id is not None else None,
+    )
+    return {key for row in rows for key in str(row.get("state_keys") or "").split(",") if key}
 
 
 def list_targets(project_db, *, run_id: str | None = None, active_only: bool = False) -> list[dict[str, Any]]:
     """The campaign as rows for a table: receptor, ligands done of total, hits."""
-    statement = select(ScreeningTarget, DockingRun.run_id).join(DockingRun, DockingRun.id == ScreeningTarget.docking_run_id)
-    if run_id:
-        statement = statement.where(DockingRun.run_id == str(run_id))
-    if active_only:
-        statement = statement.where(ScreeningTarget.state.in_((TargetState.SCHEDULED, TargetState.RUNNING)))
     with project_db.get_session() as session:
-        rows = session.exec(statement.order_by(ScreeningTarget.id)).all()
-        return [
-            {
-                "id": row.id,
-                "run_id": submit_id,
-                "docking_run_id": row.docking_run_id,
-                "receptor_molecule_id": row.receptor_molecule_id,
-                "receptor_name": row.receptor_name,
-                "engine": row.engine,
-                "ligands_total": row.ligands_total,
-                "ligands_done": row.ligands_done,
-                "pending": max(0, int(row.ligands_total) - int(row.ligands_done)),
-                "hits": row.hits,
-                "imported": row.imported,
-                "state": row.state,
-                "state_keys": row.state_keys,
-            }
-            for row, submit_id in rows
-        ]
+        run_stmt = select(DockingRun.id, DockingRun.run_id)
+        if run_id:
+            run_stmt = run_stmt.where(DockingRun.run_id == str(run_id))
+        run_map = {int(rid): str(submit) for rid, submit in session.exec(run_stmt).all() if rid is not None}
+    if not run_map:
+        return []
+    rows = ScreeningTargetStore(project_db).list(
+        docking_run_ids=list(run_map.keys()),
+        states=(TargetState.SCHEDULED, TargetState.RUNNING) if active_only else None,
+    )
+    rows.sort(key=lambda r: (int(r["docking_run_id"]), int(r["receptor_entity_id"])))
+    return [
+        {
+            "id": None,
+            "run_id": run_map.get(int(row["docking_run_id"]), ""),
+            "docking_run_id": int(row["docking_run_id"]),
+            "receptor_molecule_id": int(row["receptor_entity_id"]),
+            "receptor_name": str(row.get("receptor_name") or ""),
+            "engine": str(row.get("engine") or ""),
+            "ligands_total": int(row.get("ligands_total") or 0),
+            "ligands_done": int(row.get("ligands_done") or 0),
+            "pending": max(0, int(row.get("ligands_total") or 0) - int(row.get("ligands_done") or 0)),
+            "hits": int(row.get("hits") or 0),
+            "imported": int(row.get("imported") or 0),
+            "state": str(row.get("state") or ""),
+            "state_keys": str(row.get("state_keys") or ""),
+        }
+        for row in rows
+    ]
 
 
 __all__ = [

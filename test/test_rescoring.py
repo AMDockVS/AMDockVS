@@ -120,6 +120,7 @@ def test_the_rescoring_job_plans_a_run_of_its_own_over_the_stored_poses(tmp_path
     from ms_flow.core.database.project import ProjectStore
     from payload_seed import seed_payload
     from sqlmodel import select
+    from strata_seed import strata_add
 
     from amdockvs.core.constants import SERIES_POSES
     from amdockvs.docking.rescore_jobs import RescoreJobSpec
@@ -128,33 +129,37 @@ def test_the_rescoring_job_plans_a_run_of_its_own_over_the_stored_poses(tmp_path
     from amdockvs.models.molecules import MoleculeRecord
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    with store.get_session() as session:
+    try:
         receptor = MoleculeRecord(name="rec", is_receptor=True)
         ligand = MoleculeRecord(name="lig", is_ligand=True)
-        session.add_all([receptor, ligand])
-        session.commit()
+        strata_add(store, receptor, ligand)
         boxed = BindingSite(molecule_id=receptor.id, is_active=True, center_x=1.0, center_y=2.0,
                             center_z=3.0, size_x=20.0, size_y=20.0, size_z=20.0)
         empty = BindingSite(molecule_id=receptor.id, name="undefined")
-        session.add_all([boxed, empty])
-        session.commit()
+        strata_add(store, boxed, empty)
         run = docking_run_id(store, run_id="src", engine="vina", run_kind="screening",
                              protocol={"hash": "h", "program": "vina", "label": "Vina"})
-        for site in (boxed.id, empty.id):
-            session.add(DockingResult(
-                receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, docking_run_id=run,
-                binding_site_id=site, pose_rank=1, score=-8.0,
-                pose_payload_id=seed_payload(store, f"pose {site}\n", "sdf", SERIES_POSES)))
-        session.commit()
+        strata_add(
+            store,
+            [
+                DockingResult(
+                    receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, docking_run_id=run,
+                    binding_site_id=site, pose_rank=1, score=-8.0,
+                    pose_payload_id=seed_payload(store, f"pose {site}\n", "sdf", SERIES_POSES),
+                )
+                for site in (boxed.id, empty.id)
+            ],
+        )
 
-    chunks = list(RescoreJobSpec.build_chunks({"function": "vinardo"}, {"project_db": store}))
+        chunks = list(RescoreJobSpec.build_chunks({"function": "vinardo"}, {"project_db": store}))
 
-    assert len(chunks) == 1 and len(chunks[0]["rows"]) == 1  # the site with no box was skipped
-    row = chunks[0]["rows"][0]
-    assert row["box_center"] == [1.0, 2.0, 3.0] and str(row["pose_path"]).endswith(".sdf")
-    with store.get_session() as session:
-        runs = {r.id: r for r in session.exec(select(DockingRun)).all()}
-    new = runs[chunks[0]["docking_run_id"]]
-    assert new.id != run and new.protocol["rescoring"] == [{"program": "vinardo"}]
-    assert new.protocol["hash"] != "h" and new.protocol["label"] == "Vina + vinardo"
-    store.dispose()
+        assert len(chunks) == 1 and len(chunks[0]["rows"]) == 1  # the site with no box was skipped
+        row = chunks[0]["rows"][0]
+        assert row["box_center"] == [1.0, 2.0, 3.0] and str(row["pose_path"]).endswith(".sdf")
+        with store.get_session() as session:
+            runs = {r.id: r for r in session.exec(select(DockingRun)).all()}
+        new = runs[chunks[0]["docking_run_id"]]
+        assert new.id != run and new.protocol["rescoring"] == [{"program": "vinardo"}]
+        assert new.protocol["hash"] != "h" and new.protocol["label"] == "Vina + vinardo"
+    finally:
+        store.dispose()

@@ -18,9 +18,14 @@ from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.core.normalize import PathLike
 from amdockvs.core.payloads import payload_store, structure_payload
 from amdockvs.core.vocab import ReprType
-from amdockvs.models import MoleculeRecord, MoleculeRepresentation, QSARModelMemberRecord, QSARModelRecord
+from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
+from amdockvs.project.strata_store import (
+    MoleculeRepresentationStore,
+    QSARModelMemberStore,
+    StrataMoleculeStore,
+)
 from amdockvs.qsar.activities import _structural_keys_from_row
 from amdockvs.qsar.features import fingerprint_matrix, rdkit2d_blocks
 from amdockvs.qsar.jobs import TrainJobParams, train_models_job
@@ -85,12 +90,11 @@ class BuildMixin:
         endpoint_text = str(endpoint or "").strip()
         if not endpoint_text:
             raise ValueError("split_preview requires endpoint.")
-        with self.runtime.workspace.project_db.get_session() as session:
-            activity_by_ligand, labeled = self._labeled(session, molecule_set, endpoint_text)
-            used_ids = [int(r.id or 0) for r in labeled]
-            if len(used_ids) < 2:
-                raise ValueError(f"Only {len(used_ids)} labeled ligand(s) for '{endpoint_text}'.")
-            groups = self._split_groups(session, split, labeled, used_ids, seed)
+        activity_by_ligand, labeled = self._labeled(None, molecule_set, endpoint_text)
+        used_ids = [int(r.id or 0) for r in labeled]
+        if len(used_ids) < 2:
+            raise ValueError(f"Only {len(used_ids)} labeled ligand(s) for '{endpoint_text}'.")
+        groups = self._split_groups(None, split, labeled, used_ids, seed)
         y = np.asarray([activity_by_ligand[mid] for mid in used_ids], dtype=float)
         kind = self.endpoint_kinds().get(endpoint_text, "")
         is_class = kind == "categorical" or class_threshold is not None or set(np.unique(y).tolist()) <= {0.0, 1.0}
@@ -160,12 +164,11 @@ class BuildMixin:
             raise ValueError("test_size must be >=0 and <1; use 0 to disable the holdout.")
         algorithms = [algorithm] if isinstance(algorithm, str) else list(algorithm)
         kind = feature_kind_of(feature_source)
-        with self.runtime.workspace.project_db.get_session() as session:
-            activity_by_ligand, labeled = self._labeled(session, molecule_set, endpoint_text)
-            ids = [int(r.id or 0) for r in labeled]
-            if len(ids) < 2:
-                raise ValueError(f"train needs >=2 labeled ligands for '{endpoint_text}'; got {len(ids)}.")
-            groups = self._split_groups(session, split, labeled, ids, seed)
+        activity_by_ligand, labeled = self._labeled(None, molecule_set, endpoint_text)
+        ids = [int(r.id or 0) for r in labeled]
+        if len(ids) < 2:
+            raise ValueError(f"train needs >=2 labeled ligands for '{endpoint_text}'; got {len(ids)}.")
+        groups = self._split_groups(None, split, labeled, ids, seed)
         y = _labels(np.asarray([activity_by_ligand[mid] for mid in ids], dtype=float), task, class_threshold)
         if task == "classification" and np.unique(y).size < 2:
             raise ValueError(
@@ -221,10 +224,9 @@ class BuildMixin:
         # every model stores its applicability domain in ECFP bits (its own, or ECFP4 for rdkit2d)
         ad_radius, ad_nbits = (fp_radius, fp_nbits) if kind == "ecfp4" else (2, 2048)
         project_db = self.runtime.workspace.project_db
-        with project_db.get_session() as session:
-            have = set(fingerprint_matrix(session, ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db))
-            if kind == "rdkit2d":
-                have &= set(rdkit2d_blocks(session, ids, project_db=project_db))
+        have = set(fingerprint_matrix(project_db, ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db))
+        if kind == "rdkit2d":
+            have &= set(rdkit2d_blocks(project_db, ids, project_db=project_db))
         missing = [mid for mid in ids if mid not in have]
         if missing:
             request["descriptor_job_id"] = self.runtime.qsar.compute_descriptors(
@@ -325,28 +327,35 @@ class BuildMixin:
         InChIKey, so ``import_model`` in another project finds the same molecules again."""
         import zipfile
 
-        from sqlmodel import select
-
         self.runtime._require_active_project()
         model_id = self._model_id(model)
         out = Path(path).expanduser()
-        with self.runtime.workspace.project_db.get_session() as session:
+        db = self.runtime.workspace.project_db
+        with db.get_session() as session:
             record = session.get(QSARModelRecord, model_id)
             if record is None:
                 raise ValueError(f"Unknown QSAR model id: {model_id}")
-            members = session.exec(select(QSARModelMemberRecord).where(QSARModelMemberRecord.model_id == model_id)).all()
-            keys = dict(session.exec(
-                select(MoleculeRepresentation.molecule_id, MoleculeRepresentation.value)
-                .where(MoleculeRepresentation.repr_type == ReprType.INCHI_KEY)
-                .where(MoleculeRepresentation.molecule_id.in_(
-                    select(QSARModelMemberRecord.molecule_id).where(QSARModelMemberRecord.model_id == model_id)))
-            ).all())
-            for mid in {int(m.molecule_id) for m in members} - set(keys):  # a library row has no identity yet
-                keys[mid] = _structural_keys_from_row(self.runtime.workspace.project_db,
-                                                      session.get(MoleculeRecord, mid))[1]
             row = record.model_dump(exclude={"id", "model_path", "model_payload_id", "created_at"})
-            rows = [{**m.model_dump(exclude={"model_id", "molecule_id"}), "inchikey": keys.get(int(m.molecule_id))}
-                    for m in members]
+        members = QSARModelMemberStore(db).list_records(model_id=model_id)
+        member_ids = [int(m.molecule_id) for m in members]
+        keys: dict[int, str | None] = (
+            {
+                int(r["molecule_id"]): str(r["value"])
+                for r in MoleculeRepresentationStore(db).list(
+                    molecule_ids=member_ids, repr_type=ReprType.INCHI_KEY
+                )
+            }
+            if member_ids else {}
+        )
+        missing_ids = sorted(set(member_ids) - set(keys))
+        if missing_ids:
+            mols = StrataMoleculeStore(db).get_many(missing_ids)
+            for mid in missing_ids:
+                keys[mid] = _structural_keys_from_row(db, mols.get(mid))[1]
+        rows = [
+            {**m.model_dump(exclude={"model_id", "molecule_id"}), "inchikey": keys.get(int(m.molecule_id))}
+            for m in members
+        ]
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("bundle.json", json.dumps({"format": BUNDLE_FORMAT, "model": row, "members": rows}))
             bundle.write(self._model_file(record), "model.joblib")
@@ -373,18 +382,20 @@ class BuildMixin:
         for record in self.list_models() if identity else ():
             if (record.metrics or {}).get("identity") == identity:
                 return {"model": record, "members": 0, "unmatched": 0, "existing": True}
-        with self.runtime.workspace.project_db.get_session() as session:
-            found = self._structural_ligand_index(session)[0]
+        db = self.runtime.workspace.project_db
+        found = self._structural_ligand_index()[0]
+        with db.get_session() as session:
             record = QSARModelRecord(**{**row, "name": str(name or row.get("name") or Path(path).stem)})
             session.add(record)
             session.flush()
-            matched = {found[m["inchikey"]]: m for m in members if m.get("inchikey") in found}  # one row a molecule
-            session.add_all(
-                QSARModelMemberRecord(**{k: v for k, v in m.items() if k != "inchikey"},
-                                      model_id=int(record.id), molecule_id=int(mid))
-                for mid, m in matched.items()
-            )
             record = self._store_artifact(session, record, fitted)
+        matched = {found[m["inchikey"]]: m for m in members if m.get("inchikey") in found}  # one row a molecule
+        if matched:
+            QSARModelMemberStore(db).upsert([
+                {**{k: v for k, v in m.items() if k != "inchikey"},
+                 "model_id": int(record.id), "molecule_id": int(mid)}
+                for mid, m in matched.items()
+            ])
         return {"model": record, "members": len(matched), "unmatched": len(members) - len(matched), "existing": False}
 
     def correlation_matrix(
@@ -406,11 +417,10 @@ class BuildMixin:
         from amdockvs.qsar.correlation import CorrelationFilter
 
         ligands = self._ligands(molecule_set)
-        with self.runtime.workspace.project_db.get_session() as session:
-            _ids, x_rows, names, _missing = self._design_matrix(
-                session, ligands, feature_kind="rdkit2d", features=tuple(rdkit2d_descriptor_names()),
-                fp_radius=2, fp_nbits=2048,
-            )
+        _ids, x_rows, names, _missing = self._design_matrix(
+            None, ligands, feature_kind="rdkit2d", features=tuple(rdkit2d_descriptor_names()),
+            fp_radius=2, fp_nbits=2048,
+        )
         if len(x_rows) < 2:
             raise ValueError("Need >=2 ligands with the RDKit 2D block; compute it first with "
                              "compute_descriptors(rdkit2d=True) or by training an rdkit2d model.")

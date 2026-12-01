@@ -40,7 +40,7 @@ def batch_columns(model, *, source_width: int = 360, format_width: int = 115) ->
                   expr=batch_field(model, "format")),
         # A catalog file holds the shards of many import batches: their ids, as the file lists them.
         *([ColumnDef("scopes", label="Imports", width=70, sortable=True, visible=False)]
-          if model.__tablename__ == "ms_shard_files" else
+          if model.__tablename__ == "ms_containers" else
           [ColumnDef("import_batch_id", label="Import", width=70, sortable=True, visible=False,
                      kind=ColumnKind.INTEGER)]),
     ]
@@ -170,6 +170,29 @@ def molecule_2d_preview_tooltip(row_data: dict) -> str:
     return str(name or "").strip()
 
 
+class StrataSmartTableView(SmartTableView):
+    """SmartTableView that routes Strata DTO tables to DuckDB-over-Arrow (StrataQueryBuilder)
+    and real SQLite catalog/control tables to ms_components' SQLAlchemy QueryBuilder."""
+
+    def _make_builder(self, db, config: TableConfig):
+        from amdockvs.project.strata_query import StrataQueryBuilder, is_strata_model
+        from ms_components.ms_table.query_builder import QueryBuilder
+
+        if is_strata_model(getattr(config, "model_class", None)):
+            return StrataQueryBuilder(db, config)
+        return QueryBuilder(db, config)
+
+    def _setup_ui(self):
+        self._builder = self._make_builder(self._db, self._config)
+        super()._setup_ui()
+
+    def set_db(self, db) -> None:
+        self._db = db
+        self._builder = self._make_builder(db, self._config)
+        self._update_control_summaries()
+        self.refresh()
+
+
 def project_table(runtime, config: TableConfig, parent: QWidget | None = None) -> SmartTableView:
     """A table bound to the active project's database.
 
@@ -177,7 +200,7 @@ def project_table(runtime, config: TableConfig, parent: QWidget | None = None) -
     (see test_ui_api_boundary); widgets that build their own tables outside a
     BoundTableWidget go through here instead of reaching into the runtime.
     """
-    return SmartTableView(db=runtime.workspace.project_db, config=config, parent=parent)
+    return StrataSmartTableView(db=runtime.workspace.project_db, config=config, parent=parent)
 
 
 class SelectionStore(QObject):
@@ -210,6 +233,7 @@ class SelectionStore(QObject):
 
 
 class BoundTableWidget(QWidget):
+    table_class = StrataSmartTableView
     # Subclasses set this to enable row deletion ("molecule" / "complex" / "result").
     delete_kind: str | None = None
     # The SelectionStore role this table's `id IN [...]` filter mirrors. See bind_selection.
@@ -258,7 +282,7 @@ class BoundTableWidget(QWidget):
         #     layout.addWidget(label)
         #     return
 
-        self._table = SmartTableView(db=runtime.workspace.project_db, config=config, parent=self)
+        self._table = self.table_class(db=runtime.workspace.project_db, config=config, parent=self)
         self.record_count: int | None = None  # rows of the last load; None before the first
         self._table.data_refreshed.connect(lambda total: setattr(self, "record_count", int(total)))
         self._table.data_refreshed.connect(self.records_changed)

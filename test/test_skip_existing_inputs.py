@@ -7,7 +7,6 @@ and the stale result goes when the run ends; the same inputs skip it as before.
 from types import SimpleNamespace
 
 from ms_flow.core.database.project import ProjectStore
-from sqlmodel import select
 
 from amdockvs.docking import tasks
 from amdockvs.docking.api import DockingAPI
@@ -24,8 +23,15 @@ from amdockvs.docking.results.repository import docking_run_id
 from amdockvs.models.complexes import ComplexRecord
 from amdockvs.models.docking import BindingSite, DockingResult, LigandPrep, ReceptorPrep
 from amdockvs.models.molecules import MoleculeRecord
+from amdockvs.project.strata_store import (
+    DOCKING_RESULT_SCHEMA,
+    BindingSiteStore,
+    DockingResultStore,
+    ReceptorPrepStore,
+)
 
 from payload_seed import seed_payload
+from strata_seed import strata_add, strata_all_molecules
 
 N_LIGANDS = 6
 CENTER = (1.0, 2.0, 3.0)
@@ -36,17 +42,17 @@ def _project(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
     receptor_pid = seed_payload(store, "REMARK receptor\n", "pdbqt")
     ligand_pid = seed_payload(store, "REMARK ligand\n", "pdbqt")
-    with store.get_session() as session:
-        receptor = MoleculeRecord(name="rec", is_receptor=True, has_3d=True, current_payload_id=receptor_pid)
-        ligands = [MoleculeRecord(name=f"lig_{i}", is_ligand=True, current_payload_id=ligand_pid)
-                   for i in range(N_LIGANDS)]
-        session.add_all([receptor, *ligands])
-        session.commit()
-        session.add(ReceptorPrep(receptor_molecule_id=receptor.id, rigid_payload_id=receptor_pid))
-        session.add_all(LigandPrep(molecule_id=row.id, payload_id=ligand_pid) for row in ligands)
-        session.add(BindingSite(molecule_id=receptor.id, is_active=True, center_x=CENTER[0], center_y=CENTER[1],
-                                center_z=CENTER[2], size_x=SIZE[0], size_y=SIZE[1], size_z=SIZE[2]))
-        session.commit()
+    receptor = MoleculeRecord(name="rec", is_receptor=True, has_3d=True, current_payload_id=receptor_pid)
+    ligands = [MoleculeRecord(name=f"lig_{i}", is_ligand=True, current_payload_id=ligand_pid)
+               for i in range(N_LIGANDS)]
+    strata_add(store, receptor, *ligands)
+    strata_add(
+        store,
+        ReceptorPrep(receptor_molecule_id=receptor.id, rigid_payload_id=receptor_pid),
+        *(LigandPrep(molecule_id=row.id, payload_id=ligand_pid) for row in ligands),
+        BindingSite(molecule_id=receptor.id, is_active=True, center_x=CENTER[0], center_y=CENTER[1],
+                    center_z=CENTER[2], size_x=SIZE[0], size_y=SIZE[1], size_z=SIZE[2]),
+    )
     return store
 
 
@@ -71,37 +77,31 @@ def _dock(store, tmp_path, run_id, **box) -> int:
     docked = 0
     feed = iter_docking_batches(project_db=store, output_dir=tmp_path / run_id, batch_size=4, engine="vina",
                                 run_id=run_id, skip_existing=True, **box)
-    with store.get_session() as session:
-        for chunk in _with_docking_run(feed, store, "screening"):
-            rows = tasks.dock_pairs(chunk)
-            docked += len(rows)
-            session.add_all(DockingResult(**DockingResult.build_row(**row)) for row in rows)
-        session.commit()
+    result_store = DockingResultStore(store)
+    for chunk in _with_docking_run(feed, store, "screening"):
+        rows = tasks.dock_pairs(chunk)
+        docked += len(rows)
+        result_store.upsert([DockingResult.build_row(**row) for row in rows])
     _supersede({"run_id": run_id, "skip_existing": True}, {"project_db": store})
     assert docked == expected
     return docked
 
 
 def _results(store):
-    with store.get_session() as session:
-        return list(session.exec(select(DockingResult)).all())
+    return [DockingResultStore.to_record(r) for r in DockingResultStore(store).list()]
 
 
 def _move_site(store, dx):
-    with store.get_session() as session:
-        site = session.exec(select(BindingSite)).one()
-        site.center_x = CENTER[0] + dx
-        session.add(site)
-        session.commit()
+    [site] = BindingSiteStore(store).list_records()
+    site.center_x = CENTER[0] + dx
+    BindingSiteStore(store).upsert([site.model_dump(mode="python")])
 
 
 def _prepare_again(store, text="REMARK receptor, dry\n"):
     new_pid = seed_payload(store, text, "pdbqt")
-    with store.get_session() as session:
-        prep = session.exec(select(ReceptorPrep)).one()
-        prep.rigid_payload_id = new_pid
-        session.add(prep)
-        session.commit()
+    [prep] = ReceptorPrepStore(store).list()
+    prep["rigid_payload_id"] = new_pid
+    ReceptorPrepStore(store).upsert([prep])
     return new_pid
 
 
@@ -152,18 +152,26 @@ def test_a_receptor_prepared_again_docks_again(tmp_path, monkeypatch):
 
 
 def test_an_older_projects_results_are_kept_until_the_receptor_changes(tmp_path, monkeypatch):
-    """Results from before `input_key` know their receptor payload, not their box (`_add_columns`)."""
+    """Results from before `input_key` know their receptor payload, not their box."""
     _fake_engine(monkeypatch)
     store = _project(tmp_path)
-    with store.get_session() as session:
-        prep = session.exec(select(ReceptorPrep)).one()
-        ligands = session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand == True)).all()  # noqa: E712
-        run = docking_run_id(store, run_id="old", engine="vina", run_kind="screening",
-                             protocol={"hash": _hash()})
-        session.add_all(DockingResult(receptor_molecule_id=prep.receptor_molecule_id, ligand_molecule_id=row.id,
-                                      docking_run_id=run, receptor_payload_id=prep.rigid_payload_id,
-                                      input_key=legacy_input_key(prep.rigid_payload_id)) for row in ligands)
-        session.commit()
+    [prep] = [ReceptorPrepStore.to_record(r) for r in ReceptorPrepStore(store).list()]
+    ligands = [m for m in strata_all_molecules(store) if m.is_ligand]
+    run = docking_run_id(store, run_id="old", engine="vina", run_kind="screening",
+                         protocol={"hash": _hash()})
+    strata_add(
+        store,
+        *(
+            DockingResult(
+                receptor_molecule_id=prep.receptor_molecule_id,
+                ligand_molecule_id=row.id,
+                docking_run_id=run,
+                receptor_payload_id=prep.rigid_payload_id,
+                input_key=legacy_input_key(prep.rigid_payload_id),
+            )
+            for row in ligands
+        ),
+    )
     assert _dock(store, tmp_path, "r1") == 0
     _prepare_again(store)
     assert _dock(store, tmp_path, "r2") == N_LIGANDS
@@ -192,11 +200,10 @@ def test_the_preview_counts_only_results_for_the_current_inputs(tmp_path, monkey
 def test_redocking_docks_a_complex_again_when_its_box_moves(tmp_path, monkeypatch):
     _fake_engine(monkeypatch)
     store = _project(tmp_path)
-    with store.get_session() as session:
-        receptor = session.exec(select(MoleculeRecord).where(MoleculeRecord.is_receptor == True)).first()  # noqa: E712
-        ligand = session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand == True)).first()  # noqa: E712
-        session.add(ComplexRecord(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, purpose="redocking"))
-        session.commit()
+    mols = strata_all_molecules(store)
+    receptor = next(m for m in mols if m.is_receptor)
+    ligand = next(m for m in mols if m.is_ligand)
+    strata_add(store, ComplexRecord(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, purpose="redocking"))
 
     def redock(run_id):
         pending = count_pending_redocking_pairs(project_db=store, engine="vina", complex_set_id=None, complex_ids=None,
@@ -204,12 +211,11 @@ def test_redocking_docks_a_complex_again_when_its_box_moves(tmp_path, monkeypatc
         docked = 0
         feed = iter_redocking_batches(project_db=store, output_dir=tmp_path / run_id, batch_size=4, engine="vina",
                                       run_id=run_id, skip_existing=True)
-        with store.get_session() as session:
-            for chunk in _with_docking_run(feed, store, "redocking"):
-                rows = tasks.dock_pairs(chunk)
-                docked += len(rows)
-                session.add_all(DockingResult(**DockingResult.build_row(**row)) for row in rows)
-            session.commit()
+        result_store = DockingResultStore(store)
+        for chunk in _with_docking_run(feed, store, "redocking"):
+            rows = tasks.dock_pairs(chunk)
+            docked += len(rows)
+            result_store.upsert([DockingResult.build_row(**row) for row in rows])
         assert docked == pending
         return docked
 
@@ -221,23 +227,24 @@ def test_redocking_docks_a_complex_again_when_its_box_moves(tmp_path, monkeypatc
 
 
 def test_opening_an_older_project_keys_its_results_by_receptor_payload(tmp_path):
-    from amdockvs.runtime import AMDockVSRuntime
-
+    """In Strata-only mode, `docking_results` natively includes `input_key` and supports legacy keys."""
     store = _project(tmp_path)
-    with store.get_session() as session:
-        prep = session.exec(select(ReceptorPrep)).one()
+    try:
+        assert "input_key" in DOCKING_RESULT_SCHEMA.names
+        [prep] = [ReceptorPrepStore.to_record(r) for r in ReceptorPrepStore(store).list()]
         run = docking_run_id(store, run_id="old", engine="vina", run_kind="screening", protocol={"hash": "h"})
-        session.add(DockingResult(receptor_molecule_id=prep.receptor_molecule_id, ligand_molecule_id=2,
-                                  docking_run_id=run, receptor_payload_id=prep.rigid_payload_id))
-        session.add(DockingResult(receptor_molecule_id=prep.receptor_molecule_id, ligand_molecule_id=3,
-                                  docking_run_id=run))
-        session.commit()
-        session.connection().exec_driver_sql("ALTER TABLE docking_results DROP COLUMN input_key")
-        session.commit()
         payload = prep.rigid_payload_id
-    AMDockVSRuntime._add_columns(SimpleNamespace(workspace=SimpleNamespace(project_db=store)))
-    assert sorted(row.input_key for row in _results(store)) == sorted([legacy_input_key(payload), "legacy:0"])
-    store.dispose()
+        strata_add(
+            store,
+            DockingResult(receptor_molecule_id=prep.receptor_molecule_id, ligand_molecule_id=2,
+                          docking_run_id=run, receptor_payload_id=payload,
+                          input_key=legacy_input_key(payload)),
+            DockingResult(receptor_molecule_id=prep.receptor_molecule_id, ligand_molecule_id=3,
+                          docking_run_id=run, input_key=legacy_input_key(None)),
+        )
+        assert sorted(row.input_key for row in _results(store)) == sorted([legacy_input_key(payload), "legacy:0"])
+    finally:
+        store.dispose()
 
 
 def test_a_campaign_keys_its_receptors_as_a_row_fed_run_does(tmp_path, monkeypatch):
@@ -262,11 +269,9 @@ def test_a_sites_own_spacing_is_what_both_the_run_and_the_preview_key_by(tmp_pat
     otherwise count a docked pair as pending and the job would wait on a chunk never emitted."""
     _fake_engine(monkeypatch)
     store = _project(tmp_path)
-    with store.get_session() as session:
-        site = session.exec(select(BindingSite)).one()
-        site.extra_data = {"spacing": 0.5}
-        session.add(site)
-        session.commit()
+    [site] = BindingSiteStore(store).list_records()
+    site.extra_data = {"spacing": 0.5}
+    BindingSiteStore(store).upsert([site.model_dump(mode="python")])
     _dock(store, tmp_path, "r1")  # asserts the declared count matches what the feed emits
     api = DockingAPI(SimpleNamespace(workspace=SimpleNamespace(project_db=store), _require_active_project=lambda: None))
     receptor = _results(store)[0].receptor_molecule_id

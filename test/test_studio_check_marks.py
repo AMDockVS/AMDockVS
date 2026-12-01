@@ -29,11 +29,19 @@ def test_receptor_check_mark_follows_the_data_from_another_step(receptor_studio)
     studio.stepper.set_current_index(3)
     wait_for_done(False)
     studio.hide()
-    with scene.runtime.workspace.project_db.get_session() as session:
-        receptor = session.get(MoleculeRecord, scene.ids[0])
-        session.add(ReceptorPrep(receptor_molecule_id=int(receptor.id), family="ad4",
-                                 rigid_payload_id=receptor.current_payload_id))
-        session.commit()
+    from amdockvs.project.strata_store import StrataMoleculeStore
+    from strata_seed import strata_add
+
+    db = scene.runtime.workspace.project_db
+    receptor = StrataMoleculeStore(db).get(scene.ids[0])
+    strata_add(
+        db,
+        ReceptorPrep(
+            receptor_molecule_id=int(receptor.id),
+            family="ad4",
+            rigid_payload_id=receptor.current_payload_id,
+        ),
+    )
     studio.show()  # reopened on Preview & Run, without visiting Receptors
     wait_for_done(True)
     assert studio.stepper.current_index == 3

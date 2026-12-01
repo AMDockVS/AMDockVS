@@ -27,6 +27,7 @@ from amdockvs.io.rows import (
 )
 from amdockvs.core.constants import SERIES_PROPERTIES
 from amdockvs.core.payloads import series_for, structure_payload
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.core.paths import molecule_storage_key
 from amdockvs.io.transformers.rows import (
     is_small_molecule_ligand,
@@ -196,13 +197,10 @@ def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
         return None
 
     import pyarrow as pa
-    import pyarrow.ipc as ipc
+    from ms_flow.core.data import container
 
     table = pa.table({"source_index": src_idx, "key": keys, "value": vals})
-    buffer = pa.BufferOutputStream()
-    with ipc.new_stream(buffer, table.schema) as writer:
-        writer.write_table(table)
-    payload = structure_payload(buffer.getvalue().to_pybytes(), "arrow", SERIES_PROPERTIES)
+    payload = structure_payload(container.pack_table(table), "arrow", SERIES_PROPERTIES)
     for row in rows:
         row["source_properties"] = []
         row["properties_payload_id"] = payload
@@ -249,19 +247,7 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
             "current_payload_id": row.get("current_payload_id"),
             "properties_payload_id": row.get("properties_payload_id"),
             "n_atoms": int(row.get("n_atoms") or 0),
-            "mw": row.get("mw"),
-            "logp": row.get("logp"),
-            "hbd": row.get("hbd"),
-            "hba": row.get("hba"),
-            "tpsa": row.get("tpsa"),
-            "rotatable_bonds": row.get("rotatable_bonds"),
-            "fragment_count": row.get("fragment_count"),
-            "ring_count": row.get("ring_count"),
-            "aromatic_ring_count": row.get("aromatic_ring_count"),
-            "hetero_atom_count": row.get("hetero_atom_count"),
-            "heavy_atom_count": row.get("heavy_atom_count"),
-            "formal_charge": row.get("formal_charge"),
-            "fraction_csp3": row.get("fraction_csp3"),
+            **{field: row.get(field) for field in BASIC_DESCRIPTOR_FIELDS},
             "pains_matches": None if row.get("pains_matches") is None else list(row["pains_matches"]),
             "conformer_count": int(row.get("conformer_count") or 0),
             "has_3d": bool(row.get("has_3d")),
@@ -277,7 +263,8 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
         molecules.append(molecule_payload)
         if str(row.get("sequence_aa") or ""):
             molecule_representations.append(
-                {"molecule_ref": molecule_ref, "repr_type": ReprType.SEQUENCE_AA, "value": str(row["sequence_aa"])}
+                {"molecule_ref": molecule_ref, "repr_type": ReprType.SEQUENCE_AA, "value": "",
+                 "payload_id": structure_payload(str(row["sequence_aa"]), "sequence", "sequences")}
             )
         molecule_representations.extend(identity_representations(row, molecule_ref=molecule_ref))
         # One 'activity_spec' (single-endpoint / redocking-complex path) plus any 'activity_specs'

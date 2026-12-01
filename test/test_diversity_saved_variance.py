@@ -15,7 +15,7 @@ def test_a_saved_run_reports_the_variance_its_graph_was_projected_with(tmp_path,
         runtime.create_project(name="saved_variance", folder=tmp_path / "project")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\nCCCC c\nc1ccccc1 d\nCC(=O)O e\nc1ccncc1 f\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], executor_name="thread"), timeout_s=120)
+        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], primary_context="reference", executor_name="thread"), timeout_s=120)
         status, = runtime.wait_for_jobs([runtime.diversity.cluster_job(
             method="bitbirch", threshold=0.35, cluster_run_id="variance", num_cpus=1, executor_name="thread",
         )], timeout_s=120).values()

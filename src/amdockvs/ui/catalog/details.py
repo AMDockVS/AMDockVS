@@ -250,7 +250,7 @@ class CatalogDetailsView(QWidget):
     def show_shard_molecule(self, molecule) -> None:
         self.clear_details()
         self._add_section("Summary", {
-            "ID": molecule.id,
+            "ID": molecule.display_id,
             "Name": molecule.name,
             "Usage": molecule.usage_class,
             "Container ID": molecule.container_id,

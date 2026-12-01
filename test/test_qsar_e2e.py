@@ -63,16 +63,26 @@ def test_qsar_from_activities_to_a_filtered_library(tmp_path, monkeypatch):
         assert all(str(r.status).lower().endswith("completed") for r in final.values()), final
 
     def active_ligands() -> set[int]:
-        with runtime.workspace.project_db.get_session() as session:
-            return set(session.exec(select(MoleculeRecord.id).where(MoleculeRecord.excluded == False)).all())  # noqa: E712
+        from amdockvs.project.strata_store import StrataMoleculeStore
+
+        return {
+            int(m.id)
+            for m in StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=False)
+            if m.id is not None
+        }
 
     try:
         runtime.create_project(name="qsar", folder=tmp_path / "qsar", description="qsar e2e")
         library = tmp_path / "library.smi"
         library.write_text("".join(f"{smi} {name}\n" for name, smi in LABELED + UNLABELED), encoding="utf-8")
-        completed(runtime.loader.load_ligands([library], batch_size=32, executor_name="thread"))
-        with runtime.workspace.project_db.get_session() as session:
-            by_name = {str(m.name): int(m.id) for m in session.exec(select(MoleculeRecord))}
+        completed(runtime.loader.load_ligands([library], primary_context="reference", batch_size=32, executor_name="thread"))
+        from amdockvs.project.strata_store import StrataMoleculeStore
+
+        by_name = {
+            str(m.name): int(m.id)
+            for m in StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=True)
+            if m.id is not None
+        }
         assert len(by_name) == len(LABELED) + len(UNLABELED)
         labeled_ids = {by_name[name] for name, _ in LABELED}
 

@@ -11,6 +11,7 @@ from sqlmodel import SQLModel, Field
 from amdockvs.models.codes import code_field
 
 from amdockvs.core.constants import (
+    TABLE_COLLECTIONS,
     TABLE_IMPORT_BATCHES,
     TABLE_MOLECULE_MODELS,
     TABLE_MOLECULE_REPRESENTATIONS,
@@ -18,6 +19,7 @@ from amdockvs.core.constants import (
     TABLE_PAYLOADS,
 )
 from amdockvs.core.rows import molecule_model_row, molecule_row, sanitize_molecule_extra_data
+from amdockvs.core.record_fields import MolecularDescriptors
 
 # Domain vocabulary centralised in amdockvs.core.vocab. Re-exported here so existing
 # imports keep working (`from amdockvs.models.molecules import MoleculeType`).
@@ -68,6 +70,7 @@ class ImportBatch(SQLModel, table=True):
     kind: str = code_field("import_kind", ImportKind.ROWS)
     # ponytail: no FK — project_job_index lives in the master db, not in project.db.
     job_id: str = Field(default="")
+    source_collection_id: int | None = Field(default=None, foreign_key=f"{TABLE_COLLECTIONS}.id", index=True)
     extra: dict = Field(default_factory=dict, sa_type=JSON)  # import options: context, role, ...
     created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime)
 
@@ -76,77 +79,37 @@ class ImportBatch(SQLModel, table=True):
 # MoleculeRecord
 # ---------------------------------------------------------------------------
 
-class MoleculeRecord(SQLModel, table=True):
+class MoleculeRecord(SQLModel, MolecularDescriptors):
     """
-    Central registry. One row per molecule regardless of role.
-
-    Status logic:
-        excluded=False, usage_class=general   → active general pool
-        excluded=False, usage_class=reference → reference-only molecules (e.g. cocrystals)
-        excluded=True                         → globally discarded
-
-    Representations live in molecule_representations, identity included (inchikey,
-    smiles_canonical: finds duplicates and activities).
-    3D models / conformers live in molecule_models.
+    Molecule DTO hydrated from Strata typed molecular containers (``molecules:<type>``) +
+    live overlays/state. Never backed by a SQLite table.
     """
 
     __tablename__ = TABLE_MOLECULES
-    # The rest of its indexes are DEFERRED_INDEXES: built after a bulk import, not during it.
-    __table_args__ = (
-        Index("idx_mol_excluded", "id", sqlite_where=text("excluded=1")),
-        Index("idx_mol_in_set", "id", sqlite_where=text("in_set=1")),
-    )
 
-    id: int | None = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None)
 
     # Identity (immutable after ingestion)
     name: str = Field(default="")
-    molecule_type: str = code_field("molecule_type", MoleculeType.UNKNOWN)
-    import_batch_id: int | None = Field(default=None, foreign_key=f"{TABLE_IMPORT_BATCHES}.id")
+    molecule_type: str = Field(default=MoleculeType.UNKNOWN)
+    import_batch_id: int | None = Field(default=None)
     source_index: int = Field(default=0)  # position in the batch's file
 
     # Roles
     is_receptor: bool = Field(default=False)
     is_ligand: bool = Field(default=False)
 
-    # Payloads (ms_flow volumes): the bytes live in volumes/, the format is the payload's kind.
-    # stored → the input as imported
-    # current → the working structure (selected model/conformer, protonated, 3D...); NULL while
-    # it is the stored one. Read either through `core.payloads.molecule_payload_id`; the model
-    # holding that payload is the active one.
-    stored_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id")
-    current_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id")
-    # properties → the import batch's SDF tags (parquet, shared by the batch), read by source_index
-    properties_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id")
+    # Payloads (Strata payload containers)
+    stored_payload_id: int | None = Field(default=None)
+    current_payload_id: int | None = Field(default=None)
+    properties_payload_id: int | None = Field(default=None)
 
     # Basic chemical properties
     n_atoms: int = Field(default=0)
-    mw: float | None = Field(default=None)
-    logp: float | None = Field(default=None)
-    hbd: int | None = Field(default=None)
-    hba: int | None = Field(default=None)
-    tpsa: float | None = Field(default=None)
-    rotatable_bonds: int | None = Field(default=None)
-    fragment_count: int | None = Field(default=None)
-    ring_count: int | None = Field(default=None)
-    aromatic_ring_count: int | None = Field(default=None)
-    hetero_atom_count: int | None = Field(default=None)
-    heavy_atom_count: int | None = Field(default=None)
-    formal_charge: int | None = Field(default=None)
-    fraction_csp3: float | None = Field(default=None)
-    # None (JSON null) = not computed: a library import leaves it to the descriptor job.
-    pains_matches: list[str] | None = Field(default_factory=list, sa_type=JSON)
-    # Lipinski violations: arithmetic on mw/logp/hbd/hba (`chemistry.filtering._ro5_violations`),
-    # so SQLite computes it on read and stores nothing. Never written. NULL while logP/HBA are (a
-    # library import defers them); older projects keep the coalesced form, `evaluable` guards both.
-    ro5_violations: int | None = Field(default=None, sa_column=Column(Integer, Computed(
-        "CASE WHEN logp IS NULL OR hba IS NULL THEN NULL ELSE "
-        "(coalesce(mw, 0) > 500) + (logp > 5) + (coalesce(hbd, 0) > 5) + (hba > 10) END",
-        persisted=False)))
+    pains_matches: list[str] | None = Field(default_factory=list)
     conformer_count: int = Field(default=0)
 
-    # Fast-check state flags — updated by the layer that performs each operation.
-    # Avoid JOINs for pre-flight checks before launching batch jobs.
+    # Fast-check state flags
     has_3d: bool = Field(default=False)
     has_hs: bool = Field(default=False)
     is_minimized: bool = Field(default=False)
@@ -155,9 +118,20 @@ class MoleculeRecord(SQLModel, table=True):
     excluded: bool = Field(default=False)
     exclusion_reason: str = Field(default="")
     in_set: bool = Field(default=False)
-    usage_class: str = code_field("usage_class", MoleculeUsageClass.GENERAL)
+    usage_class: str = Field(default=MoleculeUsageClass.GENERAL)
 
-    extra_data: dict = Field(default_factory=dict, sa_type=JSON)
+    extra_data: dict = Field(default_factory=dict)
+
+    @property
+    def ro5_violations(self) -> int | None:
+        if self.logp is None or self.hba is None:
+            return None
+        return (
+            int((self.mw or 0) > 500)
+            + int(self.logp > 5)
+            + int((self.hbd or 0) > 5)
+            + int(self.hba > 10)
+        )
 
     @field_validator("extra_data", mode="before")
     @classmethod
@@ -210,14 +184,29 @@ RETIRED_INDEXES = (
 )
 
 
+def _has_molecules_table(store) -> bool:
+    with store.engine.connect() as conn:
+        return bool(
+            conn.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE_MOLECULES,)
+            ).first()
+        )
+
+
 def ensure_molecule_indexes(project) -> None:
     """Build the deferred indexes that are missing and drop the retired ones (older projects)."""
-    _store(project).ensure_indexes(TABLE_MOLECULES, DEFERRED_INDEXES, retired=RETIRED_INDEXES)
+    store = _store(project)
+    if not _has_molecules_table(store):
+        return
+    store.ensure_indexes(TABLE_MOLECULES, DEFERRED_INDEXES, retired=RETIRED_INDEXES)
 
 
 def molecule_indexes_ready(project) -> bool:
     """False while an import's deferred indexes are dropped or still building (uncommitted)."""
-    return _store(project).indexes_ready(TABLE_MOLECULES, DEFERRED_INDEXES)
+    store = _store(project)
+    if not _has_molecules_table(store):
+        return True
+    return store.indexes_ready(TABLE_MOLECULES, DEFERRED_INDEXES)
 
 
 def drop_deferred_indexes(project) -> None:
@@ -234,24 +223,15 @@ def _store(project):
 # MoleculeRepresentation
 # ---------------------------------------------------------------------------
 
-class MoleculeRepresentation(SQLModel, table=True):
-    """
-    1-D string representations. One row per (molecule, repr_type).
-    Supports multiple types and edge cases (e.g. peptide with both
-    sequence_aa and smiles_canonical). Identity of the current structure (small molecules):
-    inchikey and smiles_canonical, isomeric without explicit Hs — charged atoms keep theirs in
-    brackets.
-    """
+class MoleculeRepresentation(SQLModel):
+    """1-D string representation DTO backed by Strata ``molecule_representations``."""
 
     __tablename__ = TABLE_MOLECULE_REPRESENTATIONS
-    __table_args__ = (
-        Index("idx_repr_lookup", "repr_type", "value"),
-        {"sqlite_with_rowid": False},
-    )
 
-    molecule_id: int = Field(foreign_key=f"{TABLE_MOLECULES}.id", primary_key=True)
-    repr_type: str = code_field("repr_type", primary_key=True)
-    value: str = Field()
+    molecule_id: int = Field()
+    repr_type: str = Field()
+    value: str = Field(default="")
+    payload_id: int | None = Field(default=None)
 
     @classmethod
     def build_rows(
@@ -265,41 +245,20 @@ class MoleculeRepresentation(SQLModel, table=True):
             if value
         ]
 
-    @classmethod
-    def find_duplicate(cls, inchikey: str, session) -> int | None:
-        from sqlmodel import select
-        row = session.exec(
-            select(cls)
-            .where(cls.repr_type == ReprType.INCHI_KEY)
-            .where(cls.value == inchikey)
-        ).first()
-        return row.molecule_id if row else None
-
 
 # ---------------------------------------------------------------------------
 # MoleculeModel  (conformers / structural models)
 # ---------------------------------------------------------------------------
 
-class MoleculeModel(SQLModel, table=True):
-    """
-    Structural models for a molecule, in the order they were made (the id). A step that makes
-    several of one molecule (conformers) writes them as one PayloadGroup, so they compress
-    together like poses.
-
-    The active model is the one whose payload is the molecule's structure
-    (`core.payloads.molecule_payload_id`): no index on the molecule points at it.
-
-    Applies to both small molecules (RDKit conformers) and proteins
-    (ESMFold predictions, NMR ensembles).
-    """
+class MoleculeModel(SQLModel):
+    """Structural model / conformer DTO backed by Strata ``molecule_models``."""
 
     __tablename__ = TABLE_MOLECULE_MODELS
 
-    id: int | None = Field(default=None, primary_key=True)
-    molecule_id: int = Field(foreign_key=f"{TABLE_MOLECULES}.id", index=True)
-    payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
-    source: str = code_field("model_source", ModelSource.IMPORTED)
-    # Per-model data as a JSON payload (e.g. ESMFold plddt_mean, ptm, pae); NULL if none.
-    data_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
+    id: int | None = Field(default=None)
+    molecule_id: int = Field()
+    payload_id: int | None = Field(default=None)
+    source: str = Field(default=ModelSource.IMPORTED)
+    data_payload_id: int | None = Field(default=None)
 
     build_row = staticmethod(molecule_model_row)

@@ -8,7 +8,9 @@ from sqlmodel import SQLModel, Field
 
 from amdockvs.models.codes import code_field
 
+from amdockvs.core.record_fields import PredictionValues
 from amdockvs.core.constants import (
+    TABLE_COLLECTIONS,
     TABLE_LIGAND_ACTIVITIES,
     TABLE_MOLECULES,
     TABLE_PAYLOADS,
@@ -22,29 +24,20 @@ from amdockvs.core.constants import (
 # LigandActivity
 # ---------------------------------------------------------------------------
 
-class LigandActivity(SQLModel, table=True):
-    """
-    Biological activity for a ligand. Three entry paths:
-        1. Bulk import: file with smiles + activity columns
-        2. ID-based:    existing molecule_id + value
-        3. Manual:      UI entry per molecule
-
-    A molecule has an activity when it has a row here (`has_activity` filters with a subquery).
-    That flag is maintained by the repository layer, not application callers.
-    """
+class LigandActivity(SQLModel):
+    """Biological activity DTO backed by Strata ``ligand_activities`` DeltaCollection."""
 
     __tablename__ = TABLE_LIGAND_ACTIVITIES
 
-    id: int | None   = Field(default=None, primary_key=True)
-    molecule_id: int = Field(foreign_key=f"{TABLE_MOLECULES}.id", index=True)
+    id: int | None   = Field(default=None)
+    molecule_id: int = Field()
 
     value: float
-    unit: str           = Field(default="")   # nM, uM, ...
-    activity_type: str  = Field(default="")   # IC50, Ki, Kd, pIC50, ...
-    kind: str           = code_field("activity_kind", "continuous")  # picks the model task
+    unit: str           = Field(default="")
+    activity_type: str  = Field(default="")
+    kind: str           = Field(default="continuous")
     description: str    = Field(default="")
-    source: str         = Field(default="")   # reference, assay id, etc.
-
+    source: str         = Field(default="")
 
     @classmethod
     def build_row(
@@ -70,37 +63,23 @@ class LigandActivity(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# QSARModel
+# QSARModel (SQL control table)
 # ---------------------------------------------------------------------------
 
 class QSARModel(SQLModel, table=True):
-    """
-    A trained or externally loaded QSAR model: the registry row. The fitted model itself lives on
-    Strata as ``model_payload_id``. Earlier artifacts have a ``model_path``.
-
-    source:
-        "trained"   — trained within AMDock using ligand_activities
-        "external"  — loaded from file (pre-trained model)
-
-    The headline scores are columns so models sort and filter in SQL; NULL when the model has no
-    such score (a regression has no MCC, a model without holdout no test score). ``metrics`` keeps
-    the rest: per-subset metric dicts, CV/y-scramble details, feature importance.
-
-    feature_type describes what molecular representation was used:
-        "fingerprints_ecfp4", "descriptors_2d", ...
-    """
+    """Trained or externally loaded QSAR model registry row (O(models) metadata)."""
 
     __tablename__ = TABLE_QSAR_MODELS
 
     id: int | None    = Field(default=None, primary_key=True)
     name: str         = Field(index=True)
     algorithm: str    = code_field("qsar_algorithm")
-    target: str       = Field(default="")   # "IC50" | "Ki" | "pIC50" | ...
+    target: str       = Field(default="")
     feature_type: str = code_field("feature_type")
-    source: str       = Field(default="trained")  # "trained" | "external"
-    task: str         = Field(default="regression")  # "regression" | "classification"
-    engine: str       = Field(default="sklearn")  # who reads model_path
-    splitter: str     = Field(default="")  # how train/test/folds were drawn ("" = external)
+    source: str       = Field(default="trained")
+    task: str         = Field(default="regression")
+    engine: str       = Field(default="sklearn")
+    splitter: str     = Field(default="")
 
     n_train: int      = Field(default=0)
     n_test: int       = Field(default=0)
@@ -113,31 +92,24 @@ class QSARModel(SQLModel, table=True):
 
     model_path: str = Field(default="")
     model_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
+    output_collection_id: int | None = Field(default=None, foreign_key=f"{TABLE_COLLECTIONS}.id", index=True)
     metrics: dict     = Field(default_factory=dict, sa_type=JSON)
 
     created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime)
 
 
 # ---------------------------------------------------------------------------
-# QSARModelMember
+# QSARModelMember (Strata DTO)
 # ---------------------------------------------------------------------------
 
-class QSARModelMember(SQLModel, table=True):
-    """
-    One molecule a model was trained or tested on: which side of the split it fell on, its CV fold,
-    the label the model saw and what the model said about it. The model diagnostics (observed vs
-    predicted, ROC, confusion matrix, ...) are read from here, never re-predicted.
-
-    observed is the label after any class threshold. predicted/probability come from the final
-    model; oof_* from the CV model that did not see the molecule (NULL without CV or for test rows).
-    probability = P(the higher-valued class) for binary classifiers, else NULL.
-    """
+class QSARModelMember(SQLModel):
+    """QSAR split member DTO backed by Strata ``qsar_model_members`` DeltaCollection."""
 
     __tablename__ = TABLE_QSAR_MODEL_MEMBERS
 
-    model_id: int    = Field(foreign_key=f"{TABLE_QSAR_MODELS}.id", primary_key=True)
-    molecule_id: int = Field(foreign_key=f"{TABLE_MOLECULES}.id", primary_key=True, index=True)
-    role: str        = Field(default="train")  # "train" | "test"
+    model_id: int    = Field()
+    molecule_id: int = Field()
+    role: str        = Field(default="train")
     fold: int | None = Field(default=None)
 
     observed: float
@@ -148,53 +120,14 @@ class QSARModelMember(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# QSARPrediction
+# QSARPrediction (Strata DTO)
 # ---------------------------------------------------------------------------
 
-class QSARPrediction(SQLModel, table=True):
-    """
-    Predicted activity value for a molecule using a specific QSAR model.
-    One row per (molecule, model).
-
-    confidence is model-dependent:
-        RF/XGB → prediction std across trees
-        DNN    → dropout-based uncertainty
-        None   → model does not provide uncertainty estimates
-    """
+class QSARPrediction(SQLModel, PredictionValues):
+    """Predicted activity DTO backed by Strata ``qsar_predictions``."""
 
     __tablename__ = TABLE_QSAR_PREDICTIONS
-    __table_args__ = (
-        UniqueConstraint("molecule_id", "model_id"),
-        # a model's top N, by value or by positive-class probability, is an index range scan
-        Index("ix_qsar_predictions_model_value", "model_id", "value"),
-        Index("ix_qsar_predictions_model_probability", "model_id", "positive_probability"),
-    )
 
-    id: int | None   = Field(default=None, primary_key=True)
-    molecule_id: int = Field(foreign_key=f"{TABLE_MOLECULES}.id", index=True)
-    model_id: int    = Field(foreign_key=f"{TABLE_QSAR_MODELS}.id")
-
-    value: float
-    confidence: float | None = Field(default=None)
-    positive_probability: float | None = Field(default=None)  # binary P(higher-valued class)
-    # mean Tanimoto to the model's nearest training molecules (applicability domain); None when
-    # the model stored no training fingerprints
-    ad_similarity: float | None = Field(default=None)
-
-
-    @classmethod
-    def build_rows(
-        cls,
-        model_id: int,
-        predictions: list[dict],  # [{"molecule_id": int, "value": float, "confidence": float|None}]
-    ) -> list[dict[str, Any]]:
-        return [
-            {
-                "molecule_id": p["molecule_id"],
-                "model_id":    model_id,
-                "value":       p["value"],
-                "confidence":  p.get("confidence"),
-                "positive_probability": p.get("positive_probability"),
-            }
-            for p in predictions
-        ]
+    id: int | None   = Field(default=None)
+    molecule_id: int = Field()
+    model_id: int    = Field()

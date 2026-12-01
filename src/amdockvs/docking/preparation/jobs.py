@@ -6,7 +6,7 @@ from typing import Any, Iterator, Mapping
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
-from ms_flow.sinks import catalog_sink, graph_sink
+from ms_flow.sinks import catalog_sink
 from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.preparation.tasks import prepare_entities, prepare_ligand_shards
 
@@ -21,21 +21,21 @@ from amdockvs.docking.repository import (
 )
 from amdockvs.models import LigandPrep, MoleculeRecord, ReceptorPrep
 from amdockvs.molecules.storage import prepared_dir, prepared_role
+from amdockvs.project.strata_sinks import strata_graph_handler
+from amdockvs.project.strata_store import BindingSiteStore, ReceptorPrepStore
 
 
 # A molecule the engine can't prepare is excluded with the reason (docking skips it, Filter's
 # "Excluded" scope lists it and brings it back) instead of blocking the whole docking.
-PREP_UPSERT = graph_sink(
+PREP_UPSERT = strata_graph_handler(
     nodes=(
         {
             "name": "ligand_preps",
             "model": LigandPrep,
-            # Explicit columns: model-derived ones drop the pk, which here is (molecule_id, family).
             "columns": ["molecule_id", "family", "payload_id", "error"],
             "pk_field": "molecule_id",
             "write_mode": "upsert",
             "conflict_keys": ["molecule_id", "family"],
-            "validate_model": False,
         },
         {
             "name": "receptor_preps",
@@ -45,7 +45,6 @@ PREP_UPSERT = graph_sink(
                         "flex_payload_id", "error", "warnings"],
             "write_mode": "upsert",
             "conflict_keys": ["receptor_molecule_id", "family", "binding_site_id"],
-            "validate_model": False,
         },
         {
             "name": "molecule_failures",
@@ -53,7 +52,6 @@ PREP_UPSERT = graph_sink(
             "columns": ["id", "excluded", "exclusion_reason"],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
-            "validate_model": False,
         },
     ),
 )
@@ -78,7 +76,7 @@ class PreparationJobParams(BaseModel):
 def scope_spec(params: PreparationJobParams, *, entity_kind: str) -> QuerySpec:
     """The scope of a preparation, fully declared: the same WHERE that feeds the feed.
 
-    `db_count` over this spec gives the ceiling of the scope: with `force=False` the feed also
+    `strata_count` over this spec gives the ceiling of the scope: with `force=False` the feed also
     drops rows already prepared, which this spec does not say. That is why this job does not
     declare `total_chunks` — over-declaring would leave it never completing.
     """
@@ -129,28 +127,18 @@ def _expand_receptor_sites(project_db, rows: list[dict[str, Any]], *, family: st
     needs a preparation of its own (`binding_site_id`); the plain rigid row stays, and it is
     what every other site docks against.
     """
-    from sqlmodel import select
-
-    from amdockvs.models import BindingSite
-
     ids = [int(row.get("id") or 0) for row in rows]
-    with project_db.get_session() as session:
-        picks: dict[int, list[tuple[int, list]]] = {}
-        for site_id, molecule_id, keys in session.exec(
-            select(BindingSite.id, BindingSite.molecule_id, BindingSite.flex_residues)
-            .where(BindingSite.molecule_id.in_(ids))
-            .where(BindingSite.is_active == True)  # noqa: E712 - SQL expression
-            .order_by(BindingSite.id)
-        ).all():
-            if keys:
-                picks.setdefault(int(molecule_id), []).append((int(site_id), list(keys)))
-        done: set[tuple[int, int]] = set() if force else {
-            (int(molecule_id), int(site_id)) for molecule_id, site_id in session.exec(
-                select(ReceptorPrep.receptor_molecule_id, ReceptorPrep.binding_site_id)
-                .where(ReceptorPrep.receptor_molecule_id.in_(ids))
-                .where(ReceptorPrep.family == str(family), ReceptorPrep.rigid_payload_id.is_not(None))
-            ).all()
-        }
+    picks: dict[int, list[tuple[int, list]]] = {}
+    if ids:
+        for site in BindingSiteStore(project_db).list_records(molecule_ids=ids, is_active=True):
+            keys = list(site.flex_residues or [])
+            if keys and site.id is not None:
+                picks.setdefault(int(site.molecule_id), []).append((int(site.id), keys))
+    done: set[tuple[int, int]] = set()
+    if not force and ids:
+        for prep in ReceptorPrepStore(project_db).list(family=str(family), receptor_molecule_ids=ids):
+            if prep.get("rigid_payload_id") is not None:
+                done.add((int(prep["receptor_molecule_id"]), int(prep.get("binding_site_id") or 0)))
     expanded: list[dict[str, Any]] = []
     for row in rows:
         molecule_id = int(row.get("id") or 0)
@@ -243,7 +231,7 @@ class _PrepareEntitiesJobSpec(JobSpec):
     params_model = PreparationJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
-    output_spec = PREP_UPSERT
+    result_handler_factory = staticmethod(PREP_UPSERT)
     output_flush_every = DEFAULT_OUTPUT_FLUSH_EVERY
     store_results = False
 

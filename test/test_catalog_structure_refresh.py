@@ -44,12 +44,15 @@ def catalog_scene(request, tmp_path, monkeypatch):
     view = None
     try:
         runtime.create_project(name="refresh", folder=tmp_path / "project", description="")
-        with runtime.workspace.project_db.get_session() as session:
-            session.add_all([
+        from strata_seed import strata_add, strata_update_molecule
+
+        strata_add(
+            runtime.workspace.project_db,
+            [
                 MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
                 for name in ("other", "sequence")
-            ])
-            session.commit()
+            ],
+        )
         with pymol2.PyMOL() as pymol:
             window.runtime = runtime
             window.pymol_dock = SimpleNamespace(cmd=pymol.cmd, show=lambda: None)
@@ -80,11 +83,12 @@ def catalog_scene(request, tmp_path, monkeypatch):
 
             def predict():
                 payload = seed_payload(runtime.workspace.project_db, PDB, "pdb")
-                with runtime.workspace.project_db.get_session() as session:
-                    molecule = session.get(MoleculeRecord, selected.id)
-                    molecule.current_payload_id = payload
-                    molecule.has_3d = True
-                    session.commit()
+                strata_update_molecule(
+                    runtime.workspace.project_db,
+                    selected.id,
+                    current_payload_id=payload,
+                    has_3d=True,
+                )
                 feedback.on_job_finished("prediction", "completed")
                 return payload
 

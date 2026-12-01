@@ -8,8 +8,7 @@ from typing import Any, Iterator
 
 from pydantic import BaseModel, Field, field_validator
 
-from ms_flow.query import QuerySpec, db_pages
-from ms_flow.sinks import table_sink
+from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import job
 from amdockvs.binding_sites.tasks import p2rank_prediction_task
 
@@ -26,6 +25,8 @@ from amdockvs.models import BindingSite
 from amdockvs.core.paths import set_default_project_root
 from amdockvs.core.payloads import molecule_payload_id, payload_file
 from amdockvs.binding_sites.p2rank import P2RANK_PROFILES, P2RANK_VERSION
+from amdockvs.project.strata_query import strata_pages
+from amdockvs.project.strata_sinks import strata_table_handler
 
 
 def normalize_run_id(value: str) -> str:
@@ -148,7 +149,7 @@ def _raise_unreadable_scope(project_db, params: P2RankPredictionParams) -> None:
                  **({"id__in": [int(v) for v in params.receptor_ids]} if params.receptor_ids else {})},
         order=("id",),
     )
-    names = [str(row.get("name") or f"receptor_{row['id']}") for row in db_pages(project_db, spec)]
+    names = [str(row.get("name") or f"receptor_{row['id']}") for row in strata_pages(project_db, spec)]
     if names:
         raise ValueError(missing_structure_message(names))
     raise ValueError("P2Rank prediction requires at least one active receptor.")
@@ -170,7 +171,7 @@ def _predicted_molecule_ids(project_db) -> set[int]:
         fields=("molecule_id",),
         filters={"source__in": sorted(ModelSource.PREDICTED)},
     )
-    return {int(row["molecule_id"]) for row in db_pages(project_db, spec, page_size=512)}
+    return {int(row["molecule_id"]) for row in strata_pages(project_db, spec, page_size=512)}
 
 
 def _prediction_output_dir(
@@ -209,7 +210,7 @@ def p2rank_prediction_finalize(
     params_model=P2RankPredictionParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=table_sink(model=BindingSite, write_mode="bulk"),
+    result_handler_factory=strata_table_handler(model=BindingSite),
     finalize=p2rank_prediction_finalize,
     store_results=False,
 )
@@ -238,7 +239,7 @@ def p2rank_prediction_job(params: dict, config: dict | None = None) -> Iterator[
     batch = []
     emitted = False
     in_scope = False
-    for receptor in db_pages(project_db, scope_spec(parsed), page_size=32):
+    for receptor in strata_pages(project_db, scope_spec(parsed), page_size=32):
         in_scope = True
         receptor_id = int(receptor.get("id") or 0)
         if receptor_id not in recalculate_ids:

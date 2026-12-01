@@ -31,15 +31,18 @@ def prediction_scene(tmp_path, monkeypatch):
         runtime.create_project(name="prediction_details", folder=tmp_path / "project", description="")
         store = runtime.workspace.project_db
         old_payload = seed_payload(store, PDB, "pdb")
-        with store.get_session() as session:
-            sequence = MoleculeRecord(name="sequence", molecule_type="protein", is_receptor=True)
-            existing = MoleculeRecord(name="existing", molecule_type="protein", is_receptor=True,
-                                      current_payload_id=old_payload, has_3d=True)
-            session.add_all([sequence, existing])
-            session.commit()
-            session.refresh(sequence)
-            session.refresh(existing)
-            sequence_id, existing_id = sequence.id, existing.id
+        from strata_seed import strata_add, strata_update_molecule
+
+        sequence = MoleculeRecord(name="sequence", molecule_type="protein", is_receptor=True)
+        existing = MoleculeRecord(
+            name="existing",
+            molecule_type="protein",
+            is_receptor=True,
+            current_payload_id=old_payload,
+            has_3d=True,
+        )
+        strata_add(store, sequence, existing)
+        sequence_id, existing_id = sequence.id, existing.id
         window = AMDockVSMainWindow(runtime=runtime)
         window.resize(1600, 1000)
         window.show()
@@ -68,12 +71,8 @@ def prediction_scene(tmp_path, monkeypatch):
                 payload = None
                 if model:
                     payload = seed_payload(store, PDB, "pdb")
-                    with store.get_session() as db:
-                        molecule = db.get(MoleculeRecord, sequence_id)
-                        molecule.current_payload_id = payload
-                        molecule.has_3d = True
-                        db.add(MoleculeModel(molecule_id=sequence_id, payload_id=payload, source="esmfold"))
-                        db.commit()
+                    strata_update_molecule(store, sequence_id, current_payload_id=payload, has_3d=True)
+                    strata_add(store, MoleculeModel(molecule_id=sequence_id, payload_id=payload, source="esmfold"))
                 window.monitor_bridge.job_finished.emit("prediction", status)
                 return payload
 
@@ -132,6 +131,8 @@ def test_prediction_details_buttons_load_structures_and_color_the_displayed_atom
 
 
 def test_current_and_stored_buttons_replace_the_same_receptor_with_the_requested_coordinates(prediction_scene):
+    from strata_seed import strata_update_molecule
+
     scene = prediction_scene
     scene.window.open_or_focus_view(RECEPTOR_VIEW_ID)
     scene.app.processEvents()
@@ -139,10 +140,7 @@ def test_current_and_stored_buttons_replace_the_same_receptor_with_the_requested
     _wait(scene.app, lambda: scene.window.central_widget.aux_widget.isVisible())
     store = scene.runtime.workspace.project_db
     stored = seed_payload(store, PDB.replace("   0.000   0.000   0.000", "   9.000   0.000   0.000"), "pdb")
-    with store.get_session() as session:
-        molecule = session.get(MoleculeRecord, scene.sequence_id)
-        molecule.stored_payload_id = stored
-        session.commit()
+    strata_update_molecule(store, scene.sequence_id, stored_payload_id=stored)
     scene.window.aux.show_catalog_selection_details("receptor", scene.runtime.molecules.get(scene.sequence_id))
     details = scene.window.aux.views[scene.window.aux.AUX_DETAILS]
     cmd, viewer = scene.window.pymol_dock.cmd, scene.window.viewer

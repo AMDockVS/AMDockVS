@@ -9,7 +9,9 @@ Blocking and Qt-free: the UI runs them with `run_async`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from ms_flow.core.data import container
 from ms_flow.payloads import HEADER, PayloadStore, Report
 
 from amdockvs.core.payloads import payload_store
@@ -20,29 +22,78 @@ MIN_DEAD = 0.5
 
 
 def configure_strata_storage(project_db) -> None:
-    from ms_flow.strata_layout import configure as configure_collections
-    from ms_flow.strata_payloads import configure as configure_payloads
+    """Configure unified Strata collection and payload storage under the project's ``data/`` root."""
+    from ms_flow.strata import configure_project
+    from amdockvs.models import ensure_control_tables
+    from amdockvs.project.strata_store import referenced_strata_payload_ids
 
-    configure_collections(project_db, {
-        "source": "ligandos", "prepared": "ligandos/preparados", "summary": "docking/resumen",
-        "payload": "docking/poses", "properties": "propiedades",
-        "prediction": "qsar/predicciones", "clustering": "diversidad/agrupamientos",
-    }, directory="datos")
-
+    ensure_control_tables(project_db)
+    PayloadStore.register_reference_provider(referenced_strata_payload_ids, name="amdockvs")
+    PayloadStore.require_reference_provider(project_db, "amdockvs")
     mib = 1 << 20
-    configure_payloads(project_db, {
-        "default": ("recursos", 64, 8 * mib),
-        "receptors": ("receptors", 4, 2 * mib, "containers"),
-        "molecules": ("ligandos/estructuras", 256, 4 * mib),
-        "prepared": ("preparados/estructuras", 64, 4 * mib),
-        "poses": ("docking/poses-individuales", 64, 4 * mib),
-        "references": ("referencias/estructuras", 4, 2 * mib),
-        "aux": ("recursos/modelos", 16, 4 * mib),
-        "properties": ("propiedades/importadas", 32, 4 * mib),
-        "fingerprints": ("propiedades/fingerprints", 256, 4 * mib),
-        "descriptors": ("propiedades/descriptores", 256, 4 * mib),
-        "qsar_models": ("qsar/modelos", 8, 4 * mib),
-    }, directory="datos")
+    configure_project(
+        project_db,
+        collections={
+            "molecules:small_molecule": "molecules/small",
+            "molecules:peptide": "molecules/peptides",
+            "molecules:protein": "molecules/proteins",
+            "molecules:nucleotide": "molecules/nucleic",
+            "molecules:polymer": "molecules/polymers",
+            "molecule_state": "molecules/state",
+            "molecule_models": "molecules/models",
+            "molecule_representations": "molecules/representations",
+            "binding_sites": "annotations/binding_sites",
+            "complexes": "annotations/complexes",
+            "ligand_activities": "annotations/activities",
+            "fingerprint_records": "properties/fingerprints_idx",
+            "descriptor_blocks": "properties/descriptors_idx",
+            "ligand_preps": "docking/preps/ligands",
+            "receptor_preps": "docking/preps/receptors",
+            "screening_targets": "docking/targets",
+            "docking_results": "docking/results",
+            "interaction_results": "docking/interactions",
+            "qsar_model_members": "qsar/model_members",
+            "qsar_predictions": "qsar/predictions_idx",
+            "source": "ligands",
+            "prepared": "ligands/prepared",
+            "summary": "docking/summary",
+            "payload": "docking/poses",
+            "properties": "properties",
+            "prediction": "qsar/predictions",
+            "clustering": "diversity/clustering",
+        },
+        payloads={
+            "default": ("assets", 64, 8 * mib),
+            "receptors": ("receptors", 4, 2 * mib),
+            "molecules": ("ligands/structures", 256, 4 * mib),
+            "prepared": ("prepared/structures", 64, 4 * mib),
+            "poses": ("docking/individual_poses", 64, 4 * mib),
+            "references": ("references/structures", 4, 2 * mib),
+            "aux": ("assets/models", 16, 4 * mib),
+            "properties": ("properties/imported", 32, 4 * mib),
+            "fingerprints": ("properties/fingerprints", 256, 4 * mib),
+            "descriptors": ("properties/descriptors", 256, 4 * mib),
+            "qsar_models": ("qsar/models", 8, 4 * mib),
+            "sequences": ("sequences", 64, 2 * mib),
+        },
+        directory="data",
+    )
+
+
+def open_strata_storage(project_db) -> None:
+    """Ensure Strata storage configuration is registered for ``project_db`` (no migrations)."""
+    configure_strata_storage(project_db)
+
+
+def content_collection_store(project_db, *, mode: str = "strata", directory: str = "data"):
+    """Open a MolSuite ``CollectionStore`` bound to ``project_db`` in any of the 4 supported modes
+    (``"sqlite"``, ``"sqlite+volumes"``, ``"ipc"``, or ``"strata"``)."""
+    from ms_flow.core.database import resolve_project_store
+    from ms_flow.strata import CollectionStore
+
+    store = resolve_project_store(project_db)
+    root = Path(store.db_path).parent
+    return CollectionStore(root, mode=mode, directory=directory, db=None if mode == "ipc" else store)
 
 
 @dataclass
@@ -66,7 +117,7 @@ class StorageStats:
         text += f", {_megabytes(self.size)} on disk, {_megabytes(self.dead_bytes)} reclaimable"
         if not report.ok:
             return f"{text}\nUNHEALTHY: {len(report.broken)} unreadable structure(s), {len(report.missing_dicts)} missing dictionaries"
-        leftovers = len(report.unreferenced) + len(report.empty) + len(report.orphans)
+        leftovers = len(report.unreferenced) + len(report.empty) + len(report.orphans) + len(report.strata_orphans)
         return text + (f"\nHealthy; {leftovers} leftover item(s) a repair would clear" if leftovers else "\nHealthy")
 
 
@@ -81,7 +132,14 @@ def storage_stats(store: PayloadStore, full: bool = False) -> StorageStats:
     from ms_flow.strata_payloads import files as strata_files
 
     with store.engine.connect() as conn:
-        volumes = conn.exec_driver_sql("SELECT id,size FROM ms_volumes WHERE state IN ('active','sealed','trash')").all()
+        has_volumes = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ms_volumes'"
+        ).first()
+        volumes = (
+            conn.exec_driver_sql("SELECT id,size FROM ms_volumes WHERE state IN ('active','sealed','trash')").all()
+            if has_volumes
+            else []
+        )
         arrows = strata_files(store, conn)
     size = dead = 0
     for volume_id, recorded in volumes:
@@ -93,7 +151,7 @@ def storage_stats(store: PayloadStore, full: bool = False) -> StorageStats:
     for row in arrows:
         path = store.directory.parent / row.path
         try:
-            size += path.stat().st_size + path.with_suffix(".arrows.index").stat().st_size
+            size += path.stat().st_size + container.index_path(path).stat().st_size
         except FileNotFoundError:
             continue
         dead += int(report.dead.get(row.id, 0.0) * row.size)
@@ -115,7 +173,7 @@ def check_storage(project_db) -> tuple[str, str, str]:
         if report.missing_dicts:
             text += f" and {len(report.missing_dicts)} compression dictionaries are missing"
         return "error", "Project storage is damaged", text + "."
-    garbage = len(report.unreferenced) + len(report.empty) + len(report.orphans)
+    garbage = len(report.unreferenced) + len(report.empty) + len(report.orphans) + len(report.strata_orphans)
     if garbage:
         return "warning", "Project storage has leftovers", (
             f"{garbage} unused entries (structures no row points to any more) can be cleared: "
@@ -146,11 +204,22 @@ def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> di
         return None
     report = store.check()
     released = len(report.unreferenced)
-    if released or report.empty or report.orphans:
+    if released or report.empty or report.orphans or report.strata_orphans:
         report = store.repair(report)
     if not any(dead >= min_dead for dead in report.dead.values()):
         return {"released": released, "volumes": 0, "moved": 0, "read_mb": 0.0, "written_mb": 0.0} if released else None
     return {**store.compact(min_dead, small=0), "released": released}
 
 
-__all__ = ["MIN_DEAD", "StorageStats", "check_storage", "compact_if_idle", "compact_storage", "repair_if_idle", "storage_stats"]
+__all__ = [
+    "MIN_DEAD",
+    "StorageStats",
+    "check_storage",
+    "compact_if_idle",
+    "compact_storage",
+    "configure_strata_storage",
+    "content_collection_store",
+    "open_strata_storage",
+    "repair_if_idle",
+    "storage_stats",
+]

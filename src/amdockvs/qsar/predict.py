@@ -5,12 +5,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlmodel import func, select
-
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, SHARDS_PRIORITY
-from amdockvs.models import QSARModelRecord, QSARPredictionRecord
+from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
+from amdockvs.project.strata_store import QSARPredictionStore
 from amdockvs.qsar.jobs import PredictRowsJobParams, ShardPredictJobParams, predict_rows_job, predict_shards_job
 
 
@@ -60,16 +59,11 @@ class PredictMixin:
         if status.status != "completed":
             raise ValueError(f"Prediction failed ({status.status}): {status.error}")
         ids = [int(r.id or 0) for r in self._ligands(molecule_set)]
-        with self.runtime.workspace.project_db.get_session() as session:
-            scored = session.exec(
-                select(func.count()).select_from(QSARPredictionRecord)
-                .where(QSARPredictionRecord.model_id == model_id)
-                .where(QSARPredictionRecord.molecule_id.in_(ids or [0]))
-            ).one()
+        scored = (
+            len(QSARPredictionStore(self.runtime.workspace.project_db).list(model_id=model_id, molecule_ids=ids))
+            if ids else 0
+        )
         return {"model_id": model_id, "predicted": int(scored), "skipped_missing_descriptor": len(ids) - int(scored)}
-
-    def _shard_predictions_dir(self, model_id: int) -> Path:
-        return self._artifact_path(f"shard_predictions_{int(model_id)}")
 
     def predict_shards(
         self,

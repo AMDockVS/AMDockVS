@@ -25,17 +25,27 @@ from amdockvs.models import DockingResultRecord, DockingRun, MoleculeRecord, Scr
 from ms_components.ms_table import SmartTableView
 
 
-class _Db:
-    def __init__(self):
-        self.engine = create_engine(
-            "sqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        SQLModel.metadata.create_all(self.engine)
+import atexit
+import shutil
+import tempfile
+from ms_flow.core.database import ProjectStore
+from strata_seed import strata_add
 
-    def get_session(self):
-        return Session(self.engine)
+_PIVOT_TMPDIRS: list[str] = []
+
+
+def _cleanup_pivot_tmpdirs() -> None:
+    for d in _PIVOT_TMPDIRS:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_pivot_tmpdirs)
+
+
+def _Db():
+    d = tempfile.mkdtemp(prefix="amdock_pivot_")
+    _PIVOT_TMPDIRS.append(d)
+    return ProjectStore.open_at(Path(d) / "project.db")
 
 
 _PIVOT_DB = _Db()
@@ -232,18 +242,17 @@ def test_reopening_results_preserves_the_last_data_time():
 def test_hits_results_always_select_a_concrete_receptor():
     QApplication.instance() or QApplication(["amdockvs-results-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="4UWH", is_receptor=True),
-            MoleculeRecord(id=42, name="4UWK", is_receptor=True),
-            MoleculeRecord(id=101, name="Ligand", is_ligand=True),
-            DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-8.0),
-            DockingResultRecord(id=12, receptor_molecule_id=42, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-7.0),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="4UWH", is_receptor=True),
+        MoleculeRecord(id=42, name="4UWK", is_receptor=True),
+        MoleculeRecord(id=101, name="Ligand", is_ligand=True),
+        DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-8.0),
+        DockingResultRecord(id=12, receptor_molecule_id=42, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-7.0),
+    )
     docking = SimpleNamespace(result_protocols=lambda **_kwargs: [], hit=lambda **_kwargs: None)
     widget = DockingResultsWidget(
         runtime=SimpleNamespace(workspace=SimpleNamespace(project_db=db), docking=docking)
@@ -286,16 +295,15 @@ def _wait_for(done, timeout_s: float = 10.0) -> None:
 def test_live_hits_refreshes_receptor_aggregates_and_only_the_ligand_count():
     QApplication.instance() or QApplication(["amdockvs-live-counts-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="4UWH", is_receptor=True),
-            MoleculeRecord(id=101, name="A", is_ligand=True),
-            MoleculeRecord(id=202, name="B", is_ligand=True),
-            DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-8.0),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="4UWH", is_receptor=True),
+        MoleculeRecord(id=101, name="A", is_ligand=True),
+        MoleculeRecord(id=202, name="B", is_ligand=True),
+        DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-8.0),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(
@@ -311,12 +319,13 @@ def test_live_hits_refreshes_receptor_aggregates_and_only_the_ligand_count():
     widget._refresh_ligands()
     assert widget.ligand_table.record_total == 1
 
-    with db.get_session() as session:
-        session.add(DockingResultRecord(
+    strata_add(
+        db,
+        DockingResultRecord(
             id=22, receptor_molecule_id=41, ligand_molecule_id=202,
             docking_run_id=1, pose_rank=1, score=-7.0,
-        ))
-        session.commit()
+        ),
+    )
 
     assert widget.refresh_counts() is True
     # No campaign plan for this receptor, so the counters fall back to the results themselves.
@@ -339,16 +348,15 @@ def test_live_protocols_include_resumed_docking_without_resetting_tables(
         lambda fn, on_result, **_kwargs: on_result(fn()),
     )
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="qvina", protocol_hash="quick-8",
-                       protocol_label="QuickVina2 | exh=8 (9 poses)"),
-            MoleculeRecord(id=41, name="Off-target", is_receptor=True),
-            MoleculeRecord(id=101, name="Ligand", is_ligand=True),
-            DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-8.0),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="qvina", protocol_hash="quick-8",
+                   protocol_label="QuickVina2 | exh=8 (9 poses)"),
+        MoleculeRecord(id=41, name="Off-target", is_receptor=True),
+        MoleculeRecord(id=101, name="Ligand", is_ligand=True),
+        DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-8.0),
+    )
     protocols = [("quick-8", "QuickVina2 | exh=8 (9 poses)")]
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
@@ -363,21 +371,23 @@ def test_live_protocols_include_resumed_docking_without_resetting_tables(
     widget.protocol_combo.setCurrentIndex(widget.protocol_combo.findData(selected_protocol))
     if sharded:
         widget.set_active_shard_jobs(["resumed-docking"])
-    with db.get_session() as session:
-        session.add(DockingRun(id=2, engine="qvina", protocol_hash="quick-1",
-                              protocol_label="QuickVina2 | exh=1 (3 poses)"))
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=2, engine="qvina", protocol_hash="quick-1",
+                   protocol_label="QuickVina2 | exh=1 (3 poses)"),
+    )
     widget.refresh_counts()
     assert widget.protocol_combo.findData("quick-1") == -1
 
     resets = []
     widget.ligand_table._model.modelReset.connect(lambda: resets.append(True))
-    with db.get_session() as session:
-        session.add(DockingResultRecord(
+    strata_add(
+        db,
+        DockingResultRecord(
             id=22, receptor_molecule_id=41, ligand_molecule_id=101,
             docking_run_id=2, pose_rank=1, score=-7.0,
-        ))
-        session.commit()
+        ),
+    )
 
     protocols.append(("quick-1", "QuickVina2 | exh=1 (3 poses)"))
     widget.refresh_counts()
@@ -392,14 +402,13 @@ def test_live_protocols_include_resumed_docking_without_resetting_tables(
 def test_live_campaign_progress_patches_cells_without_resetting_or_losing_selection():
     QApplication.instance() or QApplication(["amdockvs-live-progress-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="4UWH", is_receptor=True),
-            ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, receptor_name="4UWH",
-                            ligands_total=1000, ligands_done=0),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="4UWH", is_receptor=True),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, receptor_name="4UWH",
+                        ligands_total=1000, ligands_done=0),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(
@@ -433,15 +442,14 @@ def test_dependent_offtarget_stage_adds_its_receptors_without_manual_refresh():
     progress = {
         41: {"ligands": 1000, "docked": 1000, "pending": 0},
     }
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="Reference", is_receptor=True),
-            MoleculeRecord(id=42, name="Off-target", is_receptor=True),
-            ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, receptor_name="Reference",
-                            ligands_total=1000, ligands_done=1000),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="Reference", is_receptor=True),
+        MoleculeRecord(id=42, name="Off-target", is_receptor=True),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, receptor_name="Reference",
+                        ligands_total=1000, ligands_done=1000),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(
@@ -456,12 +464,13 @@ def test_dependent_offtarget_stage_adds_its_receptors_without_manual_refresh():
     widget.receptor_table._model.modelReset.connect(lambda: resets.append(True))
     assert widget.refresh_counts() is True
 
-    with db.get_session() as session:
-        session.add(ScreeningTarget(
+    strata_add(
+        db,
+        ScreeningTarget(
             docking_run_id=1, receptor_molecule_id=42, receptor_name="Off-target",
             ligands_total=100, ligands_done=0,
-        ))
-        session.commit()
+        ),
+    )
     progress[42] = {"ligands": 100, "docked": 0, "pending": 100}
 
     assert widget.refresh_counts() is True
@@ -479,14 +488,13 @@ def test_a_scheduled_receptor_is_listed_before_it_has_any_result():
     receptor is both costlier and blind to a receptor whose results land at the end."""
     QApplication.instance() or QApplication(["amdockvs-scheduled-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=7, name="4UWF", is_receptor=True),
-            ScreeningTarget(docking_run_id=1, receptor_molecule_id=7, receptor_name="4UWF",
-                            ligands_total=11950, ligands_done=27),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=7, name="4UWF", is_receptor=True),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=7, receptor_name="4UWF",
+                        ligands_total=11950, ligands_done=27),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(result_protocols=lambda **_kwargs: [], hit=lambda **_kwargs: None),
@@ -501,15 +509,14 @@ def test_a_row_mode_plan_counts_docked_from_its_results():
     """Row-mode runs plan with ligands_done=0 and write a row per docked pair."""
     QApplication.instance() or QApplication(["amdockvs-row-plan-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=8, name="4UWG", is_receptor=True),
-            ScreeningTarget(docking_run_id=1, receptor_molecule_id=8, ligands_total=901),
-            *[DockingResultRecord(receptor_molecule_id=8, ligand_molecule_id=100 + i,
-                                  docking_run_id=1, pose_rank=1, score=-7.0) for i in range(3)],
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=8, name="4UWG", is_receptor=True),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=8, ligands_total=901),
+        *(DockingResultRecord(receptor_molecule_id=8, ligand_molecule_id=100 + i,
+                              docking_run_id=1, pose_rank=1, score=-7.0) for i in range(3)),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(result_protocols=lambda **_kwargs: [], hit=lambda **_kwargs: None),
@@ -525,15 +532,14 @@ def test_a_program_found_after_the_first_pick_selects_again_and_fills_the_detail
     is still on screen."""
     QApplication.instance() or QApplication(["amdockvs-program-arrives-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="4OYS", is_receptor=True),
-            MoleculeRecord(id=101, name="SAR405", is_ligand=True),
-            DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-9.5),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="4OYS", is_receptor=True),
+        MoleculeRecord(id=101, name="SAR405", is_ligand=True),
+        DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-9.5),
+    )
     hit = SimpleNamespace(result_id=11)
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
@@ -561,19 +567,21 @@ def test_the_ligand_pane_widens_for_its_scrollbar_instead_of_scrolling_sideways(
     than squeezing its columns behind a horizontal scrollbar."""
     QApplication.instance() or QApplication(["amdockvs-ligand-pane-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=1, name="receptor", is_receptor=True),
-            *[MoleculeRecord(id=100 + i, name=f"ZINC{i:012d}", is_ligand=True) for i in range(108)],
-        ])
-        session.commit()
-        session.add_all([
-            DockingResultRecord(id=1000 + i, receptor_molecule_id=1, ligand_molecule_id=100 + i,
-                                docking_run_id=1, pose_rank=1, score=-8.0 + i / 100)
-            for i in range(108)
-        ])
-        session.commit()
+    from amdockvs.project.strata_store import DockingResultStore, StrataMoleculeStore
+
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=1, name="receptor", is_receptor=True),
+    )
+    StrataMoleculeStore(db).append_records([
+        {"id": 100 + i, "name": f"ZINC{i:012d}", "is_ligand": True} for i in range(108)
+    ])
+    DockingResultStore(db).upsert([
+        DockingResultRecord(id=1000 + i, receptor_molecule_id=1, ligand_molecule_id=100 + i,
+                            docking_run_id=1, pose_rank=1, score=-8.0 + i / 100).model_dump()
+        for i in range(108)
+    ])
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(result_protocols=lambda **_kwargs: [("p", "Vina")],
@@ -592,18 +600,17 @@ def test_the_ligand_pane_widens_for_its_scrollbar_instead_of_scrolling_sideways(
 def test_live_ligand_reload_keeps_the_selected_ligand_context():
     QApplication.instance() or QApplication(["amdockvs-live-results-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="4UWH", is_receptor=True),
-            MoleculeRecord(id=101, name="A", is_ligand=True),
-            MoleculeRecord(id=202, name="B", is_ligand=True),
-            DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-8.0),
-            DockingResultRecord(id=22, receptor_molecule_id=41, ligand_molecule_id=202,
-                                docking_run_id=1, pose_rank=1, score=-7.0),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="4UWH", is_receptor=True),
+        MoleculeRecord(id=101, name="A", is_ligand=True),
+        MoleculeRecord(id=202, name="B", is_ligand=True),
+        DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-8.0),
+        DockingResultRecord(id=22, receptor_molecule_id=41, ligand_molecule_id=202,
+                            docking_run_id=1, pose_rank=1, score=-7.0),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(result_protocols=lambda **_kwargs: [], hit=lambda **_kwargs: None),
@@ -628,15 +635,14 @@ def test_final_refresh_during_protocol_lookup_keeps_the_selected_receptor_scope(
     monkeypatch.setattr("amdockvs.ui.catalog.results.run_async",
                         lambda fn, done, **kwargs: pending.append((fn, done)))
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-            MoleculeRecord(id=41, name="Receptor", is_receptor=True),
-            MoleculeRecord(id=101, name="Ligand", is_ligand=True),
-            DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                docking_run_id=1, pose_rank=1, score=-8.0),
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+        MoleculeRecord(id=41, name="Receptor", is_receptor=True),
+        MoleculeRecord(id=101, name="Ligand", is_ligand=True),
+        DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                            docking_run_id=1, pose_rank=1, score=-8.0),
+    )
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
         docking=SimpleNamespace(result_protocols=lambda **kwargs: [("p", "Vina")], hit=lambda **kwargs: None),
@@ -657,15 +663,16 @@ def test_final_refresh_during_protocol_lookup_keeps_the_selected_receptor_scope(
 def test_results_opened_before_the_first_run_show_new_poses(scheduled, monkeypatch):
     app = QApplication.instance() or QApplication(["amdockvs-first-result-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            MoleculeRecord(id=41, name="Receptor", is_receptor=True),
-            MoleculeRecord(id=101, name="Ligand", is_ligand=True),
+    seed_items = [
+        MoleculeRecord(id=41, name="Receptor", is_receptor=True),
+        MoleculeRecord(id=101, name="Ligand", is_ligand=True),
+    ]
+    if scheduled:
+        seed_items.extend([
+            DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
+            ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, ligands_total=1),
         ])
-        if scheduled:
-            session.add(DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"))
-            session.add(ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, ligands_total=1))
-        session.commit()
+    strata_add(db, seed_items)
     protocols = [("p", "Vina")] if scheduled else []
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
@@ -680,13 +687,12 @@ def test_results_opened_before_the_first_run_show_new_poses(scheduled, monkeypat
     pending = []
     monkeypatch.setattr("amdockvs.ui.catalog.results.run_async",
                         lambda fn, done, **kwargs: pending.append((fn, done)))
-    with db.get_session() as session:
-        if not scheduled:
-            session.add(DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"))
-        session.flush()
-        session.add(DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
-                                        docking_run_id=1, pose_rank=1, score=-8.0))
-        session.commit()
+    late_items = []
+    if not scheduled:
+        late_items.append(DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"))
+    late_items.append(DockingResultRecord(id=11, receptor_molecule_id=41, ligand_molecule_id=101,
+                                          docking_run_id=1, pose_rank=1, score=-8.0))
+    strata_add(db, late_items)
     if not scheduled:
         protocols.append(("p", "Vina"))
     widget.refresh_view()
@@ -747,21 +753,20 @@ def test_receptor_counts_follow_the_program_filter():
     plan and says which program is which; only there the ligands carry a Program column."""
     QApplication.instance() or QApplication(["amdockvs-per-program-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, run_id="a", engine="vina", protocol_hash="v", protocol_label="Vina"),
-            DockingRun(id=2, run_id="a", engine="qvina", protocol_hash="q", protocol_label="QuickVina"),
-            DockingRun(id=3, run_id="b", engine="qvina", protocol_hash="q", protocol_label="QuickVina"),
-            MoleculeRecord(id=8, name="4UWG", is_receptor=True),
-            ScreeningTarget(docking_run_id=1, receptor_molecule_id=8, ligands_total=3, state="done"),
-            ScreeningTarget(docking_run_id=2, receptor_molecule_id=8, ligands_total=500, ligands_done=5,
-                            state="failed"),
-            ScreeningTarget(docking_run_id=3, receptor_molecule_id=8, ligands_total=100, ligands_done=40,
-                            state="running"),
-            *[DockingResultRecord(receptor_molecule_id=8, ligand_molecule_id=100 + i,
-                                  docking_run_id=1, pose_rank=1, score=-7.0) for i in range(3)],
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, run_id="a", engine="vina", protocol_hash="v", protocol_label="Vina"),
+        DockingRun(id=2, run_id="a", engine="qvina", protocol_hash="q", protocol_label="QuickVina"),
+        DockingRun(id=3, run_id="b", engine="qvina", protocol_hash="q", protocol_label="QuickVina"),
+        MoleculeRecord(id=8, name="4UWG", is_receptor=True),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=8, ligands_total=3, state="done"),
+        ScreeningTarget(docking_run_id=2, receptor_molecule_id=8, ligands_total=500, ligands_done=5,
+                        state="failed"),
+        ScreeningTarget(docking_run_id=3, receptor_molecule_id=8, ligands_total=100, ligands_done=40,
+                        state="running"),
+        *(DockingResultRecord(receptor_molecule_id=8, ligand_molecule_id=100 + i,
+                              docking_run_id=1, pose_rank=1, score=-7.0) for i in range(3)),
+    )
     protocols = [("q", "QuickVina"), ("v", "Vina")]
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),
@@ -819,16 +824,15 @@ def test_a_program_with_no_ligand_yet_leaves_no_poses_of_another_one_listed():
     table kept the filters of the last ligand shown and went on listing that ligand's poses."""
     QApplication.instance() or QApplication(["amdockvs-empty-scope-poses-test"])
     db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, run_id="a", engine="adgpu", protocol_hash="n20", protocol_label="nrun=20"),
-            DockingRun(id=2, run_id="b", engine="adgpu", protocol_hash="n10", protocol_label="nrun=10"),
-            MoleculeRecord(id=8, name="AmpC", is_receptor=True),
-            MoleculeRecord(id=101, name="ZINC1", is_ligand=True),
-            *[DockingResultRecord(receptor_molecule_id=8, ligand_molecule_id=101, docking_run_id=1,
-                                  pose_rank=rank, score=-9.0 + rank) for rank in (1, 2, 3)],
-        ])
-        session.commit()
+    strata_add(
+        db,
+        DockingRun(id=1, run_id="a", engine="adgpu", protocol_hash="n20", protocol_label="nrun=20"),
+        DockingRun(id=2, run_id="b", engine="adgpu", protocol_hash="n10", protocol_label="nrun=10"),
+        MoleculeRecord(id=8, name="AmpC", is_receptor=True),
+        MoleculeRecord(id=101, name="ZINC1", is_ligand=True),
+        *(DockingResultRecord(receptor_molecule_id=8, ligand_molecule_id=101, docking_run_id=1,
+                              pose_rank=rank, score=-9.0 + rank) for rank in (1, 2, 3)),
+    )
     protocols = [("n20", "nrun=20"), ("n10", "nrun=10")]
     widget = DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=db),

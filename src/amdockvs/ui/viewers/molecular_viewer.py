@@ -686,6 +686,9 @@ class MolecularViewerController(QObject):
             return
 
         def show(found: dict) -> None:
+            # An overlapping refresh may have finished reading and shown the same payload.
+            if self._already_shown(object_name, identity):
+                return
             cmd = dock.cmd
             try:
                 dock.show()

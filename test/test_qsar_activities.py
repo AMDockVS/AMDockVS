@@ -123,9 +123,10 @@ def test_smiles_activity_import_completes_and_persists_records(tmp_path, monkeyp
         statuses = runtime.wait_for_jobs(list(jobs), timeout_s=60)
         assert all(str(job.status).lower().endswith("completed") for job in statuses.values()), statuses
 
-        with runtime.workspace.project_db.get_session() as session:
-            molecules = session.exec(select(MoleculeRecord)).all()
-            activities = session.exec(select(ActivityRecord)).all()
+        from amdockvs.project.strata_store import ActivityStore, StrataMoleculeStore
+
+        molecules = list(StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=True))
+        activities = [ActivityStore.to_record(r) for r in ActivityStore(runtime.workspace.project_db).list()]
 
         assert len(molecules) == 2
         assert len(activities) == 2
@@ -148,15 +149,15 @@ if __name__ == "__main__":
 
 def test_has_activity_is_a_subquery_on_the_activities(tmp_path):
     from ms_flow.core.database import ProjectStore
-    from ms_flow.query import db_count
 
-    from amdockvs.models import LigandActivity, MoleculeRecord
     from amdockvs.molecules.api import MoleculeScope, _molecule_spec
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.project.strata_query import strata_count
+    from amdockvs.project.strata_store import ActivityStore, StrataMoleculeStore
 
     db = ProjectStore.open_at(tmp_path / "project.db")
-    with db.get_session() as s:
-        s.add_all([MoleculeRecord(id=i, name=f"m{i}", is_ligand=True) for i in (1, 2, 3)])
-        s.add(LigandActivity(molecule_id=2, value=5.0))
-        s.commit()
+    configure_strata_storage(db)
+    ids = StrataMoleculeStore(db).append_records([{"name": f"m{i}", "is_ligand": True} for i in (1, 2, 3)])
+    ActivityStore(db).upsert([{"molecule_id": ids[1], "value": 5.0}])
     for flag, expected in ((True, 1), (False, 2)):
-        assert db_count(db, _molecule_spec(MoleculeScope(filters={"has_activity": flag}))) == expected
+        assert strata_count(db, _molecule_spec(MoleculeScope(filters={"has_activity": flag}))) == expected

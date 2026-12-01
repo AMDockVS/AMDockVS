@@ -21,22 +21,24 @@ from amdockvs.runtime import AMDockVSRuntime
 SMILES = "CCO a\nOc1ccccc1O b\n"
 
 
-from amdockvs.models.codes import code_id
-
-
-def _json(value):
-    return json.loads(value) if isinstance(value, str) else value
-
-
 def _rows(rt, context: str):
-    with rt.workspace.project_db.engine.connect() as conn:
-        return {row[0]: (_json(row[1]), *row[2:4], str(row[4])) for row in conn.exec_driver_sql(
-            "SELECT name, pains_matches, "
-            "(SELECT value FROM molecule_representations WHERE molecule_id = m.id AND repr_type = ?), "
-            "(SELECT value FROM molecule_representations WHERE molecule_id = m.id AND repr_type = ?), "
-            "extra_data FROM molecules m WHERE usage_class = ?",
-            (code_id("repr_type", "inchikey"), code_id("repr_type", "smiles_canonical"),
-             code_id("usage_class", context)))}
+    from amdockvs.project.strata_store import MoleculeRepresentationStore, StrataMoleculeStore
+
+    db = rt.workspace.project_db
+    reps = {
+        (int(r["molecule_id"]), str(r["repr_type"])): r["value"]
+        for r in MoleculeRepresentationStore(db).list()
+    }
+    return {
+        m.name: (
+            m.pains_matches,
+            reps.get((int(m.id), "inchikey")),
+            reps.get((int(m.id), "smiles_canonical")),
+            json.dumps(m.extra_data),
+        )
+        for m in StrataMoleculeStore(db).iter_records(include_excluded=True)
+        if m.usage_class == context
+    }
 
 
 def test_library_rows_are_slim_until_the_alerts_job(tmp_path, monkeypatch):
@@ -48,7 +50,7 @@ def test_library_rows_are_slim_until_the_alerts_job(tmp_path, monkeypatch):
     rt = AMDockVSRuntime()
     rt.create_project(name="slim", folder=tmp_path / "project")
     try:
-        rt.wait_for_jobs(rt.loader.load_ligands([library]), timeout_s=300)
+        rt.wait_for_jobs(rt.loader.load_molecules([library], primary_role="ligand", molecule_kind="small_molecule"), timeout_s=300)
         rt.wait_for_jobs(rt.loader.load_ligands([curated], primary_context="reference"), timeout_s=300)
 
         general = _rows(rt, "general")

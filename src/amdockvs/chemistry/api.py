@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from amdockvs.chemistry.pipeline import LIGAND_STEPS, normalize_steps
 from amdockvs.chemistry.protonation import GpuSupport, known_pkasso_gpu_support, pkasso_gpu_support
-from ms_flow.query import db_count
+from amdockvs.project.strata_query import strata_count as db_count
 
 from amdockvs.chemistry.jobs import (
     LigandChemistryJobParams,
@@ -90,6 +90,13 @@ class ChemistryAPI:
         wait: bool = False,
     ) -> str | JobStatus:
         self.runtime._require_active_project()
+        if (ligands is None and structure_source == "current" and isinstance(operation, str)
+                and operation != "conformers" and operation in LIGAND_STEPS
+                and has_shards(self.runtime.workspace.project_db, include_pending=True)):
+            return self.run_shard_pipeline(
+                [(operation, dict(params or {}))], executor_name=executor_name,
+                depends_on=depends_on, wait=wait,
+            )
         operation_label = "+".join(name for name, _ in normalize_steps(operation))
         ligand_set_ref = None if ligands is None or is_molecule_scope(ligands) else ensure_molecule_set_ref(self.runtime, ligands, name=f"chemistry_{operation_label}_input")
         ligand_scope = scope_payload(ligands) if is_molecule_scope(ligands) else {}
@@ -200,7 +207,7 @@ class ChemistryAPI:
         normalized = [(name, self._step_params(name, params)) for name, params in normalized]
         if ligands is None:
             self.runtime._require_active_project()
-            if has_shards(self.runtime.workspace.project_db):
+            if has_shards(self.runtime.workspace.project_db, include_pending=True):
                 return self.run_shard_pipeline(
                     normalized,
                     executor_name=executor_name,

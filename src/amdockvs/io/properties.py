@@ -20,10 +20,9 @@ def read_source_properties(project: Any, payload_id: int | None, source_index: i
     data = store.get(identifier)
     if store.kinds([identifier]).get(identifier) == "arrow":
         import pyarrow.compute as pc
-        import pyarrow.ipc as ipc
+        from ms_flow.core.data import container
 
-        with ipc.open_stream(data) as reader:
-            table = reader.read_all()
+        table = container.unpack_table(data)
         table = table.filter(pc.equal(table["source_index"], int(source_index)))
     else:
         import io

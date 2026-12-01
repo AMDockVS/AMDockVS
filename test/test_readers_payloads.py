@@ -8,6 +8,9 @@ from payload_seed import seed_payload
 from rdkit import Chem
 
 from amdockvs.models import MoleculeRecord
+from amdockvs.project.storage import configure_strata_storage
+from amdockvs.project.strata_store import StrataMoleculeStore
+from strata_seed import strata_add
 
 PDB = (
     b"ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00  0.00           N\nEND\n"
@@ -20,15 +23,17 @@ def _molblock(smiles: str) -> bytes:
 
 def _project(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
+    configure_strata_storage(store)
     stored = seed_payload(store, _molblock("CCO"), "sdf")
     current = seed_payload(store, _molblock("CCC"), "sdf")
     receptor = seed_payload(store, PDB, "pdb")
-    with store.get_session() as session:
-        session.add(MoleculeRecord(id=1, name="lig", is_ligand=True, molecule_type="small_molecule",
-                                   stored_payload_id=stored, current_payload_id=current))
-        session.add(MoleculeRecord(id=2, name="no structure", is_ligand=True, molecule_type="small_molecule"))
-        session.add(MoleculeRecord(id=3, name="rec", is_receptor=True, has_3d=True, stored_payload_id=receptor))
-        session.commit()
+    strata_add(
+        store,
+        MoleculeRecord(id=1, name="lig", is_ligand=True, molecule_type="small_molecule",
+                       stored_payload_id=stored, current_payload_id=current),
+        MoleculeRecord(id=2, name="no structure", is_ligand=True, molecule_type="small_molecule"),
+        MoleculeRecord(id=3, name="rec", is_receptor=True, has_3d=True, stored_payload_id=receptor),
+    )
     return store
 
 
@@ -59,10 +64,9 @@ def test_qsar_readers_parse_the_payload_bytes(tmp_path):
     store = _project(tmp_path)
     runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=store), _require_active_project=lambda: None)
     api = QSARAPI(runtime)
-    with store.get_session() as session:
-        records = [session.get(MoleculeRecord, 1)]
-        mol = api._ligand_mol(session, records[0])
-        inchikey_to_id, smiles_to_id = ActivitiesMixin._structural_ligand_index(api, session)
+    record = StrataMoleculeStore(store).get(1)
+    mol = api._ligand_mol(None, record)
+    inchikey_to_id, smiles_to_id = ActivitiesMixin._structural_ligand_index(api)
     assert scaffold_groups([mol]) == [""]  # propane has no ring: parsed, scaffold empty
     assert mol.GetNumHeavyAtoms() == 3  # the current structure (propane), not the imported ethanol
     assert 1 in inchikey_to_id.values() and 1 in smiles_to_id.values()  # keys recovered from the bytes
@@ -102,20 +106,16 @@ def test_box_picker_lists_only_the_receptors_own_reference_ligands(tmp_path):
     from amdockvs.models import ComplexRecord
 
     store = _project(tmp_path)  # 1 = library ligand, 3 = receptor
-    with store.get_session() as session:
-        session.add_all([
-            MoleculeRecord(id=4, name="SAR405", is_ligand=True, usage_class="reference"),
-            MoleculeRecord(id=5, name="other rec", is_receptor=True),
-            MoleculeRecord(id=6, name="its ligand", is_ligand=True, usage_class="reference"),
-        ])
-        session.commit()  # the pairs reference these rows
-        session.add_all([
-            ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=4, purpose="reference"),
-            ComplexRecord(receptor_molecule_id=5, ligand_molecule_id=6, purpose="reference"),
-            # A library ligand paired for redocking is still not a reference ligand.
-            ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=1, purpose="redocking"),
-        ])
-        session.commit()
+    strata_add(
+        store,
+        MoleculeRecord(id=4, name="SAR405", is_ligand=True, usage_class="reference"),
+        MoleculeRecord(id=5, name="other rec", is_receptor=True),
+        MoleculeRecord(id=6, name="its ligand", is_ligand=True, usage_class="reference"),
+        ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=4, purpose="reference"),
+        ComplexRecord(receptor_molecule_id=5, ligand_molecule_id=6, purpose="reference"),
+        # A library ligand paired for redocking is still not a reference ligand.
+        ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=1, purpose="redocking"),
+    )
     runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=store), _require_active_project=lambda: None)
     api = BindingSiteAPI(runtime)
     assert api.reference_ligands(3) == [(4, "SAR405")]

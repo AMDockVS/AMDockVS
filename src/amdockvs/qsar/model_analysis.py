@@ -8,9 +8,15 @@ import numpy as np
 from sqlalchemy import func
 from sqlmodel import select
 
-from amdockvs.models import MoleculeRecord, QSARModelMemberRecord, QSARModelRecord, QSARPredictionRecord
+from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
+from amdockvs.project.strata_query import StrataExpr, StrataScope
+from amdockvs.project.strata_store import (
+    QSARModelMemberStore,
+    QSARPredictionStore,
+    StrataMoleculeStore,
+)
 from amdockvs.qsar.modeling import AD_K, AD_THRESHOLD, domain_similarity
 
 SUBSETS = ("all", "train", "test", "cv")
@@ -29,28 +35,51 @@ def model_scores():
     return func.coalesce(model.test_r2, model.test_mcc), func.coalesce(model.q2, model.test_roc_auc)
 
 
-def member_columns(model_id: int, subset: str) -> dict[str, Any]:
+def member_columns(model_id: int, subset: str) -> dict[str, StrataExpr]:
     """{role, observed, predicted}: what one model recorded about each molecule, as correlated
     subqueries on a molecules table. Under 'cv' the prediction is the out-of-fold one."""
-    member = QSARModelMemberRecord
+    mid = int(model_id)
 
-    def value(column):
-        return select(column).where(member.model_id == model_id,
-                                    member.molecule_id == MoleculeRecord.id).scalar_subquery()
+    def value(col: str) -> StrataExpr:
+        return StrataExpr(
+            sql=(
+                f"(SELECT qm.{col} FROM amd_qsar_model_members qm "
+                "WHERE qm.model_id = ? AND qm.molecule_id = main.id LIMIT 1)"
+            ),
+            params=(mid,),
+            tables=("amd_qsar_model_members",),
+        )
 
-    predicted = member.oof_predicted if subset == "cv" else member.predicted
-    return {"role": value(member.role), "observed": value(member.observed), "predicted": value(predicted)}
+    predicted = "oof_predicted" if subset == "cv" else "predicted"
+    return {"role": value("role"), "observed": value("observed"), "predicted": value(predicted)}
 
 
-def member_scope(model_id: int, subset: str):
+def member_scope(model_id: int, subset: str) -> StrataScope:
     """The molecules of one model in ``subset`` (see ``ModelAnalysisMixin.model_members``)."""
-    member = QSARModelMemberRecord
-    rows = select(member.molecule_id).where(member.model_id == model_id)
+    mid = int(model_id)
     if subset in {"train", "test"}:
-        rows = rows.where(member.role == subset)
-    elif subset == "cv":
-        rows = rows.where(member.role == "train", member.oof_predicted.is_not(None))
-    return MoleculeRecord.id.in_(rows)
+        return StrataScope(
+            sql=(
+                "main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm "
+                "WHERE qm.model_id = ? AND qm.role = ?)"
+            ),
+            params=(mid, str(subset)),
+            tables=("amd_qsar_model_members",),
+        )
+    if subset == "cv":
+        return StrataScope(
+            sql=(
+                "main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm "
+                "WHERE qm.model_id = ? AND qm.role = 'train' AND qm.oof_predicted IS NOT NULL)"
+            ),
+            params=(mid,),
+            tables=("amd_qsar_model_members",),
+        )
+    return StrataScope(
+        sql="main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm WHERE qm.model_id = ?)",
+        params=(mid,),
+        tables=("amd_qsar_model_members",),
+    )
 
 
 class ModelAnalysisMixin:
@@ -63,12 +92,8 @@ class ModelAnalysisMixin:
         """{ligand_id: 'train'|'test'} for the molecules a model was trained/tested on (empty for an
         external model)."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(
-                select(QSARModelMemberRecord.molecule_id, QSARModelMemberRecord.role)
-                .where(QSARModelMemberRecord.model_id == self._model_id(model))
-            ).all()
-        return {int(mid): str(role) for mid, role in rows}
+        rows = QSARModelMemberStore(self.runtime.workspace.project_db).list(model_id=self._model_id(model))
+        return {int(r["molecule_id"]): str(r["role"]) for r in rows}
 
     def model_members(self, *, model: QSARModelRef | int, subset: str = "all") -> tuple[QSARModelRecord, list]:
         """(model record, its members in ``subset``): 'all', 'train', 'test', or 'cv' — the training
@@ -77,45 +102,35 @@ class ModelAnalysisMixin:
         if mode not in SUBSETS:
             raise ValueError(f"subset must be one of {', '.join(SUBSETS)}.")
         self.runtime._require_active_project()
-        member = QSARModelMemberRecord
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = session.get(QSARModelRecord, self._model_id(model))
+        db = self.runtime.workspace.project_db
+        model_id = self._model_id(model)
+        with db.get_session() as session:
+            record = session.get(QSARModelRecord, model_id)
             if record is None:
-                raise ValueError(f"Unknown QSAR model id: {self._model_id(model)}")
-            statement = select(member).where(member.model_id == record.id).order_by(member.molecule_id)
-            if mode in {"train", "test"}:
-                statement = statement.where(member.role == mode)
-            elif mode == "cv":
-                statement = statement.where(member.role == "train", member.oof_predicted.is_not(None))
-            rows = list(session.exec(statement))
+                raise ValueError(f"Unknown QSAR model id: {model_id}")
+        role = mode if mode in {"train", "test"} else ("train" if mode == "cv" else None)
+        rows = QSARModelMemberStore(db).list_records(model_id=int(record.id), role=role)
+        if mode == "cv":
+            rows = [r for r in rows if r.oof_predicted is not None]
         if not rows:
             raise EmptySubsetError(f"No molecules in the '{mode}' subset of model #{record.id}.")
         return record, rows
 
     def _member_names(self, members) -> dict[int, str]:
-        """{molecule_id: name} for model members, in their order. Chunked: SQLite binds at most
-        32766 values, and a model\'s members can run past that."""
+        """{molecule_id: name} for model members, in their order."""
         ids = [int(r.molecule_id) for r in members]
-        found: dict[int, str] = {}
-        with self.runtime.workspace.project_db.get_session() as session:
-            for start in range(0, len(ids), 900):
-                found.update(session.exec(
-                    select(MoleculeRecord.id, MoleculeRecord.name)
-                    .where(MoleculeRecord.id.in_(ids[start:start + 900]))
-                ).all())
-        return {mid: str(found.get(mid) or "") for mid in ids}
+        if not ids:
+            return {}
+        found = StrataMoleculeStore(self.runtime.workspace.project_db).get_many(ids)
+        return {mid: str(found[mid].name or "") if mid in found else "" for mid in ids}
 
     def member_table(self, *, model: QSARModelRef | int) -> list[dict[str, Any]]:
         """One row per molecule the model was built on: molecule_id, name, role ('train'|'test'),
         observed, predicted, oof_predicted (a training molecule's, when CV ran), probability."""
-        record, rows = self.model_members(model=model)
-        with self.runtime.workspace.project_db.get_session() as session:
-            names = dict(session.exec(
-                select(MoleculeRecord.id, MoleculeRecord.name)
-                .where(MoleculeRecord.id.in_([int(r.molecule_id) for r in rows]))
-            ).all())
+        _record, rows = self.model_members(model=model)
+        names = self._member_names(rows)
         return [{
-            "molecule_id": int(r.molecule_id), "name": str(names.get(r.molecule_id) or ""), "role": r.role,
+            "molecule_id": int(r.molecule_id), "name": str(names.get(int(r.molecule_id)) or ""), "role": r.role,
             "observed": r.observed, "predicted": r.predicted, "oof_predicted": r.oof_predicted,
             "probability": r.probability,
         } for r in rows]
@@ -205,36 +220,36 @@ class ModelAnalysisMixin:
         ligands = self._ligands(molecule_set)
         with self.runtime.workspace.project_db.get_session() as session:
             record, fitted = self._load_fitted(session, model)
-            endpoint_text = str(endpoint or record.target or "").strip()
-            if not endpoint_text:
-                raise ValueError("evaluate needs an endpoint (model has no target).")
-            activity_by_ligand = self._latest_activity_by_ligand(session, endpoint_text)
-            features = self._features_for(fitted)
-            threshold = (record.metrics or {}).get("class_threshold")
-            labeled = [r for r in ligands if int(r.id or 0) in activity_by_ligand]
-            mode = str(subset or "all").lower()
-            if mode not in {"all", "train", "test"}:
-                raise ValueError("subset must be 'all', 'train', or 'test'.")
-            if mode != "all":
-                roles = self.model_subsets(model=record.id)
-                labeled = [r for r in labeled if roles.get(int(r.id or 0)) == mode]
-            used_ids, x_rows, _names, _missing = self._design_matrix(
-                session, labeled, feature_kind=fitted.feature_kind, features=features,
-                fp_radius=int(fitted.fp_radius or 2), fp_nbits=int(fitted.fp_nbits or 2048),
-            )
-            if not x_rows:
-                raise ValueError(f"No labeled, feature-complete ligands in the '{subset}' subset to evaluate.")
-            x_matrix = np.asarray(x_rows, dtype=float)
-            y_raw = np.asarray([activity_by_ligand[mid] for mid in used_ids], dtype=float)
-            if fitted.task == "classification":
-                y_eval = (y_raw >= float(threshold)).astype(int) if threshold is not None else y_raw.astype(int)
-                metrics = self._score("classification", y_eval, fitted, x_matrix)
-            else:
-                metrics = self._score("regression", y_raw, fitted, x_matrix)
-            metrics["model_id"] = int(record.id or 0)
-            metrics["endpoint"] = endpoint_text
-            metrics["subset"] = str(subset or "all").lower()
-            return metrics
+        endpoint_text = str(endpoint or record.target or "").strip()
+        if not endpoint_text:
+            raise ValueError("evaluate needs an endpoint (model has no target).")
+        activity_by_ligand = self._latest_activity_by_ligand(None, endpoint_text)
+        features = self._features_for(fitted)
+        threshold = (record.metrics or {}).get("class_threshold")
+        labeled = [r for r in ligands if int(r.id or 0) in activity_by_ligand]
+        mode = str(subset or "all").lower()
+        if mode not in {"all", "train", "test"}:
+            raise ValueError("subset must be 'all', 'train', or 'test'.")
+        if mode != "all":
+            roles = self.model_subsets(model=record.id)
+            labeled = [r for r in labeled if roles.get(int(r.id or 0)) == mode]
+        used_ids, x_rows, _names, _missing = self._design_matrix(
+            None, labeled, feature_kind=fitted.feature_kind, features=features,
+            fp_radius=int(fitted.fp_radius or 2), fp_nbits=int(fitted.fp_nbits or 2048),
+        )
+        if not x_rows:
+            raise ValueError(f"No labeled, feature-complete ligands in the '{subset}' subset to evaluate.")
+        x_matrix = np.asarray(x_rows, dtype=float)
+        y_raw = np.asarray([activity_by_ligand[mid] for mid in used_ids], dtype=float)
+        if fitted.task == "classification":
+            y_eval = (y_raw >= float(threshold)).astype(int) if threshold is not None else y_raw.astype(int)
+            metrics = self._score("classification", y_eval, fitted, x_matrix)
+        else:
+            metrics = self._score("regression", y_raw, fitted, x_matrix)
+        metrics["model_id"] = int(record.id or 0)
+        metrics["endpoint"] = endpoint_text
+        metrics["subset"] = str(subset or "all").lower()
+        return metrics
 
     def applicability_domain(
         self,
@@ -257,6 +272,7 @@ class ModelAnalysisMixin:
         role, as the other model charts do. Without it every ligand in scope is measured - the
         library-wide question "how much of what I hold does this model cover?"."""
         self.runtime._require_active_project()
+        db = self.runtime.workspace.project_db
         model_id = self._model_id(model)
         if subset is not None:
             if molecule_set is not None:
@@ -266,23 +282,18 @@ class ModelAnalysisMixin:
             names = {int(r.id or 0): str(r.name or "") for r in self._ligands(molecule_set)}
         train_ids = [int(mid) for mid, sub in self.model_subsets(model=model_id).items() if sub == "train"]
         training = set(train_ids)
-        stored = {}
-        if int(k) == AD_K:
-            with self.runtime.workspace.project_db.get_session() as session:
-                for start in range(0, len(names), 900):
-                    stored.update(session.exec(
-                        select(QSARPredictionRecord.molecule_id, QSARPredictionRecord.ad_similarity)
-                        .where(QSARPredictionRecord.model_id == model_id)
-                        .where(QSARPredictionRecord.ad_similarity.is_not(None))
-                        .where(QSARPredictionRecord.molecule_id.in_(list(names)[start:start + 900]))
-                    ).all())
+        stored: dict[int, float] = {}
+        if int(k) == AD_K and names:
+            pred_rows = QSARPredictionStore(db).list(model_id=model_id, molecule_ids=list(names))
+            for r in pred_rows:
+                if r.get("ad_similarity") is not None:
+                    stored[int(r["molecule_id"])] = float(r["ad_similarity"])
             # a stored prediction of a training molecule counted the molecule itself: measure anew
             for mid in training.intersection(stored):
                 del stored[mid]
         missing = [mid for mid in names if mid not in stored]
         if missing:
-            with self.runtime.workspace.project_db.get_session() as session:
-                fp_map = self._fingerprint_matrix(session, train_ids + missing, radius=fp_radius, nbits=fp_nbits)
+            fp_map = self._fingerprint_matrix(None, train_ids + missing, radius=fp_radius, nbits=fp_nbits)
             kept = [i for i in train_ids if i in fp_map]
             train = [fp_map[i] for i in kept]
             row_of = {mid: row for row, mid in enumerate(kept)}
@@ -308,40 +319,40 @@ class ModelAnalysisMixin:
         from rdkit.Chem import rdFingerprintGenerator
 
         self.runtime._require_active_project()
+        db = self.runtime.workspace.project_db
         wanted = {int(str(b).removeprefix("bit_")) for b in bits}
-        with self.runtime.workspace.project_db.get_session() as session:
+        with db.get_session() as session:
             record, fitted = self._load_fitted(session, model)
-            if fitted.feature_kind != "ecfp4":
-                raise ValueError("Bit fragments are for ECFP4 models.")
-            members = session.exec(
-                select(QSARModelMemberRecord.molecule_id).where(QSARModelMemberRecord.model_id == record.id)
-                .limit(int(max_molecules))
-            ).all()
-            generator = rdFingerprintGenerator.GetMorganGenerator(
-                radius=int(fitted.fp_radius or 2), fpSize=int(fitted.fp_nbits or 2048), includeChirality=True)
-            found: dict[str, str] = {}
-            for molecule_id in members:
-                rec = session.get(MoleculeRecord, int(molecule_id))
-                mol = None if rec is None else self._ligand_mol(session, rec)
-                if mol is None:
+        if fitted.feature_kind != "ecfp4":
+            raise ValueError("Bit fragments are for ECFP4 models.")
+        member_rows = QSARModelMemberStore(db).list(model_id=int(record.id))[: int(max_molecules)]
+        member_ids = [int(r["molecule_id"]) for r in member_rows]
+        mols_by_id = StrataMoleculeStore(db).get_many(member_ids)
+        generator = rdFingerprintGenerator.GetMorganGenerator(
+            radius=int(fitted.fp_radius or 2), fpSize=int(fitted.fp_nbits or 2048), includeChirality=True)
+        found: dict[str, dict] = {}
+        for molecule_id in member_ids:
+            rec = mols_by_id.get(molecule_id)
+            mol = None if rec is None else self._ligand_mol(None, rec)
+            if mol is None:
+                continue
+            output = rdFingerprintGenerator.AdditionalOutput()
+            output.AllocateBitInfoMap()
+            generator.GetFingerprint(mol, additionalOutput=output)
+            for bit, environments in output.GetBitInfoMap().items():
+                if bit not in wanted or f"bit_{bit}" in found:
                     continue
-                output = rdFingerprintGenerator.AdditionalOutput()
-                output.AllocateBitInfoMap()
-                generator.GetFingerprint(mol, additionalOutput=output)
-                for bit, environments in output.GetBitInfoMap().items():
-                    if bit not in wanted or f"bit_{bit}" in found:
-                        continue
-                    atom, radius = environments[0]
-                    bonds = list(Chem.FindAtomEnvironmentOfRadiusN(mol, int(radius), int(atom)))
-                    atoms = {int(atom)} | {a for b in bonds for a in (mol.GetBondWithIdx(b).GetBeginAtomIdx(),
-                                                                      mol.GetBondWithIdx(b).GetEndAtomIdx())}
-                    found[f"bit_{bit}"] = {
-                        "smiles": Chem.MolFragmentToSmiles(
-                            mol, atomsToUse=sorted(atoms), bondsToUse=bonds or None, canonical=True),
-                        "molblock": Chem.MolToMolBlock(mol), "atoms": sorted(atoms), "bonds": bonds,
-                    }
-                if len(found) == len(wanted):
-                    break
+                atom, radius = environments[0]
+                bonds = list(Chem.FindAtomEnvironmentOfRadiusN(mol, int(radius), int(atom)))
+                atoms = {int(atom)} | {a for b in bonds for a in (mol.GetBondWithIdx(b).GetBeginAtomIdx(),
+                                                                  mol.GetBondWithIdx(b).GetEndAtomIdx())}
+                found[f"bit_{bit}"] = {
+                    "smiles": Chem.MolFragmentToSmiles(
+                        mol, atomsToUse=sorted(atoms), bondsToUse=bonds or None, canonical=True),
+                    "molblock": Chem.MolToMolBlock(mol), "atoms": sorted(atoms), "bonds": bonds,
+                }
+            if len(found) == len(wanted):
+                break
         return found
 
     def atom_contributions(self, *, model: QSARModelRef | int, ligand_id: int) -> dict[str, Any]:
@@ -351,14 +362,15 @@ class ModelAnalysisMixin:
         from rdkit import Chem, DataStructs
         from rdkit.Chem.Draw import SimilarityMaps
 
-        with self.runtime.workspace.project_db.get_session() as session:
-            record, fitted = self._load_fitted(session, model)
-            if fitted.feature_kind != "ecfp4":
-                raise ValueError("Glowing molecule needs an ECFP4 (fingerprint) model.")
-            rec = session.get(MoleculeRecord, int(ligand_id))
-            if rec is None:
-                raise ValueError(f"Unknown ligand id: {ligand_id}")
-            mol = self._ligand_mol(session, rec)
+        db = self.runtime.workspace.project_db
+        with db.get_session() as session:
+            _record, fitted = self._load_fitted(session, model)
+        if fitted.feature_kind != "ecfp4":
+            raise ValueError("Glowing molecule needs an ECFP4 (fingerprint) model.")
+        rec = StrataMoleculeStore(db).get(int(ligand_id))
+        if rec is None:
+            raise ValueError(f"Unknown ligand id: {ligand_id}")
+        mol = self._ligand_mol(None, rec)
         if mol is None:
             raise ValueError("No structure available for this ligand.")
         radius, nbits = int(fitted.fp_radius or 2), int(fitted.fp_nbits or 2048)

@@ -35,14 +35,11 @@ def runtime(tmp_path, monkeypatch):
 
 
 def _rows(runtime, role, paths, **kwargs):
-    from sqlmodel import select
-
-    from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_all_molecules
 
     load = getattr(runtime.loader, f"load_{role}s")
     runtime.wait_for_jobs(list(load([str(p) for p in paths], executor_name="thread", **kwargs)), timeout_s=60)
-    with runtime.workspace.project_db.get_session() as session:
-        return [(row.name, row.n_atoms) for row in session.exec(select(MoleculeRecord)).all()]
+    return [(row.name, row.n_atoms) for row in strata_all_molecules(runtime.workspace.project_db)]
 
 
 @pytest.mark.parametrize("name", sorted(BAD))
@@ -59,9 +56,7 @@ def test_a_file_with_no_atoms_is_not_a_molecule(runtime, tmp_path, name, role, k
 
 def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path):
     from ms_flow.core.data.container import read_index
-    from sqlmodel import select
-
-    from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_all_molecules
 
     good_a, bad, good_b = tmp_path / "a.pdb", tmp_path / "invalid.pdb", tmp_path / "b.pdb"
     good_a.write_text(RICH_PDB)
@@ -71,9 +66,8 @@ def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path
     assert sorted(rows) == [("a", 4), ("b", 4)]
     db = runtime.workspace.project_db
     project = runtime.active_context.path
-    path, = (project / "containers/receptors/v1/0000").glob("*.arrows")
+    path, = (project / "data/receptors/v1/0000").glob("*.arrows")
     assert max(row["n_records"] for row in read_index(path)[1]) <= 4
     assert not list((project / "volumes").glob("*.vol"))
-    with db.get_session() as session:
-        stored = session.exec(select(MoleculeRecord.stored_payload_id).where(MoleculeRecord.is_receptor)).all()
+    stored = [m.stored_payload_id for m in strata_all_molecules(db) if m.is_receptor]
     assert all(data == RICH_PDB.encode() for data in db.payloads.get_many(stored).values())

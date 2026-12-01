@@ -29,14 +29,13 @@ def _seeded(tmp_path, original: str, current: str):
 
     from amdockvs.models.molecules import MoleculeRecord
     from payload_seed import seed_payload
+    from strata_seed import strata_add
 
     store = ProjectStore.open_at(tmp_path / "project.db")
     stored = seed_payload(store, _molblock(original), "sdf")
     now = seed_payload(store, _molblock(current), "sdf")
-    with store.get_session() as session:
-        session.add(MoleculeRecord(name="lig", is_ligand=True, molecule_type="small_molecule",
-                                   stored_payload_id=stored, current_payload_id=now))
-        session.commit()
+    strata_add(store, MoleculeRecord(name="lig", is_ligand=True, molecule_type="small_molecule",
+                                     stored_payload_id=stored, current_payload_id=now))
     return store
 
 

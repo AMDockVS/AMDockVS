@@ -157,6 +157,7 @@ def run_screening_benchmark(runtime, *, config: BenchmarkConfig, workdir: str | 
             ligand_files,
             batch_size=policy.import_batch_size,
             executor_name=config.import_executor_name,
+            as_shards=False,
         ),
         *runtime.loader.load_receptors(
             receptor_files,

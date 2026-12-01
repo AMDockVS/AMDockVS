@@ -50,7 +50,7 @@ def test_every_promoted_tunable_has_a_settings_field():
     promoted = {
         "imports": ("max_inflight",),
         "preparation": ("ligands_per_task", "receptors_per_task"),
-        "shards": ("max_bytes", "suggest_records", "hit_cap"),
+        "shards": ("max_bytes", "hit_cap"),
         "docking": ("box_size", "temperature", "vina", "gnina", "qvina", "adgpu", "unidock"),
         "binding_sites": ("box_scale", "box_padding", "box_min_edge", "box_max_edge", "residues", "p2rank"),
         "diversity": ("inline_run_limit", "molecules_per_cpu", "rows_per_task", "sample_limit"),

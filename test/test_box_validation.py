@@ -2,42 +2,33 @@
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from ms_flow.core.database.project import ProjectStore
 
 from amdockvs.binding_sites.api import BindingSiteAPI
 from amdockvs.docking.api import DockingAPI
 from amdockvs.docking.repository import _augment_molecule_rows, persist_receptor_grid
 from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.models.docking import box_error
+from amdockvs.project.strata_query import strata_query_rows, strata_rows
+from amdockvs.project.strata_store import BindingSiteStore
+from strata_seed import strata_add
 
 BAD_SIZES = [(-10.0, 22.0, 22.0), (5.0, 22.0, 22.0), (0.0, 22.0, 22.0), (float("nan"), 22.0, 22.0), (float("inf"), 22.0, 22.0)]
 
 
-class _Db:
-    def __init__(self):
-        self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-        SQLModel.metadata.create_all(self.engine)
-
-    def get_session(self):
-        return Session(self.engine)
-
-
 @pytest.fixture
-def runtime():
-    db = _Db()
-    with db.get_session() as session:
-        session.add(MoleculeRecord(id=1, name="4OYS", is_receptor=True))
-        session.commit()
-    runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=db), _require_active_project=lambda: None)
-    runtime.binding_sites = BindingSiteAPI(runtime)
-    runtime.docking = DockingAPI(runtime)
-    return runtime
+def runtime(tmp_path):
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    strata_add(db, MoleculeRecord(id=1, name="4OYS", is_receptor=True))
+    rt = SimpleNamespace(workspace=SimpleNamespace(project_db=db), _require_active_project=lambda: None)
+    rt.binding_sites = BindingSiteAPI(rt)
+    rt.docking = DockingAPI(rt)
+    yield rt
+    db.dispose()
 
 
 def _sites(runtime):
-    with runtime.workspace.project_db.get_session() as session:
-        return list(session.exec(select(BindingSite)))
+    return BindingSiteStore(runtime.workspace.project_db).list_records()
 
 
 def test_box_error_accepts_a_real_box_only():
@@ -81,10 +72,11 @@ def test_a_bad_box_stored_earlier_counts_as_no_grid(runtime):
     # A1: a project saved before the check keeps its bad box; the run's readiness check must
     # report the receptor as having no grid instead of handing the box to the engine.
     db = runtime.workspace.project_db
-    with db.get_session() as session:
-        session.add(BindingSite(molecule_id=1, name="old", is_active=True, center_x=0, center_y=0, center_z=0,
-                                size_x=-10, size_y=22, size_z=22))
-        session.commit()
+    strata_add(
+        db,
+        BindingSite(molecule_id=1, name="old", is_active=True, center_x=0, center_y=0, center_z=0,
+                    size_x=-10, size_y=22, size_z=22),
+    )
     assert not _sites(runtime)[0].is_defined
     assert runtime.docking.get_grid(receptor_id=1) is None
     row = _augment_molecule_rows(db, [{"id": 1}], role_type="receptor", engine="ad4")[0]
@@ -97,42 +89,44 @@ INF = float("inf")
 @pytest.mark.parametrize("center, size", [
     ((0, 0, 0), (20, 22, 24)),  # a real box
     ((0, 0, 0), (-10, 22, 22)), ((0, 0, 0), (0, 22, 22)), ((0, 0, 0), (5, 22, 22)), ((0, 0, 0), (INF, 22, 22)),
-    ((0, 0, 0), (float("nan"), 22, 22)),  # SQLite stores a NaN as NULL
+    ((0, 0, 0), (float("nan"), 22, 22)),  # NaN stored as NULL
     ((INF, 0, 0), (22, 22, 22)), ((0, -INF, 0), (22, 22, 22)),
 ])
 def test_the_database_and_the_model_agree_on_what_a_box_is(tmp_path, center, size):
     """PR #115 review: `is_defined` refused a legacy (-10, 22, 22) box while `has_search_box`,
     the receptor setup filter and the receptor status still counted it, so the preparation
     preflight never offered to repair it."""
-    from ms_flow.core.database.project import ProjectStore
-    from ms_flow.query import db_rows
-
-    from amdockvs.models.docking import defined_box_clauses
+    from amdockvs.models.docking import defined_box_sql
     from amdockvs.molecules.api import _molecule_spec
     from amdockvs.molecules.repository import _RECEPTOR_STATUS_SQL
     from amdockvs.molecules.scopes import MoleculeScope
 
-    store = ProjectStore.open_at(tmp_path / "project")
-    with store.get_session() as session:
-        session.add(MoleculeRecord(id=1, name="4OYS", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(molecule_id=1, name="old", is_active=True, **dict(zip(
-            ("center_x", "center_y", "center_z", "size_x", "size_y", "size_z"), (*center, *size)))))
-        session.commit()
-    with store.get_session() as session:
-        site = session.exec(select(BindingSite)).one()
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(store, MoleculeRecord(id=1, name="4OYS", is_receptor=True, has_3d=True))
+        strata_add(
+            store,
+            BindingSite(molecule_id=1, name="old", is_active=True, **dict(zip(
+                ("center_x", "center_y", "center_z", "size_x", "size_y", "size_z"), (*center, *size)))),
+        )
+        [site] = BindingSiteStore(store).list_records()
         defined = site.is_defined
-        by_clauses = session.exec(select(BindingSite.id).where(*defined_box_clauses())).all() == [site.id]
+        by_sql = [
+            row["id"]
+            for row in strata_query_rows(store, f"SELECT id FROM amd_binding_sites b WHERE {defined_box_sql('b')}")
+        ] == [site.id]
 
-    def receptors(has_box: bool) -> list[int]:
-        scope = MoleculeScope(filters={"is_receptor": True, "has_search_box": has_box})
-        return [row["id"] for row in db_rows(store, _molecule_spec(scope))]
+        def receptors(has_box: bool) -> list[int]:
+            scope = MoleculeScope(filters={"is_receptor": True, "has_search_box": has_box})
+            return [row["id"] for row in strata_rows(store, _molecule_spec(scope))]
 
-    status = db_rows(store, query=f"SELECT {_RECEPTOR_STATUS_SQL} AS status FROM molecules m")[0]["status"]
-    assert defined is (box_error(center, size) is None)
-    assert by_clauses is defined
-    assert receptors(True) == ([1] if defined else []) and receptors(False) == ([] if defined else [1])
-    assert (status == "grid_ready") is defined
+        status = strata_query_rows(store, f"SELECT {_RECEPTOR_STATUS_SQL} AS status FROM amd_molecules m")[0]["status"]
+        assert defined is (box_error(center, size) is None)
+        assert by_sql is defined
+        assert receptors(True) == ([1] if defined else []) and receptors(False) == ([] if defined else [1])
+        assert (status == "grid_ready") is defined
+    finally:
+        store.dispose()
 
 
 # --- the receptor import: the route that used to bypass all of the above ----------------------

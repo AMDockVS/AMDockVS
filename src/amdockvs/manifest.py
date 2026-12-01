@@ -16,7 +16,7 @@ from amdockvs.core.constants import (
 # A flat project: data folders beside the databases (volumes/ is ms_flow's), cache/ safe to
 # delete at any time, tmp/ for job temporaries. Each folder appears on its first write.
 AMDOCKVS_PROJECT_RESOURCES = (
-    ProjectResourceSpec(key=RESOURCE_SHARDS, relative_path="shards", description="htpvs ligand shards"),
+    ProjectResourceSpec(key=RESOURCE_SHARDS, relative_path="shards", description="Strata ligand collection workspace"),
     ProjectResourceSpec(
         key=RESOURCE_DOCKING_RESULTS,
         relative_path="docking",

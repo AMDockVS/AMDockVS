@@ -69,13 +69,14 @@ def _docked(project_db, folder, *, key, shard_id, receptor_id, docking_run_id, l
     return path.parent.parent
 
 
-def _plan(session, *, docking_run_id, receptor_id, keys, **fields):
+def _plan(project_db, *, docking_run_id, receptor_id, keys, **fields):
     """The plan row a campaign writes, naming where its results are."""
     from amdockvs.models import ScreeningTarget
+    from strata_seed import strata_add
 
     row = ScreeningTarget(docking_run_id=docking_run_id, receptor_molecule_id=receptor_id,
                           state_keys=",".join(sorted(keys)), **fields)
-    session.add(row)
+    strata_add(project_db, row)
     return row
 
 
@@ -162,13 +163,10 @@ def test_a_shard_run_receives_one_campaign_scoped_update_per_receptor(tmp_path, 
     monkeypatch.setattr(shard_jobs, "record_docked", lambda _db, **kw: seen.states.append(kw) or True)
     writer = ShardHitWriter(
         project_db=None,
-        hit_cap=10,
-        hit_threshold=-8.0,
         run_id="run-1",
         engine="vina",
         protocol_hash="proto-1",
     )
-    writer.store = seen
     writer._materialize_selected = seen.materialize
     writer._docking_run_id = 7  # the run the feed created
     writer.selected_from_receptor_id = 2  # only an off-target stage streams hits
@@ -294,7 +292,7 @@ def test_the_streaming_gate_still_writes_as_it_goes():
 
     gate = HitGate(cap=2, threshold=-8.0)
     assert len(gate.take([_scored(-9.0, 0), _scored(-7.0, 1), _scored(-8.5, 2)])) == 2
-    assert gate.full and gate.drain() == [] and gate.discarded() == []
+    assert gate.full
 
 
 def test_docking_streams_each_ligand_into_a_result_shard_and_removes_loose_poses(tmp_path, monkeypatch):
@@ -427,22 +425,21 @@ def test_parquet_fragment_is_atomic(tmp_path):
 
 
 def test_select_hits_projects_scores_then_loads_only_selected_poses(tmp_path):
-    from sqlmodel import select
-
     from amdockvs.screening.campaign import record_docked
     from amdockvs.models import MoleculeRecord
+    from amdockvs.project.strata_store import StrataMoleculeStore
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="columnar-ranking", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
             shard_id = _library_file(session, tmp_path, "lib.smi", n_records=3)
-            session.add(receptor)
             session.commit()
-            receptor_id = int(receptor.id)
+        receptor = strata_add(project_db, MoleculeRecord(name="R", molecule_type="protein", is_receptor=True))
+        receptor_id = int(receptor.id)
         path = tmp_path / "results" / "parts" / "scores.arrows"
         with shard_tasks.ResultFragmentWriter(
             path, metadata={"protocol": {"hash": "proto"}},
@@ -467,42 +464,36 @@ def test_select_hits_projects_scores_then_loads_only_selected_poses(tmp_path):
         assert [(row["source_index"], row["score"], row["_pose_text"]) for row in selected] == [
             (1, -10.0, "pose-1")
         ]
-        with project_db.get_session() as session:
-            assert session.exec(select(MoleculeRecord)).all()
+        assert list(StrataMoleculeStore(project_db).iter_records())
     finally:
         runtime.close_project()
 
 
 def test_top_n_writes_nothing_until_the_campaign_closes(tmp_path):
     """The trade the ranked mode makes, end to end: empty database, then the best N at close."""
-    from sqlmodel import select
-
-    from amdockvs.models import DockingResultRecord, MoleculeRecord
+    from amdockvs.models import MoleculeRecord
+    from amdockvs.project.strata_store import DockingResultStore, ROLE_LIGAND, StrataMoleculeStore
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="campaign", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
             shard_id = _library_file(session, tmp_path, "lib.smi", n_records=3)
-            session.add(receptor)
             session.commit()
-            receptor_id = int(receptor.id)
+        receptor = strata_add(project_db, MoleculeRecord(name="R", molecule_type="protein", is_receptor=True))
+        receptor_id = int(receptor.id)
         writer = ShardHitWriter(
             project_db=project_db,
-            hit_cap=2,
-            hit_threshold=-8.0,
             run_id="run-top",
             engine="vina",
             protocol_hash="proto-top",
         )
         run = _run(project_db, "run-top", protocol_hash="proto-top")  # the feed's, before any chunk
         key = _key(receptor_id, protocol_hash="proto-top")
-        with project_db.get_session() as session:
-            _plan(session, docking_run_id=run, receptor_id=receptor_id, keys=[key])
-            session.commit()
+        _plan(project_db, docking_run_id=run, receptor_id=receptor_id, keys=[key])
         result_shard = tmp_path / "results" / "parts" / "ranked.arrows"
         with shard_tasks.ResultFragmentWriter(
             result_shard,
@@ -538,17 +529,18 @@ def test_top_n_writes_nothing_until_the_campaign_closes(tmp_path):
             "state_key": key,
             "docking_run_id": run,
         }])
-        with project_db.get_session() as session:
-            assert session.exec(select(DockingResultRecord)).all() == []
+        assert DockingResultStore(project_db).list() == []
         writer.close()
-        with project_db.get_session() as session:
-            assert session.exec(select(DockingResultRecord)).all() == []  # the Top-N job comes after it
+        assert DockingResultStore(project_db).list() == []  # the Top-N job comes after it
         _top_n_job(runtime, run_id="run-top", engine="vina", protocol_hash="proto-top", hit_cap=2, hit_threshold=-8.0)
-        with project_db.get_session() as session:
-            names = [row.name for row in session.exec(
-                select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True))
-            ).all()]
-            results = session.exec(select(DockingResultRecord)).all()
+        names = [
+            row.name
+            for row in sorted(
+                StrataMoleculeStore(project_db).iter_records(role_mask_any=ROLE_LIGAND),
+                key=lambda m: int(m.id or 0),
+            )
+        ]
+        results = [DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()]
         assert names == ["lib:1", "lib:0"]  # -12.0 then -9.0; -8.5 was pushed out
         from amdockvs.core.payloads import read_structure
 
@@ -560,32 +552,30 @@ def test_top_n_writes_nothing_until_the_campaign_closes(tmp_path):
 
 
 def test_general_top_n_is_ranked_per_receptor_and_deduplicates_ligands(tmp_path):
-    from sqlmodel import select
-
     from amdockvs.screening.campaign import record_docked
-    from amdockvs.models import DockingResultRecord, MoleculeRecord
+    from amdockvs.models import MoleculeRecord
+    from amdockvs.project.strata_store import DockingResultStore, ROLE_LIGAND, StrataMoleculeStore
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="per-receptor-ranking", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptors = [
-                MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
-                for name in ("reference", "off-target")
-            ]
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=2)
-            session.add_all(receptors)
             session.commit()
-            receptor_ids = [int(row.id) for row in receptors]
+        receptors = [
+            MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
+            for name in ("reference", "off-target")
+        ]
+        strata_add(project_db, *receptors)
+        receptor_ids = [int(row.id) for row in receptors]
 
         run = _run(project_db, "run", protocol_hash="proto")
         for receptor_id, scores in zip(receptor_ids, ((-11.0, -8.0), (-10.0, -7.0))):
             key = _key(receptor_id, protocol_hash="proto")
-            with project_db.get_session() as session:
-                _plan(session, docking_run_id=run, receptor_id=receptor_id, keys=[key])
-                session.commit()
+            _plan(project_db, docking_run_id=run, receptor_id=receptor_id, keys=[key])
             result_path = tmp_path / "results" / "parts" / f"r{receptor_id}.arrows"
             with shard_tasks.ResultFragmentWriter(
                 result_path, metadata={"protocol": {"hash": "proto"}},
@@ -602,11 +592,8 @@ def test_general_top_n_is_ranked_per_receptor_and_deduplicates_ligands(tmp_path)
 
         _top_n_job(runtime, run_id="run", engine="vina", protocol_hash="proto", hit_cap=1, hit_threshold=0.0)
 
-        with project_db.get_session() as session:
-            ligands = session.exec(
-                select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True))
-            ).all()
-            results = session.exec(select(DockingResultRecord)).all()
+        ligands = list(StrataMoleculeStore(project_db).iter_records(role_mask_any=ROLE_LIGAND))
+        results = [DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()]
         assert len(ligands) == 1  # ligand 0 won both receptor-specific rankings
         assert len(results) == 2
         assert {row.receptor_molecule_id for row in results} == set(receptor_ids)
@@ -616,15 +603,14 @@ def test_general_top_n_is_ranked_per_receptor_and_deduplicates_ligands(tmp_path)
 
 
 def test_interrupted_top_n_is_recovered_from_completed_result_shards(tmp_path):
-    from sqlmodel import select
-
     from amdockvs.models import (
-        DockingResultRecord,
         MoleculeRecord,
         ScreeningTarget,
     )
+    from amdockvs.project.strata_store import DockingResultStore
     from amdockvs.runtime import AMDockVSRuntime
     from amdockvs.core.vocab import TargetState
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="recover-ranked", folder=tmp_path)
@@ -632,19 +618,20 @@ def test_interrupted_top_n_is_recovered_from_completed_result_shards(tmp_path):
         project_db = runtime.workspace.project_db
         run = _run(project_db, "interrupted", protocol_hash="proto-recover")
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
-            session.add(receptor)
-            session.flush()
             shard_ids = [_library_file(session, tmp_path, "library.smi", n_records=2, name=f"input-{index}")
                          for index in range(2)]
-            receptor_id = int(receptor.id)
-            key = _key(receptor_id, protocol_hash="proto-recover")
-            session.add(ScreeningTarget(
+            session.commit()
+        receptor = strata_add(project_db, MoleculeRecord(name="R", molecule_type="protein", is_receptor=True))
+        receptor_id = int(receptor.id)
+        key = _key(receptor_id, protocol_hash="proto-recover")
+        strata_add(
+            project_db,
+            ScreeningTarget(
                 docking_run_id=run, receptor_molecule_id=receptor_id, receptor_name="R",
                 engine="vina", ligands_total=4, ligands_done=4, state=TargetState.CANCELED,
                 state_keys=key,
-            ))
-            session.commit()
+            ),
+        )
 
         protocol = {"program": "vina", "label": "Vina", "hash": "proto-recover"}
         for shard_index, scores in enumerate(((-7.0, -10.0), (-9.0, -8.0))):
@@ -691,8 +678,10 @@ def test_interrupted_top_n_is_recovered_from_completed_result_shards(tmp_path):
             top_n=2,
         )
         assert recovered == {"shards": 2, "scored": 4, "selected": 2}
-        with project_db.get_session() as session:
-            results = session.exec(select(DockingResultRecord).order_by(DockingResultRecord.score)).all()
+        results = sorted(
+            (DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()),
+            key=lambda row: float(row.score),
+        )
         assert [row.score for row in results] == [-10.0, -9.0]
         assert {row.input_key for row in results} == {"inputs-recover"}
         from amdockvs.core.payloads import read_structure
@@ -723,8 +712,6 @@ def test_canceled_job_marks_campaign_targets_canceled(tmp_path):
         )
         writer = ShardHitWriter(
             project_db=project_db,
-            hit_cap=10,
-            hit_threshold=-8.0,
             run_id="run-canceled",
             engine="vina",
         )
@@ -871,17 +858,17 @@ def test_an_unchanged_campaign_submitted_again_docks_the_library_a_second_time(t
     from amdockvs.models import DockingRun, MoleculeRecord
     from amdockvs.core.vocab import TargetState
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="repeat-campaign", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=3)
-            session.add(receptor)
             session.commit()
-            receptor_id = int(receptor.id)
+        receptor = strata_add(project_db, MoleculeRecord(name="R", molecule_type="protein", is_receptor=True))
+        receptor_id = int(receptor.id)
         _prepared_shard_scope(monkeypatch, receptor_id=receptor_id, shard_id=shard_id)
 
         first = list(shard_jobs.DockShardsJobSpec.build_chunks(
@@ -907,27 +894,27 @@ def test_an_unchanged_campaign_submitted_again_docks_the_library_a_second_time(t
 def test_a_forced_campaign_replaces_what_the_pairs_it_docked_again_had(tmp_path, monkeypatch):
     """The other half of RR-01: forced, the new run's results replace the older run's instead
     of accumulating beside them, and the rows and plan row that held them go too."""
-    from sqlmodel import select
-
     from amdockvs.docking.rerun import supersede_shard_runs
     from amdockvs.docking.results.dataset import docked_pairs, run_counts
     from amdockvs.models import DockingResultRecord, MoleculeRecord, ScreeningTarget
+    from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
     from amdockvs.core.vocab import TargetState
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="forced-campaign", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
-            ligands = [MoleculeRecord(name=name, molecule_type="small_molecule", is_ligand=True)
-                       for name in ("old-hit", "new-hit")]
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=3)
-            session.add_all([receptor, *ligands])
             session.commit()
-            receptor_id = int(receptor.id)
-            old_ligand, new_ligand = (int(row.id) for row in ligands)
+        receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
+        ligands = [MoleculeRecord(name=name, molecule_type="small_molecule", is_ligand=True)
+                   for name in ("old-hit", "new-hit")]
+        strata_add(project_db, receptor, *ligands)
+        receptor_id = int(receptor.id)
+        old_ligand, new_ligand = (int(row.id) for row in ligands)
 
         old_run = _run(project_db, "run-old", protocol_hash="proto-forced")
         new_run = _run(project_db, "run-new", protocol_hash="proto-forced")
@@ -936,23 +923,25 @@ def test_a_forced_campaign_replaces_what_the_pairs_it_docked_again_had(tmp_path,
                            docking_run_id=old_run, score=-9.0)
         _docked(project_db, tmp_path, key=key, shard_id=shard_id, receptor_id=receptor_id,
                 docking_run_id=new_run, score=-11.0)
-        with project_db.get_session() as session:
-            session.add(ScreeningTarget(
+        strata_add(
+            project_db,
+            ScreeningTarget(
                 docking_run_id=old_run, receptor_molecule_id=receptor_id, receptor_name="R",
                 engine="vina", ligands_total=3, ligands_done=3, state=TargetState.DONE,
                 state_keys=key,
-            ))
-            for run, ligand, score in ((old_run, old_ligand, -9.0), (new_run, new_ligand, -11.0)):
-                session.add(DockingResultRecord(
+            ),
+            *(
+                DockingResultRecord(
                     docking_run_id=run, receptor_molecule_id=receptor_id,
                     ligand_molecule_id=ligand, pose_rank=1, score=score, engine="vina",
-                ))
-            session.commit()
+                )
+                for run, ligand, score in ((old_run, old_ligand, -9.0), (new_run, new_ligand, -11.0))
+            ),
+        )
 
         assert supersede_shard_runs(project_db, docking_run_id=new_run) == 1
-        with project_db.get_session() as session:
-            results = session.exec(select(DockingResultRecord)).all()
-            targets = session.exec(select(ScreeningTarget)).all()
+        results = [DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()]
+        targets = ScreeningTargetStore(project_db).list()
         # The older rows stay in the containers, hidden: a read sees the new run's alone.
         assert docked_pairs(project_db, [key]) == {(old_run, shard_id), (new_run, shard_id)}
         assert run_counts(project_db, [key], old_run) == (0, 0)
@@ -970,41 +959,43 @@ def test_retire_happens_after_supersede(tmp_path, monkeypatch):
     then retires the older shard its redo covers: from then on a read has one copy."""
     from ms_flow.core.data import catalog
     from ms_flow.core.data.shard import file_groups
-    from sqlmodel import select
 
     from amdockvs.docking.results.dataset import docked_pairs, summary_role
     from amdockvs.models import DockingResultRecord, MoleculeRecord, ScreeningTarget
+    from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
     from amdockvs.core.vocab import TargetState
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="retire-after-supersede", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
-            ligand = MoleculeRecord(name="old-hit", molecule_type="small_molecule", is_ligand=True)
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=2)
-            session.add_all([receptor, ligand])
             session.commit()
-            receptor_id, ligand_id = int(receptor.id), int(ligand.id)
+        receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
+        ligand = MoleculeRecord(name="old-hit", molecule_type="small_molecule", is_ligand=True)
+        strata_add(project_db, receptor, ligand)
+        receptor_id, ligand_id = int(receptor.id), int(ligand.id)
         old_run = _run(project_db, "run-old", protocol_hash="proto")
         key = _key(receptor_id, protocol_hash="proto")
         folder = _docked(project_db, tmp_path, key=key, shard_id=shard_id, receptor_id=receptor_id,
                          docking_run_id=old_run, ligand_ids=(0, 1))
         new_run = _run(project_db, "run-new", protocol_hash="proto")
-        with project_db.get_session() as session:
-            session.add(ScreeningTarget(
+        strata_add(
+            project_db,
+            ScreeningTarget(
                 docking_run_id=old_run, receptor_molecule_id=receptor_id, receptor_name="R", engine="vina",
-                ligands_total=2, ligands_done=2, state=TargetState.DONE, state_keys=key))
-            session.add(DockingResultRecord(docking_run_id=old_run, receptor_molecule_id=receptor_id,
-                                            ligand_molecule_id=ligand_id, pose_rank=1, score=-9.0, engine="vina"))
-            _plan(session, docking_run_id=new_run, receptor_id=receptor_id, keys=[key], receptor_name="R",
-                  engine="vina", ligands_total=2)
-            session.commit()
+                ligands_total=2, ligands_done=2, state=TargetState.DONE, state_keys=key),
+            DockingResultRecord(docking_run_id=old_run, receptor_molecule_id=receptor_id,
+                                ligand_molecule_id=ligand_id, pose_rank=1, score=-9.0, engine="vina"),
+        )
+        _plan(project_db, docking_run_id=new_run, receptor_id=receptor_id, keys=[key], receptor_name="R",
+              engine="vina", ligands_total=2)
         redo = _fragment(folder / "parts" / "redo.arrows", receptor_id=receptor_id, records={0: -10.0, 1: -7.0},
                          run_id="run-new", protocol={"hash": "proto"}, shard_id=shard_id, docking_run_id=new_run)
-        writer = ShardHitWriter(project_db=project_db, hit_cap=10, hit_threshold=0.0, run_id="run-new",
+        writer = ShardHitWriter(project_db=project_db, run_id="run-new",
                                 engine="vina", protocol_hash="proto", skip_existing=False)
         monkeypatch.setattr(writer, "_materialize_selected", lambda rows: [])
         writer.handle("chunk", [{"shard_id": shard_id, "receptor_id": receptor_id, "scored": 2, "hits": [],
@@ -1013,9 +1004,8 @@ def test_retire_happens_after_supersede(tmp_path, monkeypatch):
         writer.on_job_terminal("completed")
         writer.close()
 
-        with project_db.get_session() as session:
-            assert session.exec(select(DockingResultRecord)).all() == []  # supersede saw the old run
-            assert [int(row.docking_run_id) for row in session.exec(select(ScreeningTarget)).all()] == [new_run]
+        assert DockingResultStore(project_db).list() == []  # supersede saw the old run
+        assert [int(row["docking_run_id"]) for row in ScreeningTargetStore(project_db).list()] == [new_run]
         (summary,) = list(catalog.files(project_db, catalog.shard_spec(role=summary_role(key))))
         assert [group.retired for group in file_groups(summary["path"])] == [True, False]
         assert docked_pairs(project_db, [key]) == {(new_run, shard_id)}
@@ -1028,29 +1018,29 @@ def test_a_forced_off_target_stage_keeps_the_ligands_it_never_docked_again(tmp_p
     shard. Its key stands for that selection alone, so it must not retire what an older run
     holds for the same pair under the library key — nor the file and the results of the
     ligands outside the Top-N behind it."""
-    from sqlmodel import select
-
     from ms_flow.core.data import catalog
 
     from amdockvs.docking.results.dataset import docked_pairs, off_target_selection, summary_role
     from amdockvs.models import DockingResultRecord, MoleculeRecord, ScreeningTarget
+    from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
     from amdockvs.core.vocab import TargetState
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="off-target-subset", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptors = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
-                         for name in ("reference", "off-target")]
-            ligands = [MoleculeRecord(name=name, molecule_type="small_molecule", is_ligand=True)
-                       for name in ("picked", "left-out")]
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=2)
-            session.add_all([*receptors, *ligands])
             session.commit()
-            reference_id, off_target_id = (int(row.id) for row in receptors)
-            picked, left_out = (int(row.id) for row in ligands)
+        receptors = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
+                     for name in ("reference", "off-target")]
+        ligands = [MoleculeRecord(name=name, molecule_type="small_molecule", is_ligand=True)
+                   for name in ("picked", "left-out")]
+        strata_add(project_db, *receptors, *ligands)
+        reference_id, off_target_id = (int(row.id) for row in receptors)
+        picked, left_out = (int(row.id) for row in ligands)
 
         old_run = _run(project_db, "run-library", protocol_hash="proto-off")
         library_key = _key(off_target_id, protocol_hash="proto-off")
@@ -1058,32 +1048,33 @@ def test_a_forced_off_target_stage_keeps_the_ligands_it_never_docked_again(tmp_p
             project_db, tmp_path, key=library_key, shard_id=shard_id, receptor_id=off_target_id,
             docking_run_id=old_run, ligand_ids=(0, 1),
         )
-        with project_db.get_session() as session:
-            session.add(ScreeningTarget(
+        strata_add(
+            project_db,
+            ScreeningTarget(
                 docking_run_id=old_run, receptor_molecule_id=off_target_id, receptor_name="off-target",
                 engine="vina", ligands_total=2, ligands_done=2, state=TargetState.DONE,
                 state_keys=library_key,
-            ))
-            for ligand, score in ((picked, -9.0), (left_out, -8.0)):
-                session.add(DockingResultRecord(
+            ),
+            *(
+                DockingResultRecord(
                     docking_run_id=old_run, receptor_molecule_id=off_target_id,
                     ligand_molecule_id=ligand, pose_rank=1, score=score, engine="vina",
-                ))
-            session.commit()
+                )
+                for ligand, score in ((picked, -9.0), (left_out, -8.0))
+            ),
+        )
 
         # Forced, the off-target stage docks only the reference receptor's Top-N of that shard.
         new_run = _run(project_db, "run-off", protocol_hash="proto-off")
         selection = off_target_selection(reference_id, "run-off")
         off_key = _key(off_target_id, protocol_hash="proto-off", selection=selection)
-        with project_db.get_session() as session:
-            _plan(session, docking_run_id=new_run, receptor_id=off_target_id, keys=[off_key],
-                  receptor_name="off-target", engine="vina", ligands_total=1)
-            session.commit()
+        _plan(project_db, docking_run_id=new_run, receptor_id=off_target_id, keys=[off_key],
+              receptor_name="off-target", engine="vina", ligands_total=1)
         subset = _fragment(tmp_path / "results" / "parts" / "off.arrows", receptor_id=off_target_id, records={0: -10.0},
                            run_id="run-off", protocol={"hash": "proto-off"},
                            shard_id=shard_id, docking_run_id=new_run)
         writer = ShardHitWriter(
-            project_db=project_db, hit_cap=10, hit_threshold=0.0, run_id="run-off",
+            project_db=project_db, run_id="run-off",
             engine="vina", protocol_hash="proto-off",
             selected_from_receptor_id=reference_id, skip_existing=False,
         )
@@ -1092,18 +1083,20 @@ def test_a_forced_off_target_stage_keeps_the_ligands_it_never_docked_again(tmp_p
             "hits_found": 1, "result_shard": str(subset), "state_key": off_key,
             "docking_run_id": new_run,
         }])
-        with project_db.get_session() as session:  # what materializing that one hit stores
-            session.add(DockingResultRecord(
+        strata_add(
+            project_db,
+            DockingResultRecord(
                 docking_run_id=new_run, receptor_molecule_id=off_target_id,
                 ligand_molecule_id=picked, pose_rank=1, score=-10.0, engine="vina",
-            ))
-            session.commit()
+            ),
+        )
         writer.close()
 
-        with project_db.get_session() as session:
-            results = sorted((int(row.docking_run_id), int(row.ligand_molecule_id)) for row
-                             in session.exec(select(DockingResultRecord)).all())
-            targets = [int(row.docking_run_id) for row in session.exec(select(ScreeningTarget)).all()]
+        results = sorted(
+            (int(row["docking_run_id"]), int(row["ligand_molecule_id"]))
+            for row in DockingResultStore(project_db).list()
+        )
+        targets = sorted(int(row["docking_run_id"]) for row in ScreeningTargetStore(project_db).list())
         # The whole-shard rows stay under their own key: the subset never covered them.
         assert docked_pairs(project_db, [library_key]) == {(old_run, shard_id)}
         assert docked_pairs(project_db, [off_key]) == {(new_run, shard_id)}
@@ -1140,24 +1133,25 @@ def test_an_off_target_subset_does_not_satisfy_a_full_library_skip(tmp_path, mon
     off-target stage read as the whole shard and a later full screen skipped the rest of it."""
     from amdockvs.models import MoleculeRecord
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="subset-skip", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptors = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
-                         for name in ("reference", "off-target")]
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=100)
-            session.add_all(receptors)
             session.commit()
-            reference_id, off_target_id = (int(row.id) for row in receptors)
+        receptors = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
+                     for name in ("reference", "off-target")]
+        strata_add(project_db, *receptors)
+        reference_id, off_target_id = (int(row.id) for row in receptors)
         _prepared_shard_scope(monkeypatch, receptor_id=off_target_id, shard_id=shard_id, n_records=100)
 
         # One selected ligand of that shard, docked against the off-target receptor.
         _run(project_db, "run-off", protocol_hash="proto-skip")
         ShardHitWriter(
-            project_db=project_db, hit_cap=10, hit_threshold=0.0, run_id="run-off",
+            project_db=project_db, run_id="run-off",
             engine="vina", protocol_hash="proto-skip", selected_from_receptor_id=reference_id,
         ).handle("chunk", [{
             "shard_id": shard_id, "receptor_id": off_target_id, "scored": 1, "hits": [],
@@ -1180,17 +1174,17 @@ def test_a_receptor_prepared_again_is_docked_again_despite_skip_existing(tmp_pat
     against, a receptor prepared again (or given a new box) would keep its old shard results."""
     from amdockvs.models import MoleculeRecord
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="input-skip", folder=tmp_path)
     try:
         project_db = runtime.workspace.project_db
         with project_db.get_session() as session:
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=3)
-            session.add(receptor)
             session.commit()
-            receptor_id = int(receptor.id)
+        receptor = strata_add(project_db, MoleculeRecord(name="R", molecule_type="protein", is_receptor=True))
+        receptor_id = int(receptor.id)
 
         old_run = _run(project_db, "run-old", protocol_hash="proto-skip")
         _docked(project_db, tmp_path, key=_key(receptor_id, protocol_hash="proto-skip", input_key="prep-1"),
@@ -1215,6 +1209,7 @@ def test_a_skipped_reference_still_supplies_its_ranking_to_a_new_off_target(tmp_
     from amdockvs.models import MoleculeRecord
     from amdockvs.core.vocab import TargetState
     from amdockvs.runtime import AMDockVSRuntime
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="skipped-reference", folder=tmp_path)
@@ -1222,12 +1217,12 @@ def test_a_skipped_reference_still_supplies_its_ranking_to_a_new_off_target(tmp_
         project_db = runtime.workspace.project_db
         root = Path(project_db.db_path).parent
         with project_db.get_session() as session:
-            receptors = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
-                         for name in ("reference", "off-target")]
             shard_id = _library_file(session, tmp_path, "library.smi", n_records=3)
-            session.add_all(receptors)
             session.commit()
-            reference_id, off_target_id = (int(row.id) for row in receptors)
+        receptors = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
+                     for name in ("reference", "off-target")]
+        strata_add(project_db, *receptors)
+        reference_id, off_target_id = (int(row.id) for row in receptors)
 
         # An older submission docked the library against the reference receptor and ranked it.
         old_run = _run(project_db, "run-old", protocol_hash="proto-skip")
@@ -1270,15 +1265,15 @@ def test_a_partial_replacement_retires_the_hits_of_the_shard_it_replaced(tmp_pat
     """RR-01: an old run with two shards against one receptor is not 'emptied' when only one of
     them is redocked, so its hits used to go only where the new run promoted the same ligand. A
     hit of the replaced shard that no longer qualifies stayed behind without its fragment."""
-    from sqlmodel import select
-
     from amdockvs.models import DockingResultRecord, MoleculeRecord, ScreeningTarget
+    from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
     from amdockvs.core.vocab import TargetState
     from amdockvs.docking.rerun import supersede_shard_runs
     from amdockvs.docking.results.dataset import _summaries
     from amdockvs.screening.campaign import record_docked
     from amdockvs.runtime import AMDockVSRuntime
     from catalog_seed import seed_library
+    from strata_seed import strata_add
 
     protocol = {"program": "vina", "label": "Vina", "hash": "proto-partial"}
     runtime = AMDockVSRuntime()
@@ -1288,16 +1283,16 @@ def test_a_partial_replacement_retires_the_hits_of_the_shard_it_replaced(tmp_pat
         root = Path(project_db.db_path).parent
         with project_db.get_session() as session:
             batch_id = _batch(session, "library.smi")
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
-            # Library molecules are addressed by (import batch, shard record): records 0 and 1
-            # belong to the first shard, record 2 to the second.
-            ligands = [MoleculeRecord(name=f"lib:{index}", molecule_type="small_molecule",
-                                      is_ligand=True, import_batch_id=batch_id, source_index=index)
-                       for index in (0, 1, 2)]
-            session.add_all([receptor, *ligands])
             session.commit()
-            receptor_id = int(receptor.id)
-            stale, fresh, untouched = (int(row.id) for row in ligands)
+        receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
+        # Library molecules are addressed by (import batch, shard record): records 0 and 1
+        # belong to the first shard, record 2 to the second.
+        ligands = [MoleculeRecord(name=f"lib:{index}", molecule_type="small_molecule",
+                                  is_ligand=True, import_batch_id=batch_id, source_index=index)
+                   for index in (0, 1, 2)]
+        strata_add(project_db, receptor, *ligands)
+        receptor_id = int(receptor.id)
+        stale, fresh, untouched = (int(row.id) for row in ligands)
         # Two shards of one file: records 0-1 and 2-3 (the shard header names the batch).
         _file, (first, second) = seed_library(project_db, tmp_path, scope=batch_id, shards=2, records=2)
 
@@ -1313,27 +1308,29 @@ def test_a_partial_replacement_retires_the_hits_of_the_shard_it_replaced(tmp_pat
                              records=records, run_id=str(run), protocol=protocol,
                              shard_id=shard, docking_run_id=run)
             record_docked(project_db, key=key, shard_id=shard, result_path=str(path), force=True)
-        with project_db.get_session() as session:
-            session.add(ScreeningTarget(
+        strata_add(
+            project_db,
+            ScreeningTarget(
                 docking_run_id=old_run, receptor_molecule_id=receptor_id, receptor_name="R",
                 engine="vina", ligands_total=3, ligands_done=3, state=TargetState.DONE,
                 state_keys=key,
-            ))
-            # The old run promoted record 0 of the first shard and record 2 of the second; the
-            # new run ranks record 1 of the first shard above record 0, which no longer makes it.
-            for run, ligand, score in ((old_run, stale, -9.0), (old_run, untouched, -9.5),
-                                       (new_run, fresh, -11.0)):
-                session.add(DockingResultRecord(
+            ),
+            *(
+                DockingResultRecord(
                     docking_run_id=run, receptor_molecule_id=receptor_id,
                     ligand_molecule_id=ligand, pose_rank=1, score=score, engine="vina",
-                ))
-            session.commit()
+                )
+                for run, ligand, score in ((old_run, stale, -9.0), (old_run, untouched, -9.5),
+                                           (new_run, fresh, -11.0))
+            ),
+        )
 
         assert supersede_shard_runs(project_db, docking_run_id=new_run) == 1
-        with project_db.get_session() as session:
-            results = sorted((int(row.docking_run_id), int(row.ligand_molecule_id))
-                             for row in session.exec(select(DockingResultRecord)).all())
-            targets = [int(row.docking_run_id) for row in session.exec(select(ScreeningTarget)).all()]
+        results = sorted(
+            (int(row["docking_run_id"]), int(row["ligand_molecule_id"]))
+            for row in DockingResultStore(project_db).list()
+        )
+        targets = [int(row["docking_run_id"]) for row in ScreeningTargetStore(project_db).list()]
         rows = _summaries(project_db, [key], ("shard_id", "ligand_id", "docking_run_id")).select(
             ["shard_id", "ligand_id", "docking_run_id"]).to_pylist()
         # What a read sees: the replaced shard's rows are the new run's; the untouched shard keeps the old run's.
@@ -1357,18 +1354,16 @@ def _docked_ranked(project_db, folder) -> int:
     """A ranked run whose docking job ended: three ligands scored against one receptor, the
     docking's writer closed. The receptor's id."""
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     with project_db.get_session() as session:
-        receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
         shard_id = _library_file(session, folder, "lib.smi", n_records=3)
-        session.add(receptor)
         session.commit()
-        receptor_id = int(receptor.id)
+    receptor = strata_add(project_db, MoleculeRecord(name="R", molecule_type="protein", is_receptor=True))
+    receptor_id = int(receptor.id)
     run = _run(project_db, "run-top", protocol_hash="proto-top")
     key = _key(receptor_id, protocol_hash="proto-top")
-    with project_db.get_session() as session:
-        _plan(session, docking_run_id=run, receptor_id=receptor_id, keys=[key])
-        session.commit()
+    _plan(project_db, docking_run_id=run, receptor_id=receptor_id, keys=[key])
     result_shard = Path(folder) / "results" / "parts" / "ranked.arrows"
     with shard_tasks.ResultFragmentWriter(result_shard, metadata={
             "input_key": "inputs-top", "protocol": {"hash": "proto-top", "label": "Vina"},
@@ -1378,7 +1373,7 @@ def _docked_ranked(project_db, folder) -> int:
                           "receptor_id": receptor_id, "score": score, "score_type": "vina_score",
                           "status": "done", "engine": "vina", "smiles": "CCO", "metrics_json": "{}",
                           "pose_text": f"pose-{index}\n", "pose_suffix": ".sdf"})
-    writer = ShardHitWriter(project_db=project_db, hit_cap=2, hit_threshold=-8.0, run_id="run-top",
+    writer = ShardHitWriter(project_db=project_db, run_id="run-top",
                             engine="vina", protocol_hash="proto-top")
     writer.handle("c0", [{"shard_id": shard_id, "receptor_id": receptor_id, "scored": 3, "hits": [],
                           "hits_found": 3, "result_shard": str(result_shard), "state_key": key,
@@ -1389,15 +1384,14 @@ def _docked_ranked(project_db, folder) -> int:
 
 
 def _hits(project_db) -> list[tuple]:
-    from sqlmodel import select
-
     from amdockvs.core.payloads import read_structure
-    from amdockvs.models import DockingResultRecord, MoleculeRecord
+    from amdockvs.project.strata_store import DockingResultStore, ROLE_LIGAND, StrataMoleculeStore
 
-    with project_db.get_session() as session:
-        names = {int(row.id): row.name for row in session.exec(
-            select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True))).all()}
-        results = session.exec(select(DockingResultRecord)).all()
+    names = {
+        int(row.id): row.name
+        for row in StrataMoleculeStore(project_db).iter_records(role_mask_any=ROLE_LIGAND)
+    }
+    results = [DockingResultStore.to_record(r) for r in DockingResultStore(project_db).list()]
     assert len(names) == len(results)  # one molecule per hit: a redo makes none again
     return sorted((names[row.ligand_molecule_id], row.score, row.input_key,
                    read_structure(project_db, row.pose_payload_id)) for row in results)

@@ -12,8 +12,6 @@ from typing import Any, Iterator
 
 from pydantic import BaseModel, Field
 
-from ms_flow.sinks import table_sink
-
 from amdockvs.binding_sites.repository import active_sites, site_payload
 from amdockvs.core.constants import AMDOCKVS_LOCAL_EXECUTORS
 from amdockvs.core.jobs import JobSpec
@@ -23,7 +21,9 @@ from amdockvs.docking.protocols import DockingProtocolMetadata, protocol_hash
 from amdockvs.docking.rescoring import RESCORING_FUNCTIONS, rescore_stored_poses
 from amdockvs.docking.results.jobs import _with_receptor_files
 from amdockvs.docking.results.repository import docking_run_id, list_docking_result_rows
-from amdockvs.models import BindingSite, DockingResult, DockingRun
+from amdockvs.models import DockingResult, DockingRun
+from amdockvs.project.strata_sinks import strata_table_handler
+from amdockvs.project.strata_store import BindingSiteStore
 
 
 class RescoreJobParams(BaseModel):
@@ -44,11 +44,11 @@ def _boxes(project_db, rows: list[dict[str, Any]]) -> dict[tuple[int, int], dict
     active site when the row names none (a blind run, an explicit box). `--score_only` needs a
     box — without one the program reads an uninitialized grid."""
     found: dict[tuple[int, int], dict[str, Any]] = {}
-    with project_db.get_session() as session:
-        for key in {(int(row["receptor_molecule_id"]), int(row.get("binding_site_id") or 0)) for row in rows}:
-            site = (session.get(BindingSite, key[1]) if key[1]
-                    else next(iter(active_sites(session, key[0])), None))
-            found[key] = site_payload(site) or {}
+    bs_store = BindingSiteStore(project_db)
+    for key in {(int(row["receptor_molecule_id"]), int(row.get("binding_site_id") or 0)) for row in rows}:
+        site = (bs_store.get(key[1]) if key[1]
+                else next(iter(active_sites(project_db, key[0])), None))
+        found[key] = site_payload(site) or {}
     return found
 
 
@@ -76,7 +76,7 @@ class RescoreJobSpec(JobSpec):
     params_model = RescoreJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_LOCAL_EXECUTORS
-    output_spec = table_sink(model=DockingResult, write_mode="bulk")
+    result_handler_factory = staticmethod(strata_table_handler(model=DockingResult))
     output_flush_every = 10
     store_results = False
     required = ()

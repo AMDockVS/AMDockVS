@@ -1,0 +1,2692 @@
+"""Strata-native domain stores for AMDockVS (the sole storage backend).
+
+All domain datasets (molecules partitioned by molecular class/size, molecule state/models/
+representations, binding sites, complexes, experimental activities, fingerprints, descriptor
+blocks, ligand/receptor preparations, screening targets, docking results, interactions,
+QSAR model members/predictions, and molecule set members) live exclusively in Strata
+``.arrows`` containers and Arrow IPC sidecars under ``data/``.
+
+``project.db`` holds strictly 15 tables: 9 ``ms_*`` Strata catalog tables + 6 O(operations)
+``amd_*`` control tables (codes, import batches, docking runs, QSAR models, clustering runs,
+molecule set headers).
+"""
+from __future__ import annotations
+
+import json
+import math
+from bisect import bisect_left
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Mapping, Sequence
+from uuid import uuid4
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+from sqlmodel import select
+
+from ms_flow.core.data import catalog, container
+from ms_flow.core.data.exclusions import active_exclusions
+from ms_flow.core.database import resolve_project_store
+from ms_flow.strata import (
+    DeltaCollection,
+    active_role_overrides,
+    add_to_entity_set,
+    delete_entity_set,
+    pack_entity_id,
+    read_entity_set,
+    remove_from_entity_set,
+    set_role_overrides,
+    unpack_entity_id,
+    write_entity_set,
+)
+
+from amdockvs.core.vocab import (
+    BindingSiteSource,
+    ComplexPurpose,
+    ModelSource,
+    MoleculeType,
+    MoleculeUsageClass,
+    SetPurpose,
+    TargetState,
+)
+from amdockvs.models import (
+    BindingSite,
+    ComplexRecord,
+    DescriptorBlockRecord,
+    DockingResult,
+    FingerprintRecord,
+    InteractionsResult,
+    LigandActivity,
+    LigandPrep,
+    MoleculeModel,
+    MoleculeRecord,
+    MoleculeRepresentation,
+    QSARModelMember,
+    QSARPrediction,
+    ReceptorPrep,
+    ScreeningTarget,
+)
+
+# ---------------------------------------------------------------------------
+# Bitmask roles & physical shard sizing per molecular class
+# ---------------------------------------------------------------------------
+
+ROLE_NONE = 0
+ROLE_LIGAND = 1 << 0
+ROLE_RECEPTOR = 1 << 1
+ROLE_REFERENCE = 1 << 2
+ROLE_BOTH = ROLE_LIGAND | ROLE_RECEPTOR
+
+MOLECULE_SHARD_SIZES: dict[str, int] = {
+    MoleculeType.SMALL_MOLECULE: 256,
+    MoleculeType.PEPTIDE: 64,
+    MoleculeType.PROTEIN: 4,
+    MoleculeType.NUCLEOTIDE: 4,
+    MoleculeType.POLYMER: 16,
+}
+MOLECULE_COLLECTIONS: dict[str, tuple[str, str]] = {
+    MoleculeType.SMALL_MOLECULE: ("molecules:small_molecule", "data/molecules/small"),
+    MoleculeType.PEPTIDE: ("molecules:peptide", "data/molecules/peptides"),
+    MoleculeType.PROTEIN: ("molecules:protein", "data/molecules/proteins"),
+    MoleculeType.NUCLEOTIDE: ("molecules:nucleotide", "data/molecules/nucleic"),
+    MoleculeType.POLYMER: ("molecules:polymer", "data/molecules/polymers"),
+}
+
+_ENTITY_ID_SHIFT = 32  # pack_entity_id(cid >= 1, ...) is always >= 2**32
+
+
+def is_entity_id(value: int) -> bool:
+    return int(value) >= (1 << _ENTITY_ID_SHIFT)
+
+
+# ---------------------------------------------------------------------------
+# Sequence allocator in ms_project_meta (zero extra SQLite tables)
+# ---------------------------------------------------------------------------
+
+def next_ids(project_db, seq_name: str, count: int = 1) -> int:
+    """Atomically allocate ``count`` sequential positive int64 IDs using ``ms_project_meta``."""
+    count = max(1, int(count))
+    store = resolve_project_store(project_db)
+    meta_key = f"seq:{seq_name}"
+    with store.engine.begin() as conn:
+        end = conn.exec_driver_sql(
+            "INSERT INTO ms_project_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value "
+            "RETURNING value",
+            (meta_key, count),
+        ).scalar_one()
+    return int(end) - count + 1
+
+
+def _opt_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return int(value)
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    v = float(value)
+    return None if math.isnan(v) else v
+
+
+def _json_dump(value: Any, default: str = "{}") -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return json.dumps(value)
+
+
+def _json_load(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def has_sql_table(project_db, table_name: str) -> bool:
+    """Return True if ``table_name`` exists in ``project_db``'s SQLite catalog."""
+    store = resolve_project_store(project_db)
+    with store.engine.connect() as conn:
+        return bool(
+            conn.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (str(table_name),)
+            ).first()
+        )
+
+
+def _normalize_mol_type(molecule_type: str | None) -> str:
+    value = str(molecule_type or MoleculeType.SMALL_MOLECULE).strip().lower()
+    if value not in MOLECULE_COLLECTIONS:
+        return MoleculeType.SMALL_MOLECULE
+    return value
+
+
+def _molecule_facets(rows) -> list:
+    counts = Counter((row["role_mask"], row["usage_class"], row["excluded"]) for row in rows)
+    return [[*facet, count] for facet, count in counts.items()]
+
+
+def _molecule_index_summary(index: pa.Table) -> str:
+    first = None
+    last = 0
+    facets = Counter()
+    for meta, retired in zip(index["meta"].to_pylist(), index["retired"].to_pylist()):
+        shard = _json_load(meta, {})
+        if retired or not shard.get("facets") or shard["first_id"] <= last:
+            return ""
+        if first is None:
+            first = shard["first_id"]
+        last = shard["last_id"]
+        for mask, usage, excluded, count in shard["facets"]:
+            facets[mask, usage, excluded] += count
+    if first is None:
+        return ""
+    return json.dumps({"first_id": first, "last_id": last, "facets": [[*facet, n] for facet, n in facets.items()]})
+
+
+# ---------------------------------------------------------------------------
+# Arrow Schemas
+# ---------------------------------------------------------------------------
+
+DESCRIPTOR_COLUMNS = (
+    ("mw", pa.float64()),
+    ("logp", pa.float64()),
+    ("hbd", pa.int32()),
+    ("hba", pa.int32()),
+    ("tpsa", pa.float64()),
+    ("rotatable_bonds", pa.int32()),
+    ("fragment_count", pa.int32()),
+    ("ring_count", pa.int32()),
+    ("aromatic_ring_count", pa.int32()),
+    ("hetero_atom_count", pa.int32()),
+    ("heavy_atom_count", pa.int32()),
+    ("formal_charge", pa.int32()),
+    ("fraction_csp3", pa.float64()),
+)
+_DESCRIPTOR_NAMES = tuple(name for name, _ in DESCRIPTOR_COLUMNS)
+
+MOLECULE_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("name", pa.string()),
+    pa.field("molecule_type", pa.string()),
+    pa.field("usage_class", pa.string()),
+    pa.field("role_mask", pa.uint8()),
+    pa.field("format", pa.string()),
+    pa.field("record", pa.binary()),
+    pa.field("stored_payload_id", pa.int64()),
+    pa.field("current_payload_id", pa.int64()),
+    pa.field("properties_payload_id", pa.int64()),
+    pa.field("import_batch_id", pa.int64()),
+    pa.field("source_index", pa.int64()),
+    pa.field("n_atoms", pa.int32()),
+    pa.field("has_3d", pa.bool_()),
+    pa.field("has_hs", pa.bool_()),
+    pa.field("is_minimized", pa.bool_()),
+    pa.field("conformer_count", pa.int32()),
+    pa.field("excluded", pa.bool_()),
+    pa.field("exclusion_reason", pa.string()),
+    pa.field("in_set", pa.bool_()),
+    *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
+    pa.field("pains_matches_json", pa.string()),
+    pa.field("extra_data_json", pa.string()),
+    pa.field("smiles", pa.string()),
+    pa.field("inchikey", pa.string()),
+])
+
+MOLECULE_STATE_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("name", pa.string()),
+    pa.field("molecule_type", pa.string()),
+    pa.field("usage_class", pa.string()),
+    pa.field("import_batch_id", pa.int64()),
+    pa.field("stored_payload_id", pa.int64()),
+    pa.field("current_payload_id", pa.int64()),
+    pa.field("properties_payload_id", pa.int64()),
+    pa.field("n_atoms", pa.int32()),
+    pa.field("has_3d", pa.bool_()),
+    pa.field("has_hs", pa.bool_()),
+    pa.field("is_minimized", pa.bool_()),
+    pa.field("conformer_count", pa.int32()),
+    pa.field("excluded", pa.bool_()),
+    pa.field("exclusion_reason", pa.string()),
+    pa.field("in_set", pa.bool_()),
+    *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
+    pa.field("pains_matches_json", pa.string()),
+    pa.field("extra_data_json", pa.string()),
+])
+
+MOLECULE_TABLE_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("entity_id", pa.uint64()),
+    pa.field("name", pa.string()),
+    pa.field("molecule_type", pa.string()),
+    pa.field("usage_class", pa.string()),
+    pa.field("role_mask", pa.uint8()),
+    pa.field("is_ligand", pa.bool_()),
+    pa.field("is_receptor", pa.bool_()),
+    pa.field("is_reference", pa.bool_()),
+    pa.field("format", pa.string()),
+    pa.field("stored_payload_id", pa.int64()),
+    pa.field("current_payload_id", pa.int64()),
+    pa.field("properties_payload_id", pa.int64()),
+    pa.field("import_batch_id", pa.int64()),
+    pa.field("source_index", pa.int64()),
+    pa.field("n_atoms", pa.int32()),
+    pa.field("has_3d", pa.bool_()),
+    pa.field("has_hs", pa.bool_()),
+    pa.field("is_minimized", pa.bool_()),
+    pa.field("conformer_count", pa.int32()),
+    pa.field("excluded", pa.bool_()),
+    pa.field("exclusion_reason", pa.string()),
+    pa.field("in_set", pa.bool_()),
+    *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
+    pa.field("ro5_violations", pa.int32()),
+    pa.field("pains_matches_json", pa.string()),
+    pa.field("extra_data_json", pa.string()),
+    pa.field("smiles", pa.string()),
+    pa.field("inchikey", pa.string()),
+])
+
+MOLECULE_MODEL_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("molecule_id", pa.int64()),
+    pa.field("payload_id", pa.int64()),
+    pa.field("source", pa.string()),
+    pa.field("data_payload_id", pa.int64()),
+])
+
+MOLECULE_REPR_SCHEMA = pa.schema([
+    pa.field("molecule_id", pa.int64()),
+    pa.field("repr_type", pa.string()),
+    pa.field("value", pa.string()),
+    pa.field("payload_id", pa.int64()),
+])
+
+BINDING_SITE_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("molecule_id", pa.int64()),
+    pa.field("site_id", pa.string()),
+    pa.field("is_active", pa.bool_()),
+    pa.field("name", pa.string()),
+    pa.field("source", pa.string()),
+    pa.field("source_ref", pa.string()),
+    pa.field("center_x", pa.float64()),
+    pa.field("center_y", pa.float64()),
+    pa.field("center_z", pa.float64()),
+    pa.field("size_x", pa.float64()),
+    pa.field("size_y", pa.float64()),
+    pa.field("size_z", pa.float64()),
+    pa.field("score", pa.float64()),
+    pa.field("flex_residues_json", pa.string()),
+    pa.field("extra_data_json", pa.string()),
+])
+
+COMPLEX_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("name", pa.string()),
+    pa.field("receptor_molecule_id", pa.int64()),
+    pa.field("ligand_molecule_id", pa.int64()),
+    pa.field("reference_receptor_payload_id", pa.int64()),
+    pa.field("reference_ligand_payload_id", pa.int64()),
+    pa.field("binding_site_id", pa.int64()),
+    pa.field("activity_id", pa.int64()),
+    pa.field("purpose", pa.string()),
+    pa.field("metadata_json", pa.string()),
+])
+
+ACTIVITY_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("molecule_id", pa.int64()),
+    pa.field("value", pa.float64()),
+    pa.field("unit", pa.string()),
+    pa.field("activity_type", pa.string()),
+    pa.field("kind", pa.string()),
+    pa.field("description", pa.string()),
+    pa.field("source", pa.string()),
+])
+
+FINGERPRINT_SCHEMA = pa.schema([
+    pa.field("molecule_id", pa.int64()),
+    pa.field("fp_type", pa.string()),
+    pa.field("nbits", pa.int32()),
+    pa.field("radius", pa.int32()),
+    pa.field("radius_key", pa.int32()),
+    pa.field("fp_binary", pa.binary()),
+    pa.field("payload_id", pa.int64()),
+])
+
+DESCRIPTOR_BLOCK_SCHEMA = pa.schema([
+    pa.field("molecule_id", pa.int64()),
+    pa.field("block", pa.string()),
+    pa.field("values_json", pa.string()),
+    pa.field("payload_id", pa.int64()),
+])
+
+LIGAND_PREP_SCHEMA = pa.schema([
+    pa.field("molecule_id", pa.int64()),
+    pa.field("family", pa.string()),
+    pa.field("payload_id", pa.int64()),
+    pa.field("error", pa.string()),
+])
+
+RECEPTOR_PREP_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("receptor_molecule_id", pa.int64()),
+    pa.field("family", pa.string()),
+    pa.field("binding_site_id", pa.int64()),
+    pa.field("rigid_payload_id", pa.int64()),
+    pa.field("flex_payload_id", pa.int64()),
+    pa.field("error", pa.string()),
+    pa.field("warnings", pa.string()),
+])
+
+SCREENING_TARGET_SCHEMA = pa.schema([
+    pa.field("docking_run_id", pa.int64()),
+    pa.field("receptor_entity_id", pa.uint64()),
+    pa.field("receptor_name", pa.string()),
+    pa.field("engine", pa.string()),
+    pa.field("state", pa.string()),
+    pa.field("ligands_total", pa.int64()),
+    pa.field("ligands_done", pa.int64()),
+    pa.field("hits", pa.int64()),
+    pa.field("imported", pa.int64()),
+    pa.field("state_keys", pa.string()),
+])
+
+DOCKING_RESULT_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("docking_run_id", pa.int64()),
+    pa.field("receptor_molecule_id", pa.int64()),
+    pa.field("ligand_molecule_id", pa.int64()),
+    pa.field("binding_site_id", pa.int64()),
+    pa.field("complex_id", pa.int64()),
+    pa.field("pose_rank", pa.int32()),
+    pa.field("score", pa.float64()),
+    pa.field("score_type", pa.string()),
+    pa.field("rmsd_vs_reference", pa.float64()),
+    pa.field("ligand_efficiency", pa.float64()),
+    pa.field("predicted_pki", pa.float64()),
+    pa.field("lle", pa.float64()),
+    pa.field("fit_quality", pa.float64()),
+    pa.field("bei", pa.float64()),
+    pa.field("sei", pa.float64()),
+    pa.field("pose_payload_id", pa.int64()),
+    pa.field("receptor_payload_id", pa.int64()),
+    pa.field("input_key", pa.string()),
+    pa.field("error", pa.string()),
+    pa.field("extra_json", pa.string()),
+])
+
+INTERACTION_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("receptor_payload_id", pa.int64()),
+    pa.field("pose_payload_id", pa.int64()),
+    pa.field("interaction_type", pa.string()),
+    pa.field("residue", pa.string()),
+    pa.field("residue_index", pa.int32()),
+    pa.field("distance", pa.float64()),
+    pa.field("geometry_json", pa.string()),
+])
+
+QSAR_MODEL_MEMBER_SCHEMA = pa.schema([
+    pa.field("model_id", pa.int64()),
+    pa.field("molecule_id", pa.int64()),
+    pa.field("role", pa.string()),
+    pa.field("fold", pa.int32()),
+    pa.field("observed", pa.float64()),
+    pa.field("predicted", pa.float64()),
+    pa.field("probability", pa.float64()),
+    pa.field("oof_predicted", pa.float64()),
+    pa.field("oof_probability", pa.float64()),
+])
+
+QSAR_PREDICTION_SCHEMA = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("molecule_id", pa.int64()),
+    pa.field("model_id", pa.int64()),
+    pa.field("value", pa.float64()),
+    pa.field("confidence", pa.float64()),
+    pa.field("positive_probability", pa.float64()),
+    pa.field("ad_similarity", pa.float64()),
+])
+
+
+# ---------------------------------------------------------------------------
+# StrataMoleculeStore
+# ---------------------------------------------------------------------------
+
+def _role_mask_from_row(rec: Mapping[str, Any], default_mask: int) -> int:
+    if rec.get("role_mask") is not None:
+        return int(rec["role_mask"]) & 0xFF
+    if "is_ligand" in rec or "is_receptor" in rec or "usage_class" in rec:
+        mask = 0
+        if rec.get("is_ligand"):
+            mask |= ROLE_LIGAND
+        if rec.get("is_receptor"):
+            mask |= ROLE_RECEPTOR
+        if str(rec.get("usage_class") or "") == MoleculeUsageClass.REFERENCE:
+            mask |= ROLE_REFERENCE
+        return mask if mask else (int(default_mask) & 0xFF)
+    return int(default_mask) & 0xFF
+
+
+def _pains_to_json(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return json.dumps(list(value))
+
+
+def _pains_from_json(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return value
+    text = str(value).strip()
+    if not text or text == "null":
+        return None
+    try:
+        parsed = json.loads(text)
+        return list(parsed) if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _molecule_record_from_dict(row: Mapping[str, Any]) -> MoleculeRecord:
+    return MoleculeRecord(
+        id=int(row["id"]),
+        name=str(row.get("name") or ""),
+        molecule_type=str(row.get("molecule_type") or MoleculeType.UNKNOWN),
+        import_batch_id=_opt_int(row.get("import_batch_id")),
+        source_index=int(row.get("source_index") or 0),
+        is_receptor=bool(row.get("is_receptor", False)),
+        is_ligand=bool(row.get("is_ligand", False)),
+        stored_payload_id=_opt_int(row.get("stored_payload_id")),
+        current_payload_id=_opt_int(row.get("current_payload_id")),
+        properties_payload_id=_opt_int(row.get("properties_payload_id")),
+        n_atoms=int(row.get("n_atoms") or 0),
+        pains_matches=_pains_from_json(row.get("pains_matches_json")),
+        conformer_count=int(row.get("conformer_count") or 0),
+        has_3d=bool(row.get("has_3d", False)),
+        has_hs=bool(row.get("has_hs", False)),
+        is_minimized=bool(row.get("is_minimized", False)),
+        excluded=bool(row.get("excluded", False)),
+        exclusion_reason=str(row.get("exclusion_reason") or ""),
+        in_set=bool(row.get("in_set", False)),
+        usage_class=str(row.get("usage_class") or MoleculeUsageClass.GENERAL),
+        extra_data=_json_load(row.get("extra_data_json"), {}),
+        mw=_opt_float(row.get("mw")),
+        logp=_opt_float(row.get("logp")),
+        hbd=_opt_int(row.get("hbd")),
+        hba=_opt_int(row.get("hba")),
+        tpsa=_opt_float(row.get("tpsa")),
+        rotatable_bonds=_opt_int(row.get("rotatable_bonds")),
+        fragment_count=_opt_int(row.get("fragment_count")),
+        ring_count=_opt_int(row.get("ring_count")),
+        aromatic_ring_count=_opt_int(row.get("aromatic_ring_count")),
+        hetero_atom_count=_opt_int(row.get("hetero_atom_count")),
+        heavy_atom_count=_opt_int(row.get("heavy_atom_count")),
+        formal_charge=_opt_int(row.get("formal_charge")),
+        fraction_csp3=_opt_float(row.get("fraction_csp3")),
+    )
+
+
+class StrataMoleculeStore:
+    """Unified molecule store partitioned into typed Strata collections by molecular class/size.
+
+    Base rows are immutable inside ``molecules:<type>`` containers with per-type shard sizing
+    (small_molecule=256, peptide=64, protein=4, nucleotide=4, polymer=16). Mutable properties
+    (``current_payload_id``, descriptors, ``excluded``/``exclusion_reason``, ``in_set``,
+    ``extra_data``, soft-delete tombstones) live in the ``molecule_state`` DeltaCollection.
+    Per-molecule role overrides live in ``ms_flow.strata.set_role_overrides`` with O(1)
+    container-level ``role_mask`` pruning.
+    """
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.state = DeltaCollection(
+            self.db,
+            "molecule_state",
+            schema=MOLECULE_STATE_SCHEMA,
+            key=("id",),
+            directory="data/molecules/state",
+            records_per_shard=256,
+        )
+
+    @staticmethod
+    def collection_info(molecule_type: str) -> tuple[str, str, int]:
+        mtype = _normalize_mol_type(molecule_type)
+        col_name, directory = MOLECULE_COLLECTIONS[mtype]
+        return col_name, directory, MOLECULE_SHARD_SIZES[mtype]
+
+    def _write_typed_batch(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        mtype: str,
+        effective_default_mask: int,
+        import_batch_id: int = 0,
+    ) -> tuple[list[int], list[int]]:
+        """Write homogeneous ``mtype`` batch; returns ``(sequential_ids, physical_entity_ids)``."""
+        col_name, directory, shard_size = self.collection_info(mtype)
+        catalog.ensure_collection(
+            self.db,
+            col_name,
+            domain="dataset",
+            mode="strata",
+            directory=directory,
+            policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True),
+            immutable=True,
+        )
+        ver = catalog.active_version_id(self.db, col_name)
+        if ver is None:
+            ver = catalog.create_version(self.db, collection=col_name, step="import")
+            catalog.activate_version(self.db, ver)
+
+        root = Path(self.db.db_path).parent
+        folder = root / directory / f"v{int(ver)}"
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp_dir = folder / ".tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        need_ids = sum(1 for r in records if r.get("id") is None)
+        next_id = next_ids(self.db, "molecules", need_ids) if need_ids else 0
+
+        rows = []
+        seq_ids: list[int] = []
+        union_mask = 0
+        for rec in records:
+            if rec.get("id") is not None:
+                mid = int(rec["id"])
+            else:
+                mid = next_id
+                next_id += 1
+            seq_ids.append(mid)
+            mask = _role_mask_from_row(rec, effective_default_mask)
+            union_mask |= mask
+            raw = rec.get("record", b"")
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            pains_val = rec["pains_matches"] if "pains_matches" in rec else (
+                _pains_from_json(rec.get("pains_matches_json")) if "pains_matches_json" in rec else []
+            )
+            extra_val = rec["extra_data"] if "extra_data" in rec else rec.get("extra_data_json", {})
+            batch_val = _opt_int(rec.get("import_batch_id"))
+            if batch_val is None and import_batch_id:
+                batch_val = int(import_batch_id)
+            row = {
+                "id": mid,
+                "name": str(rec.get("name") or ""),
+                "molecule_type": str(rec.get("molecule_type") or mtype),
+                "usage_class": str(rec.get("usage_class") or MoleculeUsageClass.GENERAL),
+                "role_mask": mask,
+                "format": str(rec.get("format") or ""),
+                "record": bytes(raw or b""),
+                "stored_payload_id": _opt_int(rec.get("stored_payload_id")),
+                "current_payload_id": _opt_int(rec.get("current_payload_id")),
+                "properties_payload_id": _opt_int(rec.get("properties_payload_id")),
+                "import_batch_id": batch_val,
+                "source_index": int(rec.get("source_index") or 0),
+                "n_atoms": int(rec.get("n_atoms") or 0),
+                "has_3d": bool(rec.get("has_3d", False)),
+                "has_hs": bool(rec.get("has_hs", False)),
+                "is_minimized": bool(rec.get("is_minimized", False)),
+                "conformer_count": int(rec.get("conformer_count") or 0),
+                "excluded": bool(rec.get("excluded", False)),
+                "exclusion_reason": str(rec.get("exclusion_reason") or ""),
+                "in_set": bool(rec.get("in_set", False)),
+                "pains_matches_json": _pains_to_json(pains_val),
+                "extra_data_json": _json_dump(extra_val, "{}"),
+                "smiles": str(rec.get("smiles") or ""),
+                "inchikey": str(rec.get("inchikey") or ""),
+            }
+            for col_name_d, col_type in DESCRIPTOR_COLUMNS:
+                val = rec.get(col_name_d)
+                row[col_name_d] = _opt_float(val) if pa.types.is_floating(col_type) else _opt_int(val)
+            rows.append(row)
+
+        table = pa.Table.from_pylist(rows, schema=MOLECULE_SCHEMA)
+        ordered_ids = seq_ids[0] > 0 and all(a < b for a, b in zip(seq_ids, seq_ids[1:]))
+        part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
+        entity_ids: list[int] = []
+        try:
+            appender = container.Appender.create(
+                part_path,
+                MOLECULE_SCHEMA,
+                app={"immutable": True, "molecule_type": mtype},
+                durable=False,
+            )
+            entries = []
+            chunk_sizes = []
+            offset = 0
+            for start in range(0, table.num_rows, shard_size):
+                chunk = table.slice(start, shard_size)
+                metadata = json.dumps({
+                    "first_id": seq_ids[start], "last_id": seq_ids[start + chunk.num_rows - 1],
+                    "facets": _molecule_facets(rows[start:start + chunk.num_rows]),
+                }) if ordered_ids else ""
+                entries.append(
+                    container.encode(
+                        MOLECULE_SCHEMA,
+                        chunk.to_batches(),
+                        dict(
+                            base_id=offset,
+                            slot_count=chunk.num_rows,
+                            n_records=chunk.num_rows,
+                            scope=int(import_batch_id) if import_batch_id else None,
+                            meta=metadata,
+                        ),
+                    )
+                )
+                chunk_sizes.append(chunk.num_rows)
+                offset += chunk.num_rows
+            appender.commit(entries)
+
+            with catalog.ContainerWriter(self.db, folder, generation_id=ver, role=col_name,
+                                         index_summary=_molecule_index_summary) as writer:
+                receipt = catalog.file_row(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
+                (res,) = writer.commit_parts([receipt])
+                if res.get("error"):
+                    raise RuntimeError(res["error"])
+                committed_shards = list(res.get("shards") or ())
+                cids = {catalog.split_shard_id(sid)[0] for sid in committed_shards}
+                if union_mask and cids:
+                    catalog.or_container_role_mask(self.db, cids, union_mask)
+                for sid, count in zip(committed_shards, chunk_sizes):
+                    cid, shard_idx = catalog.split_shard_id(sid)
+                    for row_idx in range(count):
+                        entity_ids.append(pack_entity_id(cid, shard_idx, row_idx))
+        finally:
+            for p in (part_path, container.index_path(part_path)):
+                p.unlink(missing_ok=True)
+        return seq_ids, entity_ids
+
+    def append(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        molecule_type: str = MoleculeType.SMALL_MOLECULE,
+        role_mask: int | None = None,
+        default_role_mask: int = ROLE_LIGAND,
+        import_batch_id: int = 0,
+    ) -> list[int]:
+        """Append homogeneous molecules and return their physical composite ``entity_id``s."""
+        if not records:
+            return []
+        effective_default = default_role_mask if role_mask is None else int(role_mask)
+        mtype = _normalize_mol_type(molecule_type)
+        with self.db.publish():
+            _seq_ids, entity_ids = self._write_typed_batch(
+                records, mtype=mtype, effective_default_mask=effective_default, import_batch_id=import_batch_id
+            )
+        return entity_ids
+
+    def append_records(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        default_molecule_type: str = MoleculeType.SMALL_MOLECULE,
+        default_role_mask: int = ROLE_LIGAND,
+        import_batch_id: int = 0,
+    ) -> list[int]:
+        """Append possibly mixed-type molecule rows, routing each to its typed container.
+
+        Returns sequential positive integer ``id``s in the exact input order.
+        """
+        if not records:
+            return []
+        groups: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+        for idx, rec in enumerate(records):
+            mtype = _normalize_mol_type(rec.get("molecule_type") or default_molecule_type)
+            groups.setdefault(mtype, []).append((idx, rec))
+        out_ids = [0] * len(records)
+        with self.db.publish():
+            for mtype, indexed in groups.items():
+                sub_rows = [r for _, r in indexed]
+                sub_ids, _eids = self._write_typed_batch(
+                    sub_rows, mtype=mtype, effective_default_mask=default_role_mask, import_batch_id=import_batch_id
+                )
+                for (orig_idx, _), mid in zip(indexed, sub_ids):
+                    out_ids[orig_idx] = mid
+        return out_ids
+
+    def _state_map(self) -> tuple[dict[int, dict[str, Any]], set[int]]:
+        """Return ``(latest_live_state_by_id, deleted_ids)`` from ``molecule_state``."""
+        col_name = self.state.name
+        ver = catalog.active_version_id(self.db, col_name)
+        if ver is None:
+            return {}, set()
+        tables = []
+        for crow in catalog.files(self.db, catalog.shard_spec(role=col_name, generation_id=ver)):
+            info, entries = container.read_index(crow["path"])
+            live = [e for e in entries if not e["retired"]]
+            if live:
+                tables.append(container.read_table(crow["path"], info, live))
+        if not tables:
+            return {}, set()
+        combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+        latest: dict[int, tuple[int, bool, dict[str, Any]]] = {}
+        for row in combined.to_pylist():
+            mid = int(row["id"])
+            seq = int(row.get("__seq") or 0)
+            prev = latest.get(mid)
+            if prev is None or seq >= prev[0]:
+                latest[mid] = (seq, bool(row.get("__deleted", False)), row)
+        live_map: dict[int, dict[str, Any]] = {}
+        deleted: set[int] = set()
+        for mid, (_seq, is_del, row) in latest.items():
+            if is_del:
+                deleted.add(mid)
+            else:
+                live_map[mid] = row
+        return live_map, deleted
+
+    def update(self, patches: Sequence[Mapping[str, Any]]) -> int:
+        """Apply sparse field updates to existing molecules via ``molecule_state`` DeltaCollection."""
+        if not patches:
+            return 0
+        with self.db.publish():
+            return self._update(patches)
+
+    def _update(self, patches: Sequence[Mapping[str, Any]]) -> int:
+        target_ids = {int(p["id"]) for p in patches if p.get("id") is not None}
+        if not target_ids:
+            return 0
+        current = {
+            int(row["id"]): row
+            for batch in self._molecule_batches(include_excluded=True, ids=target_ids)
+            for row in batch.to_pylist()
+        }
+        upserts = []
+        role_changes: dict[int, int] = {}
+        for patch in patches:
+            mid = _opt_int(patch.get("id"))
+            if mid is None or mid not in current:
+                continue
+            merged = dict(current[mid])
+            # Track role updates if is_ligand/is_receptor/role_mask present
+            if any(k in patch for k in ("role_mask", "is_ligand", "is_receptor")):
+                mask = int(merged.get("role_mask") or 0)
+                if "role_mask" in patch and patch["role_mask"] is not None:
+                    mask = int(patch["role_mask"]) & 0xFF
+                else:
+                    if "is_ligand" in patch:
+                        mask = (mask | ROLE_LIGAND) if patch["is_ligand"] else (mask & ~ROLE_LIGAND)
+                    if "is_receptor" in patch:
+                        mask = (mask | ROLE_RECEPTOR) if patch["is_receptor"] else (mask & ~ROLE_RECEPTOR)
+                role_changes[int(merged["entity_id"])] = mask
+            for field_name in MOLECULE_STATE_SCHEMA.names:
+                if field_name == "id":
+                    continue
+                if field_name == "pains_matches_json" and "pains_matches" in patch:
+                    merged["pains_matches_json"] = _pains_to_json(patch["pains_matches"])
+                elif field_name == "extra_data_json" and "extra_data" in patch:
+                    merged["extra_data_json"] = _json_dump(patch["extra_data"], "{}")
+                elif field_name in patch:
+                    merged[field_name] = patch[field_name]
+            state_row: dict[str, Any] = {
+                "id": mid,
+                "name": str(merged.get("name") or ""),
+                "molecule_type": str(merged.get("molecule_type") or MoleculeType.UNKNOWN),
+                "usage_class": str(merged.get("usage_class") or MoleculeUsageClass.GENERAL),
+                "import_batch_id": _opt_int(merged.get("import_batch_id")),
+                "stored_payload_id": _opt_int(merged.get("stored_payload_id")),
+                "current_payload_id": _opt_int(merged.get("current_payload_id")),
+                "properties_payload_id": _opt_int(merged.get("properties_payload_id")),
+                "n_atoms": int(merged.get("n_atoms") or 0),
+                "has_3d": bool(merged.get("has_3d", False)),
+                "has_hs": bool(merged.get("has_hs", False)),
+                "is_minimized": bool(merged.get("is_minimized", False)),
+                "conformer_count": int(merged.get("conformer_count") or 0),
+                "excluded": bool(merged.get("excluded", False)),
+                "exclusion_reason": str(merged.get("exclusion_reason") or ""),
+                "in_set": bool(merged.get("in_set", False)),
+                "pains_matches_json": merged.get("pains_matches_json"),
+                "extra_data_json": _json_dump(merged.get("extra_data_json"), "{}"),
+            }
+            for col_name_d, col_type in DESCRIPTOR_COLUMNS:
+                val = merged.get(col_name_d)
+                state_row[col_name_d] = _opt_float(val) if pa.types.is_floating(col_type) else _opt_int(val)
+            current[mid] = {**merged, **state_row}
+            upserts.append(state_row)
+        if role_changes:
+            set_role_overrides(self.db, role_changes)
+        return self.state.upsert(upserts) if upserts else 0
+
+    def delete(self, ids: Sequence[int]) -> int:
+        """Soft-delete molecules by sequential ``id`` via ``molecule_state`` tombstones."""
+        clean = [(int(i),) for i in dict.fromkeys(int(x) for x in ids if x is not None)]
+        return self.state.delete(clean, create=True) if clean else 0
+
+    def set_roles(self, overrides: Mapping[int, int], *, reason: str = "") -> int | None:
+        """Override ``role_mask`` for specific molecules (accepts sequential ``id`` or physical ``entity_id``)."""
+        if not overrides:
+            return None
+        resolved: dict[int, int] = {}
+        need_lookup: dict[int, int] = {}
+        for k, v in overrides.items():
+            ik = int(k)
+            if is_entity_id(ik):
+                resolved[ik] = int(v) & 0xFF
+            else:
+                need_lookup[ik] = int(v) & 0xFF
+        if need_lookup:
+            for row in self.iter_molecules(include_excluded=True, columns=("id",)):
+                mid = int(row["id"])
+                if mid in need_lookup:
+                    resolved[int(row["entity_id"])] = need_lookup[mid]
+        return set_role_overrides(self.db, resolved, reason=reason) if resolved else None
+
+    def _molecule_batches(
+        self,
+        *,
+        role_mask_any: int | None = None,
+        molecule_types: Sequence[str] | None = None,
+        include_excluded: bool = False,
+        columns: Sequence[str] | None = None,
+        ids: set[int] | None = None,
+        sources=None,
+        overlays=None,
+    ) -> Iterator[pa.Table]:
+        fields = MOLECULE_TABLE_SCHEMA if columns is None else pa.schema([
+            MOLECULE_SCHEMA.field("record") if name == "record" else MOLECULE_TABLE_SCHEMA.field(name)
+            for name in dict.fromkeys((*columns, "id", "entity_id", "role_mask",
+                                       "is_ligand", "is_receptor", "is_reference", "ro5_violations"))
+        ])
+        read_cols = [name for name in fields.names if name in MOLECULE_SCHEMA.names]
+        if not include_excluded and "excluded" not in read_cols:
+            read_cols.append("excluded")
+        for name in ("mw", "logp", "hbd", "hba"):
+            if name not in read_cols:
+                read_cols.append(name)
+
+        if overlays is None:
+            overlays = (*self._state_map(), active_role_overrides(self.db))
+        state_map, deleted_ids, overrides = overlays
+        state = pa.Table.from_pylist(list(state_map.values()), schema=MOLECULE_STATE_SCHEMA) if state_map else None
+        deleted = pa.array(sorted(deleted_ids), type=pa.int64()) if deleted_ids else None
+        override_ids = pa.array(list(overrides), type=pa.uint64()) if overrides else None
+        override_masks = pa.array(list(overrides.values()), type=pa.uint8()) if overrides else None
+        exclusions = None if include_excluded else active_exclusions(self.db)
+        logical = sorted(i for i in ids if not is_entity_id(i)) if ids else []
+        wanted_ids = pa.array(logical, type=pa.int64()) if ids else None
+        wanted_entities = pa.array([i for i in ids if is_entity_id(i)], type=pa.uint64()) if ids else None
+        physical = {}
+        if wanted_entities is not None:
+            for eid in wanted_entities.to_pylist():
+                cid, shard, _ = unpack_entity_id(eid)
+                physical.setdefault(cid, set()).add(shard)
+        def covers_id(entry):
+            bounds = json.loads(entry.get("meta") or "{}")
+            if "first_id" not in bounds or "last_id" not in bounds:
+                return bool(logical)
+            at = bisect_left(logical, int(bounds["first_id"]))
+            return at < len(logical) and logical[at] <= int(bounds["last_id"])
+
+        if sources is None:
+            def all_sources():
+                types = [_normalize_mol_type(t) for t in molecule_types] if molecule_types else MOLECULE_COLLECTIONS
+                for mtype in types:
+                    col_name, _directory, _shard_size = self.collection_info(mtype)
+                    ver = catalog.active_version_id(self.db, col_name)
+                    if ver is None:
+                        continue
+                    for crow in catalog.files(self.db, catalog.shard_spec(role=col_name, generation_id=ver),
+                                              role_mask_any=role_mask_any):
+                        cid = int(crow["id"])
+                        if ids and not logical and cid not in physical:
+                            continue
+                        info, entries = container.read_index(crow["path"])
+                        yield cid, crow["path"], info, entries
+            sources = all_sources()
+
+        for cid, path, info, entries in sources:
+            available = set(container.read_schema(path, info).names)
+            projection = [name for name in read_cols if name in available]
+            entries = [
+                entry for entry in entries if not entry["retired"]
+                and (not ids or int(entry["shard"]) in physical.get(cid, ()) or covers_id(entry))
+            ]
+            for start in range(0, len(entries), 128):
+                group = entries[start:start + 128]
+                base = container.read_table(path, info, group, projection)
+                n = base.num_rows
+                data = {
+                    name: base[name] if name in available else pa.nulls(n, MOLECULE_SCHEMA.field(name).type)
+                    for name in read_cols
+                }
+                positions, kept = [], []
+                for entry in group:
+                    count = int(entry["n_records"]) + int(entry["n_dropped"])
+                    shard = int(entry["shard"])
+                    eid = pack_entity_id(cid, shard, 0)
+                    positions.append(np.arange(eid, eid + count, dtype=np.uint64))
+                    if exclusions:
+                        mask = np.ones(count, dtype=bool)
+                        scope, offset = entry["scope"], int(entry["base_id"])
+                        if scope is not None:
+                            cut = exclusions.in_range(int(scope), offset, offset + int(entry["slot_count"]))
+                            mask[cut - offset] = False
+                        kept.append(mask)
+                entity_ids = pa.array(np.concatenate(positions), type=pa.uint64())
+                data["entity_id"] = entity_ids
+                missing_id = pc.equal(pc.fill_null(data["id"], 0), 0)
+                data["id"] = pc.if_else(missing_id, pc.cast(entity_ids, pa.int64()), data["id"])
+                keep = pa.array(np.concatenate(kept)) if kept else None
+                if ids:
+                    matches = pc.or_(pc.is_in(data["id"], value_set=wanted_ids),
+                                     pc.is_in(entity_ids, value_set=wanted_entities))
+                    keep = matches if keep is None else pc.and_(keep, matches)
+                if deleted is not None:
+                    live = pc.invert(pc.is_in(data["id"], value_set=deleted))
+                    keep = live if keep is None else pc.and_(keep, live)
+                if keep is not None and not pc.any(keep).as_py():
+                    continue
+                if state is not None:
+                    index = pc.index_in(data["id"], value_set=state["id"])
+                    has_state = pc.is_valid(index)
+                    for name in state.column_names:
+                        if name != "id" and name in data:
+                            data[name] = pc.if_else(has_state, pc.take(state[name], index), data[name])
+                roles = pc.fill_null(data["role_mask"], 0)
+                if override_ids is not None:
+                    index = pc.index_in(entity_ids, value_set=override_ids)
+                    roles = pc.coalesce(pc.take(override_masks, index), roles)
+                data["role_mask"] = roles
+                for name, flag in (("is_ligand", ROLE_LIGAND), ("is_receptor", ROLE_RECEPTOR),
+                                   ("is_reference", ROLE_REFERENCE)):
+                    data[name] = pc.not_equal(pc.bit_wise_and(roles, flag), 0)
+                if not include_excluded:
+                    visible = pc.invert(pc.fill_null(data["excluded"], False))
+                    keep = visible if keep is None else pc.and_(keep, visible)
+                if role_mask_any is not None:
+                    selected = pc.not_equal(pc.bit_wise_and(roles, int(role_mask_any)), 0)
+                    keep = selected if keep is None else pc.and_(keep, selected)
+                violations = [
+                    pc.cast(pc.fill_null(pc.greater(data[name], cutoff), False), pa.int32())
+                    for name, cutoff in (("mw", 500), ("logp", 5), ("hbd", 5), ("hba", 10))
+                ]
+                total = pc.add(pc.add(*violations[:2]), pc.add(*violations[2:]))
+                valid = pc.and_(pc.is_valid(data["logp"]), pc.is_valid(data["hba"]))
+                data["ro5_violations"] = pc.if_else(valid, total, pa.scalar(None, pa.int32()))
+                table = pa.Table.from_arrays([data[field.name] for field in fields], schema=fields)
+                yield table if keep is None else table.filter(keep)
+
+    def iter_molecules(
+        self,
+        *,
+        role_mask_any: int | None = None,
+        molecule_types: Sequence[str] | None = None,
+        include_excluded: bool = False,
+        columns: Sequence[str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        for batch in self._molecule_batches(role_mask_any=role_mask_any, molecule_types=molecule_types,
+                                            include_excluded=include_excluded, columns=columns):
+            yield from batch.to_pylist()
+
+    def iter_records(
+        self,
+        *,
+        role_mask_any: int | None = None,
+        molecule_types: Sequence[str] | None = None,
+        include_excluded: bool = True,
+    ) -> Iterator[MoleculeRecord]:
+        for row in self.iter_molecules(
+            role_mask_any=role_mask_any,
+            molecule_types=molecule_types,
+            include_excluded=include_excluded,
+        ):
+            yield _molecule_record_from_dict(row)
+
+    def get(self, mol_id: int) -> MoleculeRecord | None:
+        return self.get_many((mol_id,)).get(int(mol_id))
+
+    def get_many(self, mol_ids: Sequence[int]) -> dict[int, MoleculeRecord]:
+        wanted = {int(i) for i in mol_ids if i is not None}
+        if not wanted:
+            return {}
+        out: dict[int, MoleculeRecord] = {}
+        for table in self._molecule_batches(include_excluded=True, ids=wanted):
+            for row in table.to_pylist():
+                record = _molecule_record_from_dict(row)
+                for key in (row["id"], row["entity_id"]):
+                    if key in wanted:
+                        out[key] = record
+            if len(out) == len(wanted):
+                break
+        return out
+
+    def find_by_batch_source(
+        self,
+        pairs: Iterable[tuple[int | None, int]],
+        *,
+        role_mask_any: int | None = ROLE_LIGAND,
+    ) -> dict[tuple[int | None, int], int]:
+        wanted = {(None if b is None else int(b), int(idx)) for b, idx in pairs}
+        if not wanted:
+            return {}
+        found: dict[tuple[int | None, int], int] = {}
+        for row in self.iter_molecules(
+            role_mask_any=role_mask_any,
+            include_excluded=True,
+            columns=("id", "import_batch_id", "source_index"),
+        ):
+            key = (_opt_int(row.get("import_batch_id")), int(row.get("source_index") or 0))
+            if key in wanted:
+                found[key] = int(row["id"])
+        return found
+
+    def get_record(self, entity_id: int) -> MoleculeRecord | None:
+        return self.get(int(entity_id))
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> MoleculeRecord:
+        return _molecule_record_from_dict(row)
+
+    def table(
+        self,
+        *,
+        role_mask_any: int | None = None,
+        molecule_types: Sequence[str] | None = None,
+        include_excluded: bool = True,
+    ) -> pa.Table:
+        """Read live molecules into Arrow without converting every cell to Python."""
+        batches = list(self._molecule_batches(role_mask_any=role_mask_any, molecule_types=molecule_types,
+                                              include_excluded=include_excluded))
+        return pa.concat_tables(batches) if batches else MOLECULE_TABLE_SCHEMA.empty_table()
+
+    def count(
+        self,
+        *,
+        role_mask_any: int | None = None,
+        molecule_types: Sequence[str] | None = None,
+        include_excluded: bool = False,
+    ) -> int:
+        return sum(batch.num_rows for batch in self._molecule_batches(
+            role_mask_any=role_mask_any, molecule_types=molecule_types,
+            include_excluded=include_excluded, columns=(),
+        ))
+
+
+# ---------------------------------------------------------------------------
+# MoleculeModelStore & MoleculeRepresentationStore
+# ---------------------------------------------------------------------------
+
+class MoleculeModelStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "molecule_models",
+            schema=MOLECULE_MODEL_SCHEMA,
+            key=("id",),
+            directory="data/molecules/models",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        if not rows:
+            return []
+        need = sum(1 for r in rows if r.get("id") is None)
+        nid = next_ids(self.db, "molecule_models", need) if need else 0
+        ids: list[int] = []
+        norm = []
+        for r in rows:
+            rid = int(r["id"]) if r.get("id") is not None else nid
+            if r.get("id") is None:
+                nid += 1
+            ids.append(rid)
+            norm.append({
+                "id": rid,
+                "molecule_id": int(r["molecule_id"]),
+                "payload_id": _opt_int(r.get("payload_id")),
+                "source": str(r.get("source") or ModelSource.IMPORTED),
+                "data_payload_id": _opt_int(r.get("data_payload_id")),
+            })
+        self.delta.upsert(norm)
+        return ids
+
+    def delete(self, ids: Sequence[int]) -> int:
+        return self.delta.delete([(int(i),) for i in ids]) if ids else 0
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return []
+        rows = self.list(molecule_ids=list(mset))
+        pids = [int(p) for r in rows for p in (r.get("payload_id"), r.get("data_payload_id")) if p is not None]
+        self.delete([int(r["id"]) for r in rows])
+        return pids
+
+    def list(
+        self,
+        *,
+        molecule_id: int | None = None,
+        molecule_ids: Sequence[int] | None = None,
+        sources: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if molecule_id is not None:
+            flt["molecule_id"] = int(molecule_id)
+        elif molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if sources is not None:
+            flt["source"] = list(sources)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> MoleculeModel:
+        return MoleculeModel(
+            id=_opt_int(row.get("id")),
+            molecule_id=int(row["molecule_id"]),
+            payload_id=_opt_int(row.get("payload_id")),
+            source=str(row.get("source") or ModelSource.IMPORTED),
+            data_payload_id=_opt_int(row.get("data_payload_id")),
+        )
+
+
+class MoleculeRepresentationStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "molecule_representations",
+            schema=MOLECULE_REPR_SCHEMA,
+            key=("molecule_id", "repr_type"),
+            directory="data/molecules/representations",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        norm = [
+            {
+                "molecule_id": int(r["molecule_id"]),
+                "repr_type": str(r["repr_type"]),
+                "value": str(r.get("value") or ""),
+                "payload_id": _opt_int(r.get("payload_id")),
+            }
+            for r in rows
+        ]
+        return self.delta.upsert(norm)
+
+    def delete(self, keys: Sequence[tuple[int, str]]) -> int:
+        return self.delta.delete([(int(m), str(rt)) for m, rt in keys]) if keys else 0
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return []
+        rows = self.list(molecule_ids=list(mset))
+        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
+        self.delete([(int(r["molecule_id"]), str(r["repr_type"])) for r in rows])
+        return pids
+
+    def list(
+        self,
+        *,
+        molecule_id: int | None = None,
+        molecule_ids: Sequence[int] | None = None,
+        repr_type: str | None = None,
+        repr_types: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if molecule_id is not None:
+            flt["molecule_id"] = int(molecule_id)
+        elif molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if repr_type is not None:
+            flt["repr_type"] = str(repr_type)
+        elif repr_types is not None:
+            flt["repr_type"] = list(repr_types)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> MoleculeRepresentation:
+        return MoleculeRepresentation(
+            molecule_id=int(row["molecule_id"]),
+            repr_type=str(row["repr_type"]),
+            value=str(row.get("value") or ""),
+            payload_id=_opt_int(row.get("payload_id")),
+        )
+
+
+# ---------------------------------------------------------------------------
+# BindingSiteStore, ComplexStore, ActivityStore
+# ---------------------------------------------------------------------------
+
+class BindingSiteStore:
+    """Strata-backed binding site store (scales to 200k+ pockets across 50k+ receptors)."""
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "binding_sites",
+            schema=BINDING_SITE_SCHEMA,
+            key=("id",),
+            directory="data/annotations/binding_sites",
+            records_per_shard=256,
+        )
+
+    def upsert(self, sites: Sequence[Mapping[str, Any]]) -> list[int]:
+        if not sites:
+            return []
+        # Resolve natural key (molecule_id, site_id) if no explicit id was provided
+        existing_by_key: dict[tuple[int, str], int] = {}
+        if any(s.get("id") is None and s.get("site_id") for s in sites):
+            for row in self.list():
+                if row.get("site_id"):
+                    existing_by_key[(int(row["molecule_id"]), str(row["site_id"]))] = int(row["id"])
+        need = 0
+        resolved_ids: list[int | None] = []
+        for s in sites:
+            mid = int(s["molecule_id"] if "molecule_id" in s else s["receptor_entity_id"])
+            sid_str = str(s.get("site_id") or "")
+            eid = _opt_int(s.get("id"))
+            if eid is None and sid_str:
+                eid = existing_by_key.get((mid, sid_str))
+            if eid is None:
+                need += 1
+            resolved_ids.append(eid)
+        nid = next_ids(self.db, "binding_sites", need) if need else 0
+
+        ids: list[int] = []
+        normalized = []
+        for s, eid in zip(sites, resolved_ids):
+            if eid is None:
+                eid = nid
+                nid += 1
+            ids.append(eid)
+            mid = int(s["molecule_id"] if "molecule_id" in s else s["receptor_entity_id"])
+            extra = s.get("extra_data") if "extra_data" in s else s.get("metadata")
+            extra_json = (
+                _json_dump(extra, "null")
+                if extra is not None
+                else (str(s["extra_data_json"]) if s.get("extra_data_json") is not None else (
+                    str(s["metadata_json"]) if s.get("metadata_json") is not None else None
+                ))
+            )
+            flex = s.get("flex_residues") if "flex_residues" in s else s.get("flex_residues_json", [])
+            normalized.append({
+                "id": eid,
+                "molecule_id": mid,
+                "site_id": str(s.get("site_id") or ""),
+                "is_active": bool(s.get("is_active", False)),
+                "name": str(s.get("name") or ""),
+                "source": str(s.get("source") or BindingSiteSource.MANUAL),
+                "source_ref": str(s.get("source_ref") or ""),
+                "center_x": _opt_float(s.get("center_x")),
+                "center_y": _opt_float(s.get("center_y")),
+                "center_z": _opt_float(s.get("center_z")),
+                "size_x": _opt_float(s.get("size_x")),
+                "size_y": _opt_float(s.get("size_y")),
+                "size_z": _opt_float(s.get("size_z")),
+                "score": _opt_float(s.get("score")),
+                "flex_residues_json": _json_dump(flex, "[]"),
+                "extra_data_json": extra_json,
+            })
+        self.delta.upsert(normalized)
+        return ids
+
+    def delete(self, keys: Sequence[Any]) -> int:
+        if not keys:
+            return 0
+        del_ids: list[tuple[int]] = []
+        by_pair: list[tuple[int, str]] = []
+        for k in keys:
+            if isinstance(k, tuple) and len(k) == 2:
+                by_pair.append((int(k[0]), str(k[1])))
+            else:
+                del_ids.append((int(k),))
+        if by_pair:
+            want = set(by_pair)
+            for row in self.list():
+                if (int(row["molecule_id"]), str(row.get("site_id") or "")) in want:
+                    del_ids.append((int(row["id"]),))
+        return self.delta.delete(del_ids) if del_ids else 0
+
+    def get(self, site_id: int) -> BindingSite | None:
+        rows = self.delta.read_latest(filters={"id": int(site_id)}).to_pylist()
+        return self.to_record(rows[0]) if rows else None
+
+    def list(
+        self,
+        *,
+        molecule_id: int | None = None,
+        molecule_ids: Sequence[int] | None = None,
+        receptor_entity_id: int | None = None,
+        source: str | None = None,
+        is_active: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        mid = molecule_id if molecule_id is not None else receptor_entity_id
+        if mid is not None:
+            flt["molecule_id"] = int(mid)
+        elif molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if source is not None:
+            flt["source"] = str(source)
+        if is_active is not None:
+            flt["is_active"] = bool(is_active)
+        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        rows.sort(key=lambda r: (int(r["molecule_id"]), int(r["id"])))
+        return rows
+
+    def list_records(self, **kwargs) -> list[BindingSite]:
+        return [self.to_record(r) for r in self.list(**kwargs)]
+
+    def set_active(self, molecule_id: int, site_id: int | None) -> None:
+        rows = self.list(molecule_id=int(molecule_id))
+        if not rows:
+            return
+        updates = []
+        for r in rows:
+            r = dict(r)
+            r["is_active"] = (site_id is not None and int(r["id"]) == int(site_id))
+            updates.append(r)
+        self.delta.upsert(updates)
+
+    def set_site_active(self, site_id: int, active: bool) -> None:
+        rows = self.delta.read_latest(filters={"id": int(site_id)}).to_pylist()
+        if not rows:
+            return
+        r = dict(rows[0])
+        r["is_active"] = bool(active)
+        self.delta.upsert([r])
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> BindingSite:
+        extra = _json_load(row.get("extra_data_json"), None)
+        return BindingSite(
+            id=_opt_int(row.get("id")),
+            molecule_id=int(row["molecule_id"]),
+            is_active=bool(row.get("is_active", False)),
+            name=str(row.get("name") or ""),
+            source=str(row.get("source") or BindingSiteSource.MANUAL),
+            source_ref=str(row.get("source_ref") or ""),
+            center_x=_opt_float(row.get("center_x")),
+            center_y=_opt_float(row.get("center_y")),
+            center_z=_opt_float(row.get("center_z")),
+            size_x=_opt_float(row.get("size_x")),
+            size_y=_opt_float(row.get("size_y")),
+            size_z=_opt_float(row.get("size_z")),
+            flex_residues=_json_load(row.get("flex_residues_json"), []),
+            extra_data=extra,
+        )
+
+
+class ComplexStore:
+    """Strata-backed receptor-ligand complex store."""
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "complexes",
+            schema=COMPLEX_SCHEMA,
+            key=("id",),
+            directory="data/annotations/complexes",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        if not rows:
+            return []
+        existing_by_key: dict[tuple[int, int, str], int] = {
+            (int(r["receptor_molecule_id"]), int(r["ligand_molecule_id"]), str(r["purpose"])): int(r["id"])
+            for r in self.list()
+        }
+        need = 0
+        resolved: list[int | None] = []
+        for r in rows:
+            rec_id = int(r["receptor_molecule_id"] if "receptor_molecule_id" in r else r["receptor_entity_id"])
+            lig_id = int(r["ligand_molecule_id"] if "ligand_molecule_id" in r else r["ligand_entity_id"])
+            purpose = str(r.get("purpose") or ComplexPurpose.REDOCKING)
+            cid = _opt_int(r.get("id"))
+            if cid is None:
+                cid = existing_by_key.get((rec_id, lig_id, purpose))
+            if cid is None:
+                need += 1
+            resolved.append(cid)
+        nid = next_ids(self.db, "complexes", need) if need else 0
+
+        ids: list[int] = []
+        normalized = []
+        for r, cid in zip(rows, resolved):
+            if cid is None:
+                cid = nid
+                nid += 1
+            ids.append(cid)
+            rec_id = int(r["receptor_molecule_id"] if "receptor_molecule_id" in r else r["receptor_entity_id"])
+            lig_id = int(r["ligand_molecule_id"] if "ligand_molecule_id" in r else r["ligand_entity_id"])
+            meta = r.get("metadata") if "metadata" in r else r.get("metadata_json", "{}")
+            normalized.append({
+                "id": cid,
+                "name": str(r.get("name") or ""),
+                "receptor_molecule_id": rec_id,
+                "ligand_molecule_id": lig_id,
+                "reference_receptor_payload_id": _opt_int(r.get("reference_receptor_payload_id")),
+                "reference_ligand_payload_id": _opt_int(r.get("reference_ligand_payload_id")),
+                "binding_site_id": _opt_int(r.get("binding_site_id")),
+                "activity_id": _opt_int(r.get("activity_id")),
+                "purpose": str(r.get("purpose") or ComplexPurpose.REDOCKING),
+                "metadata_json": _json_dump(meta, "{}"),
+            })
+        self.delta.upsert(normalized)
+        return ids
+
+    def delete(self, keys: Sequence[Any]) -> int:
+        if not keys:
+            return 0
+        del_ids: list[tuple[int]] = []
+        by_pair: list[tuple[int, int]] = []
+        for k in keys:
+            if isinstance(k, tuple) and len(k) == 2:
+                by_pair.append((int(k[0]), int(k[1])))
+            else:
+                del_ids.append((int(k),))
+        if by_pair:
+            want = set(by_pair)
+            for row in self.list():
+                if (int(row["receptor_molecule_id"]), int(row["ligand_molecule_id"])) in want:
+                    del_ids.append((int(row["id"]),))
+        return self.delta.delete(del_ids) if del_ids else 0
+
+    def get(self, complex_id: int) -> ComplexRecord | None:
+        rows = self.delta.read_latest(filters={"id": int(complex_id)}).to_pylist()
+        return self.to_record(rows[0]) if rows else None
+
+    def list(
+        self,
+        *,
+        receptor_molecule_id: int | None = None,
+        receptor_entity_id: int | None = None,
+        ligand_molecule_id: int | None = None,
+        purposes: Sequence[str] | None = None,
+        ids: Sequence[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        rid = receptor_molecule_id if receptor_molecule_id is not None else receptor_entity_id
+        if rid is not None:
+            flt["receptor_molecule_id"] = int(rid)
+        if ligand_molecule_id is not None:
+            flt["ligand_molecule_id"] = int(ligand_molecule_id)
+        if purposes is not None:
+            flt["purpose"] = list(purposes)
+        if ids is not None:
+            flt["id"] = [int(i) for i in ids]
+        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        rows.sort(key=lambda r: int(r["id"]))
+        return rows
+
+    def list_records(self, **kwargs) -> list[ComplexRecord]:
+        return [self.to_record(r) for r in self.list(**kwargs)]
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> ComplexRecord:
+        return ComplexRecord(
+            id=_opt_int(row.get("id")),
+            name=str(row.get("name") or ""),
+            receptor_molecule_id=int(row["receptor_molecule_id"]),
+            ligand_molecule_id=int(row["ligand_molecule_id"]),
+            reference_receptor_payload_id=_opt_int(row.get("reference_receptor_payload_id")),
+            reference_ligand_payload_id=_opt_int(row.get("reference_ligand_payload_id")),
+            binding_site_id=_opt_int(row.get("binding_site_id")),
+            activity_id=_opt_int(row.get("activity_id")),
+            purpose=str(row.get("purpose") or ComplexPurpose.REDOCKING),
+            metadata_json=str(row.get("metadata_json") or "{}"),
+        )
+
+
+class ActivityStore:
+    """Strata-backed ligand experimental activity store."""
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "ligand_activities",
+            schema=ACTIVITY_SCHEMA,
+            key=("id",),
+            directory="data/annotations/activities",
+            records_per_shard=256,
+        )
+
+    def insert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Insert activity rows (always assigns fresh ``id``s unless ``id`` is given)."""
+        if not rows:
+            return []
+        need = sum(1 for r in rows if r.get("id") is None)
+        nid = next_ids(self.db, "ligand_activities", need) if need else 0
+        ids: list[int] = []
+        norm = []
+        for r in rows:
+            aid = int(r["id"]) if r.get("id") is not None else nid
+            if r.get("id") is None:
+                nid += 1
+            ids.append(aid)
+            mid = int(r["molecule_id"] if "molecule_id" in r else r["molecule_entity_id"])
+            atype = str(r.get("activity_type") if "activity_type" in r else (r.get("endpoint") or ""))
+            unit = str(r.get("unit") if "unit" in r else (r.get("units") or ""))
+            norm.append({
+                "id": aid,
+                "molecule_id": mid,
+                "value": float(r["value"]),
+                "unit": unit,
+                "activity_type": atype,
+                "kind": str(r.get("kind") or "continuous"),
+                "description": str(r.get("description") or ""),
+                "source": str(r.get("source") or ""),
+            })
+        self.delta.upsert(norm)
+        return ids
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Upsert activity rows by ``(molecule_id, activity_type)`` (or explicit ``id``)."""
+        if not rows:
+            return []
+        existing = {
+            (int(r["molecule_id"]), str(r["activity_type"])): int(r["id"])
+            for r in self.list()
+        }
+        enriched = []
+        for r in rows:
+            mid = int(r["molecule_id"] if "molecule_id" in r else r["molecule_entity_id"])
+            atype = str(r.get("activity_type") if "activity_type" in r else (r.get("endpoint") or ""))
+            aid = _opt_int(r.get("id"))
+            if aid is None:
+                aid = existing.get((mid, atype))
+            copy = dict(r)
+            if aid is not None:
+                copy["id"] = aid
+            enriched.append(copy)
+        return self.insert(enriched)
+
+    def delete(self, keys: Sequence[Any]) -> int:
+        if not keys:
+            return 0
+        del_ids: list[tuple[int]] = []
+        by_pair: list[tuple[int, str]] = []
+        for k in keys:
+            if isinstance(k, tuple) and len(k) == 2:
+                by_pair.append((int(k[0]), str(k[1])))
+            else:
+                del_ids.append((int(k),))
+        if by_pair:
+            want = set(by_pair)
+            for row in self.list():
+                if (int(row["molecule_id"]), str(row["activity_type"])) in want:
+                    del_ids.append((int(row["id"]),))
+        return self.delta.delete(del_ids) if del_ids else 0
+
+    def delete_for_molecules(
+        self,
+        molecule_ids: Sequence[int],
+        *,
+        activity_type: str | None = None,
+    ) -> int:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return 0
+        rows = self.list(molecule_ids=list(mset), activity_type=activity_type)
+        return self.delete([int(r["id"]) for r in rows])
+
+    def get(self, activity_id: int) -> LigandActivity | None:
+        rows = self.delta.read_latest(filters={"id": int(activity_id)}).to_pylist()
+        return self.to_record(rows[0]) if rows else None
+
+    def list(
+        self,
+        *,
+        activity_type: str | None = None,
+        endpoint: str | None = None,
+        molecule_id: int | None = None,
+        molecule_ids: Sequence[int] | None = None,
+        molecule_entity_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        ep = activity_type if activity_type is not None else endpoint
+        if ep is not None:
+            flt["activity_type"] = str(ep)
+        mid = molecule_id if molecule_id is not None else molecule_entity_id
+        if mid is not None:
+            flt["molecule_id"] = int(mid)
+        elif molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        rows.sort(key=lambda r: int(r["id"]))
+        for r in rows:
+            r.setdefault("molecule_entity_id", r["molecule_id"])
+            r.setdefault("endpoint", r["activity_type"])
+        return rows
+
+    def list_records(self, **kwargs) -> list[LigandActivity]:
+        return [self.to_record(r) for r in self.list(**kwargs)]
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> LigandActivity:
+        return LigandActivity(
+            id=_opt_int(row.get("id")),
+            molecule_id=int(row["molecule_id"]),
+            value=float(row["value"]),
+            unit=str(row.get("unit") or ""),
+            activity_type=str(row.get("activity_type") or ""),
+            kind=str(row.get("kind") or "continuous"),
+            description=str(row.get("description") or ""),
+            source=str(row.get("source") or ""),
+        )
+
+
+# ---------------------------------------------------------------------------
+# FingerprintStore & DescriptorBlockStore
+# ---------------------------------------------------------------------------
+
+class FingerprintStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "fingerprint_records",
+            schema=FINGERPRINT_SCHEMA,
+            key=("molecule_id", "fp_type", "nbits", "radius_key"),
+            directory="data/properties/fingerprints_idx",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        norm = []
+        for r in rows:
+            rad = _opt_int(r.get("radius"))
+            raw = r.get("fp_binary", b"")
+            norm.append({
+                "molecule_id": int(r["molecule_id"]),
+                "fp_type": str(r["fp_type"]),
+                "nbits": int(r.get("nbits") or 2048),
+                "radius": rad,
+                "radius_key": -1 if rad is None else rad,
+                "fp_binary": bytes(raw or b""),
+                "payload_id": _opt_int(r.get("payload_id")),
+            })
+        return self.delta.upsert(norm)
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return []
+        rows = self.list(molecule_ids=list(mset))
+        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
+        if rows:
+            self.delta.delete([
+                (int(r["molecule_id"]), str(r["fp_type"]), int(r["nbits"]), int(r["radius_key"]))
+                for r in rows
+            ])
+        return pids
+
+    def list(
+        self,
+        *,
+        molecule_ids: Sequence[int] | None = None,
+        fp_type: str | None = None,
+        nbits: int | None = None,
+        radius: int | None = None,
+        filter_radius: bool = False,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if fp_type is not None:
+            flt["fp_type"] = str(fp_type)
+        if nbits is not None:
+            flt["nbits"] = int(nbits)
+        if filter_radius or radius is not None:
+            flt["radius_key"] = -1 if radius is None else int(radius)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> FingerprintRecord:
+        return FingerprintRecord(
+            molecule_id=int(row["molecule_id"]),
+            fp_type=str(row["fp_type"]),
+            nbits=int(row["nbits"]),
+            radius=_opt_int(row.get("radius")),
+            fp_binary=bytes(row.get("fp_binary") or b""),
+            payload_id=_opt_int(row.get("payload_id")),
+        )
+
+
+class DescriptorBlockStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "descriptor_blocks",
+            schema=DESCRIPTOR_BLOCK_SCHEMA,
+            key=("molecule_id", "block"),
+            directory="data/properties/descriptors_idx",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        norm = [
+            {
+                "molecule_id": int(r["molecule_id"]),
+                "block": str(r["block"]),
+                "values_json": _json_dump(r.get("values_json"), "{}"),
+                "payload_id": _opt_int(r.get("payload_id")),
+            }
+            for r in rows
+        ]
+        return self.delta.upsert(norm)
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return []
+        rows = self.list(molecule_ids=list(mset))
+        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
+        if rows:
+            self.delta.delete([(int(r["molecule_id"]), str(r["block"])) for r in rows])
+        return pids
+
+    def list(
+        self,
+        *,
+        molecule_ids: Sequence[int] | None = None,
+        block: str | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if block is not None:
+            flt["block"] = str(block)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> DescriptorBlockRecord:
+        return DescriptorBlockRecord(
+            molecule_id=int(row["molecule_id"]),
+            block=str(row["block"]),
+            values_json=_json_load(row.get("values_json"), {}),
+            payload_id=_opt_int(row.get("payload_id")),
+        )
+
+
+# ---------------------------------------------------------------------------
+# LigandPrepStore, ReceptorPrepStore, ScreeningTargetStore
+# ---------------------------------------------------------------------------
+
+class LigandPrepStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "ligand_preps",
+            schema=LIGAND_PREP_SCHEMA,
+            key=("molecule_id", "family"),
+            directory="data/docking/preps/ligands",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        norm = [
+            {
+                "molecule_id": int(r["molecule_id"]),
+                "family": str(r.get("family") or "ad4"),
+                "payload_id": _opt_int(r.get("payload_id")),
+                "error": None if r.get("error") is None else str(r["error"]),
+            }
+            for r in rows
+        ]
+        return self.delta.upsert(norm)
+
+    def delete(self, keys: Sequence[tuple[int, str]]) -> int:
+        return self.delta.delete([(int(m), str(f)) for m, f in keys]) if keys else 0
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int], *, family: str | None = None) -> list[int]:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return []
+        rows = self.list(molecule_ids=list(mset), family=family)
+        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
+        self.delete([(int(r["molecule_id"]), str(r["family"])) for r in rows])
+        return pids
+
+    def list(
+        self,
+        *,
+        molecule_id: int | None = None,
+        molecule_ids: Sequence[int] | None = None,
+        family: str | None = None,
+        families: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if molecule_id is not None:
+            flt["molecule_id"] = int(molecule_id)
+        elif molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if family is not None:
+            flt["family"] = str(family)
+        elif families is not None:
+            flt["family"] = list(families)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> LigandPrep:
+        return LigandPrep(
+            molecule_id=int(row["molecule_id"]),
+            family=str(row["family"]),
+            payload_id=_opt_int(row.get("payload_id")),
+            error=row.get("error"),
+        )
+
+
+class ReceptorPrepStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "receptor_preps",
+            schema=RECEPTOR_PREP_SCHEMA,
+            key=("receptor_molecule_id", "family", "binding_site_id"),
+            directory="data/docking/preps/receptors",
+            records_per_shard=64,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        existing = {
+            (int(r["receptor_molecule_id"]), str(r["family"]), int(r["binding_site_id"])): int(r["id"])
+            for r in self.list()
+        }
+        need = 0
+        resolved: list[int | None] = []
+        for r in rows:
+            k = (int(r["receptor_molecule_id"]), str(r.get("family") or "ad4"), int(r.get("binding_site_id") or 0))
+            rid = _opt_int(r.get("id")) or existing.get(k)
+            if rid is None:
+                need += 1
+            resolved.append(rid)
+        nid = next_ids(self.db, "receptor_preps", need) if need else 0
+
+        norm = []
+        for r, rid in zip(rows, resolved):
+            if rid is None:
+                rid = nid
+                nid += 1
+            norm.append({
+                "id": rid,
+                "receptor_molecule_id": int(r["receptor_molecule_id"]),
+                "family": str(r.get("family") or "ad4"),
+                "binding_site_id": int(r.get("binding_site_id") or 0),
+                "rigid_payload_id": _opt_int(r.get("rigid_payload_id")),
+                "flex_payload_id": _opt_int(r.get("flex_payload_id")),
+                "error": None if r.get("error") is None else str(r["error"]),
+                "warnings": None if r.get("warnings") is None else str(r["warnings"]),
+            })
+        return self.delta.upsert(norm)
+
+    def delete(self, keys: Sequence[tuple[int, str, int]]) -> int:
+        return self.delta.delete([(int(m), str(f), int(s)) for m, f, s in keys]) if keys else 0
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return []
+        rows = self.list(receptor_molecule_ids=list(mset))
+        pids = [
+            int(p)
+            for r in rows
+            for p in (r.get("rigid_payload_id"), r.get("flex_payload_id"))
+            if p is not None
+        ]
+        self.delete([(int(r["receptor_molecule_id"]), str(r["family"]), int(r["binding_site_id"])) for r in rows])
+        return pids
+
+    def delete_for_sites(self, site_ids: Sequence[int]) -> list[int]:
+        sset = {int(s) for s in site_ids}
+        if not sset:
+            return []
+        rows = [r for r in self.list() if int(r["binding_site_id"]) in sset]
+        pids = [
+            int(p)
+            for r in rows
+            for p in (r.get("rigid_payload_id"), r.get("flex_payload_id"))
+            if p is not None
+        ]
+        self.delete([(int(r["receptor_molecule_id"]), str(r["family"]), int(r["binding_site_id"])) for r in rows])
+        return pids
+
+    def list(
+        self,
+        *,
+        receptor_molecule_id: int | None = None,
+        receptor_molecule_ids: Sequence[int] | None = None,
+        family: str | None = None,
+        families: Sequence[str] | None = None,
+        binding_site_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if receptor_molecule_id is not None:
+            flt["receptor_molecule_id"] = int(receptor_molecule_id)
+        elif receptor_molecule_ids is not None:
+            flt["receptor_molecule_id"] = [int(m) for m in receptor_molecule_ids]
+        if family is not None:
+            flt["family"] = str(family)
+        elif families is not None:
+            flt["family"] = list(families)
+        if binding_site_id is not None:
+            flt["binding_site_id"] = int(binding_site_id)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> ReceptorPrep:
+        return ReceptorPrep(
+            id=_opt_int(row.get("id")),
+            receptor_molecule_id=int(row["receptor_molecule_id"]),
+            family=str(row["family"]),
+            binding_site_id=int(row.get("binding_site_id") or 0),
+            rigid_payload_id=_opt_int(row.get("rigid_payload_id")),
+            flex_payload_id=_opt_int(row.get("flex_payload_id")),
+            error=row.get("error"),
+            warnings=row.get("warnings"),
+        )
+
+
+class ScreeningTargetStore:
+    """Strata-backed screening target progress store (scales to 50k+ receptors / reverse screening)."""
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "screening_targets",
+            schema=SCREENING_TARGET_SCHEMA,
+            key=("docking_run_id", "receptor_entity_id"),
+            directory="data/docking/targets",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        normalized = [
+            {
+                "docking_run_id": int(r["docking_run_id"]),
+                "receptor_entity_id": int(
+                    r["receptor_entity_id"] if "receptor_entity_id" in r else r["receptor_molecule_id"]
+                ),
+                "receptor_name": str(r.get("receptor_name") or ""),
+                "engine": str(r.get("engine") or ""),
+                "state": str(r.get("state") or TargetState.SCHEDULED),
+                "ligands_total": int(r.get("ligands_total") or 0),
+                "ligands_done": int(r.get("ligands_done") or 0),
+                "hits": int(r.get("hits") or 0),
+                "imported": int(r.get("imported") or 0),
+                "state_keys": str(r.get("state_keys") or ""),
+            }
+            for r in rows
+        ]
+        return self.delta.upsert(normalized)
+
+    def delete(self, keys: Sequence[tuple[int, int]]) -> int:
+        return self.delta.delete([(int(run), int(rec)) for run, rec in keys]) if keys else 0
+
+    def delete_for_runs(self, docking_run_ids: Sequence[int]) -> int:
+        rset = {int(r) for r in docking_run_ids}
+        if not rset:
+            return 0
+        rows = self.list(docking_run_ids=list(rset))
+        return self.delete([(int(r["docking_run_id"]), int(r["receptor_entity_id"])) for r in rows])
+
+    def list(
+        self,
+        *,
+        docking_run_id: int | None = None,
+        docking_run_ids: Sequence[int] | None = None,
+        receptor_entity_id: int | None = None,
+        states: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if docking_run_id is not None:
+            flt["docking_run_id"] = int(docking_run_id)
+        elif docking_run_ids is not None:
+            flt["docking_run_id"] = [int(x) for x in docking_run_ids]
+        if receptor_entity_id is not None:
+            flt["receptor_entity_id"] = int(receptor_entity_id)
+        if states is not None:
+            flt["state"] = list(states)
+        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        for r in rows:
+            r.setdefault("receptor_molecule_id", int(r["receptor_entity_id"]))
+        return rows
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    def compact(self) -> int:
+        return self.delta.compact()
+
+
+# ---------------------------------------------------------------------------
+# DockingResultStore & InteractionStore
+# ---------------------------------------------------------------------------
+
+class DockingResultStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "docking_results",
+            schema=DOCKING_RESULT_SCHEMA,
+            key=("id",),
+            directory="data/docking/results",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        if not rows:
+            return []
+        need = sum(1 for r in rows if r.get("id") is None)
+        nid = next_ids(self.db, "docking_results", need) if need else 0
+        ids: list[int] = []
+        norm = []
+        for r in rows:
+            rid = int(r["id"]) if r.get("id") is not None else nid
+            if r.get("id") is None:
+                nid += 1
+            ids.append(rid)
+            extra_val = r["extra"] if "extra" in r else r.get("extra_json")
+            norm.append({
+                "id": rid,
+                "docking_run_id": int(r["docking_run_id"]),
+                "receptor_molecule_id": int(r["receptor_molecule_id"]),
+                "ligand_molecule_id": int(r["ligand_molecule_id"]),
+                "binding_site_id": _opt_int(r.get("binding_site_id")),
+                "complex_id": _opt_int(r.get("complex_id")),
+                "pose_rank": int(r.get("pose_rank") or 1),
+                "score": _opt_float(r.get("score")),
+                "score_type": str(r.get("score_type") or ""),
+                "rmsd_vs_reference": _opt_float(r.get("rmsd_vs_reference")),
+                "ligand_efficiency": _opt_float(r.get("ligand_efficiency")),
+                "predicted_pki": _opt_float(r.get("predicted_pki")),
+                "lle": _opt_float(r.get("lle")),
+                "fit_quality": _opt_float(r.get("fit_quality")),
+                "bei": _opt_float(r.get("bei")),
+                "sei": _opt_float(r.get("sei")),
+                "pose_payload_id": _opt_int(r.get("pose_payload_id")),
+                "receptor_payload_id": _opt_int(r.get("receptor_payload_id")),
+                "input_key": str(r.get("input_key") or ""),
+                "error": None if r.get("error") is None else str(r["error"]),
+                "extra_json": None if extra_val is None else _json_dump(extra_val, "null"),
+            })
+        self.delta.upsert(norm)
+        return ids
+
+    def delete(self, ids: Sequence[int]) -> int:
+        return self.delta.delete([(int(i),) for i in ids]) if ids else 0
+
+    def get(self, result_id: int) -> DockingResult | None:
+        rows = self.delta.read_latest(filters={"id": int(result_id)}).to_pylist()
+        return self.to_record(rows[0]) if rows else None
+
+    def list(
+        self,
+        *,
+        docking_run_id: int | None = None,
+        docking_run_ids: Sequence[int] | None = None,
+        receptor_molecule_id: int | None = None,
+        ligand_molecule_id: int | None = None,
+        pose_rank: int | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if docking_run_id is not None:
+            flt["docking_run_id"] = int(docking_run_id)
+        elif docking_run_ids is not None:
+            flt["docking_run_id"] = [int(x) for x in docking_run_ids]
+        if receptor_molecule_id is not None:
+            flt["receptor_molecule_id"] = int(receptor_molecule_id)
+        if ligand_molecule_id is not None:
+            flt["ligand_molecule_id"] = int(ligand_molecule_id)
+        if pose_rank is not None:
+            flt["pose_rank"] = int(pose_rank)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> DockingResult:
+        return DockingResult(
+            id=_opt_int(row.get("id")),
+            docking_run_id=int(row["docking_run_id"]),
+            receptor_molecule_id=int(row["receptor_molecule_id"]),
+            ligand_molecule_id=int(row["ligand_molecule_id"]),
+            binding_site_id=_opt_int(row.get("binding_site_id")),
+            complex_id=_opt_int(row.get("complex_id")),
+            pose_rank=int(row.get("pose_rank") or 1),
+            score=_opt_float(row.get("score")),
+            score_type=str(row.get("score_type") or ""),
+            rmsd_vs_reference=_opt_float(row.get("rmsd_vs_reference")),
+            ligand_efficiency=_opt_float(row.get("ligand_efficiency")),
+            predicted_pki=_opt_float(row.get("predicted_pki")),
+            lle=_opt_float(row.get("lle")),
+            fit_quality=_opt_float(row.get("fit_quality")),
+            bei=_opt_float(row.get("bei")),
+            sei=_opt_float(row.get("sei")),
+            pose_payload_id=_opt_int(row.get("pose_payload_id")),
+            receptor_payload_id=_opt_int(row.get("receptor_payload_id")),
+            input_key=str(row.get("input_key") or ""),
+            error=row.get("error"),
+            extra=_json_load(row.get("extra_json"), None),
+        )
+
+
+class InteractionStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "interaction_results",
+            schema=INTERACTION_SCHEMA,
+            key=("id",),
+            directory="data/docking/interactions",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        if not rows:
+            return []
+        need = sum(1 for r in rows if r.get("id") is None)
+        nid = next_ids(self.db, "interaction_results", need) if need else 0
+        ids: list[int] = []
+        norm = []
+        for r in rows:
+            rid = int(r["id"]) if r.get("id") is not None else nid
+            if r.get("id") is None:
+                nid += 1
+            ids.append(rid)
+            geom = r["geometry"] if "geometry" in r else r.get("geometry_json", {})
+            norm.append({
+                "id": rid,
+                "receptor_payload_id": int(r["receptor_payload_id"]),
+                "pose_payload_id": int(r["pose_payload_id"]),
+                "interaction_type": str(r["interaction_type"]),
+                "residue": str(r["residue"]),
+                "residue_index": int(r.get("residue_index") or 0),
+                "distance": _opt_float(r.get("distance")),
+                "geometry_json": _json_dump(geom, "{}"),
+            })
+        self.delta.upsert(norm)
+        return ids
+
+    def delete(self, ids: Sequence[int]) -> int:
+        return self.delta.delete([(int(i),) for i in ids]) if ids else 0
+
+    def delete_by_pose_payloads(self, pose_payload_ids: Sequence[int]) -> int:
+        pset = {int(p) for p in pose_payload_ids if p is not None}
+        if not pset:
+            return 0
+        rows = self.list(pose_payload_ids=list(pset))
+        return self.delete([int(r["id"]) for r in rows])
+
+    def list(
+        self,
+        *,
+        pose_payload_id: int | None = None,
+        pose_payload_ids: Sequence[int] | None = None,
+        receptor_payload_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if pose_payload_id is not None:
+            flt["pose_payload_id"] = int(pose_payload_id)
+        elif pose_payload_ids is not None:
+            flt["pose_payload_id"] = [int(p) for p in pose_payload_ids]
+        if receptor_payload_id is not None:
+            flt["receptor_payload_id"] = int(receptor_payload_id)
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> InteractionsResult:
+        return InteractionsResult(
+            id=_opt_int(row.get("id")),
+            receptor_payload_id=int(row["receptor_payload_id"]),
+            pose_payload_id=int(row["pose_payload_id"]),
+            interaction_type=str(row["interaction_type"]),
+            residue=str(row["residue"]),
+            residue_index=int(row.get("residue_index") or 0),
+            distance=_opt_float(row.get("distance")),
+            geometry=_json_load(row.get("geometry_json"), {}),
+        )
+
+
+# ---------------------------------------------------------------------------
+# QSARModelMemberStore & QSARPredictionStore
+# ---------------------------------------------------------------------------
+
+class QSARModelMemberStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "qsar_model_members",
+            schema=QSAR_MODEL_MEMBER_SCHEMA,
+            key=("model_id", "molecule_id"),
+            directory="data/qsar/model_members",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        norm = [
+            {
+                "model_id": int(r["model_id"]),
+                "molecule_id": int(r["molecule_id"]),
+                "role": str(r.get("role") or "train"),
+                "fold": _opt_int(r.get("fold")),
+                "observed": float(r["observed"]),
+                "predicted": float(r["predicted"]),
+                "probability": _opt_float(r.get("probability")),
+                "oof_predicted": _opt_float(r.get("oof_predicted")),
+                "oof_probability": _opt_float(r.get("oof_probability")),
+            }
+            for r in rows
+        ]
+        return self.delta.upsert(norm)
+
+    def delete_for_models(self, model_ids: Sequence[int]) -> int:
+        mset = {int(m) for m in model_ids}
+        if not mset:
+            return 0
+        rows = self.list(model_ids=list(mset))
+        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> int:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return 0
+        rows = self.list(molecule_ids=list(mset))
+        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
+
+    def list(
+        self,
+        *,
+        model_id: int | None = None,
+        model_ids: Sequence[int] | None = None,
+        molecule_ids: Sequence[int] | None = None,
+        role: str | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if model_id is not None:
+            flt["model_id"] = int(model_id)
+        elif model_ids is not None:
+            flt["model_id"] = [int(m) for m in model_ids]
+        if molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        if role is not None:
+            flt["role"] = str(role)
+        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        rows.sort(key=lambda r: (int(r["model_id"]), int(r["molecule_id"])))
+        return rows
+
+    def list_records(self, **kwargs) -> list[QSARModelMember]:
+        return [self.to_record(r) for r in self.list(**kwargs)]
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> QSARModelMember:
+        return QSARModelMember(
+            model_id=int(row["model_id"]),
+            molecule_id=int(row["molecule_id"]),
+            role=str(row.get("role") or "train"),
+            fold=_opt_int(row.get("fold")),
+            observed=float(row["observed"]),
+            predicted=float(row["predicted"]),
+            probability=_opt_float(row.get("probability")),
+            oof_predicted=_opt_float(row.get("oof_predicted")),
+            oof_probability=_opt_float(row.get("oof_probability")),
+        )
+
+
+class QSARPredictionStore:
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.delta = DeltaCollection(
+            self.db,
+            "qsar_predictions",
+            schema=QSAR_PREDICTION_SCHEMA,
+            key=("model_id", "molecule_id"),
+            directory="data/qsar/predictions_idx",
+            records_per_shard=256,
+        )
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        existing = {
+            (int(r["model_id"]), int(r["molecule_id"])): int(r["id"])
+            for r in self.list()
+        }
+        need = 0
+        resolved: list[int | None] = []
+        for r in rows:
+            k = (int(r["model_id"]), int(r["molecule_id"]))
+            pid = _opt_int(r.get("id")) or existing.get(k)
+            if pid is None:
+                need += 1
+            resolved.append(pid)
+        nid = next_ids(self.db, "qsar_predictions", need) if need else 0
+
+        norm = []
+        for r, pid in zip(rows, resolved):
+            if pid is None:
+                pid = nid
+                nid += 1
+            norm.append({
+                "id": pid,
+                "molecule_id": int(r["molecule_id"]),
+                "model_id": int(r["model_id"]),
+                "value": float(r["value"]),
+                "confidence": _opt_float(r.get("confidence")),
+                "positive_probability": _opt_float(r.get("positive_probability")),
+                "ad_similarity": _opt_float(r.get("ad_similarity")),
+            })
+        return self.delta.upsert(norm)
+
+    def delete_for_models(self, model_ids: Sequence[int]) -> int:
+        mset = {int(m) for m in model_ids}
+        if not mset:
+            return 0
+        rows = self.list(model_ids=list(mset))
+        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
+
+    def delete_for_molecules(self, molecule_ids: Sequence[int], *, model_id: int | None = None) -> int:
+        mset = {int(m) for m in molecule_ids}
+        if not mset:
+            return 0
+        rows = self.list(model_id=model_id, molecule_ids=list(mset))
+        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
+
+    def list(
+        self,
+        *,
+        model_id: int | None = None,
+        model_ids: Sequence[int] | None = None,
+        molecule_ids: Sequence[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        flt: dict[str, Any] = {}
+        if model_id is not None:
+            flt["model_id"] = int(model_id)
+        elif model_ids is not None:
+            flt["model_id"] = [int(m) for m in model_ids]
+        if molecule_ids is not None:
+            flt["molecule_id"] = [int(m) for m in molecule_ids]
+        return self.delta.read_latest(filters=flt or None).to_pylist()
+
+    def list_records(self, **kwargs) -> list[QSARPrediction]:
+        return [self.to_record(r) for r in self.list(**kwargs)]
+
+    def table(self) -> pa.Table:
+        return self.delta.read_latest()
+
+    @staticmethod
+    def to_record(row: Mapping[str, Any]) -> QSARPrediction:
+        return QSARPrediction(
+            id=_opt_int(row.get("id")),
+            molecule_id=int(row["molecule_id"]),
+            model_id=int(row["model_id"]),
+            value=float(row["value"]),
+            confidence=_opt_float(row.get("confidence")),
+            positive_probability=_opt_float(row.get("positive_probability")),
+            ad_similarity=_opt_float(row.get("ad_similarity")),
+        )
+
+
+# ---------------------------------------------------------------------------
+# MoleculeSetStore (1 row in amd_molecule_sets + sorted uint64 Arrow sidecars)
+# ---------------------------------------------------------------------------
+
+class MoleculeSetStore:
+    """Named molecule sets: 1 metadata row in ``amd_molecule_sets``, members in Strata Arrow sidecars."""
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+
+    @staticmethod
+    def _set_key(set_id: int) -> str:
+        return f"set:{int(set_id)}"
+
+    def create(
+        self,
+        name: str,
+        entity_ids: Iterable[int] = (),
+        *,
+        purpose: str = SetPurpose.CUSTOM,
+        description: str = "",
+    ) -> int:
+        from amdockvs.models import MoleculeSet
+
+        with self.db.get_session() as session:
+            row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            set_id = int(row.id)
+        write_entity_set(self.db, self._set_key(set_id), entity_ids)
+        return set_id
+
+    def replace(self, set_id: int, entity_ids: Iterable[int]) -> int:
+        return write_entity_set(self.db, self._set_key(set_id), entity_ids)
+
+    def members(self, set_id: int) -> list[int]:
+        return read_entity_set(self.db, self._set_key(set_id)).tolist()
+
+    def all_member_ids(self) -> set[int]:
+        from amdockvs.models import MoleculeSet
+
+        with self.db.get_session() as session:
+            set_ids = [int(r) for r in session.exec(select(MoleculeSet.id)).all() if r is not None]
+        out: set[int] = set()
+        for sid in set_ids:
+            out.update(int(x) for x in read_entity_set(self.db, self._set_key(sid)).tolist())
+        return out
+
+    def add(self, set_id: int, entity_ids: Iterable[int]) -> int:
+        return add_to_entity_set(self.db, self._set_key(set_id), entity_ids)
+
+    def remove(self, set_id: int, entity_ids: Iterable[int]) -> int:
+        return remove_from_entity_set(self.db, self._set_key(set_id), entity_ids)
+
+    def remove_from_all(self, entity_ids: Iterable[int]) -> None:
+        from amdockvs.models import MoleculeSet
+
+        targets = [int(x) for x in entity_ids]
+        if not targets:
+            return
+        with self.db.get_session() as session:
+            set_ids = [int(r) for r in session.exec(select(MoleculeSet.id)).all() if r is not None]
+        for sid in set_ids:
+            remove_from_entity_set(self.db, self._set_key(sid), targets)
+
+    def delete(self, set_id: int) -> None:
+        from amdockvs.models import MoleculeSet
+
+        delete_entity_set(self.db, self._set_key(set_id))
+        with self.db.get_session() as session:
+            row = session.get(MoleculeSet, int(set_id))
+            if row is not None:
+                session.delete(row)
+                session.commit()
+
+    def list_sets(self) -> list[dict[str, Any]]:
+        from amdockvs.models import MoleculeSet
+
+        with self.db.get_session() as session:
+            rows = list(session.exec(select(MoleculeSet).order_by(MoleculeSet.id)).all())
+        return [
+            {
+                "id": int(r.id),
+                "name": r.name,
+                "purpose": r.purpose,
+                "description": r.description,
+                "n_members": int(read_entity_set(self.db, self._set_key(int(r.id))).size),
+            }
+            for r in rows
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Payload reference provider for ms_flow.PayloadStore.check / release / compact
+# ---------------------------------------------------------------------------
+
+def referenced_strata_payload_ids(payload_store) -> set[int]:
+    """Collect every live ``ms_payloads.id`` referenced by Strata domain stores."""
+    store = payload_store.project
+    refs: set[int] = set()
+    for row in StrataMoleculeStore(store).iter_molecules(
+        include_excluded=True,
+        columns=("stored_payload_id", "current_payload_id", "properties_payload_id"),
+    ):
+        for k in ("stored_payload_id", "current_payload_id", "properties_payload_id"):
+            if row.get(k) is not None:
+                refs.add(int(row[k]))
+    for row in MoleculeModelStore(store).list():
+        for k in ("payload_id", "data_payload_id"):
+            if row.get(k) is not None:
+                refs.add(int(row[k]))
+    for row in MoleculeRepresentationStore(store).list():
+        if row.get("payload_id") is not None:
+            refs.add(int(row["payload_id"]))
+    for row in ComplexStore(store).list():
+        for k in ("reference_receptor_payload_id", "reference_ligand_payload_id"):
+            if row.get(k) is not None:
+                refs.add(int(row[k]))
+    for row in FingerprintStore(store).list():
+        if row.get("payload_id") is not None:
+            refs.add(int(row["payload_id"]))
+    for row in DescriptorBlockStore(store).list():
+        if row.get("payload_id") is not None:
+            refs.add(int(row["payload_id"]))
+    for row in LigandPrepStore(store).list():
+        if row.get("payload_id") is not None:
+            refs.add(int(row["payload_id"]))
+    for row in ReceptorPrepStore(store).list():
+        for k in ("rigid_payload_id", "flex_payload_id"):
+            if row.get(k) is not None:
+                refs.add(int(row[k]))
+    for row in DockingResultStore(store).list():
+        for k in ("pose_payload_id", "receptor_payload_id"):
+            if row.get(k) is not None:
+                refs.add(int(row[k]))
+    for row in InteractionStore(store).list():
+        for k in ("pose_payload_id", "receptor_payload_id"):
+            if row.get(k) is not None:
+                refs.add(int(row[k]))
+    return refs
+
+
+from ms_flow.payloads import PayloadStore as _PayloadStore
+
+_PayloadStore.register_reference_provider(referenced_strata_payload_ids, name="amdockvs")
+
+
+__all__ = [
+    "ACTIVITY_SCHEMA",
+    "ActivityStore",
+    "BINDING_SITE_SCHEMA",
+    "BindingSiteStore",
+    "COMPLEX_SCHEMA",
+    "ComplexStore",
+    "DESCRIPTOR_BLOCK_SCHEMA",
+    "DESCRIPTOR_COLUMNS",
+    "DOCKING_RESULT_SCHEMA",
+    "DescriptorBlockStore",
+    "DockingResultStore",
+    "FINGERPRINT_SCHEMA",
+    "FingerprintStore",
+    "INTERACTION_SCHEMA",
+    "InteractionStore",
+    "LIGAND_PREP_SCHEMA",
+    "LigandPrepStore",
+    "MOLECULE_COLLECTIONS",
+    "MOLECULE_MODEL_SCHEMA",
+    "MOLECULE_REPR_SCHEMA",
+    "MOLECULE_SCHEMA",
+    "MOLECULE_SHARD_SIZES",
+    "MOLECULE_STATE_SCHEMA",
+    "MOLECULE_TABLE_SCHEMA",
+    "MoleculeModelStore",
+    "MoleculeRepresentationStore",
+    "MoleculeSetStore",
+    "QSAR_MODEL_MEMBER_SCHEMA",
+    "QSAR_PREDICTION_SCHEMA",
+    "QSARModelMemberStore",
+    "QSARPredictionStore",
+    "RECEPTOR_PREP_SCHEMA",
+    "ROLE_BOTH",
+    "ROLE_LIGAND",
+    "ROLE_NONE",
+    "ROLE_RECEPTOR",
+    "ROLE_REFERENCE",
+    "ReceptorPrepStore",
+    "SCREENING_TARGET_SCHEMA",
+    "ScreeningTargetStore",
+    "StrataMoleculeStore",
+    "has_sql_table",
+    "is_entity_id",
+    "next_ids",
+    "referenced_strata_payload_ids",
+]

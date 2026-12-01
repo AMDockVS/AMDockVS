@@ -9,10 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import select
+from strata_seed import strata_add
 
 from amdockvs.core.constants import TABLE_MOLECULE_MODELS
 from amdockvs.models import BindingSite, MoleculeRecord
+from amdockvs.project.strata_store import BindingSiteStore
 from amdockvs.binding_sites.api import BindingSiteAPI, defined_reference_ligands
 from amdockvs.binding_sites.jobs import (
     P2RankPredictionParams,
@@ -243,11 +244,11 @@ def test_an_auto_run_is_reusable(tmp_path):
     resolved = parse_p2rank_outputs(output_dir=output, receptor_id=7, run_id="run",
                                     profile="alphafold", profile_reason=B_FACTOR_CONSTANT)
     assert resolved[0]["extra_data"]["profile_reason"] == B_FACTOR_CONSTANT
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**resolved[0]))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        BindingSite(**resolved[0]),
+    )
 
     api = _pocket_api(project_store)
     assert api.plan_prediction(receptor_ids=[7], profile="auto").reused_receptor_ids == (7,)
@@ -256,11 +257,11 @@ def test_an_auto_run_is_reusable(tmp_path):
 
     # A plain alphafold run never looked at the structure, so "auto" is a real change.
     plain = parse_p2rank_outputs(output_dir=output, receptor_id=8, run_id="run", profile="alphafold")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=8, name="other", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**plain[0]))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=8, name="other", is_receptor=True, has_3d=True),
+        BindingSite(**plain[0]),
+    )
     assert api.plan_prediction(receptor_ids=[8], profile="auto").recalculate_receptor_ids == (8,)
     ProjectStore.clear_cached_stores()
 
@@ -275,11 +276,11 @@ def test_prediction_plan_reuses_only_one_coherent_current_run(tmp_path):
         run_id="old",
         profile="default",
     )
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**parsed[0]))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        BindingSite(**parsed[0]),
+    )
 
     api = _pocket_api(project_store)
     reused = api.plan_prediction(receptor_ids=[7], profiles={7: "default"})
@@ -290,17 +291,16 @@ def test_prediction_plan_reuses_only_one_coherent_current_run(tmp_path):
     assert changed.recalculate_receptor_ids == (7,)
     assert api.plan_prediction(receptor_ids=[7]).recalculate_receptor_ids == (7,)
 
-    with project_store.get_session() as session:
-        session.add(
-            BindingSite(
-                molecule_id=7,
-                name="duplicate",
-                source="p2rank",
-                source_ref="1",
-                extra_data=dict(parsed[0]["extra_data"]),
-            )
-        )
-        session.commit()
+    strata_add(
+        project_store,
+        BindingSite(
+            molecule_id=7,
+            name="duplicate",
+            source="p2rank",
+            source_ref="1",
+            extra_data=dict(parsed[0]["extra_data"]),
+        ),
+    )
     duplicated = api.plan_prediction(receptor_ids=[7], profiles={7: "default"})
     assert duplicated.recalculate_receptor_ids == (7,)
     ProjectStore.clear_cached_stores()
@@ -310,7 +310,7 @@ def test_parsed_rows_go_through_the_real_sink_unchanged(tmp_path):
     """What the parser returns is written AS-IS: there is no SQLModel on the path.
 
     A model default_factory only runs when instantiating `BindingSite(...)`, which the sink never
-    does. This test writes through the same `output_spec` as the job.
+    does. This test writes through the same `result_handler_factory` as the job.
     """
     from amdockvs.binding_sites.jobs import p2rank_prediction_job
 
@@ -320,14 +320,12 @@ def test_parsed_rows_go_through_the_real_sink_unchanged(tmp_path):
         output_dir=output, receptor_id=7, run_id="run", profile="default"
     )
     project_store = ProjectStore.open_at(tmp_path / "project.db")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
+    strata_add(project_store, MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
 
-    project_store.persist_output_spec(p2rank_prediction_job.output_spec, rows)
+    handler = p2rank_prediction_job.result_handler_factory({}, {"project_db": project_store})
+    handler.write([rows])
 
-    with project_store.get_session() as session:
-        stored = session.exec(select(BindingSite)).all()
+    stored = BindingSiteStore(project_store).list_records()
     assert len(stored) == len(rows)
     assert all(dict(site.extra_data or {}).get("run_id") == "run" for site in stored)
     ProjectStore.clear_cached_stores()
@@ -350,19 +348,13 @@ def test_a_second_run_is_added_next_to_the_first_and_leaves_the_active_site_alon
         run_id="old-run",
         profile="default",
     )
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(molecule_id=7, name="Manual", source="manual"))
-        session.add(BindingSite(**old_rows[0]))
-        session.commit()
-        old_prediction = session.exec(
-            select(BindingSite).where(BindingSite.source == "p2rank")
-        ).one()
-        old_prediction.is_active = True
-        session.add(old_prediction)
-        session.commit()
-        old_prediction_id = int(old_prediction.id)
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        BindingSite(molecule_id=7, name="Manual", source="manual"),
+    )
+    old_prediction = strata_add(project_store, BindingSite(**{**old_rows[0], "is_active": True}))
+    old_prediction_id = int(old_prediction.id)
 
     new_rows = parse_p2rank_outputs(
         output_dir=output_root / "new-run" / "receptor_7",
@@ -370,9 +362,7 @@ def test_a_second_run_is_added_next_to_the_first_and_leaves_the_active_site_alon
         run_id="new-run",
         profile="alphafold",
     )
-    with project_store.get_session() as session:
-        session.add(BindingSite(**new_rows[0]))
-        session.commit()
+    strata_add(project_store, BindingSite(**new_rows[0]))
 
     params = P2RankPredictionParams(
         receptor_ids=[7],
@@ -393,10 +383,7 @@ def test_a_second_run_is_added_next_to_the_first_and_leaves_the_active_site_alon
     )
     assert result == {"predicted_receptors": 1, "status": "added"}
 
-    with project_store.get_session() as session:
-        sites = session.exec(
-            select(BindingSite).where(BindingSite.molecule_id == 7).order_by(BindingSite.id)
-        ).all()
+    sites = BindingSiteStore(project_store).list_records(molecule_id=7)
     assert [site.source for site in sites] == ["manual", "p2rank", "p2rank"]
     assert [dict(site.extra_data or {}).get("run_id") for site in sites[1:]] == ["old-run", "new-run"]
     # The active one is still the one the user chose, even if its run is no longer the latest.
@@ -410,17 +397,14 @@ def test_plan_prediction_judges_only_the_latest_run(tmp_path):
     """With two runs stacked, consistency is measured on the latest one, not on the mixture."""
     project_store = ProjectStore.open_at(tmp_path / "project.db")
     output_root = tmp_path / "results" / "pockets"
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        for run in ("old-run", "new-run"):
-            output = output_root / run / "receptor_7"
-            _write_outputs(output)
-            rows = parse_p2rank_outputs(
-                output_dir=output, receptor_id=7, run_id=run, profile="default"
-            )
-            session.add(BindingSite(**rows[0]))
-        session.commit()
+    strata_add(project_store, MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
+    for run in ("old-run", "new-run"):
+        output = output_root / run / "receptor_7"
+        _write_outputs(output)
+        rows = parse_p2rank_outputs(
+            output_dir=output, receptor_id=7, run_id=run, profile="default"
+        )
+        strata_add(project_store, BindingSite(**rows[0]))
 
     api = _pocket_api(project_store)
     assert api.plan_prediction(receptor_ids=[7], profiles={7: "default"}).reused_receptor_ids == (7,)
@@ -433,24 +417,24 @@ def test_p2rank_finalize_preserves_predictions_from_partially_finished_job(tmp_p
     output_root = tmp_path / "results" / "pockets"
     failed_output = output_root / "failed-run" / "receptor_7"
     _write_outputs(failed_output)
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(
-            BindingSite(
-                molecule_id=7,
-                name="Old",
-                source="p2rank",
-                source_ref="1",
-                extra_data={"profile": "default", "run_id": "old-run"},
-            )
-        )
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        BindingSite(
+            molecule_id=7,
+            name="Old",
+            source="p2rank",
+            source_ref="1",
+            extra_data={"profile": "default", "run_id": "old-run"},
+        ),
         # The sink has already committed a successful receptor from this run.
-        for row in parse_p2rank_outputs(
-            output_dir=failed_output, receptor_id=7, run_id="failed-run", profile="default"
-        ):
-            session.add(BindingSite(**row))
-        session.commit()
+        *(
+            BindingSite(**row)
+            for row in parse_p2rank_outputs(
+                output_dir=failed_output, receptor_id=7, run_id="failed-run", profile="default"
+            )
+        ),
+    )
     params = P2RankPredictionParams(
         receptor_ids=[7],
         recalculate_receptor_ids=[7],
@@ -468,8 +452,7 @@ def test_p2rank_finalize_preserves_predictions_from_partially_finished_job(tmp_p
         },
     )
     assert result["status"] == "skipped_failed_job"
-    with project_store.get_session() as session:
-        sites = session.exec(select(BindingSite)).all()
+    sites = BindingSiteStore(project_store).list_records()
     assert len(sites) == 2
     assert sites[0].extra_data["run_id"] == "old-run"
     current = next(site for site in sites if site.extra_data["run_id"] == "failed-run")
@@ -548,26 +531,24 @@ def test_the_job_marks_predicted_receptors_with_one_query_for_the_whole_run(tmp_
     project_store = ProjectStore.open_at(tmp_path / "project.db")
     predicted = seed_payload(project_store, _as_cif(_pdb(88.5, 42.0)), "cif")
     imported = seed_payload(project_store, _pdb(23.45, 77.0), "pdb")
-    with project_store.get_session() as session:
-        session.add_all([
-            MoleculeRecord(id=1, name="predicted", is_receptor=True, has_3d=True,
-                           stored_payload_id=predicted),
-            MoleculeRecord(id=2, name="experimental", is_receptor=True, has_3d=True,
-                           stored_payload_id=imported),
-        ])
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=1, name="predicted", is_receptor=True, has_3d=True,
+                       stored_payload_id=predicted),
+        MoleculeRecord(id=2, name="experimental", is_receptor=True, has_3d=True,
+                       stored_payload_id=imported),
         # A repaired copy is still a prediction: its B-factors are pLDDT or OpenMM's zeros.
-        session.add(MoleculeModel(molecule_id=1, payload_id=predicted, source="alphafold_db"))
-        session.commit()
+        MoleculeModel(molecule_id=1, payload_id=predicted, source="alphafold_db"),
+    )
 
     queries = []
-    real_pages = jobs.db_pages
+    real_pages = jobs.strata_pages
 
     def counting_pages(db, spec, **kwargs):
         queries.append(spec.table)
         return real_pages(db, spec, **kwargs)
 
-    monkeypatch.setattr(jobs, "db_pages", counting_pages)
+    monkeypatch.setattr(jobs, "strata_pages", counting_pages)
 
     def submitted(profile):
         queries.clear()
@@ -592,10 +573,11 @@ def test_the_job_marks_predicted_receptors_with_one_query_for_the_whole_run(tmp_
 
 def test_a_receptor_without_a_3d_structure_is_named_not_silently_dropped(tmp_path, monkeypatch):
     project_store = ProjectStore.open_at(tmp_path / "project.db")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="1a1b_protein", is_receptor=True, has_3d=True))
-        session.add(MoleculeRecord(id=8, name="no_structure", is_receptor=True, has_3d=False))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="1a1b_protein", is_receptor=True, has_3d=True),
+        MoleculeRecord(id=8, name="no_structure", is_receptor=True, has_3d=False),
+    )
     api = _pocket_api(project_store)
 
     plan = api.plan_prediction(receptor_ids=[7, 8], profile="default")
@@ -617,9 +599,7 @@ def test_the_job_names_requested_receptors_it_cannot_read(tmp_path):
     from amdockvs.binding_sites.jobs import p2rank_prediction_job
 
     project_store = ProjectStore.open_at(tmp_path / "project.db")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=8, name="no_structure", is_receptor=True, has_3d=False))
-        session.commit()
+    strata_add(project_store, MoleculeRecord(id=8, name="no_structure", is_receptor=True, has_3d=False))
     params = P2RankPredictionParams(
         receptor_ids=[8], recalculate_receptor_ids=[8], run_id="run",
         output_dir=str(tmp_path / "out"), p2rank_command="prank", java_command="java",
@@ -660,13 +640,14 @@ def test_prediction_submits_fixed_batches_and_resolves_auto_at_the_destination(t
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
         payload_id = seed_payload(store, _pdb(23.45, 77.0), "pdb")
-        with store.get_session() as session:
-            session.add_all([
+        strata_add(
+            store,
+            [
                 MoleculeRecord(id=i, name=f"receptor {i}", is_receptor=True, has_3d=True,
                                stored_payload_id=payload_id)
                 for i in range(1, 17)
-            ])
-            session.commit()
+            ],
+        )
         api, submitted = _submitting_pocket_api(store, tmp_path, monkeypatch)
         api.predict(receptor_ids=list(range(1, 17)), batch_size=10)
         request, = submitted
@@ -693,20 +674,20 @@ def test_a_named_run_refuses_to_predict_a_receptor_it_already_predicted(tmp_path
     _write_outputs(output)
     parsed = parse_p2rank_outputs(
         output_dir=output, receptor_id=7, run_id="baseline", profile="default")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.add(MoleculeRecord(id=8, name="other", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**parsed[0]))
-        session.commit()
-        before = int(session.exec(select(BindingSite.id)).one())
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        MoleculeRecord(id=8, name="other", is_receptor=True, has_3d=True),
+    )
+    site = strata_add(project_store, BindingSite(**parsed[0]))
+    before = int(site.id)
 
     api, submitted = _submitting_pocket_api(project_store, tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="baseline.*already has predictions for rec"):
         api.predict(receptor_ids=[7], profile="alphafold", run_id="baseline", force=True)
     assert submitted == []
-    with project_store.get_session() as session:  # nothing was written on the way to refusing
-        assert [int(site.id) for site in session.exec(select(BindingSite)).all()] == [before]
+    # nothing was written on the way to refusing
+    assert [int(s.id) for s in BindingSiteStore(project_store).list_records()] == [before]
     assert (output / "protein.pdb_predictions.csv").exists()
 
     # Another receptor joins the same named run: its own directory, nothing to overwrite.
@@ -729,11 +710,11 @@ def test_a_run_id_is_normalized_before_it_is_checked_for_a_collision(tmp_path, m
     _write_outputs(output)
     parsed = parse_p2rank_outputs(
         output_dir=output, receptor_id=7, run_id="baseline", profile="default")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**parsed[0]))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        BindingSite(**parsed[0]),
+    )
 
     api, submitted = _submitting_pocket_api(project_store, tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="baseline.*already has predictions for rec"):
@@ -747,6 +728,7 @@ def test_a_run_id_is_normalized_before_it_is_checked_for_a_collision(tmp_path, m
         with pytest.raises(ValueError, match="run_id must contain"):
             api.predict(receptor_ids=[7], profile="alphafold", run_id=bad, force=True)
     assert len(submitted) == 1
+    ProjectStore.clear_cached_stores()
 
 
 def _prediction_outputs(output_root: Path, run: str, receptor_id: int) -> Path:
@@ -769,20 +751,22 @@ def test_deleting_the_last_site_of_a_prediction_takes_its_outputs(tmp_path):
     project_store = ProjectStore.open_at(tmp_path / "project.db")
     output_root = tmp_path / "results" / "pockets"
     kept, pruned = _prediction_outputs(output_root, "keep", 7), _prediction_outputs(output_root, "prune", 7)
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        for run in ("keep", "prune"):
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        *(
+            BindingSite(**row)
+            for run in ("keep", "prune")
             for row in parse_p2rank_outputs(
                 output_dir=output_root / run / "receptor_7", receptor_id=7,
                 run_id=run, profile="default",
-            ):
-                session.add(BindingSite(**row))
-        session.commit()
-        doomed = [
-            int(site.id) for site in session.exec(select(BindingSite)).all()
-            if dict(site.extra_data or {}).get("run_id") == "prune"
-        ]
+            )
+        ),
+    )
+    doomed = [
+        int(site.id) for site in BindingSiteStore(project_store).list_records()
+        if dict(site.extra_data or {}).get("run_id") == "prune"
+    ]
     assert len(list(pruned.rglob("*"))) > len(list(pruned.glob("*")))  # files in subdirectories too
 
     assert delete_binding_sites(project_store, doomed) == len(doomed)
@@ -790,8 +774,7 @@ def test_deleting_the_last_site_of_a_prediction_takes_its_outputs(tmp_path):
     assert not pruned.exists()  # all seven files, not only the three a row named
     assert not (output_root / "prune").exists()  # and the run's own folder
     assert kept.exists() and (kept / "run.log").exists()  # the other run is untouched
-    with project_store.get_session() as session:
-        survivors = session.exec(select(BindingSite)).all()
+    survivors = BindingSiteStore(project_store).list_records()
     assert survivors and {dict(site.extra_data or {}).get("run_id") for site in survivors} == {"keep"}
     ProjectStore.clear_cached_stores()
 
@@ -806,16 +789,12 @@ def test_a_prediction_outlives_a_deletion_while_any_site_still_points_into_it(tm
     directory = _prediction_outputs(output_root, "run", 7)
     rows = parse_p2rank_outputs(
         output_dir=directory, receptor_id=7, run_id="run", profile="default")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**rows[0]))
-        extra = dict(rows[0]["extra_data"])
-        session.add(BindingSite(**{**rows[0], "name": "rank 2", "source_ref": "2",
-                                   "extra_data": {**extra, "rank": 2}}))
-        session.commit()
-        first, second = (int(site.id) for site in session.exec(
-            select(BindingSite).order_by(BindingSite.id)).all())
+    extra = dict(rows[0]["extra_data"])
+    strata_add(project_store, MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
+    s1 = strata_add(project_store, BindingSite(**rows[0]))
+    s2 = strata_add(project_store, BindingSite(**{**rows[0], "name": "rank 2", "source_ref": "2",
+                                                  "extra_data": {**extra, "rank": 2}}))
+    first, second = int(s1.id), int(s2.id)
 
     assert delete_binding_sites(project_store, [first]) == 1
     assert directory.exists()  # rank 2 still reads these files
@@ -833,18 +812,20 @@ def test_deleting_a_receptor_takes_the_predictions_it_produced(tmp_path):
     output_root = tmp_path / "results" / "pockets"
     mine = [_prediction_outputs(output_root, run, 7) for run in ("first", "second")]
     theirs = _prediction_outputs(output_root, "first", 8)
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="mine", is_receptor=True, has_3d=True))
-        session.add(MoleculeRecord(id=8, name="theirs", is_receptor=True, has_3d=True))
-        session.commit()
-        for receptor_id, runs in ((7, ("first", "second")), (8, ("first",))):
-            for run in runs:
-                for row in parse_p2rank_outputs(
-                    output_dir=output_root / run / f"receptor_{receptor_id}",
-                    receptor_id=receptor_id, run_id=run, profile="default",
-                ):
-                    session.add(BindingSite(**row))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="mine", is_receptor=True, has_3d=True),
+        MoleculeRecord(id=8, name="theirs", is_receptor=True, has_3d=True),
+        *(
+            BindingSite(**row)
+            for receptor_id, runs in ((7, ("first", "second")), (8, ("first",)))
+            for run in runs
+            for row in parse_p2rank_outputs(
+                output_dir=output_root / run / f"receptor_{receptor_id}",
+                receptor_id=receptor_id, run_id=run, profile="default",
+            )
+        ),
+    )
 
     assert delete_molecules(project_store, [7]) == 1
 
@@ -864,12 +845,9 @@ def test_a_copied_project_does_not_delete_the_outputs_of_the_one_it_came_from(tm
     project_store = ProjectStore.open_at(copy_root / "project.db")
     rows = parse_p2rank_outputs(
         output_dir=original, receptor_id=7, run_id="run", profile="default")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**rows[0]))
-        session.commit()
-        site_id = int(session.exec(select(BindingSite.id)).one())
+    strata_add(project_store, MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
+    site = strata_add(project_store, BindingSite(**rows[0]))
+    site_id = int(site.id)
 
     assert delete_binding_sites(project_store, [site_id]) == 1
     assert original.exists() and (original / "run.log").exists()
@@ -886,16 +864,12 @@ def test_a_manual_site_that_kept_those_paths_keeps_the_outputs_alive(tmp_path):
     directory = _prediction_outputs(tmp_path / "pockets", "run", 7)
     rows = parse_p2rank_outputs(
         output_dir=directory, receptor_id=7, run_id="run", profile="default")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**rows[0]))
-        # A site of the user's own, pointing at the same prediction: not "p2rank", same files.
-        session.add(BindingSite(**{**rows[0], "name": "my pocket", "source": "manual",
-                                   "source_ref": "", "extra_data": dict(rows[0]["extra_data"])}))
-        session.commit()
-        predicted, manual = (int(site.id) for site in session.exec(
-            select(BindingSite).order_by(BindingSite.id)).all())
+    strata_add(project_store, MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
+    s1 = strata_add(project_store, BindingSite(**rows[0]))
+    # A site of the user's own, pointing at the same prediction: not "p2rank", same files.
+    s2 = strata_add(project_store, BindingSite(**{**rows[0], "name": "my pocket", "source": "manual",
+                                                  "source_ref": "", "extra_data": dict(rows[0]["extra_data"])}))
+    predicted, manual = int(s1.id), int(s2.id)
 
     assert delete_binding_sites(project_store, [predicted]) == 1
     assert directory.exists() and (directory / "run.log").exists()
@@ -922,11 +896,11 @@ def test_pruning_a_copied_project_cleans_the_copy_and_leaves_the_original(tmp_pa
     project_store = ProjectStore.open_at(source_root / "project.db")
     rows = parse_p2rank_outputs(
         output_dir=original, receptor_id=7, run_id="run", profile="default")
-    with project_store.get_session() as session:
-        session.add(MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
-        session.commit()
-        session.add(BindingSite(**rows[0]))
-        session.commit()
+    strata_add(
+        project_store,
+        MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True),
+        BindingSite(**rows[0]),
+    )
     ProjectStore.clear_cached_stores()  # closed, so the copy is of a settled database
 
     copy_root = tmp_path / "copy"
@@ -935,10 +909,10 @@ def test_pruning_a_copied_project_cleans_the_copy_and_leaves_the_original(tmp_pa
     assert copied.exists()
 
     copy_store = ProjectStore.open_at(copy_root / "project.db")
-    with copy_store.get_session() as session:
-        site_id = int(session.exec(select(BindingSite.id)).one())
-        # The copy's row still names the folder it was copied from.
-        stored = str(dict(session.get(BindingSite, site_id).extra_data or {})["predictions_path"])
+    site = BindingSiteStore(copy_store).list_records()[0]
+    site_id = int(site.id)
+    # The copy's row still names the folder it was copied from.
+    stored = str(dict(site.extra_data or {})["predictions_path"])
     assert str(source_root) in stored
 
     assert delete_binding_sites(copy_store, [site_id]) == 1

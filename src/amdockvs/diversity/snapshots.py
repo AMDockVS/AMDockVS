@@ -19,20 +19,33 @@ def _role(db, run_id: str) -> str | None:
         return conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key=?", (_key(run_id),)).scalar()
 
 
-def legacy_path(db, run_id: str) -> Path:
-    return Path(db.db_path).parent / "clustering_runs" / f"{run_id}.parquet"
+def list_run_ids(db) -> list[str]:
+    prefix = "amdock:clustering:"
+    with db.engine.connect() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT key FROM ms_project_meta WHERE key LIKE ? ORDER BY rowid",
+            (f"{prefix}%",),
+        ).fetchall()
+    return [str(r[0])[len(prefix):] for r in rows]
 
 
 def exists(db, run_id: str) -> bool:
-    return _role(db, run_id) is not None or legacy_path(db, run_id).is_file()
+    return _role(db, run_id) is not None
 
 
 def stage(folder, frame) -> list[Path]:
     import pyarrow as pa
 
     table = pa.Table.from_pandas(frame, preserve_index=False)
-    table = table.replace_schema_metadata({**(table.schema.metadata or {}), b"amdock:evr": json.dumps(
-        frame.attrs.get("evr") or []).encode()})
+    meta = {
+        **(table.schema.metadata or {}),
+        b"amdock:evr": json.dumps(frame.attrs.get("evr") or []).encode(),
+    }
+    if frame.attrs.get("method"):
+        meta[b"amdock:method"] = str(frame.attrs["method"]).encode()
+    if frame.attrs.get("fp_type"):
+        meta[b"amdock:fp_type"] = str(frame.attrs["fp_type"]).encode()
+    table = table.replace_schema_metadata(meta)
     pieces = table.to_batches(max_chunksize=8192) or [None]
     paths = []
     offset = 0
@@ -79,20 +92,20 @@ def write(db, run_id: str, frame) -> None:
         publish(db, run_id, stage(tmp, frame))
 
 
-def read(db, run_id: str, *, columns=None, old_path=None):
-    import pandas as pd
+def read(db, run_id: str, *, columns=None):
     import pyarrow as pa
 
     for _ in range(3):
         role = _role(db, run_id)
         if role is None:
-            path = Path(old_path) if old_path else legacy_path(db, run_id)
-            return pd.read_parquet(path, columns=columns) if path.is_file() else None
+            return None
         tables = []
         try:
             for row in catalog.files(db, catalog.shard_spec(role=role, generation_id=None, location="")):
                 info, entries = container.read_index(row["path"])
-                tables.extend(container.iter_tables(row["path"], info, entries, columns))
+                live = [e for e in entries if not e["retired"]]
+                if live:
+                    tables.append(container.read_table(row["path"], info, live, columns))
             if not tables:
                 raise FileNotFoundError(f"No data for snapshot {role}")
             break
@@ -101,9 +114,14 @@ def read(db, run_id: str, *, columns=None, old_path=None):
                 raise
     else:
         raise RuntimeError(f"Clustering snapshot {run_id} changed while being read")
-    table = pa.concat_tables(tables)
+    table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
     frame = table.to_pandas()
-    frame.attrs["evr"] = json.loads((table.schema.metadata or {}).get(b"amdock:evr", b"[]"))
+    meta = table.schema.metadata or {}
+    frame.attrs["evr"] = json.loads(meta.get(b"amdock:evr", b"[]"))
+    if b"amdock:method" in meta:
+        frame.attrs["method"] = meta[b"amdock:method"].decode()
+    if b"amdock:fp_type" in meta:
+        frame.attrs["fp_type"] = meta[b"amdock:fp_type"].decode()
     return frame
 
 

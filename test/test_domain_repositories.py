@@ -3,7 +3,7 @@ statistics in molecules/repository.py, aggregating in SQL instead of reading the
 """
 from ms_flow.core.database.project import ProjectStore
 from payload_seed import seed_payload
-from sqlmodel import select
+from strata_seed import strata_add, strata_all_molecules
 
 from amdockvs.docking.results import repository
 from amdockvs.models.docking import DockingResult
@@ -15,32 +15,31 @@ ENGINE = "vina"
 
 def _project(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
-    with store.get_session() as session:
-        rec_file = ImportBatch(source="/data/rec.pdb", quick_hash="r", format="pdb")
-        lib_file = ImportBatch(source="/data/libs.sdf", quick_hash="l", format="sdf")
-        session.add_all([rec_file, lib_file])
-        session.flush()
-        rec = MoleculeRecord(name="rec", is_receptor=True, import_batch_id=rec_file.id, n_atoms=100,
-                             has_3d=True)
-        ligands = [
-            MoleculeRecord(name=f"lig_{i}", is_ligand=True, import_batch_id=lib_file.id, source_index=i,
-                           n_atoms=10 + i, excluded=(i == 2))
-            for i in range(3)
-        ]
-        session.add(rec)
-        for lig in ligands:
-            session.add(lig)
-        session.commit()
-        run = repository.docking_run_id(store, run_id="", engine=ENGINE, run_kind="screening",
-                                        protocol={"hash": "h1", "label": "Vina"})
-        for rank in (1, 2):
-            for lig, score in zip(ligands[:2], (-9.5, -7.0)):
-                session.add(DockingResult(
-                    receptor_molecule_id=rec.id, ligand_molecule_id=lig.id, docking_run_id=run,
-                    pose_rank=rank, score=score - rank,
-                    pose_payload_id=seed_payload(store, f"pose {lig.id} {rank}", "pdbqt"),
-                ))
-        session.commit()
+    rec_file = ImportBatch(source="/data/rec.pdb", quick_hash="r", format="pdb")
+    lib_file = ImportBatch(source="/data/libs.sdf", quick_hash="l", format="sdf")
+    strata_add(store, rec_file, lib_file)
+    rec = MoleculeRecord(name="rec", is_receptor=True, import_batch_id=rec_file.id, n_atoms=100,
+                         has_3d=True)
+    ligands = [
+        MoleculeRecord(name=f"lig_{i}", is_ligand=True, import_batch_id=lib_file.id, source_index=i,
+                       n_atoms=10 + i, excluded=(i == 2))
+        for i in range(3)
+    ]
+    strata_add(store, rec, *ligands)
+    run = repository.docking_run_id(store, run_id="", engine=ENGINE, run_kind="screening",
+                                    protocol={"hash": "h1", "label": "Vina"})
+    strata_add(
+        store,
+        [
+            DockingResult(
+                receptor_molecule_id=rec.id, ligand_molecule_id=lig.id, docking_run_id=run,
+                pose_rank=rank, score=score - rank,
+                pose_payload_id=seed_payload(store, f"pose {lig.id} {rank}", "pdbqt"),
+            )
+            for rank in (1, 2)
+            for lig, score in zip(ligands[:2], (-9.5, -7.0))
+        ],
+    )
     return store
 
 
@@ -64,14 +63,13 @@ def test_docking_result_queries_survive_the_move(tmp_path):
     assert repository.list_receptor_result_summaries(store)[0].total_results == 2
     assert len(repository.list_docking_result_rows(store, pose_rank=1)) == 2
 
-    with store.get_session() as session:
-        ligand = session.exec(select(MoleculeRecord).where(MoleculeRecord.name == "lig_0")).one()
-        other = MoleculeRecord(name="rec_2", is_receptor=True)
-        session.add(other)
-        session.commit()
-        screening, redocking = (repository.docking_run_id(store, run_id="", engine=ENGINE, run_kind=kind, protocol={})
-                                for kind in ("screening", "redocking"))
-        session.add_all([
+    ligand = next(m for m in strata_all_molecules(store) if m.name == "lig_0")
+    other = strata_add(store, MoleculeRecord(name="rec_2", is_receptor=True))
+    screening, redocking = (repository.docking_run_id(store, run_id="", engine=ENGINE, run_kind=kind, protocol={})
+                            for kind in ("screening", "redocking"))
+    strata_add(
+        store,
+        [
             DockingResult(
                 receptor_molecule_id=other.id,
                 ligand_molecule_id=ligand.id,
@@ -86,8 +84,8 @@ def test_docking_result_queries_survive_the_move(tmp_path):
                 pose_rank=2,
                 score=-7.0,
             ),
-        ])
-        session.commit()
+        ],
+    )
     assert repository.pivot_availability(store) == {
         "hits": True,
         "redocking": True,

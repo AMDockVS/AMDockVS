@@ -1,16 +1,15 @@
-"""SQL-backed table configs for the docking results view.
+"""DuckDB/Strata-backed table configs for the docking results view.
 
-These are declarative specs, not widgets: every computed column here is a SQL
-expression the SmartTable adapter compiles. They live outside ``ui/`` so the
-widgets stay free of SQLAlchemy (see test_ui_api_boundary), and they import
+These are declarative specs, not widgets: every computed column here is a
+:class:`StrataExpr` that :class:`StrataQueryBuilder` evaluates inside DuckDB over
+Strata Arrow tables and the SQLite ``amd_docking_runs`` / ``amd_codes`` tables.
+They live outside ``ui/`` so widgets stay free of SQLAlchemy, and they import
 ``table_config`` directly rather than the ``ms_table`` package, which pulls Qt.
 """
 from __future__ import annotations
 
 from functools import partial
-
-from sqlalchemy import String, case, cast, distinct, exists, func, literal, or_, select
-from sqlalchemy.orm import aliased
+from typing import Any
 
 from ms_components.ms_table.table_config import (
     AlignHint,
@@ -23,224 +22,235 @@ from ms_components.ms_table.table_config import (
     TableLoadMode,
 )
 
-from amdockvs.core.vocab import TargetState
-from amdockvs.models import (
-    BindingSite,
-    DockingResultRecord,
-    DockingRun,
-    MoleculeRecord,
-    ScreeningTarget,
+from amdockvs.core.constants import (
+    TABLE_BINDING_SITES,
+    TABLE_CODES,
+    TABLE_DOCKING_RESULTS,
+    TABLE_DOCKING_RUNS,
+    TABLE_MOLECULES,
+    TABLE_SCREENING_TARGETS,
 )
+from amdockvs.core.vocab import TargetState
+from amdockvs.models import DockingResultRecord, MoleculeRecord
+from amdockvs.models.codes import code_id, code_name_sql
+from amdockvs.project.strata_query import StrataExpr, strata_query_rows
 
 
 def fmt_float(value: float | None) -> str:
     return "-" if value is None else f"{value:.2f}"
 
 
-def _run_field(name: str, model=DockingResultRecord):
-    """A column of the row's docking run (`docking_runs`)."""
-    return (
-        select(getattr(DockingRun, name))
-        .where(DockingRun.id == model.docking_run_id)
-        .correlate(model)
-        .scalar_subquery()
+_REDOCKING_CODE = code_id("run_kind", "redocking")
+_STOPPED = (TargetState.FAILED, TargetState.CANCELED)
+_STOPPED_SQL = ", ".join(f"'{s}'" for s in _STOPPED)
+
+
+def _sql_quote(value: str) -> str:
+    return "'" + str(value or "").replace("'", "''") + "'"
+
+
+def _run_field(name: str) -> StrataExpr:
+    """A column of the row's docking run (``amd_docking_runs``)."""
+    return StrataExpr(
+        f"(SELECT dr.{name} FROM {TABLE_DOCKING_RUNS} dr WHERE dr.id = main.docking_run_id LIMIT 1)",
+        tables=(TABLE_DOCKING_RUNS,),
     )
 
 
-def _run_kind(model=DockingResultRecord):
-    return _run_field("run_kind", model)
-
-
-def _molecule_name(molecule_id):
-    molecule = aliased(MoleculeRecord)
-    return (
-        select(molecule.name)
-        .where(molecule.id == molecule_id)
-        .correlate(DockingResultRecord)
-        .scalar_subquery()
+def _run_kind() -> StrataExpr:
+    return StrataExpr(
+        f"(SELECT {code_name_sql('dr.run_kind')} FROM {TABLE_DOCKING_RUNS} dr "
+        "WHERE dr.id = main.docking_run_id LIMIT 1)",
+        tables=(TABLE_DOCKING_RUNS, TABLE_CODES),
     )
 
 
-def _site_name():
-    """The site the pose was docked into: a receptor may be docked in several at once, so two
-    poses of the same ligand can differ only by this."""
-    site = aliased(BindingSite)
-    return (
-        select(func.coalesce(func.nullif(site.name, ""), literal("BS ") + cast(site.id, String)))
-        .where(site.id == DockingResultRecord.binding_site_id)
-        .correlate(DockingResultRecord)
-        .scalar_subquery()
+def _molecule_name(col: str) -> StrataExpr:
+    return StrataExpr(
+        f"(SELECT m.name FROM {TABLE_MOLECULES} m WHERE m.id = main.{col} LIMIT 1)",
+        tables=(TABLE_MOLECULES,),
     )
 
 
-def _receptor_result_count(*, completed: bool = False):
-    result = aliased(DockingResultRecord)
-    clauses = [
-        result.receptor_molecule_id == MoleculeRecord.id,
-        _run_kind(result) != "redocking",
-    ]
-    if completed:
-        clauses.append(result.score.is_not(None))
-    return (
-        select(func.count(distinct(result.ligand_molecule_id)))
-        .where(*clauses)
-        .correlate(MoleculeRecord)
-        .scalar_subquery()
+def _site_name() -> StrataExpr:
+    """The site the pose was docked into: a receptor may be docked in several at once."""
+    return StrataExpr(
+        f"(SELECT COALESCE(NULLIF(bs.name, ''), 'BS ' || CAST(bs.id AS VARCHAR)) "
+        f"FROM {TABLE_BINDING_SITES} bs WHERE bs.id = main.binding_site_id LIMIT 1)",
+        tables=(TABLE_BINDING_SITES,),
+    )
+
+
+def _receptor_result_count(*, completed: bool = False) -> StrataExpr:
+    extra = " AND r.score IS NOT NULL" if completed else ""
+    return StrataExpr(
+        f"(SELECT COUNT(DISTINCT r.ligand_molecule_id) "
+        f"FROM {TABLE_DOCKING_RESULTS} r "
+        f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = r.docking_run_id "
+        f"WHERE r.receptor_molecule_id = main.id AND dr.run_kind != {_REDOCKING_CODE}{extra})",
+        tables=(TABLE_DOCKING_RESULTS, TABLE_DOCKING_RUNS),
     )
 
 
 _RECEPTOR_DOCKED = _receptor_result_count()
 _RECEPTOR_DONE = _receptor_result_count(completed=True)
-_RECEPTOR_HAS_RESULTS = exists(
-    select(DockingResultRecord.id).where(
-        DockingResultRecord.receptor_molecule_id == MoleculeRecord.id,
-        _run_kind() != "redocking",
-    )
+_RECEPTOR_HAS_RESULTS_SQL = (
+    f"EXISTS (SELECT 1 FROM {TABLE_DOCKING_RESULTS} r "
+    f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = r.docking_run_id "
+    f"WHERE r.receptor_molecule_id = main.id AND dr.run_kind != {_REDOCKING_CODE})"
+)
+_RECEPTOR_SCHEDULED_SQL = (
+    f"EXISTS (SELECT 1 FROM {TABLE_SCREENING_TARGETS} st "
+    "WHERE st.receptor_entity_id = main.id)"
 )
 
 
-def _docked_of(receptor_id, protocol_hash):
-    """Distinct ligands with a result for this receptor from any run of this program.
-
-    By program, not by run: a later run skips the pairs an earlier one already docked."""
-    result, run = aliased(DockingResultRecord), aliased(DockingRun)
+def _docked_of_sql(protocol_hash: str) -> str:
+    """Distinct ligands with a result for this receptor from any run of this program."""
     return (
-        select(func.count(distinct(result.ligand_molecule_id)))
-        .where(
-            result.receptor_molecule_id == receptor_id,
-            result.docking_run_id.in_(
-                select(run.id).where(run.protocol_hash == protocol_hash, run.run_kind != "redocking")
-            ),
-        )
-        .scalar_subquery()
+        f"(SELECT COUNT(DISTINCT r.ligand_molecule_id) "
+        f"FROM {TABLE_DOCKING_RESULTS} r "
+        f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = r.docking_run_id "
+        f"WHERE r.receptor_molecule_id = main.id "
+        f"AND dr.protocol_hash = {_sql_quote(protocol_hash)} "
+        f"AND dr.run_kind != {_REDOCKING_CODE})"
     )
 
 
-def _latest_plans(protocol_hash: str):
-    """Ids of this receptor's latest plan row of each program, or of the one program given.
-
-    The plan is one row per (run, receptor) written when the run is submitted and counted up
-    by the parent — so "how many ligands, how many done" is an indexed lookup instead of
-    counting distinct ligands in `docking_results` for every receptor on screen.
-    """
-    target, run = aliased(ScreeningTarget), aliased(DockingRun)
-    statement = (
-        select(func.max(target.id))
-        .select_from(target)
-        .join(run, run.id == target.docking_run_id)
-        .where(target.receptor_molecule_id == MoleculeRecord.id, run.run_kind != "redocking")
+def _latest_plans_where(protocol_hash: str, *, target_alias: str = "t", run_alias: str = "dr") -> str:
+    """Predicate selecting the latest screening target row per protocol for ``main.id``."""
+    proto_filter = (
+        f" AND {run_alias}.protocol_hash = {_sql_quote(protocol_hash)}"
+        if protocol_hash else ""
     )
-    if protocol_hash:
-        statement = statement.where(run.protocol_hash == protocol_hash)
-    return statement.group_by(run.protocol_hash).correlate(MoleculeRecord)
-
-
-def _over_plans(protocol_hash: str, value, aggregate=func.sum):
-    """`aggregate(value(plan, run))` over the latest plans; NULL when the receptor has none."""
-    target, run = aliased(ScreeningTarget), aliased(DockingRun)
+    proto_filter_inner = (
+        f" AND dr2.protocol_hash = {_sql_quote(protocol_hash)}"
+        if protocol_hash else ""
+    )
     return (
-        select(aggregate(value(target, run)))
-        .select_from(target)
-        .join(run, run.id == target.docking_run_id)
-        .where(target.id.in_(_latest_plans(protocol_hash)))
-        .correlate(MoleculeRecord)
-        .scalar_subquery()
+        f"{target_alias}.receptor_entity_id = main.id "
+        f"AND {run_alias}.run_kind != {_REDOCKING_CODE}{proto_filter} "
+        f"AND {target_alias}.docking_run_id = ("
+        f"SELECT MAX(t2.docking_run_id) FROM {TABLE_SCREENING_TARGETS} t2 "
+        f"JOIN {TABLE_DOCKING_RUNS} dr2 ON dr2.id = t2.docking_run_id "
+        f"WHERE t2.receptor_entity_id = main.id "
+        f"AND dr2.run_kind != {_REDOCKING_CODE} "
+        f"AND dr2.protocol_hash = {run_alias}.protocol_hash{proto_filter_inner})"
     )
 
 
-def _plan_docked(target, run):
-    """Of the ligands this run selected, how many are docked: the ones it found docked when it
-    was planned, plus the ones it has recorded since.
-
-    A run by shards writes no row per pair (only the few hits it imports), so the parent counts
-    its ligands into `ligands_done` as its chunks land: there, the plan is the whole count."""
-    result = aliased(DockingResultRecord)
-    own = (select(func.count(distinct(result.ligand_molecule_id)))
-           .where(result.receptor_molecule_id == target.receptor_molecule_id, result.docking_run_id == run.id)
-           .scalar_subquery())
-    # A campaign is a run whose targets name the keys their results are under.
-    by_shards = target.state_keys != ""
-    return case((by_shards, target.ligands_done), else_=target.ligands_done + own)
-
-
-_STOPPED = (TargetState.FAILED, TargetState.CANCELED)
+def _plan_docked_sql(target_alias: str = "t", run_alias: str = "dr") -> str:
+    """Of the ligands this run selected, how many are docked."""
+    own = (
+        f"(SELECT COUNT(DISTINCT r.ligand_molecule_id) FROM {TABLE_DOCKING_RESULTS} r "
+        f"WHERE r.receptor_molecule_id = {target_alias}.receptor_entity_id "
+        f"AND r.docking_run_id = {run_alias}.id)"
+    )
+    return (
+        f"CASE WHEN COALESCE({target_alias}.state_keys, '') != '' "
+        f"THEN {target_alias}.ligands_done "
+        f"ELSE ({target_alias}.ligands_done + {own}) END"
+    )
 
 
-def _plan_state(protocol_hash: str):
+def _over_plans_sql(protocol_hash: str, value_sql: str, *, aggregate: str = "SUM") -> str:
+    where = _latest_plans_where(protocol_hash, target_alias="t", run_alias="dr")
+    return (
+        f"(SELECT {aggregate}({value_sql}) "
+        f"FROM {TABLE_SCREENING_TARGETS} t "
+        f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = t.docking_run_id "
+        f"WHERE {where})"
+    )
+
+
+def _plan_state(protocol_hash: str) -> StrataExpr:
     """The latest plan's state; over several programs a stopped one wins, so the bar is red."""
-    target, run = aliased(ScreeningTarget), aliased(DockingRun)
-    return (
-        select(target.state)
-        .where(target.id.in_(_latest_plans(protocol_hash)))
-        .order_by(target.state.in_(_STOPPED).desc(), target.id.desc())
-        .limit(1)
-        .correlate(MoleculeRecord)
-        .scalar_subquery()
+    where = _latest_plans_where(protocol_hash, target_alias="t", run_alias="dr")
+    return StrataExpr(
+        f"(SELECT t.state FROM {TABLE_SCREENING_TARGETS} t "
+        f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = t.docking_run_id "
+        f"WHERE {where} "
+        f"ORDER BY (t.state IN ({_STOPPED_SQL})) DESC, t.docking_run_id DESC LIMIT 1)",
+        tables=(TABLE_SCREENING_TARGETS, TABLE_DOCKING_RUNS),
     )
 
 
-def _results_of(protocol_hash: str):
-    """Distinct ligands with a result for this receptor (of one program)."""
-    if protocol_hash:
-        return _docked_of(MoleculeRecord.id, protocol_hash).correlate(MoleculeRecord)
-    return _RECEPTOR_DOCKED
-
-
-def receptor_progress_columns(protocol_hash: str = "") -> dict:
-    """The receptor pane's Ligands/Docked/state of one program, or summed over every program.
-
-    Each program counts its own latest plan, so "All" is the sum of what each program planned
-    and docked and a finished program alone reads 100 %.
-    """
-    # ponytail: plan first, results second. A run knows its own totals; a project docked the
-    # old way has no plan rows, and there the result counts are what it already paid.
-    expected = (
-        select(func.count(distinct(DockingResultRecord.ligand_molecule_id)))
-        .where(_run_kind() != "redocking",
-               *([_run_field("protocol_hash") == protocol_hash] if protocol_hash else []))
-        .scalar_subquery()
+def receptor_progress_columns(protocol_hash: str = "") -> dict[str, StrataExpr]:
+    """The receptor pane's Ligands/Docked/state of one program, or summed over every program."""
+    proto_clause = (
+        f" AND dr.protocol_hash = {_sql_quote(protocol_hash)}"
+        if protocol_hash else ""
     )
-    columns = {
-        "ligands": func.coalesce(_over_plans(protocol_hash, lambda target, _run: target.ligands_total), expected),
-        "progress": func.coalesce(_over_plans(protocol_hash, _plan_docked), _results_of(protocol_hash)),
+    expected_sql = (
+        f"(SELECT COUNT(DISTINCT r.ligand_molecule_id) "
+        f"FROM {TABLE_DOCKING_RESULTS} r "
+        f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = r.docking_run_id "
+        f"WHERE dr.run_kind != {_REDOCKING_CODE}{proto_clause})"
+    )
+    results_sql = _docked_of_sql(protocol_hash) if protocol_hash else _RECEPTOR_DOCKED.sql
+    all_tables = (TABLE_SCREENING_TARGETS, TABLE_DOCKING_RUNS, TABLE_DOCKING_RESULTS)
+
+    columns: dict[str, StrataExpr] = {
+        "ligands": StrataExpr(
+            f"COALESCE({_over_plans_sql(protocol_hash, 't.ligands_total')}, {expected_sql})",
+            tables=all_tables,
+        ),
+        "progress": StrataExpr(
+            f"COALESCE({_over_plans_sql(protocol_hash, _plan_docked_sql('t', 'dr'))}, {results_sql})",
+            tables=all_tables,
+        ),
         "run_state": _plan_state(protocol_hash),
-        "per_program": literal(None, String),
+        "per_program": StrataExpr("CAST(NULL AS VARCHAR)"),
     }
     if not protocol_hash:
-        columns["per_program"] = _over_plans("", lambda target, run: (
-            run.protocol_label + "\t" + cast(_plan_docked(target, run), String)
-            + "\t" + cast(target.ligands_total, String)
-        ), aggregate=lambda line: func.group_concat(line, "\n"))
+        line_sql = (
+            f"COALESCE(dr.protocol_label, '') || '\t' || "
+            f"CAST(({_plan_docked_sql('t', 'dr')}) AS VARCHAR) || '\t' || "
+            "CAST(t.ligands_total AS VARCHAR)"
+        )
+        where = _latest_plans_where("", target_alias="t", run_alias="dr")
+        columns["per_program"] = StrataExpr(
+            f"(SELECT STRING_AGG({line_sql}, '\n') "
+            f"FROM {TABLE_SCREENING_TARGETS} t "
+            f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = t.docking_run_id "
+            f"WHERE {where})",
+            tables=all_tables,
+        )
     return columns
 
 
-def receptor_progress(project_db, receptor_ids=(), protocol_hash: str = "") -> dict[int, dict]:
+def receptor_progress(project_db, receptor_ids=(), protocol_hash: str = "") -> dict[int, dict[str, Any]]:
     """The same Ligands/Docked/state cells, to patch a live table in place: of these receptors,
     or of every receptor a run planned (how a newly planned one is noticed)."""
     columns = receptor_progress_columns(protocol_hash)
-    statement = select(MoleculeRecord.id, *(expr.label(name) for name, expr in columns.items())).where(
-        MoleculeRecord.id.in_([int(value) for value in receptor_ids]) if receptor_ids else _RECEPTOR_SCHEDULED)
-    with project_db.get_session() as session:
-        return {int(row.id): {name: getattr(row, name) for name in columns}
-                for row in session.execute(statement)}
+    ids = [int(value) for value in receptor_ids if int(value) > 0]
+    if receptor_ids and not ids:
+        return {}
+    select_parts = ["main.id AS id"] + [f"({expr.sql}) AS \"{name}\"" for name, expr in columns.items()]
+    params: list[Any] = []
+    if ids:
+        ph = ", ".join("?" for _ in ids)
+        where_sql = f"main.id IN ({ph})"
+        params.extend(ids)
+    else:
+        where_sql = _RECEPTOR_SCHEDULED_SQL
+    sql = f"SELECT {', '.join(select_parts)} FROM {TABLE_MOLECULES} AS main WHERE {where_sql}"
+    tables = (TABLE_MOLECULES, TABLE_SCREENING_TARGETS, TABLE_DOCKING_RUNS, TABLE_DOCKING_RESULTS)
+    rows = strata_query_rows(project_db, sql, params, tables=tables)
+    return {
+        int(row["id"]): {name: row.get(name) for name in columns}
+        for row in rows
+        if row.get("id") is not None
+    }
 
 
-_RECEPTOR_SCHEDULED = exists(
-    select(ScreeningTarget.id).where(ScreeningTarget.receptor_molecule_id == MoleculeRecord.id)
-)
-
-
-def _pose_count_expr():
-    pose = aliased(DockingResultRecord)
-    return (
-        select(func.count(pose.id))
-        .where(
-            pose.receptor_molecule_id == DockingResultRecord.receptor_molecule_id,
-            pose.ligand_molecule_id == DockingResultRecord.ligand_molecule_id,
-            pose.docking_run_id == DockingResultRecord.docking_run_id,
-        )
-        .correlate(DockingResultRecord)
-        .scalar_subquery()
+def _pose_count_expr() -> StrataExpr:
+    return StrataExpr(
+        f"(SELECT COUNT(*) FROM {TABLE_DOCKING_RESULTS} p "
+        "WHERE p.receptor_molecule_id = main.receptor_molecule_id "
+        "AND p.ligand_molecule_id = main.ligand_molecule_id "
+        "AND p.docking_run_id = main.docking_run_id)",
+        tables=(TABLE_DOCKING_RESULTS,),
     )
 
 
@@ -263,6 +273,10 @@ def results_receptor_config(protocol_hash: str = "") -> TableConfig:
     """`protocol_hash` scopes Ligands/Docked to one program; swap them with
     `receptor_progress_columns` when the program filter changes."""
     progress = receptor_progress_columns(protocol_hash)
+    in_play_expr = StrataExpr(
+        f"({_RECEPTOR_HAS_RESULTS_SQL} OR {_RECEPTOR_SCHEDULED_SQL})",
+        tables=(TABLE_DOCKING_RESULTS, TABLE_DOCKING_RUNS, TABLE_SCREENING_TARGETS),
+    )
     return TableConfig(
         model_class=MoleculeRecord,
         columns=[
@@ -279,15 +293,13 @@ def results_receptor_config(protocol_hash: str = "") -> TableConfig:
                       align=AlignHint.RIGHT, expr=_RECEPTOR_DONE, width=65, sortable=False),
             # A receptor a run scheduled belongs here from the moment it is scheduled: in a
             # campaign its results land at the end, and until then it would be invisible.
-            ColumnDef("in_play", visible=False,
-                      expr=or_(_RECEPTOR_HAS_RESULTS, _RECEPTOR_SCHEDULED)),
+            ColumnDef("in_play", visible=False, expr=in_play_expr),
         ],
         default_filters=[
             FilterSpec("is_receptor", FilterOperator.EQ, True),
             FilterSpec("in_play", FilterOperator.EQ, True),
         ],
         default_sort=[],
-        # page_size=20,
         load_mode=TableLoadMode.INFINITE,
         infinite_cache_pages=2,
         multi_select=False,
@@ -323,13 +335,13 @@ def results_ligand_config() -> TableConfig:
         model_class=DockingResultRecord,
         columns=[
             ColumnDef("ligand_name", label="Ligand", width=120,
-                      expr=_molecule_name(DockingResultRecord.ligand_molecule_id)),
+                      expr=_molecule_name("ligand_molecule_id")),
             ColumnDef("score", label="Best", kind=ColumnKind.NUMBER, align=AlignHint.RIGHT,
                       formatter=fmt_float, width=65),
             ColumnDef("ligand_efficiency", label="LE", kind=ColumnKind.NUMBER,
                       align=AlignHint.RIGHT, formatter=fmt_float, width=55),
             ColumnDef("lipophilic_efficiency", label="LLE", kind=ColumnKind.NUMBER,
-                      align=AlignHint.RIGHT, expr=DockingResultRecord.lle, formatter=fmt_float,
+                      align=AlignHint.RIGHT, expr=StrataExpr("main.lle"), formatter=fmt_float,
                       width=60),
             ColumnDef("predicted_pki", label="pKi", kind=ColumnKind.NUMBER,
                       align=AlignHint.RIGHT, formatter=fmt_float, width=55),
@@ -349,7 +361,7 @@ def results_ligand_config() -> TableConfig:
             ColumnDef("run_id", visible=False, expr=_run_field("run_id")),
             ColumnDef("run_kind", visible=False, expr=_run_kind()),
             ColumnDef("score_sort", visible=False,
-                      expr=func.coalesce(DockingResultRecord.score, 1.0e100)),
+                      expr=StrataExpr("COALESCE(main.score, 1.0e100)")),
         ],
         default_filters=[
             FilterSpec("receptor_molecule_id", FilterOperator.EQ, -1),
@@ -364,7 +376,6 @@ def results_ligand_config() -> TableConfig:
         show_filters=False,
         show_search=False,
         empty_message="No ligands for this receptor and filter scope",
-        # Spare width stays empty instead of padding the last column: room for the viewer.
         stretch_last_column=False,
     )
     for column in config.columns:
@@ -372,29 +383,19 @@ def results_ligand_config() -> TableConfig:
     return config
 
 
-def _offtarget_score(receptor_id: int, pose_rank: int, protocol_hash: str):
-    """The score of this row's ligand on another receptor: that receptor's pose `pose_rank`
-    from a run of the same protocol. One `idx_dr_pair` lookup per cell on screen.
-
-    `pose_rank + 0` keeps SQLite on `idx_dr_pair`: on a bare `pose_rank` it prefers the
-    (receptor, rank, score) index the outer sort uses, which scans the whole receptor per row
-    (O(N²), 100k ligands never finish). MIN, not ORDER BY score LIMIT 1: an ascending sort
-    returns a NULL first.
-    """
-    other = aliased(DockingResultRecord)
-    run = aliased(DockingRun)
-    return (
-        select(func.min(other.score))
-        .join(run, run.id == other.docking_run_id)
-        .where(
-            other.receptor_molecule_id == int(receptor_id),
-            other.ligand_molecule_id == DockingResultRecord.ligand_molecule_id,
-            other.pose_rank + 0 == int(pose_rank),
-            run.protocol_hash == protocol_hash,
-            run.run_kind != "redocking",
-        )
-        .correlate(DockingResultRecord)
-        .scalar_subquery()
+def _offtarget_score(receptor_id: int, pose_rank: int, protocol_hash: str) -> StrataExpr:
+    """The score of this row's ligand on another receptor: that receptor's pose ``pose_rank``
+    from a run of the same protocol."""
+    return StrataExpr(
+        f"(SELECT MIN(other.score) FROM {TABLE_DOCKING_RESULTS} other "
+        f"JOIN {TABLE_DOCKING_RUNS} run ON run.id = other.docking_run_id "
+        f"WHERE other.receptor_molecule_id = ? "
+        f"AND other.ligand_molecule_id = main.ligand_molecule_id "
+        f"AND other.pose_rank = ? "
+        f"AND run.protocol_hash = ? "
+        f"AND run.run_kind != {_REDOCKING_CODE})",
+        params=(int(receptor_id), int(pose_rank), str(protocol_hash)),
+        tables=(TABLE_DOCKING_RESULTS, TABLE_DOCKING_RUNS),
     )
 
 
@@ -406,26 +407,21 @@ def offtarget_config(
     protocol_hash: str,
     tooltip=None,
 ) -> TableConfig:
-    """One row per ligand docked on the target and on at least one off-target.
-
-    The rows are fixed: the target's P1 results of the ligands some off-target was docked
-    with (the off-target stage only runs the target's top-N, so this is that N, not the
-    whole library). A column's pose only changes the values: `target_score` is the target at
-    its selected pose, each `ddg_<id>` = off-target score - target score at the selected
-    poses, all SQL, so they sort like any other column. The off-target's own score is
-    `ddg + target_score`. `tooltip(receptor_id, row_data)` is shared.
-    """
+    """One row per ligand docked on the target and on at least one off-target."""
     target_id, target_name = target
     target_rank = int(ranks.get(target_id, 1))
-    target_score = (DockingResultRecord.score if target_rank == 1
-                    else _offtarget_score(target_id, target_rank, protocol_hash))
+    target_score = (
+        StrataExpr("main.score")
+        if target_rank == 1
+        else _offtarget_score(target_id, target_rank, protocol_hash)
+    )
 
     def tip(receptor_id):
         return None if tooltip is None else partial(tooltip, receptor_id)
 
     columns = [
         ColumnDef("ligand_name", label="Ligand", width=140,
-                  expr=_molecule_name(DockingResultRecord.ligand_molecule_id)),
+                  expr=_molecule_name("ligand_molecule_id")),
         ColumnDef("target_score", label=f"{target_name} (T)", kind=ColumnKind.NUMBER, width=110,
                   expr=target_score, tooltip=tip(target_id)),
     ]
@@ -434,7 +430,7 @@ def offtarget_config(
         columns.append(ColumnDef(f"ddg_{int(receptor_id)}", label=name, kind=ColumnKind.NUMBER,
                                  width=110, expr=score - target_score,
                                  tooltip=tip(receptor_id)))
-    filters = [
+    filters: list[FilterSpec] = [
         FilterSpec("receptor_molecule_id", FilterOperator.EQ, int(target_id)),
         FilterSpec("pose_rank", FilterOperator.EQ, 1),
         FilterSpec("score", FilterOperator.NOT_NULL, None),
@@ -442,12 +438,16 @@ def offtarget_config(
         FilterSpec("run_kind", FilterOperator.NEQ, "redocking"),
     ]
     if off_targets:
-        other, run = aliased(DockingResultRecord), aliased(DockingRun)
-        docked_elsewhere = (
-            select(other.ligand_molecule_id)
-            .join(run, run.id == other.docking_run_id)
-            .where(other.receptor_molecule_id.in_([int(rid) for rid, _ in off_targets]),
-                   run.protocol_hash == protocol_hash, run.run_kind != "redocking")
+        off_ids = [int(rid) for rid, _ in off_targets]
+        ph = ", ".join("?" for _ in off_ids)
+        docked_elsewhere = StrataExpr(
+            f"SELECT other.ligand_molecule_id FROM {TABLE_DOCKING_RESULTS} other "
+            f"JOIN {TABLE_DOCKING_RUNS} run ON run.id = other.docking_run_id "
+            f"WHERE other.receptor_molecule_id IN ({ph}) "
+            f"AND run.protocol_hash = ? "
+            f"AND run.run_kind != {_REDOCKING_CODE}",
+            params=(*off_ids, str(protocol_hash)),
+            tables=(TABLE_DOCKING_RESULTS, TABLE_DOCKING_RUNS),
         )
         filters.append(FilterSpec("ligand_molecule_id", FilterOperator.IN, docked_elsewhere,
                                   label="docked on an off-target"))
@@ -490,11 +490,6 @@ def results_pose_config() -> TableConfig:
             ColumnDef("run_id", visible=False, expr=_run_field("run_id")),
             ColumnDef("run_kind", visible=False, expr=_run_kind()),
         ],
-        # default_filters=[
-        #     FilterSpec("receptor_molecule_id", FilterOperator.EQ, -1),
-        #     FilterSpec("ligand_molecule_id", FilterOperator.EQ, -1),
-        #     FilterSpec("run_kind", FilterOperator.NEQ, "redocking"),
-        # ],
         default_sort=[SortSpec("pose_rank")],
         page_size=20,
         load_mode=TableLoadMode.INFINITE,

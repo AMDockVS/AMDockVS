@@ -101,8 +101,7 @@ class CampaignWriter(ShardHitWriter):
 
 
 def _writer(params: DockCampaignParams, project) -> CampaignWriter:
-    return CampaignWriter(project_db=configs[project]["project_db"], hit_cap=params.hit_cap,
-                          hit_threshold=params.hit_threshold, run_id=params.run_id, engine=params.engine,
+    return CampaignWriter(project_db=configs[project]["project_db"], run_id=params.run_id, engine=params.engine,
                           protocol_hash=str(params.protocol_metadata.hash or ""), executor=params.executor,
                           preparation_engine=params.preparation_engine)
 
@@ -252,7 +251,7 @@ def pack_rows(chunks: Iterable[dict], folder: Path, cpu: int) -> Path:
 
     Read by the campaign each time it is submitted, so it is the same campaign however many of
     its pairs came back since. Nothing registers the shards: they are not a library, and the
-    project stays one of rows (`ms_shard_files` is what makes it one of shards).
+    project stays one of rows (`ms_containers` is what makes it one of shards).
     Removed when the campaign completes (`drop_transport`); a stopped one keeps them for Resume.
     """
     folder.mkdir(parents=True, exist_ok=True)

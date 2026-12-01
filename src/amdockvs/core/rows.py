@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from amdockvs.core.record_fields import EMPTY_DESCRIPTORS
 from amdockvs.core.vocab import (
     BindingSiteSource, ClusteringMethod, ModelSource, MoleculeType, MoleculeUsageClass,
 )
@@ -97,24 +98,13 @@ def molecule_row(
         "n_atoms": max(0, n_atoms),
         "inchikey": None,
         "canonical_smiles": None,
+        **EMPTY_DESCRIPTORS,
         "mw": meta.get("mw"),
-        "logp": None,
-        "hbd": None,
-        "hba": None,
-        "tpsa": None,
-        "rotatable_bonds": None,
-        "fragment_count": None,
-        "ring_count": None,
-        "aromatic_ring_count": None,
-        "hetero_atom_count": None,
-        "heavy_atom_count": None,
-        "formal_charge": None,
-        "fraction_csp3": None,
         "pains_matches": [],
         "conformer_count": max(0, int(state.get("conformer_count", 0) or 0)),
         "has_3d": bool(state.get("has_3d", False)),
         "has_hs": bool(state.get("has_hs", False)),
-        "is_minimized": False,
+        "is_minimized": bool(state.get("is_minimized", False)),
         "excluded": False,
         "exclusion_reason": "",
         "in_set": False,

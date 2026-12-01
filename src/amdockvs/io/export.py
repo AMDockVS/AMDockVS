@@ -56,33 +56,43 @@ def _safe(name: str) -> str:
     return re.sub(r"[^\w.+-]+", "_", name).strip("._") or "structure"
 
 
-def export_structures(store, items: Sequence[tuple[str, int]], dest: str | Path) -> int:
-    """Write each `(name, payload_id)` as `<name>.<kind>`: into the ZIP `dest` when it ends in
-    `.zip`, else into the directory `dest`. Two items with one name keep both (`name_<id>`).
-    Returns the number written."""
-    names = {int(payload_id): name for name, payload_id in items if payload_id}
+def export_structures(store, items: Sequence[tuple[str, int | tuple[bytes, str]]], dest: str | Path) -> int:
+    """Export catalog payloads and library records as individual files or as a ZIP."""
+    names = {int(source): name for name, source in items if source and not isinstance(source, tuple)}
     kinds = store.kinds(names)
     taken: set[str] = set()
 
-    def filename(payload_id: int) -> str:
-        stem = _safe(names[payload_id])
-        file = f"{stem}.{kinds[payload_id]}"
+    def filename(name, kind, identity):
+        stem = _safe(name)
+        file = f"{stem}.{kind}"
         if file in taken:
-            file = f"{stem}_{payload_id}.{kinds[payload_id]}"
+            file = f"{stem}_{identity}.{kind}"
         taken.add(file)
         return file
 
     wanted = [i for i in names if i in kinds]
+
+    def files():
+        for payload_id, data in store.iter_bytes(wanted):
+            yield filename(names[payload_id], kinds[payload_id], payload_id), data
+        for index, (name, source) in enumerate(items, 1):
+            if isinstance(source, tuple):
+                data, kind = source
+                yield filename(name, kind, f"library_{index}"), data
+
+    count = 0
     dest = Path(dest)
     if dest.suffix.lower() == ".zip":
         with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
-            for payload_id, data in store.iter_bytes(wanted):
-                archive.writestr(filename(payload_id), data)
+            for name, data in files():
+                archive.writestr(name, data)
+                count += 1
     else:
         dest.mkdir(parents=True, exist_ok=True)
-        for payload_id, data in store.iter_bytes(wanted):
-            (dest / filename(payload_id)).write_bytes(data)
-    return len(wanted)
+        for name, data in files():
+            (dest / name).write_bytes(data)
+            count += 1
+    return count
 
 
 __all__ = ["POSE_PROPERTIES", "export_poses_sdf", "export_structures"]

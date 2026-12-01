@@ -19,6 +19,7 @@ from amdockvs.core.constants import (
     TABLE_DOCKING_RESULTS,
     TABLE_FINGERPRINTS,
     TABLE_INTERACTION_RESULTS,
+    TABLE_MOLECULE_REPRESENTATIONS,
     TABLE_MOLECULES,
     TABLE_PAYLOADS,
     TABLE_QSAR_MODEL_MEMBERS,
@@ -42,7 +43,7 @@ from amdockvs.core.job_titles import job_title
 from amdockvs.core.jobs import jobs_setup
 from amdockvs.core.paths import set_default_project_root
 from amdockvs.project.summaries import JobStatus, ProjectSummary
-from amdockvs.molecules.storage import DbStore, general_ligand_count, has_shards
+from amdockvs.molecules.storage import general_ligand_count, has_shards
 
 if TYPE_CHECKING:
     from amdockvs.chemistry.api import ChemistryAPI
@@ -71,6 +72,7 @@ _JOB_CATEGORY_RULES = (
     ("docking", "docking"),       # also matches redocking
     ("_dock_", "docking"),         # amdock_dock_shards_job / future explicit dock_* jobs
     ("load_", "import"),
+    ("shard_ligands", "import"),
     ("materialize", "import"),
 )
 _JOB_PREREQS = {
@@ -130,7 +132,6 @@ class AMDockVSRuntime(AppRuntime):
         self._binding_sites_api: BindingSiteAPI | None = None
         self._tools_api: ToolAPI | None = None
         self._shards_api: ShardAPI | None = None
-        self._ligand_store = None
 
     def _host_env(self, address: str, busy=None, on_line=None) -> str:
         from amdockvs.integrations.hosts import prepare_host
@@ -265,7 +266,10 @@ class AMDockVSRuntime(AppRuntime):
         description: str = "",
         tags: list[str] | None = None,
         extra_dirs: list[str] | None = None,
+        storage_mode: str = "strata",
     ) -> ProjectSummary:
+        if storage_mode != "strata":
+            raise ValueError("AMDockVS projects require Strata storage.")
         context = self.workspace.create_project(
             name=name,
             folder=folder,
@@ -274,13 +278,21 @@ class AMDockVSRuntime(AppRuntime):
             scope=AMDOCKVS_SCOPE_ID,
             activate=True,
             extra_dirs=extra_dirs,
+            storage_mode="strata",
         )
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
 
-    def open_project(self, project_id: UUID | str, extra_dirs: list[str] | None = None) -> ProjectSummary:
+    def open_project(
+        self,
+        project_id: UUID | str,
+        extra_dirs: list[str] | None = None,
+        storage_mode: str = "strata",
+    ) -> ProjectSummary:
+        if storage_mode != "strata":
+            raise ValueError("AMDockVS projects require Strata storage.")
         self._validate_project_app_id(project_id)
-        context = self.workspace.open_project(project_id, extra_dirs=extra_dirs)
+        context = self.workspace.open_project(project_id, extra_dirs=extra_dirs, storage_mode="strata")
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
 
@@ -291,7 +303,10 @@ class AMDockVSRuntime(AppRuntime):
         description: str = "",
         tags: list[str] | None = None,
         extra_dirs: list[str] | None = None,
+        storage_mode: str = "strata",
     ) -> ProjectSummary:
+        if storage_mode != "strata":
+            raise ValueError("AMDockVS projects require Strata storage.")
         context = self.workspace.create_or_open_project(
             name=name,
             folder=folder,
@@ -300,15 +315,10 @@ class AMDockVSRuntime(AppRuntime):
             scope=AMDOCKVS_SCOPE_ID,
             activate=True,
             extra_dirs=extra_dirs,
+            storage_mode="strata",
         )
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
-
-    @property
-    def ligands_store(self):
-        """The row tools' view of the library. The shard tools build their own store."""
-        self._require_active_project()
-        return self._ligand_store
 
     def has_shards(self) -> bool:
         """Does the screening library live in shards? Read off the data, never declared:
@@ -334,103 +344,27 @@ class AMDockVSRuntime(AppRuntime):
         }
 
     def on_project_activated(self, context):
-        # Projects from before payloads keep file paths in their rows; they are refused, not
-        # migrated (D9 of the volumes plan). The path column is the format mark.
-        with self.workspace.project_db.get_session() as session:
-            columns = session.connection().exec_driver_sql(f"PRAGMA table_info({TABLE_MOLECULES});").fetchall()
-        if "stored_path" in {str(row[1]) for row in columns}:
-            name = getattr(context, "name", "") or context.path
-            self.close_project()
-            raise ValueError(
-                f"Project '{name}' was made by an older AMDockVS that kept molecules as files. "
-                "This version stores them inside the project and cannot open it: import its "
-                "molecules into a new project."
-            )
-        self._rekey_interactions()
-        self._rebuild_qsar_tables()
-        self._add_columns()
-        # ponytail: a no-op unless an import died before building them; then it blocks the open for
-        # as long as the build takes (~seconds per million rows). Run it off-thread if that bites.
-        ensure_molecule_indexes(self.workspace.project_db)
-        ensure_codes(self.workspace.project_db)
-        from amdockvs.project.storage import configure_strata_storage
+        from amdockvs.project.storage import open_strata_storage
 
-        configure_strata_storage(self.workspace.project_db)
-        # Built once per project: a feed asks the runtime where the ligands are, it does not ask
-        # the mode — there is no mode to ask.
-        self._ligand_store = DbStore(self.workspace.project_db)
+        self._check_qsar_models_schema()
+        open_strata_storage(self.workspace.project_db)
+        ensure_codes(self.workspace.project_db)
         set_default_project_root(Path(context.path).expanduser().resolve())
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
                 configuration.set_project_root(context.path)
         self._migrate_legacy_app_settings(self.amdock_configuration)
 
-    def _rekey_interactions(self) -> None:
-        """`interaction_results` keyed by docking result (before 2026-10) is dropped and made again
-        keyed by structures: rows computed from poses, computed again when asked for."""
-        from amdockvs.models import InteractionsResult
-
+    def _check_qsar_models_schema(self) -> None:
         db = self.workspace.project_db
-        with db.get_session() as session:
-            conn = session.connection()
-            columns = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_INTERACTION_RESULTS});").fetchall()
-            if "docking_result_id" not in {str(row[1]) for row in columns}:
-                return
-            conn.exec_driver_sql(f"DROP TABLE {TABLE_INTERACTION_RESULTS}")
-            session.commit()
-        InteractionsResult.__table__.create(db.engine)
-
-    def _add_columns(self) -> None:
-        """Columns a project made before them lacks: `docking_results.input_key` (2026-11). The box of an older
-        result is unknown; its key is its receptor payload (`legacy_input_key`), so skip_existing
-        still docks again a receptor prepared since, without docking the whole library again."""
-        added = (
-            (TABLE_DOCKING_RESULTS, "input_key", "VARCHAR NOT NULL DEFAULT ''",
-             "UPDATE {table} SET input_key = 'legacy:' || COALESCE(receptor_payload_id, 0)"),
-            # NULL on an older row: it was prepared before preparation had anything to report.
-            (TABLE_RECEPTOR_PREPS, "warnings", "VARCHAR", None),
-            (TABLE_DESCRIPTOR_BLOCKS, "payload_id", f"INTEGER REFERENCES {TABLE_PAYLOADS}(id)", None),
-            (TABLE_FINGERPRINTS, "payload_id", f"INTEGER REFERENCES {TABLE_PAYLOADS}(id)", None),
-            (TABLE_QSAR_MODELS, "model_payload_id", f"INTEGER REFERENCES {TABLE_PAYLOADS}(id)", None),
-        )
-        with self.workspace.project_db.get_session() as session:
-            conn = session.connection()
-            for table, column, kind, backfill in added:
-                columns = conn.exec_driver_sql(f"PRAGMA table_info({table});").fetchall()
-                if columns and column not in {str(row[1]) for row in columns}:
-                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-                    if backfill:
-                        conn.exec_driver_sql(backfill.format(table=table))
-                if columns and column.endswith("payload_id"):
-                    conn.exec_driver_sql(f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} ON {table} ({column})")
-            session.commit()
-
-    def _rebuild_qsar_tables(self) -> None:
-        """`qsar_models` without the registry columns (before 2026-10-30) is dropped and made again,
-        with its predictions: those models kept their split in a JSON blob the diagnostics no longer
-        read. Their files stay on disk; the models have to be trained again. A newer table that
-        only lacks ``ad_similarity`` gets the column."""
-        from amdockvs.models import QSARModelMemberRecord, QSARModelRecord, QSARPredictionRecord
-
-        db = self.workspace.project_db
-        with db.get_session() as session:
-            conn = session.connection()
+        with db.engine.connect() as conn:
             columns = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_QSAR_MODELS});").fetchall()
-            if "task" in {str(row[1]) for row in columns}:
-                predictions = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_QSAR_PREDICTIONS});").fetchall()
-                if "ad_similarity" not in {str(row[1]) for row in predictions}:  # added 2026-10-31
-                    conn.exec_driver_sql(f"ALTER TABLE {TABLE_QSAR_PREDICTIONS} ADD COLUMN ad_similarity FLOAT")
-                    session.commit()
-                return
-            for table in (TABLE_QSAR_PREDICTIONS, TABLE_QSAR_MODEL_MEMBERS, TABLE_QSAR_MODELS):
-                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
-            session.commit()
-        for record in (QSARModelRecord, QSARPredictionRecord, QSARModelMemberRecord):
-            record.__table__.create(db.engine)
+        if columns and "task" not in {row[1] for row in columns}:
+            self.close_project()
+            raise ValueError("The project's QSAR registry uses an older format. Open it with its original AMDockVS version.")
 
     def close_project(self):
         super().close_project()
-        self._ligand_store = None
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
                 configuration.set_project_root(None)
@@ -460,15 +394,6 @@ class AMDockVSRuntime(AppRuntime):
         return repair_if_idle(
             self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
         )
-
-    def migrate_payload_storage(self) -> int:
-        """Publish legacy project payloads in Strata with their existing IDs."""
-        from ms_flow.strata_payloads import migrate
-
-        self._require_active_project()
-        if self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
-            raise RuntimeError("Jobs are running. Migrate storage once they end.")
-        return migrate(self.workspace.project_db)
 
     def merge_containers(self) -> int:
         """The project's small containers (and those with retired shards) merged into few, role by
@@ -645,6 +570,9 @@ class AMDockVSRuntime(AppRuntime):
         executor = self._run_on(job, executor_name)
         if queue_behind:
             priority += self._behind(queue_behind, executor)
+        task_batch = job.task_batch_options(executor, max_inflight_tasks)
+        if not task_batch and autobatch and job.run_chunks is not None and executor != "thread":
+            task_batch = {"batch": 1, "batched": True, "autobatch": int(autobatch)}
         engine_ids[job_id] = workspace.submit(
             job.engine,
             job_params,
@@ -660,9 +588,7 @@ class AMDockVSRuntime(AppRuntime):
             max_cpu=max_job_cpu,
             priority=priority,
             **({"thread": True} if job.on_thread is not None and job.on_thread(job_params) else {}),
-            # ponytail: "thread" is the one executor of a chunk to a task; by name, as the engine may be a proxy.
-            **({"batch": 1, "batched": True, "autobatch": int(autobatch)}
-               if autobatch and job.run_chunks is not None and executor != "thread" else {}),
+            **task_batch,
         )
         if queue_behind:
             self._lanes()[job_id] = (queue_behind, executor, priority)
@@ -709,20 +635,20 @@ class AMDockVSRuntime(AppRuntime):
         return job_configs[self.workspace.project_db]
 
     def _recorded_job(self, job_id: str):
-        """The declaration of a job on record, and the executor it was sent to. Raises for one
+        """The declaration of a job on record and its submission options. Raises for one
         that cannot be submitted again (a declaration that is not module-level, or params that are
         not JSON)."""
         from ms_flow.engine.flow import named
 
         origin = self.workspace.origin(str(job_id))
         # a campaign (`ms_flow.campaign`) is a function, not a job declaration: None for it
-        return getattr(named(origin["job"]), "definition", None), origin["options"].get("executor")
+        return getattr(named(origin["job"]), "definition", None), origin["options"]
 
     def job_destinations(self, job_id: str) -> list[tuple[str, str]]:
         """`run_destinations` for a job on record: where it may be continued now. Nowhere for one
         that cannot be submitted again; a campaign, only to an active queue."""
         try:
-            job, was_on = self._recorded_job(job_id)
+            job, _ = self._recorded_job(job_id)
             if job is None:
                 return [(name, label) for name, label in self.run_destinations() if self.is_queue(name)]
             return self.run_destinations(job)
@@ -738,7 +664,8 @@ class AMDockVSRuntime(AppRuntime):
         """
         self._require_active_project()
         job_id = str(job_id)
-        job, was_on = self._recorded_job(job_id)
+        job, options = self._recorded_job(job_id)
+        was_on = options.get("executor")
         if job is None:  # a campaign: back to its queue, where what it has there is found again by its key
             executor = executor_name or was_on
             if not self.is_queue(executor):
@@ -753,7 +680,8 @@ class AMDockVSRuntime(AppRuntime):
         engine_ids = self._engine_ids()
         waits = [engine_ids[dep] for dep in self.resolve_job_dependencies(job) or ()
                  if dep in engine_ids and dep != job_id]
-        engine_ids[job_id] = self.workspace.move(job_id, executor, after=waits)
+        task_batch = job.task_batch_options(executor, options.get("window"))
+        engine_ids[job_id] = self.workspace.move(job_id, executor, after=waits, **task_batch)
         return job_id
 
     def _lanes(self) -> dict[str, tuple[str, str, int]]:

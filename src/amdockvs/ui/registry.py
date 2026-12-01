@@ -28,7 +28,6 @@ from amdockvs.ui.view_ids import (
     RECEPTOR_VIEW_ID,
     SELECTION_VIEW_ID,
     SHARDS_VIEW_ID,
-    SHARD_MOLECULES_VIEW_ID,
 )
 
 
@@ -65,8 +64,6 @@ TOOL_VIEW_IDS = frozenset(entry.view_id for entry in TOOLS)
 CATALOG_TABLES = (
     ("Receptors", RECEPTOR_VIEW_ID, "receptor.svg"),
     ("Ligands", LIGANDS_VIEW_ID, "ligands.svg"),
-    # The sharded library and the container inventory appear together.
-    ("Shard Molecules", SHARD_MOLECULES_VIEW_ID, "caffeine.svg"),
     ("Shards", SHARDS_VIEW_ID, "cloud.svg"),
     ("Molecules", MOLECULES_VIEW_ID, "catalog.svg"),
 )

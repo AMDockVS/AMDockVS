@@ -12,13 +12,12 @@ from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
 from uuid import uuid4
 
-from sqlmodel import select
 from ms_flow.selection import Selection
 
 from amdockvs.core.configuration import DEFAULT_P2RANK_BATCH_SIZE, DEFAULT_P2RANK_PROFILE, app_config
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_POCKET_PREDICTIONS
 from amdockvs.core.vocab import ComplexPurpose
-from amdockvs.models import BindingSite, ComplexRecord, MoleculeRecord
+from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.models.docking import box_error
 from amdockvs.core.payloads import molecule_payload_id, read_structure
 from amdockvs.binding_sites.boxes import box_from_coords
@@ -35,6 +34,12 @@ from amdockvs.binding_sites.p2rank import (
 from amdockvs.binding_sites.repository import set_active as set_active_site_row
 from amdockvs.binding_sites.repository import set_site_active as set_site_active_row
 from amdockvs.binding_sites.scopes import BindingSiteScope
+from amdockvs.project.strata_store import (
+    ROLE_RECEPTOR,
+    BindingSiteStore,
+    ComplexStore,
+    StrataMoleculeStore,
+)
 
 
 def defined_reference_ligands(extra_data: Any) -> list[str]:
@@ -123,13 +128,11 @@ class BindingSiteAPI:
         self.runtime._require_active_project()
         if scope.limit is not None and scope.limit <= 0:
             return
-        with self.runtime.workspace.project_db.get_session() as session:
-            statement = select(BindingSite)
-            if scope.molecule_id is not None:
-                statement = statement.where(BindingSite.molecule_id == int(scope.molecule_id))
-            if scope.source is not None:
-                statement = statement.where(BindingSite.source == str(scope.source))
-            rows = list(session.exec(statement.order_by(BindingSite.molecule_id, BindingSite.id)))
+        db = self.runtime.workspace.project_db
+        rows = BindingSiteStore(db).list_records(
+            molecule_id=scope.molecule_id,
+            source=scope.source,
+        )
         matched = 0
         for row in rows:
             if scope.run_id is not None and str((row.extra_data or {}).get("run_id") or "") != scope.run_id:
@@ -164,41 +167,36 @@ class BindingSiteAPI:
 
     def list_receptors(self) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            prediction_profiles: dict[int, str] = {}
-            prediction_rows = session.exec(
-                select(BindingSite)
-                .where(BindingSite.source == "p2rank")
-                .order_by(BindingSite.molecule_id, BindingSite.id.desc())
-            ).all()
-            for site in prediction_rows:
-                receptor_id = int(site.molecule_id or 0)
-                if receptor_id not in prediction_profiles:
-                    prediction_profiles[receptor_id] = str(
-                        dict(site.extra_data or {}).get("profile") or "default"
-                    )
-            rows = session.exec(
-                select(MoleculeRecord)
-                .where(MoleculeRecord.is_receptor == True)  # noqa: E712
-                .where(MoleculeRecord.excluded == False)  # noqa: E712
-                .where(MoleculeRecord.usage_class == "general")
-                .order_by(MoleculeRecord.name, MoleculeRecord.id)
-            ).all()
-            result = []
-            for row in rows:
-                defined_ligands = defined_reference_ligands(row.extra_data)
-                result.append(
-                    {
-                        "id": int(row.id or 0),
-                        "name": str(row.name or f"receptor_{int(row.id or 0)}"),
-                        "defined_ligands": defined_ligands,
-                        "has_defined_ligands": bool(defined_ligands),
-                        "p2rank_profile": prediction_profiles.get(
-                            int(row.id or 0),
-                            "default",
-                        ),
-                    }
+        db = self.runtime.workspace.project_db
+        prediction_profiles: dict[int, str] = {}
+        prediction_rows = BindingSiteStore(db).list_records(source="p2rank")
+        for site in sorted(prediction_rows, key=lambda s: (int(s.molecule_id or 0), -int(s.id or 0))):
+            receptor_id = int(site.molecule_id or 0)
+            if receptor_id not in prediction_profiles:
+                prediction_profiles[receptor_id] = str(
+                    dict(site.extra_data or {}).get("profile") or "default"
                 )
+        mol_recs = [
+            rec
+            for rec in StrataMoleculeStore(db).iter_records(role_mask_any=ROLE_RECEPTOR, include_excluded=False)
+            if str(rec.usage_class or "general") == "general"
+        ]
+        mol_recs.sort(key=lambda r: (str(r.name or ""), int(r.id or 0)))
+        result = []
+        for rec in mol_recs:
+            defined_ligands = defined_reference_ligands(rec.extra_data)
+            result.append(
+                {
+                    "id": int(rec.id or 0),
+                    "name": str(rec.name or f"receptor_{int(rec.id or 0)}"),
+                    "defined_ligands": defined_ligands,
+                    "has_defined_ligands": bool(defined_ligands),
+                    "p2rank_profile": prediction_profiles.get(
+                        int(rec.id or 0),
+                        "default",
+                    ),
+                }
+            )
         return result
 
     def plan_prediction(
@@ -240,23 +238,14 @@ class BindingSiteAPI:
         }
         missing: dict[int, str] = {}
         if normalized_ids:
-            with self.runtime.workspace.project_db.get_session() as session:
-                # The job's scope only reads receptors with coordinates; name the others here
-                # instead of letting them drop out of the run unexplained.
-                for row in session.exec(
-                    select(MoleculeRecord)
-                    .where(MoleculeRecord.id.in_(normalized_ids))
-                    .where(MoleculeRecord.has_3d == False)  # noqa: E712
-                ).all():
-                    missing[int(row.id)] = str(row.name or f"receptor_{int(row.id)}")
-                rows = session.exec(
-                    select(BindingSite)
-                    .where(BindingSite.source == "p2rank")
-                    .where(BindingSite.molecule_id.in_(normalized_ids))
-                    .order_by(BindingSite.molecule_id, BindingSite.id)
-                ).all()
-                for row in rows:
-                    by_receptor.setdefault(int(row.molecule_id), []).append(row)
+            db = self.runtime.workspace.project_db
+            # The job's scope only reads receptors with coordinates; name the others here
+            # instead of letting them drop out of the run unexplained.
+            for mid, molecule in StrataMoleculeStore(db).get_many(normalized_ids).items():
+                if not molecule.has_3d:
+                    missing[mid] = molecule.name or f"receptor_{mid}"
+            for row in BindingSiteStore(db).list_records(source="p2rank", molecule_ids=normalized_ids):
+                by_receptor.setdefault(int(row.molecule_id), []).append(row)
 
         recalculate: list[int] = []
         reused: list[int] = []
@@ -338,10 +327,9 @@ class BindingSiteAPI:
 
     def get_receptor(self, receptor_id: int) -> MoleculeRecord:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            row = session.get(MoleculeRecord, int(receptor_id))
-            if row is None or not bool(row.is_receptor):
-                raise ValueError(f"Receptor {receptor_id} does not exist.")
+        row = StrataMoleculeStore(self.runtime.workspace.project_db).get_record(int(receptor_id))
+        if row is None or not bool(row.is_receptor):
+            raise ValueError(f"Receptor {receptor_id} does not exist.")
         return row
 
     def predict(
@@ -465,49 +453,55 @@ class BindingSiteAPI:
         self.runtime._require_active_project()
         if (problem := box_error(center, size)) is not None:
             raise ValueError(problem)
-        with self.runtime.workspace.project_db.get_session() as session:
-            molecule = session.get(MoleculeRecord, int(molecule_id))
-            if molecule is None:
-                raise ValueError(f"Molecule {molecule_id} does not exist.")
-            site = None if binding_site_id is None else session.get(BindingSite, int(binding_site_id))
-            if site is None:
-                site = BindingSite(molecule_id=int(molecule_id))
-            elif int(site.molecule_id) != int(molecule_id):
-                raise ValueError(
-                    f"Binding site {binding_site_id} belongs to molecule {site.molecule_id}."
-                )
-            site.name = str(name or "")
-            site.source = str(source or "manual")
-            site.source_ref = str(source_ref or "")
-            site.center_x = float(center[0])
-            site.center_y = float(center[1])
-            site.center_z = float(center[2])
-            site.size_x = float(size[0])
-            site.size_y = float(size[1])
-            site.size_z = float(size[2])
-            site.extra_data = dict(extra_data or {})
-            session.add(site)
-            session.flush()
-            if set_active:
-                set_active_site_row(session, int(molecule_id), int(site.id))
-            session.commit()
-            session.refresh(site)
-            return site
+        db = self.runtime.workspace.project_db
+        molecule = StrataMoleculeStore(db).get_record(int(molecule_id))
+        if molecule is None:
+            raise ValueError(f"Molecule {molecule_id} does not exist.")
+        store = BindingSiteStore(db)
+        existing = None if binding_site_id is None else store.get(int(binding_site_id))
+        if existing is not None and int(existing.molecule_id) != int(molecule_id):
+            raise ValueError(
+                f"Binding site {binding_site_id} belongs to molecule {existing.molecule_id}."
+            )
+        row: dict[str, Any] = {
+            "molecule_id": int(molecule_id),
+            "is_active": bool(existing.is_active) if existing is not None else False,
+            "name": str(name or ""),
+            "source": str(source or "manual"),
+            "source_ref": str(source_ref or ""),
+            "center_x": float(center[0]),
+            "center_y": float(center[1]),
+            "center_z": float(center[2]),
+            "size_x": float(size[0]),
+            "size_y": float(size[1]),
+            "size_z": float(size[2]),
+            "flex_residues": list(existing.flex_residues or []) if existing is not None else [],
+            "extra_data": dict(extra_data or {}),
+        }
+        if existing is not None and existing.id is not None:
+            row["id"] = int(existing.id)
+        site_id = store.upsert([row])[0]
+        if set_active:
+            set_active_site_row(db, int(molecule_id), int(site_id))
+        saved = store.get(int(site_id))
+        assert saved is not None
+        return saved
 
     def reference_ligands(self, receptor_id: int) -> list[tuple[int, str]]:
         """(id, name) of the reference ligands that came with this receptor's structure: the
         co-crystal ligands its import paired with it. Library (screening) ligands never are,
         so this is the short, meaningful list to build a box from."""
         self.runtime._require_active_project()
-        statement = (
-            select(MoleculeRecord.id, MoleculeRecord.name)
-            .join(ComplexRecord, ComplexRecord.ligand_molecule_id == MoleculeRecord.id)
-            .where(ComplexRecord.receptor_molecule_id == int(receptor_id),
-                   ComplexRecord.purpose == ComplexPurpose.REFERENCE)
-            .order_by(MoleculeRecord.id)
+        db = self.runtime.workspace.project_db
+        complexes = ComplexStore(db).list_records(
+            receptor_molecule_id=int(receptor_id),
+            purposes=[ComplexPurpose.REFERENCE],
         )
-        with self.runtime.workspace.project_db.get_session() as session:
-            return [(int(mid), str(name or "")) for mid, name in session.exec(statement).all()]
+        lig_ids = sorted({int(c.ligand_molecule_id) for c in complexes if int(c.ligand_molecule_id or 0) > 0})
+        if not lig_ids:
+            return []
+        mols = StrataMoleculeStore(db).get_many(lig_ids)
+        return [(mid, str(mols[mid].name or "")) for mid in lig_ids if mid in mols]
 
     def suggest_box_from_ligand(
             self,
@@ -521,11 +515,11 @@ class BindingSiteAPI:
 
         `scale`/`padding` default to the configured geometry (settings > binding_sites)."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            ligand = session.get(MoleculeRecord, int(ligand_id))
-            if ligand is None:
-                raise ValueError(f"Molecule {ligand_id} does not exist.")
-            payload_id = molecule_payload_id(ligand)
+        db = self.runtime.workspace.project_db
+        ligand = StrataMoleculeStore(db).get_record(int(ligand_id))
+        if ligand is None:
+            raise ValueError(f"Molecule {ligand_id} does not exist.")
+        payload_id = molecule_payload_id(ligand)
         if payload_id is None:
             raise ValueError(f"Ligand {ligand_id} has no stored structure.")
         coords = _read_atom_coords(*read_structure(self.runtime, payload_id))
@@ -542,38 +536,35 @@ class BindingSiteAPI:
 
     def set_active_site(self, *, molecule_id: int, binding_site_id: int | None) -> None:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            molecule = session.get(MoleculeRecord, int(molecule_id))
-            if molecule is None:
-                raise ValueError(f"Molecule {molecule_id} does not exist.")
-            if binding_site_id is not None:
-                site = session.get(BindingSite, int(binding_site_id))
-                if site is None or int(site.molecule_id) != int(molecule_id):
-                    raise ValueError(
-                        f"Binding site {binding_site_id} does not belong to molecule {molecule_id}."
-                    )
-            set_active_site_row(session, int(molecule_id), binding_site_id)
-            session.commit()
+        db = self.runtime.workspace.project_db
+        molecule = StrataMoleculeStore(db).get_record(int(molecule_id))
+        if molecule is None:
+            raise ValueError(f"Molecule {molecule_id} does not exist.")
+        if binding_site_id is not None:
+            site = BindingSiteStore(db).get(int(binding_site_id))
+            if site is None or int(site.molecule_id) != int(molecule_id):
+                raise ValueError(
+                    f"Binding site {binding_site_id} does not belong to molecule {molecule_id}."
+                )
+        set_active_site_row(db, int(molecule_id), binding_site_id)
 
     def set_site_active(self, *, binding_site_id: int, active: bool) -> None:
         """Turn one site on or off on its own: several sites of a receptor may be active, and
         each of them is a docking target."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            if session.get(BindingSite, int(binding_site_id)) is None:
-                raise ValueError(f"Binding site {binding_site_id} does not exist.")
-            set_site_active_row(session, int(binding_site_id), bool(active))
-            session.commit()
+        db = self.runtime.workspace.project_db
+        if BindingSiteStore(db).get(int(binding_site_id)) is None:
+            raise ValueError(f"Binding site {binding_site_id} does not exist.")
+        set_site_active_row(db, int(binding_site_id), bool(active))
 
     def active_site_id(self, molecule_id: int) -> int | None:
         """The id of the molecule's active site, None without one."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return session.exec(
-                select(BindingSite.id)
-                .where(BindingSite.molecule_id == int(molecule_id))
-                .where(BindingSite.is_active == True)  # noqa: E712 - SQL expression
-            ).first()
+        sites = BindingSiteStore(self.runtime.workspace.project_db).list_records(
+            molecule_id=int(molecule_id),
+            is_active=True,
+        )
+        return int(sites[0].id) if sites and sites[0].id is not None else None
 
 
 __all__ = [

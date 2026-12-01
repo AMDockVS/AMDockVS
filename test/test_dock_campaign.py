@@ -54,28 +54,24 @@ def test_the_far_stages_rank_read_poses_and_send_the_reference_best_to_the_off_t
 
 
 def test_what_comes_back_twice_is_written_once(tmp_path):
-    from sqlmodel import select
-
     from amdockvs.docking.campaign import CampaignWriter
     from amdockvs.docking.results.repository import docking_run_id
     from amdockvs.docking.results.dataset import state_key
-    from amdockvs.models import DockingResultRecord, ImportBatch, MoleculeRecord, ScreeningTarget
-    from amdockvs.screening.campaign import done_shards
+    from amdockvs.models import ImportBatch, MoleculeRecord
+    from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
+    from amdockvs.screening.campaign import done_shards, plan_targets
     from amdockvs.runtime import AMDockVSRuntime
     from catalog_seed import seed_library
-    from amdockvs.screening.campaign import plan_targets
+    from strata_seed import strata_add
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="campaign-writer", folder=tmp_path)
     try:
         db = runtime.workspace.project_db
-        with db.get_session() as session:
-            batch = ImportBatch(source="lib.smi", quick_hash="lib", kind="shards")
-            receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
-            session.add_all([batch, receptor])
-            session.flush()
-            session.commit()
-            receptor_id, batch_id = int(receptor.id), int(batch.id)
+        batch = ImportBatch(source="lib.smi", quick_hash="lib", kind="shards")
+        receptor = MoleculeRecord(name="R", molecule_type="protein", is_receptor=True)
+        strata_add(db, batch, receptor)
+        receptor_id, batch_id = int(receptor.id), int(batch.id)
         _file_id, (shard_id,) = seed_library(db, tmp_path, scope=batch_id, records=2)
         runs = {run_id: docking_run_id(db, run_id=run_id, engine="vina", run_kind="screening", protocol={"hash": "p"})
                 for run_id in ("r1", "r2")}
@@ -94,15 +90,14 @@ def test_what_comes_back_twice_is_written_once(tmp_path):
                    hit_poses(element)]
 
         for run_id in ("r1", "r1", "r2"):  # a campaign submitted again sends it all again, maybe as another run
-            writer = CampaignWriter(project_db=db, hit_cap=2, hit_threshold=-6.0, run_id=run_id, engine="vina",
+            writer = CampaignWriter(project_db=db, run_id=run_id, engine="vina",
                                     protocol_hash="p")
             writer.write(results)
             writer.finish()
 
-        with db.get_session() as session:
-            results = session.exec(select(DockingResultRecord)).all()
-            imported = {t.docking_run_id: t.imported for t in session.exec(select(ScreeningTarget)).all()}
-        assert sorted(row.docking_run_id for row in results) == [runs["r2"]] * 2  # moved, not copied
+        stored_results = [DockingResultStore.to_record(r) for r in DockingResultStore(db).list()]
+        imported = {int(t["docking_run_id"]): int(t["imported"]) for t in ScreeningTargetStore(db).list()}
+        assert sorted(row.docking_run_id for row in stored_results) == [runs["r2"]] * 2  # moved, not copied
         # The shard is done once, whichever run sent it back: the fragment stayed there, so
         # nothing of it is in the catalog here.
         assert done_shards(db, key) == {shard_id}
@@ -112,22 +107,20 @@ def test_what_comes_back_twice_is_written_once(tmp_path):
 
 
 def test_an_old_project_gets_the_columns_added_since(tmp_path):
+    """In Strata-only mode, `receptor_preps` is an Arrow DeltaCollection with `warnings` in its schema."""
+    from amdockvs.project.strata_store import RECEPTOR_PREP_SCHEMA, ReceptorPrepStore
     from amdockvs.runtime import AMDockVSRuntime
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="digests", folder=tmp_path)
-    added = {"receptor_preps": "warnings"}
     try:
-        with runtime.workspace.project_db.get_session() as session:
-            conn = session.connection()
-            for table, column in added.items():
-                conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
-            session.commit()
-        runtime._add_columns()
-        with runtime.workspace.project_db.get_session() as session:
-            for table, column in added.items():
-                columns = session.connection().exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
-                assert column in {str(row[1]) for row in columns}
+        db = runtime.workspace.project_db
+        assert "warnings" in RECEPTOR_PREP_SCHEMA.names
+        store = ReceptorPrepStore(db)
+        assert "warnings" in store.table().schema.names
+        store.upsert([{"receptor_molecule_id": 1, "family": "ad4", "warnings": "missing residue"}])
+        [row] = store.list(receptor_molecule_id=1)
+        assert row["warnings"] == "missing residue"
     finally:
         runtime.close_project()
 

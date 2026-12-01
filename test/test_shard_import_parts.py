@@ -41,7 +41,7 @@ def _library(folder: Path, name: str, smiles) -> Path:
     return path
 
 
-def _job(rt, files, *, run="r1", shard_size=4, prefilter=None, strata=False):
+def _job(rt, files, *, run="r1", shard_size=4, prefilter=None, strata=False, **options):
     """(params, config, chunks) of the import, as the job would plan them."""
     db = rt.workspace.project_db
     gen = catalog.active_generation_id(db)  # an import writes into the active one, as the API does
@@ -49,7 +49,7 @@ def _job(rt, files, *, run="r1", shard_size=4, prefilter=None, strata=False):
         gen = catalog.create_generation(db, step="import", folder=rt.get_project_resource_path(RESOURCE_SHARDS))
         catalog.activate_generation(db, gen)
     params = {"file_paths": [str(f) for f in files], "batch_size": shard_size, "generation_id": gen, "run": run,
-              "import_batch_ids": register_batches(db, files, kind="shards")}
+              "import_batch_ids": register_batches(db, files, kind="shards"), **options}
     if prefilter:
         params["prefilter"] = prefilter
     if strata:
@@ -100,15 +100,28 @@ def test_ids_do_not_depend_on_completion_order(make_runtime, tmp_path, monkeypat
 
 @pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
 def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monkeypatch, strata):
+    from amdockvs.io import loaders
+
     monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 3)
     rt = make_runtime()
     db = rt.workspace.project_db
-    params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", SMILES)], strata=strata)
+    source = _library(tmp_path / "src", "a.smi", SMILES)
+    manifest = {"source_versions": {str(source): loaders.source_version(source)},
+                "span_records": 3, "span_bytes": jobs.SHARD_MAX_BYTES} if strata else {}
+    params, config, chunks = _job(rt, [source], strata=strata, **manifest)
     _commit(params, config, [write_ligand_span(chunk) for chunk in chunks[:2]], finish=False)  # killed
     assert len(_records(db)[0]) == 6
     # the resumed job runs every task again (the in-flight ones, and some done ones): same part ids
     ids = {row.id: row.strata_id for row in rt.shards.molecule_index().page(0, 20)}
-    resumed = jobs.shard_ligand_chunks(params, config)
+    if strata:
+        def rescan(**kwargs):
+            pytest.fail("resume opened the source planner despite having a manifest")
+
+        monkeypatch.setattr(loaders, "iter_record_offsets", rescan)
+        monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 9)
+        monkeypatch.setattr(jobs, "SHARD_MAX_BYTES", 1)
+    resumed = list(jobs.shard_ligand_chunks(params, config))
+    assert resumed == chunks
     _commit(params, config, [write_ligand_span(chunk) for chunk in resumed])
     records, _ranges = _records(db)
     assert [r[1] for r in records] == list(range(10))
@@ -118,6 +131,27 @@ def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monk
     assert set(current.values()) == (set(range(1, 11)) if strata else {None})
     shard_dir = Path(rt.get_project_resource_path(RESOURCE_SHARDS))
     assert not [p for p in shard_dir.iterdir() if p.name.startswith(".part-")]  # no part is left behind
+
+
+def test_shard_manifest_rejects_a_replaced_source(make_runtime, tmp_path):
+    rt = make_runtime()
+    source = _library(tmp_path / "src", "a.smi", SMILES)
+    with pytest.raises(ValueError, match="span_size"):
+        rt.loader.shard_ligands([source], shard_size=1, span_size=32768, executor_name="thread")
+    [job] = rt.loader.shard_ligands([source], span_size=4, executor_name="thread")
+    assert rt.wait_for_jobs([job], timeout_s=60)[job].status == "completed"
+    params = rt.workspace.origin(job)["params"]
+    config = {"project_db": rt.workspace.project_db, "project_resources": rt.workspace.get_project_resource_map()}
+    chunks = list(jobs.shard_ligand_chunks(params, config))
+    assert [chunk["span_count"] for chunk in chunks] == [4, 4, 2]
+
+    replacement = source.with_name("replacement.smi")
+    replacement.write_text(source.read_text().replace("CCO", "CCN", 1))
+    replacement.replace(source)
+    with pytest.raises(ValueError, match="Import source changed"):
+        list(jobs.shard_ligand_chunks(params, config))
+    with pytest.raises(ValueError, match="Import source changed"):
+        write_ligand_span(chunks[0])
 
 
 def test_fan_out_over_the_limit_is_a_listed_drop(make_runtime, tmp_path):

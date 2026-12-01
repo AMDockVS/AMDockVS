@@ -27,15 +27,8 @@ def runtime(tmp_path, monkeypatch):
 
 
 def _import(runtime, path):
-    from sqlmodel import select
-
-    from amdockvs.core.payloads import molecule_payload_id, read_structure
-    from amdockvs.models import MoleculeRecord
-
-    runtime.wait_for_jobs(list(runtime.loader.load_ligands([path], executor_name="thread")), timeout_s=60)
-    with runtime.workspace.project_db.get_session() as session:
-        rows = session.exec(select(MoleculeRecord)).all()
-    return [(row, *read_structure(runtime.workspace.project_db, molecule_payload_id(row))) for row in rows]
+    runtime.wait_for_jobs(runtime.loader.load_ligands([path], executor_name="thread"), timeout_s=60)
+    return [row.structure for row in runtime.shards.molecule_index().page(0, 10)]
 
 
 def _gz(source, tmp_path):
@@ -77,9 +70,9 @@ def test_ccd_component_imports_as_a_readable_sdf(runtime, tmp_path, compressed):
     rows = _import(runtime, _gz(source, tmp_path) if compressed else source)
 
     assert len(rows) == 1
-    row, text, kind = rows[0]
-    assert kind == "sdf" and row.n_atoms == 26
-    mol = Chem.MolFromMolBlock(text)
+    data, kind = rows[0]
+    assert kind == "sdf"
+    mol = Chem.MolFromMolBlock(data.decode())
     assert mol is not None and mol.GetNumHeavyAtoms() == 26
 
 

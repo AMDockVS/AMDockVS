@@ -1,10 +1,4 @@
-"""Which catalog table the docking studio borrows for its ligand step.
-
-Two independent questions decide it: the experiment (docking screens the general library,
-redocking re-docks the reference cocrystals) and the project (rows in `vs`, shards in
-`htpvs`). Only their combination sends the step to the Shards table. Getting this wrong is
-silent: the panel would narrow a docking by shard row ids, which are not molecule ids.
-"""
+"""The native Ligands tab follows every docking scope."""
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +12,7 @@ from amdockvs.runtime import AMDockVSRuntime  # noqa: F401  (pydantic before PyS
 pytest.importorskip("PySide6")
 
 from amdockvs.ui.tools.docking.scope_panel import ScopePanel
-from amdockvs.ui.view_ids import LIGANDS_VIEW_ID, SHARDS_VIEW_ID
+from amdockvs.ui.view_ids import LIGANDS_VIEW_ID
 
 
 class _Panel(ScopePanel):
@@ -31,18 +25,18 @@ class _Panel(ScopePanel):
 
 
 @pytest.mark.parametrize(
-    "mode, run_kind, view_id",
+    "mode, run_kind, sharded",
     [
-        ("htpvs", "docking", SHARDS_VIEW_ID),
-        ("htpvs", "redocking", LIGANDS_VIEW_ID),  # reference ligands are rows in both modes
-        ("vs", "docking", LIGANDS_VIEW_ID),
-        ("vs", "redocking", LIGANDS_VIEW_ID),
+        ("htpvs", "docking", True),
+        ("htpvs", "redocking", False),
+        ("vs", "docking", False),
+        ("vs", "redocking", False),
     ],
 )
-def test_ligand_table_follows_experiment_and_library(mode, run_kind, view_id):
+def test_ligand_table_follows_experiment_and_library(mode, run_kind, sharded):
     panel = _Panel(mode, run_kind)
-    assert panel._ligand_view_id() == view_id
-    assert panel._ligand_scope_is_sharded() is (view_id == SHARDS_VIEW_ID)
+    assert panel._ligand_view_id() == LIGANDS_VIEW_ID
+    assert panel._ligand_scope_is_sharded() is sharded
 
 
 def test_a_sharded_project_can_dock_its_rows():

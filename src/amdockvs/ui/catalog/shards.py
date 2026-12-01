@@ -6,7 +6,6 @@ from ms_flow.core.data.catalog import SOURCE
 from ms_flow.core.database.project_models import CatalogFile
 
 from amdockvs.ui.catalog.common import BoundTableWidget, batch_columns
-from amdockvs.ui.catalog.shard_molecules import ShardMoleculesWidget
 from ms_components.ms_table import (
     AlignHint,
     ColumnDef,
@@ -17,7 +16,7 @@ from ms_components.ms_table import (
     TableConfig,
     TableLoadMode,
 )
-from amdockvs.ui.view_ids import SHARDS_VIEW_ID, SHARD_MOLECULES_VIEW_ID
+from amdockvs.ui.view_ids import SHARDS_VIEW_ID
 
 
 def _shard_table_config() -> TableConfig:
@@ -93,11 +92,6 @@ def register_shards_workspace(window) -> None:
         SHARDS_VIEW_ID,
         "Shards",
         lambda: ShardsWidget(runtime=window.runtime, parent=window.central_widget),
-    )
-    window.register_main_view(
-        SHARD_MOLECULES_VIEW_ID,
-        "Shard Molecules",
-        lambda: ShardMoleculesWidget(runtime=window.runtime, parent=window.central_widget),
     )
 
 

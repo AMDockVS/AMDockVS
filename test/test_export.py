@@ -36,12 +36,16 @@ def test_poses_leave_as_one_sdf_with_their_scores(tmp_path):
 def test_structures_leave_as_files_or_as_a_zip(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
     items = [("rec 1", seed_payload(store, "ATOM A\n", "pdb")), ("rec 1", seed_payload(store, "ATOM B\n", "pdb")),
-             ("lig", seed_payload(store, "ROOT\n", "pdbqt")), ("gone", 999)]
+             ("lig", seed_payload(store, "ROOT\n", "pdbqt")), ("gone", 999),
+             ("library ligand", (b"CCO library ligand\n", "smi"))]
 
-    assert export_structures(store.payloads, items, tmp_path / "files") == 3
-    assert sorted(p.name for p in (tmp_path / "files").iterdir()) == ["lig.pdbqt", f"rec_1.pdb", f"rec_1_{items[1][1]}.pdb"]
+    assert export_structures(store.payloads, items, tmp_path / "files") == 4
+    assert sorted(p.name for p in (tmp_path / "files").iterdir()) == [
+        "library_ligand.smi", "lig.pdbqt", "rec_1.pdb", f"rec_1_{items[1][1]}.pdb",
+    ]
 
-    assert export_structures(store.payloads, items, tmp_path / "sel.zip") == 3
+    assert export_structures(store.payloads, items, tmp_path / "sel.zip") == 4
     with zipfile.ZipFile(tmp_path / "sel.zip") as archive:
         assert archive.read("lig.pdbqt") == b"ROOT\n"
-        assert len(archive.namelist()) == 3
+        assert archive.read("library_ligand.smi") == b"CCO library ligand\n"
+        assert len(archive.namelist()) == 4

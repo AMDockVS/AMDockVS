@@ -8,11 +8,13 @@ from typing import Any, Iterator
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
-from ms_flow.sinks import catalog_sink, graph_sink
+from ms_flow.sinks import catalog_sink
 from amdockvs.core.jobs import job
+from amdockvs.project.strata_query import strata_pages
+from amdockvs.project.strata_sinks import strata_graph_handler
 from amdockvs.qsar.tasks import (
     _ALERT_COLUMNS,
-    DESCRIPTOR_COLUMNS,
+    PREDICTION_COLUMNS,
     calculate_alerts_batch,
     calculate_descriptor_batch,
     predict_rows_task,
@@ -25,11 +27,11 @@ from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
     TABLE_DESCRIPTOR_BLOCKS,
-    TABLE_DESCRIPTORS,
     TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
 )
 from amdockvs.core.paths import set_default_project_root
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models import (
     DescriptorBlockRecord,
     FingerprintRecord,
@@ -41,7 +43,7 @@ from amdockvs.models import (
 )
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.io.shards import shard_number
-from amdockvs.molecules.storage import ShardStore, as_store, store_from_config
+from amdockvs.molecules.storage import ShardStore
 from amdockvs.models.descriptors import FingerprintType
 from amdockvs.project.sets import molecule_set_spec, prepared_molecules_spec
 
@@ -62,12 +64,12 @@ class DescriptorJobParams(BaseModel):
     molecule_ids: list[int] | None = None
 
 
-DESCRIPTOR_GRAPH_OUTPUT = graph_sink(
+DESCRIPTOR_GRAPH_OUTPUT = strata_graph_handler(
     nodes=(
         {
             "name": "molecules",
             "model": MoleculeRecord,
-            "columns": ["id", *DESCRIPTOR_COLUMNS],
+            "columns": ["id", *BASIC_DESCRIPTOR_FIELDS],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
             "validate_model": False,
@@ -97,7 +99,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
 
     Membership, preparation and "already has this fingerprint" live in other tables and go as
     subqueries; nothing library-sized is materialised in Python. Counting and iterating come from
-    this same spec (`db_count` / `db_pages`), which is what keeps `total_chunks` and the feed
+    this same spec (`strata_count` / `strata_pages`), which is what keeps `total_chunks` and the feed
     from disagreeing.
     """
     filters = dict(params.molecule_filters or {})
@@ -155,12 +157,10 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     )
 
 
-def _iter_descriptor_batches(source, params: DescriptorJobParams) -> Iterator[dict[str, list[dict[str, Any]]]]:
-    """`source` is the ligand store or the project db."""
+def _iter_descriptor_batches(project_db, params: DescriptorJobParams) -> Iterator[dict[str, Any]]:
     batch_size = max(1, int(params.batch_size))
     fp_spec = {"radius": int(params.fp_radius), "nbits": int(params.fp_nbits)} if params.compute_fingerprints else None
-    store = as_store(source)
-    rows = with_structures(store.project_db, store.iter_rows(scope_spec(params), batch_size=batch_size))
+    rows = with_structures(project_db, strata_pages(project_db, scope_spec(params), page_size=batch_size))
     for batch in batched(rows, batch_size):
         items = [
             {"molecule_id": int(row["id"]), "structure": row["structure"], "structure_kind": row["structure_kind"]}
@@ -175,7 +175,7 @@ def _iter_descriptor_batches(source, params: DescriptorJobParams) -> Iterator[di
     params_model=DescriptorJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=DESCRIPTOR_GRAPH_OUTPUT,
+    result_handler_factory=DESCRIPTOR_GRAPH_OUTPUT,
 )
 def calculate_molecule_descriptors_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     parsed = DescriptorJobParams(**params)
@@ -183,10 +183,10 @@ def calculate_molecule_descriptors_job(params: dict, config: dict | None = None)
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("calculate_molecule_descriptors_job requires project_db in config.")
-    yield from _iter_descriptor_batches(store_from_config(config_map), parsed)
+    yield from _iter_descriptor_batches(project_db, parsed)
 
 
-ALERTS_GRAPH_OUTPUT = graph_sink(
+ALERTS_GRAPH_OUTPUT = strata_graph_handler(
     nodes=(
         {
             "name": "molecules",
@@ -215,15 +215,16 @@ ALERTS_GRAPH_OUTPUT = graph_sink(
     params_model=DescriptorJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=ALERTS_GRAPH_OUTPUT,
+    result_handler_factory=ALERTS_GRAPH_OUTPUT,
 )
 def calculate_molecule_alerts_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     """PAINS and identity keys on demand: a library import leaves them out (~80 % of its chemistry)."""
     parsed = DescriptorJobParams(**{**params, "alerts": True, "compute_fingerprints": False})
     config_map = dict(config or {})
-    if config_map.get("project_db") is None:
+    project_db = config_map.get("project_db")
+    if project_db is None:
         raise ValueError("calculate_molecule_alerts_job requires project_db in config.")
-    yield from _iter_descriptor_batches(store_from_config(config_map), parsed)
+    yield from _iter_descriptor_batches(project_db, parsed)
 
 
 class ShardPredictJobParams(BaseModel):
@@ -273,7 +274,7 @@ class TrainJobParams(BaseModel):
     specs: list[dict[str, Any]]
 
 
-TRAIN_GRAPH_OUTPUT = graph_sink(
+TRAIN_GRAPH_OUTPUT = strata_graph_handler(
     nodes=(
         {"name": "qsar_models", "model": QSARModelRecord, "validate_model": False},
         {
@@ -302,7 +303,7 @@ def _train_label(payload: dict) -> str:
     params_model=TrainJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=TRAIN_GRAPH_OUTPUT,
+    result_handler_factory=TRAIN_GRAPH_OUTPUT,
     task_label=_train_label,
     relative_paths=True,
 )
@@ -318,16 +319,15 @@ def train_models_job(params: dict, config: dict | None = None) -> Iterator[dict]
     if project_db is None:
         raise ValueError("train_models_job requires project_db in config.")
     split = dict(np.load(parsed.data_path, allow_pickle=False))
-    with project_db.get_session() as session:
-        kept, rows, names = design_matrix(
-            session, split["ids"].tolist(), kind=parsed.feature_kind, names=parsed.feature_names,
-            fp_radius=parsed.fp_radius, fp_nbits=parsed.fp_nbits, project_db=project_db,
-        )
-        is_test = dict(zip(split["ids"].tolist(), split["is_test"].tolist()))
-        train_ids = [mid for mid in kept if not is_test[mid]]
-        # the applicability domain is measured in the model's own bits, else in ECFP4
-        ad_radius, ad_nbits = (parsed.fp_radius, parsed.fp_nbits) if parsed.feature_kind == "ecfp4" else (2, 2048)
-        ad_fps = fingerprint_matrix(session, train_ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db)
+    kept, rows, names = design_matrix(
+        project_db, split["ids"].tolist(), kind=parsed.feature_kind, names=parsed.feature_names,
+        fp_radius=parsed.fp_radius, fp_nbits=parsed.fp_nbits, project_db=project_db,
+    )
+    is_test = dict(zip(split["ids"].tolist(), split["is_test"].tolist()))
+    train_ids = [mid for mid in kept if not is_test[mid]]
+    # the applicability domain is measured in the model's own bits, else in ECFP4
+    ad_radius, ad_nbits = (parsed.fp_radius, parsed.fp_nbits) if parsed.feature_kind == "ecfp4" else (2, 2048)
+    ad_fps = fingerprint_matrix(project_db, train_ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db)
     if len(kept) < 2:
         raise ValueError(f"Only {len(kept)} of {split['ids'].size} labeled molecules have {parsed.feature_kind} "
                          "features; a model needs at least two.")
@@ -353,12 +353,12 @@ class PredictRowsJobParams(DescriptorJobParams):
     model_path: str
 
 
-PREDICT_ROWS_OUTPUT = graph_sink(
+PREDICT_ROWS_OUTPUT = strata_graph_handler(
     nodes=(
         {
             "name": "qsar_predictions",
             "model": QSARPredictionRecord,
-            "columns": ["molecule_id", "model_id", "value", "confidence", "positive_probability", "ad_similarity"],
+            "columns": ["molecule_id", "model_id", *PREDICTION_COLUMNS],
             "write_mode": "upsert",
             "conflict_keys": ["molecule_id", "model_id"],
             "validate_model": False,
@@ -373,14 +373,15 @@ PREDICT_ROWS_OUTPUT = graph_sink(
     params_model=PredictRowsJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=PREDICT_ROWS_OUTPUT,
+    result_handler_factory=PREDICT_ROWS_OUTPUT,
 )
 def predict_rows_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     """A model over the molecules of the database, a batch per task; scoring again replaces."""
     parsed = PredictRowsJobParams(**params)
     config_map = dict(config or {})
-    if config_map.get("project_db") is None:
+    project_db = config_map.get("project_db")
+    if project_db is None:
         raise ValueError("predict_rows_job requires project_db in config.")
     model_path = worker_file(parsed.model_path)
-    for batch in _iter_descriptor_batches(store_from_config(config_map), parsed):
+    for batch in _iter_descriptor_batches(project_db, parsed):
         yield {"items": batch["items"], "model_id": parsed.model_id, "model_path": model_path}

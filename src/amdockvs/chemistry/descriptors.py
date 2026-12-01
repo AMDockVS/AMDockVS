@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Collection
 
 from amdockvs.chemistry.structures import mol_from_bytes
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS, EMPTY_DESCRIPTORS
 
 
 def canonical_smiles(mol) -> str:
@@ -23,13 +24,6 @@ def inchikey(mol) -> str:
         return str(Chem.MolToInchiKey(mol) or "")
     except Exception:
         return ""
-
-
-# The keys `calculate_basic_descriptors` returns; Build writes them back with `n_atoms`.
-BASIC_DESCRIPTOR_FIELDS = (
-    "mw", "logp", "hbd", "hba", "tpsa", "rotatable_bonds", "fragment_count", "ring_count",
-    "aromatic_ring_count", "hetero_atom_count", "heavy_atom_count", "formal_charge", "fraction_csp3",
-)
 
 
 # The costly three: logP ~160 µs, rotatable bonds ~65 and HBA ~27 of the ~280 µs all thirteen
@@ -126,19 +120,7 @@ def calculate_descriptor_rows(items: list[dict], *, fingerprint: dict | None = N
         molecule_id = int(item.get("molecule_id") or 0)
         row = {
             "molecule_id": molecule_id,
-            "mw": None,
-            "logp": None,
-            "hbd": None,
-            "hba": None,
-            "tpsa": None,
-            "rotatable_bonds": None,
-            "fragment_count": None,
-            "ring_count": None,
-            "aromatic_ring_count": None,
-            "hetero_atom_count": None,
-            "heavy_atom_count": None,
-            "formal_charge": None,
-            "fraction_csp3": None,
+            **EMPTY_DESCRIPTORS,
             "status": "completed",
             "error": "",
             "metadata_json": "{}",

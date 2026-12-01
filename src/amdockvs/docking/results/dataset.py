@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 import pyarrow as pa
+from ms_flow.collection_schema import arrow_schema, compile_columns
 
 from amdockvs.core.paths import get_default_project_root
+from amdockvs.core.record_fields import DockingScore
 from amdockvs.docking.results.metrics import SCORE_METRICS
 
 RESULT_DATASET_FORMAT = "amdock-docking-results-arrows-v1"
@@ -57,14 +59,15 @@ def result_roles(key: str) -> tuple[str, str]:
     return payload_role(key), summary_role(key)
 
 
+_SCORE_SCHEMA = arrow_schema(compile_columns(DockingScore))
 RESULT_SCHEMA = pa.schema([
     pa.field("ligand_id", pa.int64(), nullable=False),
     # Ligand ids restart in every import: with the shard id a row's ligand is unique.
     pa.field("shard_id", pa.int64(), nullable=False),
-    pa.field("docking_run_id", pa.int64(), nullable=False),
+    _SCORE_SCHEMA.field("docking_run_id"),
     pa.field("receptor_id", pa.int64(), nullable=False),
-    pa.field("score", pa.float64()),
-    pa.field("score_type", pa.string(), nullable=False),
+    _SCORE_SCHEMA.field("score"),
+    _SCORE_SCHEMA.field("score_type"),
     pa.field("status", pa.string(), nullable=False),
     pa.field("engine", pa.string(), nullable=False),
     pa.field("has_pose", pa.bool_(), nullable=False),

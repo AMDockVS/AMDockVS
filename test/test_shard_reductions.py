@@ -35,14 +35,48 @@ def _completed(runtime, job_id) -> None:
 
 
 def _ligands(runtime) -> dict[int, MoleculeRecord]:
-    with runtime.workspace.project_db.get_session() as session:
-        return {int(m.id): m for m in session.exec(select(MoleculeRecord))}
+    from strata_seed import strata_all_molecules
+
+    return {int(m.id): m for m in strata_all_molecules(runtime.workspace.project_db)}
 
 
 def test_shard_key_round_trips():
     key = shard_key(7, 12345)
     assert split_shard_key(key) == (7, 12345) and is_shard_key(key)
     assert not is_shard_key(12345)  # a molecule row id
+
+
+def test_shard_predictions_reads_batched_strata_containers(runtime):
+    import pyarrow as pa
+    from ms_flow.core.data import catalog, container, shard
+
+    db = runtime.workspace.project_db
+    shards = list(catalog.shards(db))
+    assert len(shards) >= 2
+    role = "prediction:1"
+    with catalog.ContainerWriter(
+        db,
+        runtime.active_context.path / "data" / "qsar" / "predictions" / "1",
+        generation_id=shards[0]["generation_id"],
+        role=role,
+        prefix="prediction:",
+    ) as writer:
+        for idx, sh in enumerate(shards):
+            part_path = runtime.active_context.path / "tmp" / f"pred_{idx}.arrows"
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            key = shard_key(sh["scope"], sh["base_id"])
+            tbl = pa.table({"key": [key], "value": [0.5 + idx]})
+            app = container.Appender.create(part_path, tbl.schema, app={"format": shard.TABLE_FORMAT}, durable=False)
+            app.commit([container.encode(tbl.schema, tbl.to_batches(), dict(
+                base_id=int(sh["base_id"]), slot_count=1, n_records=1, origin=int(sh["id"]),
+            ))])
+            receipt = catalog.file_row(part_path, generation_id=sh["generation_id"], role=role, part=f"p:{idx}")
+            writer.commit_parts([receipt])
+
+    frame = runtime.qsar.shard_predictions(model=1)
+    assert sorted(frame["value"].tolist()) == [0.5 + i for i in range(len(shards))]
+    stored = list(catalog.shards(db, catalog.shard_spec(role=role)))
+    assert len(stored) == len(shards) and all(s["path"].endswith(".arrows") for s in stored)
 
 
 def test_clustering_the_shards_promotes_only_the_representatives(runtime):
@@ -82,7 +116,7 @@ def test_qsar_scores_the_shards_by_reference_and_promotes_the_cut(runtime, tmp_p
     # The same molecules as rows (another order: another file), measured, to train on.
     training = tmp_path / "training.smi"
     training.write_text("".join(f"{smi} t_{name}\n" for name, smi in reversed(LIBRARY)), encoding="utf-8")
-    runtime.wait_for_jobs(runtime.loader.load_ligands([training], executor_name="thread"), timeout_s=300)
+    runtime.wait_for_jobs(runtime.loader.load_ligands([training], primary_context="reference", executor_name="thread"), timeout_s=300)
     table = tmp_path / "activities.csv"
     table.write_text("smiles,value\n" + "".join(
         f"{smi},{4 + Crippen.MolLogP(Chem.MolFromSmiles(smi)):.3f}\n" for _name, smi in LIBRARY), encoding="utf-8")
@@ -96,7 +130,7 @@ def test_qsar_scores_the_shards_by_reference_and_promotes_the_cut(runtime, tmp_p
 
     _completed(runtime, runtime.qsar.predict_shards(model=model, executor_name="thread"))
     project = runtime.active_context.path
-    assert list((project / "datos/qsar/predicciones" / str(model.id)).rglob("*.arrows"))
+    assert list((project / "data/qsar/predictions" / str(model.id)).rglob("*.arrows"))
     assert not list((project / "models").rglob("*.parquet"))
     frame = runtime.qsar.shard_predictions(model=model)
     assert len(frame) == len(LIBRARY) and all(is_shard_key(k) for k in frame["key"])

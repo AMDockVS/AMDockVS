@@ -406,7 +406,8 @@ def test_amdock_ui_domain_views_show_docking_summaries(tmp_path, monkeypatch):
             runtime.docking.prepare_receptors(batch_size=1, executor_name="thread"),
         ]
         runtime.wait_for_jobs(prep_jobs, timeout_s=120)
-        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1, executor_name="thread")
+        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1,
+                                          executor_name="thread", hit_threshold=100.0, hit_cap=4)
         runtime.wait_for_jobs([docking_job], timeout_s=120)
 
         window = AMDockVSMainWindow(runtime=runtime)
@@ -604,22 +605,23 @@ def test_amdock_ui_can_create_ligand_set_from_table_selection(tmp_path, monkeypa
         widget.show()
         app.processEvents()
         assert widget.table is not None
+        _pump_until(app, lambda: widget.table._model.get_raw_object(0) is not None)
         widget.table._table.selectAll()
         app.processEvents()
 
         shown_messages: list[str] = []
         monkeypatch.setattr(
-            "amdockvs.ui.catalog.ligands.QInputDialog.getText",
+            "amdockvs.ui.catalog.strata_molecules.QInputDialog.getText",
             lambda *args, **kwargs: ("selected_ligands", True),
         )
         monkeypatch.setattr(
-            "amdockvs.ui.catalog.ligands.QMessageBox.information",
+            "amdockvs.ui.catalog.strata_molecules.QMessageBox.information",
             lambda *args, **kwargs: shown_messages.append(str(args[2] if len(args) > 2 else kwargs.get("text", ""))),
         )
         # The table action passes the selected rows straight in (no view-lookup context).
         _create_ligand_set(runtime, widget.table.get_selected_objects())
 
-        assert shown_messages
+        _pump_until(app, lambda: shown_messages)
         assert "Created set #" in shown_messages[-1]
     finally:
         runtime.shutdown()
@@ -721,14 +723,12 @@ def test_tool_buttons_are_flat_and_keep_result_views_available(tmp_path, monkeyp
         from payload_seed import seed_payload
 
         from amdockvs.models import LigandPrep, MoleculeRecord
+        from strata_seed import strata_add
+
         project_db = runtime.workspace.project_db
         prepared = seed_payload(project_db, "REMARK\n", "pdbqt")
-        with project_db.get_session() as session:
-            ready = MoleculeRecord(name="ready", is_ligand=True)
-            session.add(ready)
-            session.flush()
-            session.add(LigandPrep(molecule_id=ready.id, payload_id=prepared))
-            session.commit()
+        ready = strata_add(project_db, MoleculeRecord(name="ready", is_ligand=True))
+        strata_add(project_db, LigandPrep(molecule_id=ready.id, payload_id=prepared))
         assert studio._unprepared_clause("ligand") is not None
         chip.clicked.emit()
         assert window.selection.get("ligand") is None and not chip.isVisible()
@@ -761,7 +761,8 @@ def test_preparing_ligands_without_3d_offers_to_generate_it(tmp_path, monkeypatc
         runtime.create_project(name="no3d", folder=tmp_path / "no3d", description="prepare without 3D")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], batch_size=4, executor_name="thread"), timeout_s=120)
+        runtime.wait_for_jobs(runtime.loader.load_molecules([smiles], primary_role="ligand", molecule_kind="small_molecule",
+                                                            batch_size=4, executor_name="thread"), timeout_s=120)
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
         studio = window.tools.open_tool(DOCKING_VIEW_ID)
@@ -807,11 +808,11 @@ def test_prep_status_role_swaps_the_page_in_place(tmp_path, monkeypatch):
         def table() -> str:
             return view.currentWidget().table._config.model_class.__tablename__
 
-        assert table() == "ligand_preps"
+        assert table() == "amd_ligand_preps"
 
         view.set_role("receptor")
         app.processEvents()
-        assert table() == "receptor_preps"
+        assert table() == "amd_receptor_preps"
     finally:
         runtime.shutdown()
 
@@ -863,7 +864,8 @@ def test_prepare_ligands_from_table_and_shards(tmp_path, monkeypatch):
         runtime.create_project(name="two_stores", folder=tmp_path / "two_stores", description="rows and shards")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], batch_size=4, executor_name="thread"), timeout_s=120)
+        runtime.wait_for_jobs(runtime.loader.load_molecules([smiles], primary_role="ligand", molecule_kind="small_molecule",
+                                                            batch_size=4, executor_name="thread"), timeout_s=120)
         with runtime.workspace.project_db.get_session() as session:
             batch = ImportBatch(source="library.smi", quick_hash="x", format="smiles", kind="shards")
             session.add(batch)

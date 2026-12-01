@@ -10,10 +10,8 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from ms_flow.core.database import ProjectStore
 from ms_flow.payloads import with_payloads
-from ms_flow.query import QuerySpec, db_count, db_pages, db_rows
-from sqlmodel import select
+from ms_flow.query import QuerySpec
 
 from amdockvs.core.constants import (
     RESOURCE_DOCKING_RESULTS,
@@ -25,7 +23,7 @@ from amdockvs.core.constants import (
 from amdockvs.core.payloads import molecule_payload_id, payload_store
 from amdockvs.docking.preparation.state import docking_input_payload_id
 from amdockvs.binding_sites.repository import active_site, set_active
-from amdockvs.models import BindingSite, MoleculeRecord, prep_table
+from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.models.docking import box_error
 from amdockvs.models.molecules import sanitize_molecule_extra_data
 from amdockvs.project.sets import (
@@ -33,6 +31,13 @@ from amdockvs.project.sets import (
     list_molecule_set_ids,
     molecule_set_spec,
     prepared_molecules_spec,
+)
+from amdockvs.project.strata_query import strata_count, strata_pages, strata_rows
+from amdockvs.project.strata_store import (
+    BindingSiteStore,
+    LigandPrepStore,
+    ReceptorPrepStore,
+    StrataMoleculeStore,
 )
 
 
@@ -102,9 +107,6 @@ def _binding_site_payload(site: BindingSite | None) -> dict[str, Any] | None:
     }
 
 
-_HYDRATE_ID_CHUNK = 500  # SQLite: max ~999 bound parameters per statement
-
-
 def _augment_molecule_rows(
     project_db,
     rows: list[dict[str, Any]],
@@ -112,39 +114,35 @@ def _augment_molecule_rows(
     role_type: str,
     engine: str = "ad4",
 ) -> list[dict[str, Any]]:
-    """Attach engine/grid state to a batch of rows with two queries, not two per row."""
+    """Attach engine/grid state to a batch of rows from Strata stores."""
     wanted = [row for row in rows if int(row.get("id") or 0) > 0]
     if not wanted:
         return rows
     ids = sorted({int(row["id"]) for row in wanted})
-    model, molecule_column, payload_column = prep_table(role_type)
     receptors = str(role_type).strip().lower() == "receptor"
     states: dict[int, int | None] = {}  # molecule id -> the plain prepared payload
     # (molecule, site) -> (rigid, flex) of the preparation that carved that site's side chains out
     flex_preps: dict[tuple[int, int], tuple] = {}
+    if receptors:
+        for prep in ReceptorPrepStore(project_db).list(receptor_molecule_ids=ids, family=str(engine)):
+            molecule_id = int(prep["receptor_molecule_id"])
+            payload_id = prep.get("rigid_payload_id")
+            site_id = int(prep.get("binding_site_id") or 0)
+            if site_id:
+                flex_preps[(molecule_id, site_id)] = (payload_id, prep.get("flex_payload_id"))
+            else:
+                states[molecule_id] = payload_id
+    else:
+        for prep in LigandPrepStore(project_db).list(molecule_ids=ids, family=str(engine)):
+            states[int(prep["molecule_id"])] = prep.get("payload_id")
+
     sites: dict[int, list[BindingSite]] = {}
-    with project_db.get_session() as session:
-        for offset in range(0, len(ids), _HYDRATE_ID_CHUNK):
-            chunk = ids[offset:offset + _HYDRATE_ID_CHUNK]
-            columns = ((molecule_column, payload_column, model.binding_site_id, model.flex_payload_id)
-                       if receptors else (molecule_column, payload_column))
-            for values in session.exec(
-                select(*columns).where(molecule_column.in_(chunk)).where(model.family == str(engine))
-            ).all():
-                molecule_id, payload_id = int(values[0]), values[1]
-                site_id = int(values[2] or 0) if receptors else 0
-                if site_id:
-                    flex_preps[(molecule_id, site_id)] = (payload_id, values[3])
-                else:
-                    states[molecule_id] = payload_id
-            # Every active site: a receptor docks once per site, not once.
-            for site in session.exec(
-                select(BindingSite)
-                .where(BindingSite.molecule_id.in_(chunk))
-                .where(BindingSite.is_active == True)  # noqa: E712 - SQL expression
-                .order_by(BindingSite.id)
-            ).all():
-                sites.setdefault(int(site.molecule_id), []).append(site)
+    # Every active site: a receptor docks once per site, not once.
+    for site in sorted(
+        BindingSiteStore(project_db).list_records(molecule_ids=ids, is_active=True),
+        key=lambda s: int(s.id or 0),
+    ):
+        sites.setdefault(int(site.molecule_id), []).append(site)
 
     prepared_flag_key = f"prepared_{str(engine).strip().lower()}"
     grid_flag_key = f"grid_{str(engine).strip().lower()}"
@@ -397,7 +395,7 @@ def _iter_entity_ids(
         filters=filters,
         limit=limit,
     )
-    for row in db_pages(project_db, spec, page_size=1000):
+    for row in strata_pages(project_db, spec, page_size=1000):
         value = int(row.get("id") or 0)
         if value > 0:
             yield value
@@ -413,7 +411,7 @@ def count_entity_rows(
     extra_filters: Mapping[str, Any] | None = None,
 ) -> int:
     """How many rows match the scope — one COUNT(*), nothing materialized."""
-    return db_count(
+    return strata_count(
         project_db,
         molecule_scope_spec(
             entity_kind=entity_kind,
@@ -472,7 +470,7 @@ def iter_entity_rows(
         ignore_grid_filter=True,
     )
     normalized_batch = max(1, int(batch_size))
-    stream = db_pages(project_db, spec, page_size=normalized_batch)
+    stream = strata_pages(project_db, spec, page_size=normalized_batch)
     batch: list[dict[str, Any]] = []
     for row in stream:
         batch.append(dict(row))
@@ -534,7 +532,7 @@ def list_complex_rows(
     set_id: int | None = None,
     purpose: str | None = None,
 ) -> list[dict[str, Any]]:
-    rows = db_rows(
+    rows = strata_rows(
         project_db,
         TABLE_COMPLEXES,
         order=("id",),
@@ -557,43 +555,44 @@ def get_molecule_rows_by_ids(project_db, molecule_ids: list[int], *, engine: str
     if not molecule_ids:
         return {}
     normalized_ids = sorted({int(value) for value in molecule_ids if int(value) > 0})
+    molecules = StrataMoleculeStore(project_db).get_many(normalized_ids)
     resolved: dict[int, dict[str, Any]] = {}
-    with project_db.get_session() as session:
-        molecules = {
-            int(row.id or 0): row
-            for row in session.exec(
-                select(MoleculeRecord).where(MoleculeRecord.id.in_(normalized_ids))
-            ).all()
-            if int(row.id or 0) > 0
-        }
+    ligands: list[dict[str, Any]] = []
+    receptors: list[dict[str, Any]] = []
     for molecule_id, molecule in molecules.items():
         payload = molecule.model_dump(mode="python")
-        role_type = "ligand" if bool(getattr(molecule, "is_ligand", False)) else "receptor" if bool(getattr(molecule, "is_receptor", False)) else ""
-        if role_type:
-            payload = _augment_molecule_row(project_db, payload, role_type=role_type, engine=engine)
-        resolved[molecule_id] = payload
+        if bool(getattr(molecule, "is_ligand", False)):
+            ligands.append(payload)
+        elif bool(getattr(molecule, "is_receptor", False)):
+            receptors.append(payload)
+        else:
+            resolved[molecule_id] = payload
+    if ligands:
+        for row in _augment_molecule_rows(project_db, ligands, role_type="ligand", engine=engine):
+            resolved[int(row["id"])] = row
+    if receptors:
+        for row in _augment_molecule_rows(project_db, receptors, role_type="receptor", engine=engine):
+            resolved[int(row["id"])] = row
     return resolved
 
 
 def get_receptor_metadata_json(project_db, *, receptor_id: int) -> str | None:
-    with project_db.get_session() as session:
-        receptor = session.get(MoleculeRecord, int(receptor_id))
-        if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
-            return None
-        return json.dumps(sanitize_molecule_extra_data(receptor.extra_data), ensure_ascii=True)
+    receptor = StrataMoleculeStore(project_db).get(int(receptor_id))
+    if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
+        return None
+    return json.dumps(sanitize_molecule_extra_data(receptor.extra_data), ensure_ascii=True)
 
 
 def update_receptor_metadata_json(project_db, *, receptor_id: int, metadata_json: str) -> None:
-    with project_db.get_session() as session:
-        receptor = session.get(MoleculeRecord, int(receptor_id))
-        if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
-            raise ValueError(f"Receptor {receptor_id} does not exist in the active project.")
-        try:
-            receptor.extra_data = json.loads(str(metadata_json or "{}"))
-        except json.JSONDecodeError:
-            receptor.extra_data = {}
-        session.add(receptor)
-        session.commit()
+    store = StrataMoleculeStore(project_db)
+    receptor = store.get(int(receptor_id))
+    if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
+        raise ValueError(f"Receptor {receptor_id} does not exist in the active project.")
+    try:
+        extra_data = json.loads(str(metadata_json or "{}"))
+    except json.JSONDecodeError:
+        extra_data = {}
+    store.update({int(receptor_id): {"extra_data": extra_data}})
 
 
 def persist_receptor_grid(
@@ -610,31 +609,29 @@ def persist_receptor_grid(
         raise ValueError("Grid payload requires center and size with three coordinates each.")
     if (problem := box_error(center, size)) is not None:
         raise ValueError(problem)
-    with project_db.get_session() as session:
-        receptor = session.get(MoleculeRecord, int(receptor_id))
-        if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
-            raise ValueError(f"Receptor {receptor_id} does not exist in the active project.")
-        site = active_site(session, receptor)
-        if site is None:
-            site = BindingSite(
-                molecule_id=int(receptor_id),
-                name="Manual Site",
-                source="manual",
-            )
-        site.center_x = float(center[0])
-        site.center_y = float(center[1])
-        site.center_z = float(center[2])
-        site.size_x = float(size[0])
-        site.size_y = float(size[1])
-        site.size_z = float(size[2])
-        site.extra_data = {
-            "engine": str(grid_payload.get("engine") or "vina"),
-            "spacing": float(grid_payload.get("spacing") or 0.375),
-        }
-        session.add(site)
-        session.flush()
-        set_active(session, int(receptor_id), int(site.id))
-        session.commit()
+    receptor = StrataMoleculeStore(project_db).get(int(receptor_id))
+    if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
+        raise ValueError(f"Receptor {receptor_id} does not exist in the active project.")
+    site = active_site(project_db, receptor)
+    if site is None:
+        site = BindingSite(
+            molecule_id=int(receptor_id),
+            name="Manual Site",
+            source="manual",
+        )
+    site.center_x = float(center[0])
+    site.center_y = float(center[1])
+    site.center_z = float(center[2])
+    site.size_x = float(size[0])
+    site.size_y = float(size[1])
+    site.size_z = float(size[2])
+    site.extra_data = {
+        "engine": str(grid_payload.get("engine") or "vina"),
+        "spacing": float(grid_payload.get("spacing") or 0.375),
+    }
+    site_store = BindingSiteStore(project_db)
+    saved_ids = site_store.upsert([site.model_dump(mode="python")])
+    set_active(project_db, int(receptor_id), int(saved_ids[0]))
 
 
 def list_receptor_ids_in_set(project_db, *, receptor_set_id: int) -> list[int]:

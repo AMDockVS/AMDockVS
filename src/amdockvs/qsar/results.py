@@ -1,16 +1,16 @@
 """Reading a model's predictions and using them as a filter: list, join with names, cut, promote."""
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any, Sequence
 
-from sqlalchemy import func, update as sql_update
-from sqlalchemy.orm import aliased
-from sqlmodel import select
-
-from amdockvs.models import MoleculeRecord, QSARModelRecord, QSARPredictionRecord
+from amdockvs.models import QSARModelRecord, QSARPredictionRecord
 from amdockvs.molecules.promotion import promote
 from amdockvs.molecules.storage import ShardStore
 from amdockvs.project.sets import QSARModelRef
+from amdockvs.project.strata_query import strata_query_rows, strata_query_scalar
+from amdockvs.project.strata_store import QSARPredictionStore, StrataMoleculeStore
+from amdockvs.qsar.tasks import PREDICTION_COLUMNS, prediction_schema
 
 
 class ResultsMixin:
@@ -29,27 +29,40 @@ class ResultsMixin:
 
         self.runtime._require_active_project()
         model_id = self._model_id(model)
-        directory = self._shard_predictions_dir(model_id)
         db = self.runtime.workspace.project_db
-        latest = {row["origin"]: row for row in shards(db, shard_spec(role=f"prediction:{model_id}"), whole=True)}
-        frames = []
-        for row in ShardStore(db).iter_rows(batch_size=1000):
-            if stored := latest.get(row["id"]):
-                frame = read_rows(stored["path"], [stored["shard_index"]]).to_pandas()
+        role = f"prediction:{model_id}"
+        spec = shard_spec(role=role)
+        latest = {row["origin"]: row for row in shards(db, spec, whole=True)}
+        library = list(ShardStore(db).iter_rows(batch_size=1000))
+
+        # Group shards by container path so each container is opened and read at most once
+        # for whole shards and once for partially excluded shards (eliminating N+1 reads).
+        whole_by_path: dict[str, list[int]] = defaultdict(list)
+        partial_by_path: dict[str, tuple[list[int], set[int]]] = {}
+        for row in library:
+            stored = latest.get(row["id"])
+            if not stored:
+                continue
+            path = stored["path"]
+            shard_idx = int(stored["shard_index"])
+            record_ids = row.get("record_ids")
+            if record_ids is None:
+                whole_by_path[path].append(shard_idx)
             else:
-                path = directory / f"{int(row['id'])}.parquet"
-                if not path.is_file():
-                    continue
-                frame = pd.read_parquet(path)
-            if row.get("record_ids") is not None:  # the exclusions left this shard partial
                 batch = row.get("scope")
-                frame = frame[frame["key"].isin({shard_key(batch, rid) for rid in row["record_ids"]})]
-            frames.append(frame)
+                indices, allowed = partial_by_path.setdefault(path, ([], set()))
+                indices.append(shard_idx)
+                allowed.update(shard_key(batch, rid) for rid in record_ids)
+
+        frames = []
+        for path, indices in whole_by_path.items():
+            frames.append(read_rows(path, indices).to_pandas())
+        for path, (indices, allowed) in partial_by_path.items():
+            frame = read_rows(path, indices).to_pandas()
+            frames.append(frame[frame["key"].isin(allowed)])
+
         if not frames:
-            return pd.DataFrame({"key": pd.Series(dtype="int64"), "value": pd.Series(dtype=float),
-                                 "confidence": pd.Series(dtype=float),
-                                 "positive_probability": pd.Series(dtype=float),
-                                 "ad_similarity": pd.Series(dtype=float)})
+            return prediction_schema().empty_table().to_pandas()
         frame = pd.concat(frames, ignore_index=True)
         if "ad_similarity" not in frame:  # shards scored before the domain was stored
             frame["ad_similarity"] = float("nan")
@@ -108,25 +121,20 @@ class ResultsMixin:
                 excluded = len(rest)
         promoted = promote(self.runtime, (int(key) for key, *_ in kept))
         ids = [promoted[key] for key, *_ in kept if key in promoted]
-        with self.runtime.workspace.project_db.get_session() as session:
-            for start in range(0, len(ids), 900):
-                for row in session.exec(
-                    select(QSARPredictionRecord)
-                    .where(QSARPredictionRecord.model_id == model_id)
-                    .where(QSARPredictionRecord.molecule_id.in_(ids[start:start + 900]))
-                ).all():
-                    session.delete(row)
-            session.flush()
-            session.add_all(
-                QSARPredictionRecord(
-                    molecule_id=promoted[key], model_id=model_id, value=value,
-                    confidence=None if confidence != confidence else float(confidence),  # NaN = none
-                    positive_probability=None if probability != probability else float(probability),
-                    ad_similarity=None if domain != domain else float(domain),
-                )
-                for key, value, confidence, probability, domain in kept if key in promoted
-            )
-            session.commit()
+        to_upsert = [
+            {
+                "molecule_id": promoted[key],
+                "model_id": model_id,
+                "value": float(value),
+                "confidence": None if confidence != confidence else float(confidence),  # NaN = none
+                "positive_probability": None if probability != probability else float(probability),
+                "ad_similarity": None if domain != domain else float(domain),
+            }
+            for key, value, confidence, probability, domain in kept
+            if key in promoted
+        ]
+        if to_upsert:
+            QSARPredictionStore(self.runtime.workspace.project_db).upsert(to_upsert)
         return {"scored": scored, "kept": len(ids), "excluded": excluded, "molecule_ids": ids}
 
     def list_predictions(
@@ -136,15 +144,12 @@ class ResultsMixin:
         ligand_ids: Sequence[int] | None = None,
     ) -> list[QSARPredictionRecord]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            statement = select(QSARPredictionRecord)
-            if model is not None:
-                statement = statement.where(
-                    QSARPredictionRecord.model_id == self._model_id(model)
-                )
-            if ligand_ids is not None:
-                statement = statement.where(QSARPredictionRecord.molecule_id.in_([int(i) for i in ligand_ids]))
-            return list(session.exec(statement.order_by(QSARPredictionRecord.id)))
+        records = QSARPredictionStore(self.runtime.workspace.project_db).list_records(
+            model_id=None if model is None else self._model_id(model),
+            molecule_ids=None if ligand_ids is None else [int(i) for i in ligand_ids],
+        )
+        records.sort(key=lambda r: int(r.id or 0))
+        return records
 
     def prediction_rows(self, *, model: QSARModelRef | int) -> list[dict[str, Any]]:
         """Predictions joined with the ligand name, for the Predictions table:
@@ -153,26 +158,23 @@ class ResultsMixin:
         out, as in every other ligand listing."""
         self.runtime._require_active_project()
         model_id = self._model_id(model)
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = list(session.exec(
-                select(QSARPredictionRecord)
-                .where(QSARPredictionRecord.model_id == model_id)
-                .order_by(QSARPredictionRecord.molecule_id)
-            ))
-            names = {
-                int(m.id): str(m.name or "")
-                for m in session.exec(
-                    select(MoleculeRecord)
-                    .where(MoleculeRecord.id.in_([int(r.molecule_id) for r in rows] or [0]))
-                    .where(MoleculeRecord.excluded == False)  # noqa: E712
-                )
-            }
+        rows = strata_query_rows(
+            self.runtime.workspace.project_db,
+            "SELECT p.molecule_id, m.name, p.value, p.confidence, "
+            "       p.positive_probability, p.ad_similarity "
+            "FROM amd_qsar_predictions p "
+            "JOIN amd_molecules m ON m.id = p.molecule_id "
+            "WHERE p.model_id = ? AND m.excluded = FALSE "
+            "ORDER BY p.molecule_id",
+            [model_id],
+        )
         return [
-            {"molecule_id": int(r.molecule_id), "name": names[int(r.molecule_id)],
-             "value": float(r.value), "confidence": None if r.confidence is None else float(r.confidence),
-             "positive_probability": None if r.positive_probability is None else float(r.positive_probability),
-             "ad_similarity": r.ad_similarity}
-            for r in rows if int(r.molecule_id) in names
+            {
+                "molecule_id": int(r["molecule_id"]),
+                "name": str(r["name"] or ""),
+                **{key: r.get(key) for key in PREDICTION_COLUMNS},
+            }
+            for r in rows
         ]
 
     def cut_predictions(
@@ -193,45 +195,72 @@ class ResultsMixin:
         Binary classifiers rank/filter by P(the higher-valued class), not the predicted class
         label or max-class confidence.
 
-        The cut is a subquery over the predictions, so nothing here grows with the library: the
-        exclusion is one UPDATE and only ``ids_limit`` ids ever come back. Returns {"kept": n,
-        "rest": n, "excluded": how many were marked, "ids": the first ``ids_limit`` kept, best first}."""
+        Returns {"kept": n, "rest": n, "excluded": how many were marked,
+        "ids": the first ``ids_limit`` kept, best first}."""
         if top_n is None and cutoff is None:
             raise ValueError("cut_predictions needs top_n and/or cutoff.")
         self.runtime._require_active_project()
         model_id = self._model_id(model)
         classification = self._is_classifier(model_id)
-        scored_ligand = aliased(MoleculeRecord)  # aliased: the UPDATE below targets the table itself
-        scored = (
-            select(QSARPredictionRecord.molecule_id)
-            .join(scored_ligand, scored_ligand.id == QSARPredictionRecord.molecule_id)
-            .where(QSARPredictionRecord.model_id == model_id, scored_ligand.excluded == False)  # noqa: E712
-        )
-        value = QSARPredictionRecord.positive_probability if classification else QSARPredictionRecord.value
-        kept = scored.order_by(value.desc() if higher_is_better else value.asc(), QSARPredictionRecord.molecule_id)
-        if cutoff is not None:
-            kept = kept.where(value >= float(cutoff) if higher_is_better else value <= float(cutoff))
-        if top_n is not None:
-            kept = kept.limit(max(0, int(top_n)))
-        how = (f"top {int(top_n)}" if top_n is not None else "") + (
-            f"{' ' if top_n is not None else ''}{'>=' if higher_is_better else '<='} {float(cutoff):g}"
-            if cutoff is not None else "")
-        with self.runtime.workspace.project_db.get_session() as session:
-            if classification and session.exec(scored.where(value.is_(None)).limit(1)).first() is not None:
+        db = self.runtime.workspace.project_db
+        val_col = "p.positive_probability" if classification else "p.value"
+        if classification:
+            missing_prob = strata_query_scalar(
+                db,
+                "SELECT 1 FROM amd_qsar_predictions p "
+                "JOIN amd_molecules m ON m.id = p.molecule_id "
+                "WHERE p.model_id = ? AND m.excluded = FALSE AND p.positive_probability IS NULL "
+                "LIMIT 1",
+                [model_id],
+            )
+            if missing_prob is not None:
                 raise ValueError(
                     "Classifier ranking requires positive-class probabilities: multiclass or "
                     "non-probabilistic classifiers cannot use this ranking."
                 )
-            n_scored = int(session.exec(select(func.count()).select_from(scored.subquery())).one())
-            n_kept = int(session.exec(select(func.count()).select_from(kept.subquery())).one())
-            ids = [int(i) for i in session.exec(kept.limit(min(int(ids_limit), n_kept)))] if ids_limit else []
-            excluded = 0
-            if exclude_rest and n_kept < n_scored:
-                result = session.exec(
-                    sql_update(MoleculeRecord)
-                    .where(MoleculeRecord.id.in_(scored), MoleculeRecord.id.not_in(kept))
-                    .values(excluded=True, exclusion_reason=f"qsar: outside the cut of model #{model_id} ({how})")
-                )
-                excluded = int(getattr(result, "rowcount", 0) or 0)
-                session.commit()
+
+        scored_rows = strata_query_rows(
+            db,
+            "SELECT p.molecule_id FROM amd_qsar_predictions p "
+            "JOIN amd_molecules m ON m.id = p.molecule_id "
+            "WHERE p.model_id = ? AND m.excluded = FALSE",
+            [model_id],
+        )
+        scored_ids = [int(r["molecule_id"]) for r in scored_rows]
+        n_scored = len(scored_ids)
+
+        order_dir = "DESC" if higher_is_better else "ASC"
+        kept_sql = (
+            "SELECT p.molecule_id FROM amd_qsar_predictions p "
+            "JOIN amd_molecules m ON m.id = p.molecule_id "
+            "WHERE p.model_id = ? AND m.excluded = FALSE"
+        )
+        kept_params: list[Any] = [model_id]
+        if cutoff is not None:
+            cmp_op = ">=" if higher_is_better else "<="
+            kept_sql += f" AND {val_col} {cmp_op} ?"
+            kept_params.append(float(cutoff))
+        kept_sql += f" ORDER BY {val_col} {order_dir}, p.molecule_id ASC"
+        if top_n is not None:
+            kept_sql += " LIMIT ?"
+            kept_params.append(max(0, int(top_n)))
+
+        kept_ids = [int(r["molecule_id"]) for r in strata_query_rows(db, kept_sql, kept_params)]
+        n_kept = len(kept_ids)
+        ids = kept_ids[: min(int(ids_limit), n_kept)] if ids_limit else []
+
+        how = (f"top {int(top_n)}" if top_n is not None else "") + (
+            f"{' ' if top_n is not None else ''}{'>=' if higher_is_better else '<='} {float(cutoff):g}"
+            if cutoff is not None else "")
+        excluded = 0
+        if exclude_rest and n_kept < n_scored:
+            kept_set = set(kept_ids)
+            to_exclude = [mid for mid in scored_ids if mid not in kept_set]
+            if to_exclude:
+                reason = f"qsar: outside the cut of model #{model_id} ({how})"
+                StrataMoleculeStore(db).update([
+                    {"id": mid, "excluded": True, "exclusion_reason": reason}
+                    for mid in to_exclude
+                ])
+                excluded = len(to_exclude)
         return {"kept": n_kept, "rest": n_scored - n_kept, "excluded": excluded, "ids": ids}

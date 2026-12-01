@@ -6,14 +6,12 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from pydantic import BaseModel, Field
 
-from ms_flow.query import db_pages
-from ms_flow.sinks import graph_sink, table_sink
 from amdockvs.core.jobs import job
 from amdockvs.chemistry.tasks import ligand_chemistry_task, receptor_chemistry_task, receptor_prediction_task, shard_chemistry_task
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
-from amdockvs.molecules.storage import ShardStore, shard_scope_spec, store_from_config
+from amdockvs.molecules.storage import ShardStore, shard_scope_spec
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.chemistry.repository import (
     iter_ligand_rows,
@@ -27,11 +25,11 @@ from amdockvs.chemistry.structures import with_structures
 from amdockvs.chemistry.tools.esmfold import FAST_MODEL
 from amdockvs.io.shards import shard_generation_writer, shard_number
 from amdockvs.models import MoleculeModel, MoleculeRecord
+from amdockvs.project.strata_query import strata_pages
+from amdockvs.project.strata_sinks import strata_graph_handler
 
 
-# Chemistry operations update existing molecules (upsert by id) and may add new
-# conformer rows (insert), so the job emits a two-node graph payload.
-CHEMISTRY_GRAPH_OUTPUT = graph_sink(
+CHEMISTRY_GRAPH_HANDLER = strata_graph_handler(
     nodes=(
         {
             "name": "molecules",
@@ -44,25 +42,23 @@ CHEMISTRY_GRAPH_OUTPUT = graph_sink(
                 "is_minimized",
                 "conformer_count",
                 "current_payload_id",
-                # Recomputed from the built structure; a receptor row carries none and keeps its own.
                 *BASIC_DESCRIPTOR_FIELDS,
                 "n_atoms",
             ],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
-            "validate_model": False,
         },
-        {"name": "molecule_models", "model": MoleculeModel, "validate_model": False},
+        {"name": "molecule_models", "model": MoleculeModel},
         {
             "name": "molecule_failures",
             "model": MoleculeRecord,
             "columns": ["id", "excluded", "exclusion_reason"],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
-            "validate_model": False,
         },
     ),
 )
+CHEMISTRY_GRAPH_OUTPUT = CHEMISTRY_GRAPH_HANDLER
 
 
 class LigandChemistryJobParams(BaseModel):
@@ -151,9 +147,8 @@ def _iter_ligand_chemistry_batches(
     *,
     project_db,
     params: LigandChemistryJobParams,
-    store=None,
 ) -> Iterator[dict[str, Any]]:
-    for batch in _ligand_chemistry_batches(project_db=project_db, params=params, store=store):
+    for batch in _ligand_chemistry_batches(project_db=project_db, params=params):
         invalidate_ligand_preparations(project_db, batch["rows"])
         yield batch
 
@@ -162,13 +157,12 @@ def _ligand_chemistry_batches(
     *,
     project_db,
     params: LigandChemistryJobParams,
-    store=None,
 ) -> Iterator[dict[str, Any]]:
     return _chemistry_batches(
         project_db=project_db,
         params=params,
         rows=iter_ligand_rows(
-            store or project_db,
+            project_db,
             ligand_set_id=params.ligand_set_id,
             filters=params.ligand_filters,
             batch_size=params.batch_size,
@@ -202,7 +196,7 @@ def _iter_receptor_chemistry_batches(
     params_model=LigandChemistryJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=CHEMISTRY_GRAPH_OUTPUT,
+    result_handler_factory=CHEMISTRY_GRAPH_HANDLER,
     output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
     store_results=False,
 )
@@ -212,11 +206,7 @@ def ligand_chemistry_job(params: dict, config: dict | None = None) -> Iterator[d
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("ligand_chemistry_job requires project_db in config.")
-    yield from _iter_ligand_chemistry_batches(
-        project_db=project_db,
-        params=parsed,
-        store=store_from_config(config_map),
-    )
+    yield from _iter_ligand_chemistry_batches(project_db=project_db, params=parsed)
 
 
 @job(
@@ -226,7 +216,7 @@ def ligand_chemistry_job(params: dict, config: dict | None = None) -> Iterator[d
     params_model=ReceptorChemistryJobParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=CHEMISTRY_GRAPH_OUTPUT,
+    result_handler_factory=CHEMISTRY_GRAPH_HANDLER,
     output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
     store_results=False,
 )
@@ -249,9 +239,9 @@ class ReceptorPredictionJobParams(BaseModel):
     receptor_filters: dict[str, Any] = Field(default_factory=dict)
 
 
-# Like CHEMISTRY_GRAPH_OUTPUT, plus stored_payload_id: a sequence-only protein's first model is its
+# Like CHEMISTRY_GRAPH_HANDLER, plus stored_payload_id: a sequence-only protein's first model is its
 # canonical structure, so the prediction fills both. extra_data is left untouched.
-PREDICTION_GRAPH_OUTPUT = graph_sink(
+PREDICTION_GRAPH_HANDLER = strata_graph_handler(
     nodes=(
         {
             "name": "molecules",
@@ -262,11 +252,11 @@ PREDICTION_GRAPH_OUTPUT = graph_sink(
             ],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
-            "validate_model": False,
         },
-        {"name": "molecule_models", "model": MoleculeModel, "validate_model": False},
+        {"name": "molecule_models", "model": MoleculeModel},
     ),
 )
+PREDICTION_GRAPH_OUTPUT = PREDICTION_GRAPH_HANDLER
 
 _PREDICTION_FIELDS = (
     "id", "source_index", "stored_payload_id", "current_payload_id", "has_3d",
@@ -289,7 +279,7 @@ def prediction_scope_spec(params: ReceptorPredictionJobParams):
     params_model=ReceptorPredictionJobParams,
     executor="thread",
     supported_executors=("thread",),
-    output_spec=PREDICTION_GRAPH_OUTPUT,
+    result_handler_factory=PREDICTION_GRAPH_HANDLER,
     output_flush_every=1,  # every chunk is paid for: persist it as soon as it lands
     store_results=False,
 )
@@ -299,7 +289,7 @@ def receptor_prediction_job(params: dict, config: dict | None = None) -> Iterato
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("receptor_prediction_job requires project_db in config.")
-    for page in batched(db_pages(project_db, prediction_scope_spec(parsed), page_size=32), 32):
+    for page in batched(strata_pages(project_db, prediction_scope_spec(parsed), page_size=32), 32):
         rows = [dict(row) for row in page if parsed.force or not bool(row.get("has_3d"))]
         ids = [int(row["id"]) for row in rows]
         sequences = sequences_by_molecule_ids(project_db, ids)

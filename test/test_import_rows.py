@@ -99,11 +99,8 @@ def test_the_gate_computes_only_the_deferred_descriptors_its_rules_read():
 
 
 def test_the_db_filter_skips_rows_without_the_descriptors_a_rule_reads():
-    from sqlalchemy import and_
-    from sqlalchemy.dialects import sqlite
-
     from amdockvs.molecules.filtering import evaluable
 
     ro5 = active_small_molecule_criteria(ImportPrefilterPolicy(require_ro5=True), MoleculeType.SMALL_MOLECULE)
-    sql = str(and_(*evaluable(ro5)).compile(dialect=sqlite.dialect()))
-    assert "logp IS NOT NULL" in sql and "hba IS NOT NULL" in sql and "rotatable_bonds" not in sql
+    sql = " AND ".join(scope.sql for scope in evaluable(ro5))
+    assert '"logp" IS NOT NULL' in sql and '"hba" IS NOT NULL' in sql and "rotatable_bonds" not in sql

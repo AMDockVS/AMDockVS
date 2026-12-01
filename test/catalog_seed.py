@@ -35,9 +35,12 @@ def file_id_of(project_db, path) -> int:
     from sqlmodel import select
 
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata_layout import store_path
 
+    stored = store_path(project_db, path)
+    candidates = {str(path), stored}
     with project_db.get_session() as session:
-        return int(session.exec(select(CatalogFile.id).where(CatalogFile.path == str(path))).one())
+        return int(session.exec(select(CatalogFile.id).where(CatalogFile.path.in_(candidates))).one())
 
 
 def seed_prepared(project_db, shard, folder, *, dropped=(), family="ad4") -> Path:

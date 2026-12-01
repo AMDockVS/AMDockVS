@@ -8,11 +8,9 @@ pytest.importorskip("rdkit")
 
 from rdkit import Chem
 from rdkit.Chem import AllChem
-from sqlmodel import select
 
 from amdockvs.io.jobs import IMPORT_GRAPH_OUTPUT
 from amdockvs.io.transformers.materializers import build_import_graph_payload, materialize_import_batch
-from amdockvs.models import MoleculeRecord
 from ms_flow.core.database import ProjectStore
 
 
@@ -100,15 +98,85 @@ def test_a_receptor_import_lands_in_the_receptors_and_references_series(tmp_path
 
 
 def test_persisted_equal_forms_store_no_current_id(tmp_path):
+    from amdockvs.project.storage import configure_strata_storage
+    from strata_seed import strata_all_molecules
+
     graph = build_import_graph_payload([_sdf_row(tmp_path, "CCO")])
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
-        store.persist_output_spec(IMPORT_GRAPH_OUTPUT, graph)
-        with store.get_session() as session:
-            molecule = session.exec(select(MoleculeRecord)).one()
+        configure_strata_storage(store)
+        IMPORT_GRAPH_OUTPUT({}, {"project_db": store}).write([graph])
+        (molecule,) = strata_all_molecules(store)
         assert molecule.stored_payload_id is not None and molecule.current_payload_id is None
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monkeypatch):
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore
+
+    store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    configure_strata_storage(store)
+    graph = build_import_graph_payload([_sdf_row(tmp_path, "CCO")])
+    handler = IMPORT_GRAPH_OUTPUT({}, {"project_db": store})
+
+    def fail(*args):
+        raise OSError("model publication failed")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(MoleculeModelStore, "upsert", fail)
+            with pytest.raises(OSError, match="model publication"):
+                handler.write_batch("job", [("chunk", graph)])
+        assert StrataMoleculeStore(store).count(include_excluded=True) == 0
+        assert store.payloads.check().unreferenced == []
+
+        handler.write_batch("job", [("chunk", graph)])
+        store.disconnect()
+        store = ProjectStore.open_at(tmp_path / "project.db")
+        IMPORT_GRAPH_OUTPUT({}, {"project_db": store}).write_batch("job", [("chunk", graph)])
+        (molecule,) = list(StrataMoleculeStore(store).iter_records())
+        (model,) = MoleculeModelStore(store).list()
+        assert model["molecule_id"] == molecule.id
+        assert model["payload_id"] == molecule.stored_payload_id
+        assert store.payloads.get(model["payload_id"])
+    finally:
+        store.disconnect()
+
+
+def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.project.strata_store import MoleculeRepresentationStore, StrataMoleculeStore
+    from ms_flow.payloads import Payload, PayloadStore
+
+    store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(store)
+        with store.get_session() as session:
+            (pid,) = store.payloads.put(session, [Payload(b"keep this")])
+            session.commit()
+        MoleculeRepresentationStore(store).upsert([{"molecule_id": 1, "repr_type": "aux", "payload_id": pid}])
+        report = store.payloads.check()
+        assert pid not in report.unreferenced
+
+        def unreadable(*args, **kwargs):
+            raise OSError("unreadable collection")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(StrataMoleculeStore, "iter_molecules", unreadable)
+            with pytest.raises(OSError, match="unreadable collection"):
+                store.payloads.check()
+            report.unreferenced.append(pid)  # a stale diagnosis must also be safe
+            with pytest.raises(OSError, match="unreadable collection"):
+                store.payloads.repair(report)
+        with monkeypatch.context() as fault:
+            fault.setattr(PayloadStore, "_external_reference_providers", {})
+            with pytest.raises(RuntimeError, match="providers unavailable.*amdockvs"):
+                store.payloads.release([pid])
+        assert store.payloads.get(pid) == b"keep this"
+    finally:
+        store.disconnect()
 
 
 def test_an_import_chunk_goes_by_its_file_and_records():

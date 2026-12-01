@@ -8,10 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
-from sqlalchemy import exists, or_
-from sqlmodel import select
 from ms_flow.payloads import scratch_file
-from ms_flow.query import db_count
 from ms_flow.selection import Selection
 
 import amdockvs.docking.results.repository as results_repo
@@ -101,9 +98,16 @@ from amdockvs.docking.residues import residues_in_box
 from amdockvs.core.payloads import molecule_payload_id, read_structure
 from amdockvs.io.formats import as_pdb
 from amdockvs.molecules.api import ensure_molecule_set_ref
-from amdockvs.models import BindingSite, MoleculeRecord, prep_table
-from amdockvs.models.docking import box_error, defined_box_clauses
+from amdockvs.models import MoleculeRecord
+from amdockvs.models.docking import box_error, defined_box_sql
 from amdockvs.project.sets import ComplexSetRef, MoleculeSetRef, prepared_molecules_spec
+from amdockvs.project.strata_query import StrataScope, strata_count
+from amdockvs.project.strata_store import (
+    BindingSiteStore,
+    DockingResultStore,
+    ReceptorPrepStore,
+    StrataMoleculeStore,
+)
 from amdockvs.workflows.rules import apply_workflow_filters
 
 
@@ -290,7 +294,7 @@ class DockingAPI:
 
         def in_scope(ready: bool) -> int:
             states = prepared_molecules_spec(role_type=normalized_role, engine=normalized_engine, is_ready=ready)
-            if not db_count(project_db, states):
+            if not strata_count(project_db, states):
                 return 0
             return molecules.count(molecules.filter(scope, filters={**flags, "prepared": ready}))
 
@@ -307,34 +311,37 @@ class DockingAPI:
             dict.fromkeys(str(value or "").strip().lower() for value in engines if str(value or "").strip()))
         project_db = self.runtime.workspace.project_db
         if any(
-            not db_count(project_db, prepared_molecules_spec(role_type=role, engine=engine))
+            not strata_count(project_db, prepared_molecules_spec(role_type=role, engine=engine))
             for engine in normalized_engines
         ):
             return None  # a family nothing is ready for leaves every row in: no anti-join to run
-        # NOT IN, not a correlated NOT EXISTS: DuckDB (1 thread, 1 GB) hash-joins the whole
-        # table for the latter (4 s and GBs of spill for one page); SQLite is faster with it too.
-        model, molecule_column, payload_column = prep_table(role)
-        missing = [
-            MoleculeRecord.id.not_in(
-                select(molecule_column).where(model.family == engine, payload_column.is_not(None),
-                                              *([model.binding_site_id == 0] if role == "receptor" else []))
-            )
-            for engine in normalized_engines
-        ]
-        if not missing:
+        if not normalized_engines:
             return None
-        return missing[0] if len(missing) == 1 else or_(*missing)
+        if role == "receptor":
+            parts = [
+                "id NOT IN (SELECT receptor_molecule_id FROM amd_receptor_preps "
+                "WHERE family = ? AND rigid_payload_id IS NOT NULL AND binding_site_id = 0)"
+                for _ in normalized_engines
+            ]
+        else:
+            parts = [
+                "id NOT IN (SELECT molecule_id FROM amd_ligand_preps "
+                "WHERE family = ? AND payload_id IS NOT NULL)"
+                for _ in normalized_engines
+            ]
+        sql = parts[0] if len(parts) == 1 else " OR ".join(f"({p})" for p in parts)
+        return StrataScope(sql=sql, params=normalized_engines)
 
     def receptor_setup_clause(self, *, engines: list[str] | tuple[str, ...]):
         """SmartTable clause for receptors needing preparation or an active search box."""
         unprepared = self.unprepared_molecules_clause(role_type="receptor", engines=engines)
         if unprepared is None:
             return None
-        defined_boxes = select(BindingSite.molecule_id).where(
-            BindingSite.is_active == True,  # noqa: E712
-            *defined_box_clauses(),
+        no_box = (
+            "id NOT IN (SELECT bs.molecule_id FROM amd_binding_sites AS bs "
+            f"WHERE bs.is_active = TRUE AND {defined_box_sql('bs')})"
         )
-        return or_(unprepared, MoleculeRecord.id.not_in(defined_boxes))
+        return StrataScope(sql=f"({unprepared.sql}) OR ({no_box})", params=unprepared.params)
 
     def delete_results(self, result_ids: list[int] | tuple[int, ...], *, with_siblings: bool = False) -> int:
         """Delete results, their interactions and files. `with_siblings`: every pose of the same
@@ -346,17 +353,29 @@ class DockingAPI:
         project_db = self.runtime.workspace.project_db
         if not with_siblings:
             return delete_docking_results(project_db, result_ids)
-        from sqlalchemy.orm import aliased
-
-        from amdockvs.models import DockingResultRecord
-
-        seed = aliased(DockingResultRecord)
-        return delete_results_where(project_db, exists().where(
-            seed.id.in_([int(i) for i in result_ids]),
-            seed.receptor_molecule_id == DockingResultRecord.receptor_molecule_id,
-            seed.ligand_molecule_id == DockingResultRecord.ligand_molecule_id,
-            seed.docking_run_id == DockingResultRecord.docking_run_id,
-        ))
+        seed_ids = {int(i) for i in result_ids if int(i) > 0}
+        if not seed_ids:
+            return 0
+        all_rows = DockingResultStore(project_db).list()
+        groups = {
+            (
+                int(r.get("receptor_molecule_id") or 0),
+                int(r.get("ligand_molecule_id") or 0),
+                int(r.get("docking_run_id") or 0),
+            )
+            for r in all_rows
+            if int(r.get("id") or 0) in seed_ids
+        }
+        if not groups:
+            return 0
+        return delete_results_where(
+            project_db,
+            lambda r: (
+                int(r.get("receptor_molecule_id") or 0),
+                int(r.get("ligand_molecule_id") or 0),
+                int(r.get("docking_run_id") or 0),
+            ) in groups,
+        )
 
     @staticmethod
     def get_program_spec(program: str | None = None) -> DockingProgramSpec:
@@ -499,7 +518,7 @@ class DockingAPI:
             raise ValueError(f"Docking program '{program_spec.key}' does not require ligand preparation.")
         if ligand_set is None:
             self.runtime._require_active_project()
-            if has_shards(self.runtime.workspace.project_db):
+            if has_shards(self.runtime.workspace.project_db, include_pending=True):
                 return self.prepare_ligand_shards(
                     program=program_spec.key,
                     force=force,
@@ -827,11 +846,11 @@ class DockingAPI:
         active one (a receptor may have several)."""
         self.runtime._require_active_project()
         engine_name = str(engine or "vina")
-        with self.runtime.workspace.project_db.get_session() as session:
-            receptor = session.get(MoleculeRecord, int(receptor_id))
-            if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
-                return None
-            site = self._flex_site(session, int(receptor_id), binding_site_id)
+        project_db = self.runtime.workspace.project_db
+        receptor = StrataMoleculeStore(project_db).get(int(receptor_id))
+        if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
+            return None
+        site = self._flex_site(project_db, int(receptor_id), binding_site_id)
         if site is None or not bool(site.is_defined):
             return None
         extra_data = dict(site.extra_data or {})
@@ -863,14 +882,13 @@ class DockingAPI:
 
         zinc_site = get_method(method).zinc_site
         project_db = self._project_db()
-        with project_db.get_session() as session:
-            rows = session.exec(
-                select(MoleculeRecord, BindingSite)
-                .join(BindingSite, (BindingSite.molecule_id == MoleculeRecord.id) & (BindingSite.is_active == True))  # noqa: E712
-                .where(MoleculeRecord.is_receptor == True)  # noqa: E712 - SQL expression
-            ).all()
+        active = BindingSiteStore(project_db).list_records(is_active=True)
+        receptors = StrataMoleculeStore(project_db).get_many([int(s.molecule_id) for s in active])
         misfits: list[int] = []
-        for receptor, site in rows:
+        for site in active:
+            receptor = receptors.get(int(site.molecule_id))
+            if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
+                continue
             box = site_payload(site)
             if box is None:
                 continue
@@ -919,11 +937,16 @@ class DockingAPI:
         skip: set[int] = set()
         engines = [str(e).strip().lower() for e in unprepared_for if str(e).strip()]
         if engines:
-            model, molecule_column, payload_column = prep_table("receptor")
-            with project_db.get_session() as session:
-                ready = [set(session.exec(select(molecule_column).where(
-                    model.family == engine, payload_column.is_not(None))).all()) for engine in engines]
-            skip = set.intersection(*ready)
+            prep_store = ReceptorPrepStore(project_db)
+            ready = [
+                {
+                    int(row["receptor_molecule_id"])
+                    for row in prep_store.list(family=engine)
+                    if row.get("rigid_payload_id") is not None
+                }
+                for engine in engines
+            ]
+            skip = set.intersection(*ready) if ready else set()
         found: dict[int, tuple[str, tuple[str, ...]]] = {}
         for receptor in self.runtime.molecules.filter(receptors, filters={"is_receptor": True}, order=("id",)):
             if int(receptor.id) in skip:
@@ -1054,8 +1077,7 @@ class DockingAPI:
         size = tuple(float(v) for v in grid.get("size") or [])
         if len(center) != 3 or len(size) != 3:
             return []
-        with self.runtime.workspace.project_db.get_session() as session:
-            receptor = session.get(MoleculeRecord, int(receptor_id))
+        receptor = StrataMoleculeStore(self.runtime.workspace.project_db).get(int(receptor_id))
         if receptor is None:
             return []
         try:
@@ -1076,32 +1098,30 @@ class DockingAPI:
         """The flexible side chains of one site: a residue is flexible because it lines *this*
         pocket, so the pick belongs to the site, not to the receptor. Defaults to its first
         active site."""
-        with self.runtime.workspace.project_db.get_session() as session:
-            site = self._flex_site(session, receptor_id, binding_site_id)
-            return [str(k) for k in (site.flex_residues if site else [])]
+        site = self._flex_site(self.runtime.workspace.project_db, receptor_id, binding_site_id)
+        return [str(k) for k in (site.flex_residues if site else [])]
 
     @staticmethod
-    def _flex_site(session, receptor_id: int, binding_site_id: int | None):
+    def _flex_site(project_db, receptor_id: int, binding_site_id: int | None):
         if binding_site_id:
-            site = session.get(BindingSite, int(binding_site_id))
+            site = BindingSiteStore(project_db).get(int(binding_site_id))
             if site is None or int(site.molecule_id) != int(receptor_id):
                 raise ValueError(f"Binding site {binding_site_id} does not belong to receptor {receptor_id}.")
             return site
-        sites = active_sites(session, int(receptor_id))
+        sites = active_sites(project_db, int(receptor_id))
         return sites[0] if sites else None
 
     def set_flexible_residues(self, *, receptor_id: int, residue_keys: list[str],
                               binding_site_id: int | None = None) -> list[str]:
         keys = [str(k) for k in residue_keys]
-        with self.runtime.workspace.project_db.get_session() as session:
-            if session.get(MoleculeRecord, receptor_id) is None:
-                raise ValueError(f"No receptor with id {receptor_id}.")
-            site = self._flex_site(session, receptor_id, binding_site_id)
-            if site is None:
-                raise ValueError(f"Receptor {receptor_id} has no binding site to make flexible.")
-            site.flex_residues = keys
-            session.add(site)
-            session.commit()
+        project_db = self.runtime.workspace.project_db
+        if StrataMoleculeStore(project_db).get(int(receptor_id)) is None:
+            raise ValueError(f"No receptor with id {receptor_id}.")
+        site = self._flex_site(project_db, receptor_id, binding_site_id)
+        if site is None:
+            raise ValueError(f"Receptor {receptor_id} has no binding site to make flexible.")
+        site.flex_residues = keys
+        BindingSiteStore(project_db).upsert([site.model_dump(mode="python")])
         return keys
 
     def check_receptors(
@@ -1264,7 +1284,7 @@ class DockingAPI:
             energy_range=energy_range,
             min_rmsd=min_rmsd,
         )
-        if ligand_set is None and has_shards(self.runtime.workspace.project_db):
+        if ligand_set is None and has_shards(self.runtime.workspace.project_db, include_pending=True):
             if hit_threshold is None or int(hit_cap) <= 0:
                 raise ValueError(
                     "docking.run over a sharded library requires hit_threshold and hit_cap."

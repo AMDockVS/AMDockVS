@@ -38,7 +38,7 @@ from ms_components.ms_table import (
     TableConfig,
     TableLoadMode,
 )
-from amdockvs.ui.view_ids import BUILD_ID, LIGANDS_VIEW_ID, PREP_STATUS_VIEW_ID, RECEPTOR_VIEW_ID, SHARDS_VIEW_ID
+from amdockvs.ui.view_ids import BUILD_ID, LIGANDS_VIEW_ID, PREP_STATUS_VIEW_ID, RECEPTOR_VIEW_ID
 from amdockvs.ui.tools.docking.protocol_editor import NO_PROGRAM_SELECTED
 
 # Why "Flexible residues" is off before any receptor is picked (see _set_flex_available).
@@ -94,6 +94,7 @@ def _cofactor_summary(found: dict[int, tuple[str, tuple[str, ...]]], total: int)
 def _prep_table_config(*, role_type: str) -> TableConfig:
     """Per-(molecule, family) preparation status, from `ligand_preps` or `receptor_preps`."""
     model, molecule_column, payload_column = prep_table(role_type)
+    model_fields = getattr(model, "model_fields", {})
     # Receptors only: a ready receptor can still carry a residue ms_adtools could not type or
     # charged to a fraction, and the PDBQT itself cannot say so.
     warnings_column = [
@@ -105,17 +106,17 @@ def _prep_table_config(*, role_type: str) -> TableConfig:
             formatter=_first_warning,
             tooltip=lambda row: row.get("warnings") or None,
         ),
-    ] if hasattr(model, "warnings") else []
+    ] if "warnings" in model_fields else []
     # Receptors only: one is prepared once per site with flexible side chains (carving them
     # rewrites the rigid file), so the same molecule shows up in several rows.
     site_column = [
         ColumnDef("binding_site_id", label="Site", width=90, filterable=False, expr=site_name_expr(model),
                   formatter=lambda value: str(value or "") or "rigid"),
-    ] if hasattr(model, "binding_site_id") else []
+    ] if "binding_site_id" in model_fields else []
     return TableConfig(
         model_class=model,
         columns=[
-            ColumnDef(molecule_column.key, label="Molecule", width=90, sortable=True, filterable=True,
+            ColumnDef(molecule_column, label="Molecule", width=90, sortable=True, filterable=True,
                       align=AlignHint.RIGHT),
             *site_column,
             # Known families derived from the program registry — no static list to fall out of sync.
@@ -123,7 +124,7 @@ def _prep_table_config(*, role_type: str) -> TableConfig:
                       kind=ColumnKind.CHOICE,
                       choices=tuple(sorted({spec.preparation_engine for spec in list_docking_programs()}))),
             ColumnDef(
-                payload_column.key,
+                payload_column,
                 label="Prepared",
                 width=90,
                 filterable=False,
@@ -140,7 +141,7 @@ def _prep_table_config(*, role_type: str) -> TableConfig:
             ),
             *warnings_column,
         ],
-        default_sort=[SortSpec(molecule_column.key, descending=True)],
+        default_sort=[SortSpec(molecule_column, descending=True)],
         page_size=20,
         page_size_options=[10, 20, 50, 100],
         load_mode=TableLoadMode.INFINITE,
@@ -254,7 +255,7 @@ class PreparationPanel:
         self.ligand_sources = LigandSources(self.ligand_source_section.body)
         self.ligand_sources.changed.connect(self._on_prep_sources_changed)
         self.ligand_sources.show_requested.connect(
-            lambda source: self._open_catalog_view(SHARDS_VIEW_ID if source == "shards" else LIGANDS_VIEW_ID))
+            lambda _source: self._open_catalog_view(LIGANDS_VIEW_ID))
         self.ligand_source_section.add_row(self.ligand_sources)
         self.ligand_source_section.setVisible(False)
 
@@ -327,7 +328,7 @@ class PreparationPanel:
 
     def _set_prep_source_counts(self, data: dict) -> None:
         """Each store's count beside its box, from whatever the last refresh computed."""
-        rows = f"{int(data['ligands_total']):,} ligand(s)" if "ligands_total" in data else "Ligand rows"
+        rows = f"{int(data['ligands_total']):,} ligand(s)" if "ligands_total" in data else "Catalog ligands"
         if "shards_total" in data:
             shards = (f"{int(data['shards_total']):,} shard(s) · {int(data['shard_records']):,} molecule(s) · "
                       f"{int(data['shards_prepared']):,} prepared")
@@ -675,9 +676,7 @@ class PreparationPanel:
             return
         self._set_sharded_prep_mode(self._ligand_scope_is_sharded())
         if self._ligand_scope_is_sharded():
-            # The shards table is the scope, whole: there is no molecule column to narrow on
-            # and no per-molecule preparation to hide rows for. Free the Ligands table on the
-            # way out — switching away from redocking is how we get here.
+            # The campaign prepares whole shards. Release the previous catalog-row scope.
             self._release_ligand_table()
             return
         if not self.isVisible():

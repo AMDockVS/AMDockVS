@@ -34,7 +34,7 @@ from amdockvs.project.submitted import project_root, restoring, submitted_jobs
 from amdockvs.core.vocab import MoleculeType
 from ms_components.ms_table import FilterOperator, FilterSpec
 from ms_components.tool_panel import ToolPanel, format_count, hint_label
-from amdockvs.ui.view_ids import BUILD_ID, MOLECULES_VIEW_ID, SHARDS_VIEW_ID
+from amdockvs.ui.view_ids import BUILD_ID, MOLECULES_VIEW_ID
 
 ESM_TOKEN_ENV = "ESM_API_KEY"  # same name as chemistry.tools.esmfold; the UI only sets it
 
@@ -668,13 +668,12 @@ class MoleculeBuildWidget(QWidget):
         return self.ligand_sources.sources() if self._library_sharded else {"rows"}
 
     def _ligand_view_id(self) -> str:
-        on_small = self.tabs.currentWidget() is self.small_molecules_tab
-        return SHARDS_VIEW_ID if on_small and "rows" not in self._ligand_sources() else MOLECULES_VIEW_ID
+        return MOLECULES_VIEW_ID
 
-    def _show_ligand_source(self, source: str) -> None:
+    def _show_ligand_source(self, _source: str) -> None:
         opener = getattr(self.window(), "open_or_focus_view", None)
         if callable(opener):
-            opener(SHARDS_VIEW_ID if source == "shards" else MOLECULES_VIEW_ID)
+            opener(self._ligand_view_id())
 
     def _sync_ligand_target(self) -> None:
         try:

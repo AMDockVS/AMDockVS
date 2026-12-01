@@ -22,7 +22,8 @@ def qsar_runtime(tmp_path, monkeypatch):
                 for s, template in enumerate(series) for n in range(1, 9)]
         library = tmp_path / "library.smi"
         library.write_text("".join(f"{smiles} {name}\n" for name, smiles, _ in rows))
-        jobs = runtime.loader.load_ligands([library], executor_name="thread")
+        jobs = runtime.loader.load_molecules([library], primary_role="ligand", molecule_kind="small_molecule",
+                                             executor_name="thread")
         jobs = runtime.wait_for_jobs(list(jobs), timeout_s=60)
         assert all(job.status == "completed" for job in jobs.values())
         job = runtime.qsar.compute_descriptors(executor_name="thread")
@@ -80,16 +81,15 @@ def _series(runtime):
 
 
 def test_single_class_subset_keeps_matrix_but_rejects_curves(qsar_runtime):
-    from amdockvs.core.constants import TABLE_QSAR_MODEL_MEMBERS
+    from amdockvs.project.strata_store import QSARModelMemberStore
 
     api = qsar_runtime.qsar
     # A real threshold on a continuous endpoint must never fall back to raw values.
     model = api.train(endpoint="regression", task="classification", class_threshold=4.5,
                       algorithm="logistic_regression", test_size=.25, seed=42)
-    with qsar_runtime.workspace.project_db.get_session() as session:
-        session.connection().exec_driver_sql(
-            f"UPDATE {TABLE_QSAR_MODEL_MEMBERS} SET observed = 1 WHERE model_id = ? AND role = 'test'", (model.id,))
-        session.commit()
+    mstore = QSARModelMemberStore(qsar_runtime.workspace.project_db)
+    test_rows = [dict(r, observed=1.0) for r in mstore.list(model_id=int(model.id)) if r.get("role") == "test"]
+    mstore.upsert(test_rows)
     n_test = model.n_test
     result = api.confusion_matrix_data(model=model.id, subset="test")
     assert sum(result["counts"][0]) == 0
@@ -137,7 +137,7 @@ def test_deleting_a_molecule_removes_its_membership(qsar_runtime):
     assert gone not in {m.molecule_id for m in _members(qsar_runtime, model)}
 
 
-def test_reopening_a_project_with_the_old_qsar_tables_drops_their_models(qsar_runtime):
+def test_reopening_a_project_with_the_old_qsar_tables_rejects_the_project(qsar_runtime):
     from amdockvs.core.constants import TABLE_QSAR_MODELS
 
     runtime = qsar_runtime
@@ -148,9 +148,8 @@ def test_reopening_a_project_with_the_old_qsar_tables_drops_their_models(qsar_ru
         session.connection().exec_driver_sql(f"ALTER TABLE {TABLE_QSAR_MODELS} DROP COLUMN task")
         session.commit()
     runtime.close_project()
-    runtime.open_project(project_id)
-    assert runtime.qsar.list_models() == []
-    assert runtime.qsar.train(endpoint="regression", algorithm="ridge").task == "regression"
+    with pytest.raises(ValueError, match="QSAR registry uses an older format"):
+        runtime.open_project(project_id)
 
 
 @pytest.mark.parametrize("task,algorithm", [("regression", "ridge"), ("classification", "logistic_regression")])
@@ -353,7 +352,7 @@ def test_trained_and_external_models_record_their_feature_type(qsar_runtime, sou
     assert runtime.qsar.predict(model=external)["predicted"] == 48
     with runtime.workspace.project_db.get_session() as session:
         code = session.connection().exec_driver_sql(
-            "SELECT feature_type FROM qsar_models WHERE id = ?", (model.id,)).scalar()
+            "SELECT feature_type FROM amd_qsar_models WHERE id = ?", (model.id,)).scalar()
         assert code == CODES["feature_type"][expected]
     assert CODES["feature_type"]["descriptors_2d"] == 1501  # existing codes must never move
 

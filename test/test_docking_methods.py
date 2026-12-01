@@ -107,19 +107,29 @@ def test_api_lists_the_receptors_the_method_hides(monkeypatch, tmp_path):
     runtime.create_project(name="p", folder=tmp_path / "p", description="")
     from payload_seed import seed_payload
 
+    from strata_seed import strata_add
+
     rec = seed_payload(runtime.workspace.project_db, _receptor(tmp_path).read_text(), "pdb")
     ids = {}
-    with runtime.workspace.project_db.get_session() as session:
-        for name, (center, size) in {"zinc": ZINC_BOX, "plain": EMPTY_BOX, "nobox": (None, None)}.items():
-            row = MoleculeRecord(name=name, is_receptor=True, current_payload_id=rec)
-            session.add(row)
-            session.commit()
-            if center is not None:
-                site = BindingSite(molecule_id=row.id, name="active", center_x=center[0], center_y=center[1],
-                                   center_z=center[2], size_x=size[0], size_y=size[1], size_z=size[2], is_active=True)
-                session.add(site)
-                session.commit()
-            ids[name] = row.id
+    db = runtime.workspace.project_db
+    for name, (center, size) in {"zinc": ZINC_BOX, "plain": EMPTY_BOX, "nobox": (None, None)}.items():
+        row = strata_add(db, MoleculeRecord(name=name, is_receptor=True, current_payload_id=rec))
+        if center is not None:
+            strata_add(
+                db,
+                BindingSite(
+                    molecule_id=row.id,
+                    name="active",
+                    center_x=center[0],
+                    center_y=center[1],
+                    center_z=center[2],
+                    size_x=size[0],
+                    size_y=size[1],
+                    size_z=size[2],
+                    is_active=True,
+                ),
+            )
+        ids[name] = row.id
 
     assert runtime.docking.method_misfit_receptor_ids(method="standard") == [ids["zinc"]]
     assert runtime.docking.method_misfit_receptor_ids(method="zinc") == [ids["plain"]]  # no box: not judged

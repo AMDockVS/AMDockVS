@@ -99,7 +99,7 @@ def test_ligand_pipeline_selects_the_shard_adapter_without_a_row_scope(monkeypat
     )
     api = ChemistryAPI(runtime)
     seen = {}
-    monkeypatch.setattr("amdockvs.chemistry.api.has_shards", lambda _db: True)
+    monkeypatch.setattr("amdockvs.chemistry.api.has_shards", lambda _db, **_kw: True)
     monkeypatch.setattr(
         api,
         "run_shard_pipeline",
@@ -122,7 +122,7 @@ def test_docking_public_methods_select_shards_without_a_ligand_scope(monkeypatch
         _require_active_project=lambda: None,
     )
     api = DockingAPI(runtime)
-    monkeypatch.setattr("amdockvs.docking.api.has_shards", lambda _db: True)
+    monkeypatch.setattr("amdockvs.docking.api.has_shards", lambda _db, **_kw: True)
     prepared = {}
     docked = {}
     monkeypatch.setattr(

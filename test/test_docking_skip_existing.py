@@ -5,7 +5,6 @@ What deserves a test: the count and the generator still agree when the filter
 receptor-major (a fresh ligand stream per receptor).
 """
 from ms_flow.core.database.project import ProjectStore
-from sqlmodel import select
 
 from amdockvs.docking.jobs import count_pending_docking_pairs, iter_docking_batches
 from amdockvs.docking.protocols import DockingProtocolMetadata
@@ -13,8 +12,10 @@ from amdockvs.docking.pairs import iter_docking_batches_from_rows, legacy_input_
 from amdockvs.docking.results.repository import docking_run_id
 from amdockvs.models.docking import DockingResult, LigandPrep, ReceptorPrep
 from amdockvs.models.molecules import ImportBatch, MoleculeRecord
+from amdockvs.project.strata_store import DockingResultStore
 
 from payload_seed import seed_payload
+from strata_seed import strata_add, strata_update_molecule
 
 ENGINE = "vina"
 N_LIGANDS = 50
@@ -31,33 +32,31 @@ def _project(tmp_path):
     proto = _protocol_hash()
     receptor_pid = seed_payload(store, "REMARK receptor\n", "pdbqt")
     ligand_pid = seed_payload(store, "REMARK ligand\n", "pdbqt")
-    with store.get_session() as session:
-        receptors = []
-        for i in range(N_RECEPTORS):
-            rec = MoleculeRecord(name=f"rec_{i}", is_receptor=True, has_3d=True, current_payload_id=receptor_pid)
-            session.add(rec)
-            receptors.append(rec)
-        ligands = []
-        for i in range(N_LIGANDS):
-            lig = MoleculeRecord(name=f"lig_{i}", is_ligand=True, current_payload_id=ligand_pid)
-            session.add(lig)
-            ligands.append(lig)
-        session.commit()
-
-        session.add_all(ReceptorPrep(receptor_molecule_id=row.id, rigid_payload_id=receptor_pid) for row in receptors)
-        session.add_all(LigandPrep(molecule_id=row.id, payload_id=ligand_pid) for row in ligands)
-        # Already docked: the first N_DOCKED ligands against the first receptor, as a project from
-        # before `input_key` keeps them (`_add_columns`): keyed by the receptor payload alone.
-        run = docking_run_id(store, run_id="", engine=ENGINE, run_kind="screening", protocol={"hash": proto})
-        for lig in ligands[:N_DOCKED]:
-            session.add(DockingResult(
+    receptors = [
+        MoleculeRecord(name=f"rec_{i}", is_receptor=True, has_3d=True, current_payload_id=receptor_pid)
+        for i in range(N_RECEPTORS)
+    ]
+    ligands = [
+        MoleculeRecord(name=f"lig_{i}", is_ligand=True, current_payload_id=ligand_pid)
+        for i in range(N_LIGANDS)
+    ]
+    strata_add(store, *receptors, *ligands)
+    run = docking_run_id(store, run_id="", engine=ENGINE, run_kind="screening", protocol={"hash": proto})
+    strata_add(
+        store,
+        *(ReceptorPrep(receptor_molecule_id=row.id, rigid_payload_id=receptor_pid) for row in receptors),
+        *(LigandPrep(molecule_id=row.id, payload_id=ligand_pid) for row in ligands),
+        *(
+            DockingResult(
                 receptor_molecule_id=receptors[0].id,
                 ligand_molecule_id=lig.id,
                 docking_run_id=run,
                 receptor_payload_id=receptor_pid,
                 input_key=legacy_input_key(receptor_pid),
-            ))
-        session.commit()
+            )
+            for lig in ligands[:N_DOCKED]
+        ),
+    )
     return store
 
 
@@ -171,15 +170,10 @@ def test_receptor_major_needs_a_re_iterable_ligand_source():
 
 def test_receptors_dock_in_id_order_like_every_table_lists_them(tmp_path):
     store = _project(tmp_path)
-    with store.get_session() as session:  # the import order says the other way round
-        batches = [ImportBatch(source=f"/home/u/{name}.pdb", quick_hash=name) for name in ("b", "a")]
-        session.add_all(batches)
-        session.flush()
-        for receptor_id, batch in ((1, batches[1]), (2, batches[0])):
-            row = session.get(MoleculeRecord, receptor_id)
-            row.import_batch_id = batch.id
-            session.add(row)
-        session.commit()
+    batches = [ImportBatch(source=f"/home/u/{name}.pdb", quick_hash=name) for name in ("b", "a")]
+    strata_add(store, *batches)
+    for receptor_id, batch in ((1, batches[1]), (2, batches[0])):
+        strata_update_molecule(store, receptor_id, import_batch_id=batch.id)
     feed = iter_docking_batches(project_db=store, output_dir=tmp_path / "out", batch_size=8,
                                 engine=ENGINE, box_center=(0.0, 0.0, 0.0), box_size=(12.0, 12.0, 12.0),
                                 skip_existing=False)
@@ -190,16 +184,21 @@ def test_receptors_dock_in_id_order_like_every_table_lists_them(tmp_path):
 def test_the_off_target_stage_docks_only_the_reference_top_n(tmp_path):
     """Rows funnel: the other receptors get the reference's best N of the scope, pose 1 only."""
     store = _project(tmp_path)
-    with store.get_session() as session:
-        for row in session.exec(select(DockingResult)).all():  # ligands 3..32 docked on receptor 1
-            row.pose_rank, row.score = 1, -float(row.ligand_molecule_id)  # 32 is the best
-        session.add(DockingResult(receptor_molecule_id=1, ligand_molecule_id=3, docking_run_id=1,
-                                  pose_rank=2, score=-99.0))  # a later pose never ranks
-        redock = docking_run_id(store, run_id="r", engine=ENGINE, run_kind="redocking",
-                                protocol={"hash": _protocol_hash()})
-        session.add(DockingResult(receptor_molecule_id=1, ligand_molecule_id=40, docking_run_id=redock,
-                                  pose_rank=1, score=-99.0))  # nor does a redocking
-        session.commit()
+    rstore = DockingResultStore(store)
+    updated = [
+        {**row, "pose_rank": 1, "score": -float(row["ligand_molecule_id"])}
+        for row in rstore.list()
+    ]
+    rstore.upsert(updated)
+    redock = docking_run_id(store, run_id="r", engine=ENGINE, run_kind="redocking",
+                            protocol={"hash": _protocol_hash()})
+    strata_add(
+        store,
+        DockingResult(receptor_molecule_id=1, ligand_molecule_id=3, docking_run_id=1,
+                      pose_rank=2, score=-99.0),  # a later pose never ranks
+        DockingResult(receptor_molecule_id=1, ligand_molecule_id=40, docking_run_id=redock,
+                      pose_rank=1, score=-99.0),  # nor does a redocking
+    )
 
     def funnel(**scope):
         return {

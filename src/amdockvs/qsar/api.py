@@ -14,18 +14,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sqlmodel import select
 
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_QSAR_MODELS
 from amdockvs.core.payloads import payload_file
 from amdockvs.core.vocab import ReprType
-from amdockvs.models import (
-    ActivityRecord,
-    MoleculeRecord,
-    MoleculeRepresentation,
-    QSARModelRecord,
-)
+from amdockvs.models import MoleculeRecord, QSARModelRecord
+from amdockvs.project.strata_query import strata_query_rows
+from amdockvs.project.strata_store import ActivityStore, MoleculeRepresentationStore
 from amdockvs.qsar.activities import ActivitiesMixin
 from amdockvs.qsar.build import BuildMixin
 from amdockvs.qsar.features import design_matrix, fingerprint_matrix
@@ -38,7 +34,7 @@ from amdockvs.qsar.model_analysis import ModelAnalysisMixin
 from amdockvs.qsar.modeling import FittedModel, load_model
 from amdockvs.qsar.predict import PredictMixin
 from amdockvs.qsar.results import ResultsMixin
-from amdockvs.qsar.tasks import DESCRIPTOR_COLUMNS
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.qsar.training import score
 from amdockvs.molecules.scopes import MoleculeScope, as_molecule_scope, is_molecule_scope, scope_payload
 from amdockvs.molecules.api import ensure_molecule_set_ref
@@ -97,13 +93,9 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
     _score = staticmethod(score)
 
     def _latest_activity_by_ligand(self, session, endpoint: str) -> dict[int, float]:
-        rows = session.exec(
-            select(ActivityRecord)
-            .where(ActivityRecord.activity_type == str(endpoint))
-            .order_by(ActivityRecord.id)
-        ).all()
-        # later rows overwrite earlier -> the latest value per ligand wins
-        return {int(row.molecule_id): float(row.value) for row in rows}
+        rows = ActivityStore(self.runtime.workspace.project_db).list(activity_type=str(endpoint))
+        # ActivityStore.list returns rows ordered by id ascending -> later rows overwrite earlier.
+        return {int(row["molecule_id"]): float(row["value"]) for row in rows}
 
     def _artifact_path(self, filename: str) -> Path:
         return self.runtime.get_project_resource_path(RESOURCE_QSAR_MODELS, filename, create_parent=True)
@@ -194,17 +186,15 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
 
     def list_descriptors(self) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(
-                select(MoleculeRecord)
-                .where(MoleculeRecord.is_ligand.is_(True))
-                .where(MoleculeRecord.mw.is_not(None))
-                .order_by(MoleculeRecord.id)
-            ).all()
+        cols = ", ".join(BASIC_DESCRIPTOR_FIELDS)
+        rows = strata_query_rows(
+            self.runtime.workspace.project_db,
+            f"SELECT id, {cols} FROM amd_molecules WHERE is_ligand = TRUE AND mw IS NOT NULL ORDER BY id",
+        )
         return [
-            {"molecule_id": int(r.id), **{name: getattr(r, name, None) for name in DESCRIPTOR_COLUMNS}}
+            {"molecule_id": int(r["id"]), **{name: r.get(name) for name in BASIC_DESCRIPTOR_FIELDS}}
             for r in rows
-            if r.id is not None
+            if r.get("id") is not None
         ]
 
     def _load_fitted(self, session, model: QSARModelRef | int) -> tuple[QSARModelRecord, FittedModel]:
@@ -225,16 +215,17 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
 
         from amdockvs.chemistry.structures import molecule_mol
 
-        mol = molecule_mol(self.runtime.workspace.project_db, rec, remove_hs=True)
+        db = self.runtime.workspace.project_db
+        mol = molecule_mol(db, rec, remove_hs=True)
         if mol is not None:
             return mol
-        smiles = session.exec(
-            select(MoleculeRepresentation.value)
-            .where(MoleculeRepresentation.molecule_id == rec.id)
-            .where(MoleculeRepresentation.repr_type == ReprType.SMILES_CANONICAL)
-        ).first()
+        if rec.id is None:
+            return None
+        reps = MoleculeRepresentationStore(db).list(
+            molecule_id=int(rec.id), repr_type=ReprType.SMILES_CANONICAL
+        )
+        smiles = reps[0]["value"] if reps else None
         return Chem.MolFromSmiles(smiles) if smiles else None
-
 
 
 __all__ = ["QSARAPI"]

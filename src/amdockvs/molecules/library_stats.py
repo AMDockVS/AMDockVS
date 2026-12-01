@@ -47,8 +47,8 @@ def library_stats(project_db, shards_root: str | Path | None = None) -> LibraryS
     from ms_flow.core.database.project_models import CatalogFile, ShardGeneration
     from ms_flow.strata_layout import for_project
 
-    from amdockvs.models import ScreeningTarget
     from amdockvs.molecules.storage import prepared_counts
+    from amdockvs.project.strata_store import ScreeningTargetStore
 
     generation_id = active_generation_id(project_db)
     if generation_id is None:
@@ -60,17 +60,27 @@ def library_stats(project_db, shards_root: str | Path | None = None) -> LibraryS
         failed = session.exec(select(func.count(CatalogFile.id)).where(*in_library, CatalogFile.error != "")).one()
         generation = session.get(ShardGeneration, generation_id)
         parent = session.get(ShardGeneration, generation.parent_id) if generation and generation.parent_id else None
-        campaigns, receptors, docked, hits = session.exec(
-            select(func.count(func.distinct(ScreeningTarget.docking_run_id)),
-                   func.count(func.distinct(ScreeningTarget.receptor_molecule_id)),
-                   func.coalesce(func.sum(ScreeningTarget.ligands_done), 0),
-                   func.coalesce(func.sum(ScreeningTarget.hits), 0))
-        ).one()
-    root = Path(shards_root) if shards_root else None
+    trows = ScreeningTargetStore(project_db).list()
+    campaigns = len({int(r["docking_run_id"]) for r in trows})
+    receptors = len({int(r["receptor_entity_id"]) for r in trows})
+    docked = sum(int(r.get("ligands_done") or 0) for r in trows)
+    hits = sum(int(r.get("hits") or 0) for r in trows)
+    root = Path(shards_root).resolve() if shards_root else None
     layout = for_project(project_db)
-    disk_bytes = _folder_bytes(root) if root is not None and root.is_dir() else 0
-    if layout and (root is None or not layout.directory.is_relative_to(root)):
-        disk_bytes += _folder_bytes(layout.directory)
+    folders: list[Path] = []
+    if root is not None and root.is_dir():
+        folders.append(root)
+    if layout is not None:
+        for role in (catalog.SOURCE, "prepared"):
+            folder = layout.root(role)
+            if folder is None:
+                continue
+            # Prepared engines live under data/ligands/prepared/<engine>/v1 (parent of v1).
+            candidate = folder.parent if role == "prepared" else folder
+            if candidate.is_dir() and not any(candidate.is_relative_to(existing) for existing in folders):
+                folders = [existing for existing in folders if not existing.is_relative_to(candidate)]
+                folders.append(candidate)
+    disk_bytes = sum(_folder_bytes(folder) for folder in folders)
     return LibraryStats(
         ligands=int(ligands),
         shards=int(shards),

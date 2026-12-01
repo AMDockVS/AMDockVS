@@ -88,6 +88,11 @@ def _wait_completed(runtime: AMDockVSRuntime, job_ids: list[str], *, timeout_s: 
     return status_map
 
 
+def _load_catalog_ligands(runtime, files, **options):
+    """Populate catalog entities for tests of the scoped molecular tools."""
+    return runtime.loader.load_molecules(files, primary_role="ligand", molecule_kind="small_molecule", **options)
+
+
 def _role_scope(runtime: AMDockVSRuntime, role: str, *, limit: int | None = None):
     return runtime.molecules.select(role=role, limit=limit)
 
@@ -308,7 +313,7 @@ def test_amdock_monitor_bridge_tracks_real_import_job_detail_and_history(tmp_pat
         assert detail is not None
         assert detail.job is not None
         assert detail.job.status == "completed"
-        assert detail.job.chunks_done == 3
+        assert detail.job.chunks_done == 1
         assert detail.failures == []
     finally:
         bridge.stop()
@@ -330,7 +335,7 @@ def test_amdock_runtime_import_and_descriptor_pipeline(tmp_path, monkeypatch):
         _make_receptor_pdb(receptor_file)
 
         load_jobs = [
-            *runtime.loader.load_ligands([ligands_file], batch_size=5, executor_name="thread"),
+            *_load_catalog_ligands(runtime, [ligands_file], batch_size=5, executor_name="thread"),
             *runtime.loader.load_receptors([receptor_file], batch_size=5, executor_name="thread"),
         ]
         _wait_completed(runtime, load_jobs)
@@ -369,7 +374,7 @@ def test_amdock_runtime_workflow_selection_filters_incompatible_ligands(tmp_path
         _make_receptor_pdb(receptor_file)
 
         load_jobs = [
-            *runtime.loader.load_ligands([small_molecule_file], batch_size=2, executor_name="thread"),
+            *_load_catalog_ligands(runtime, [small_molecule_file], batch_size=2, executor_name="thread"),
             *runtime.loader.load_molecules(
                 [peptide_file],
                 batch_size=2,
@@ -410,7 +415,7 @@ def test_amdock_runtime_qsar_descriptors_ignore_non_qsar_ligands(tmp_path, monke
         _make_smiles_file(peptide_file, count=2)
 
         load_jobs = [
-            *runtime.loader.load_ligands([small_molecule_file], batch_size=2, executor_name="thread"),
+            *_load_catalog_ligands(runtime, [small_molecule_file], batch_size=2, executor_name="thread"),
             *runtime.loader.load_molecules(
                 [peptide_file],
                 batch_size=2,
@@ -455,13 +460,13 @@ def test_amdock_runtime_import_ligands_streams_full_file(tmp_path, monkeypatch):
         )
         _wait_completed(runtime, job_ids)
 
-        ligands = _role_rows(runtime, "ligand")
+        ligands = runtime.shards.molecule_index().page(0, 20)
         assert len(ligands) == 12
         assert sorted(item.name for item in ligands) == [f"LIG_{idx:04d}" for idx in range(12)]
 
         detailed = runtime.wait_for_job(job_ids[0], poll_s=0.05)
-        assert detailed.chunks_total == 6
-        assert detailed.chunks_done == 6
+        assert detailed.chunks_total == 1
+        assert detailed.chunks_done == 1
     finally:
         runtime.shutdown()
 
@@ -489,12 +494,13 @@ def test_amdock_runtime_import_prefilter_discards_ligands_early(tmp_path, monkey
         )
         _wait_completed(runtime, job_ids)
 
+        from amdockvs.project.strata_store import ROLE_LIGAND, StrataMoleculeStore
+
         selected_ligands = _role_rows(runtime, "ligand")
-        inventory_rows = db_rows(
-            runtime.workspace.project_db,
-            TABLE_MOLECULES,
-            filters={"is_ligand": True},
-            order=("id",),
+        inventory_rows = list(
+            StrataMoleculeStore(runtime.workspace.project_db).iter_molecules(
+                role_mask_any=ROLE_LIGAND, include_excluded=True
+            )
         )
 
         assert selected_ligands == []
@@ -575,6 +581,8 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
 
         docking_job = runtime.docking.run(
             receptor_set=receptor_set,
+            hit_threshold=100.0,
+            hit_cap=4,
             exhaustiveness=1,
             batch_size=4,
             executor_name="thread",
@@ -586,10 +594,11 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
         assert len(results) == 4
         assert all(item.status == "completed" for item in results)
 
-        # A skip-existing rerun has no work. Its declared total must be zero as well;
-        # otherwise Molsuite waits forever for chunks the feed intentionally omits.
+        # A skip-existing rerun still publishes its top hits from the existing Strata results.
         skipped_job = runtime.docking.run(
             receptor_set=receptor_set,
+            hit_threshold=100.0,
+            hit_cap=4,
             exhaustiveness=1,
             batch_size=1,
             executor_name="thread",
@@ -597,8 +606,8 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
         )
         skipped_status = runtime.wait_for_jobs([skipped_job], timeout_s=20, poll_s=0.05)[skipped_job]
         assert skipped_status.status == "completed"
-        assert skipped_status.chunks_total == 0
-        assert skipped_status.chunks_done == 0
+        assert skipped_status.chunks_total == skipped_status.chunks_done == 1
+        assert {item.result_id for item in runtime.docking.list_results()} == {item.result_id for item in results}
     finally:
         runtime.shutdown()
 
@@ -618,7 +627,7 @@ def test_a_ligand_the_engine_cannot_prepare_is_excluded_and_docking_runs_without
             handle.write("OC[PH](CO)(CO)CO BAD_P5\n")  # P(V) with an H: Meeko's charges come out NaN
         _make_receptor_pdb(receptor_file)
         _wait_completed(runtime, [
-            *runtime.loader.load_ligands([ligands_file], batch_size=4, executor_name="thread"),
+            *_load_catalog_ligands(runtime, [ligands_file], batch_size=4, executor_name="thread"),
             *runtime.loader.load_receptors([receptor_file], batch_size=1, executor_name="thread"),
         ])
         receptor = next(runtime.molecules.stream(_role_scope(runtime, "receptor", limit=1)))
@@ -658,7 +667,7 @@ def test_amdock_runtime_exposes_domain_queries_for_receptors_and_docking_results
         _make_receptor_pdb(receptor_file)
 
         load_jobs = [
-            *runtime.loader.load_ligands([ligands_file], batch_size=3, executor_name="thread"),
+            *_load_catalog_ligands(runtime, [ligands_file], batch_size=3, executor_name="thread"),
             *runtime.loader.load_receptors([receptor_file], batch_size=2, executor_name="thread"),
         ]
         _wait_completed(runtime, load_jobs)
@@ -785,7 +794,7 @@ def test_build_keeps_descriptors_and_property_filters_on_the_built_structure(tmp
         runtime.create_project(name="build_descriptors", folder=tmp_path / "build_descriptors")
         ligands_file = tmp_path / "acid.smi"
         ligands_file.write_text("CC(=O)O ACETIC_ACID\n", encoding="utf-8")
-        _wait_completed(runtime, runtime.loader.load_ligands([ligands_file], executor_name="thread"))
+        _wait_completed(runtime, _load_catalog_ligands(runtime, [ligands_file], executor_name="thread"))
         imported, = runtime.molecules.filter(filters={"is_ligand": True})
         assert (imported.formal_charge, imported.n_atoms) == (0, 4)
 

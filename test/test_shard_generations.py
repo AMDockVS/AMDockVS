@@ -192,11 +192,13 @@ def test_the_project_summary_reads_the_library_off_the_inventory(project, tmp_pa
                 for index in range(3)]
     catalog.update_file(project_db, file_ids[2], error="boom")
     seed_prepared(project_db, catalog.get_shard(project_db, catalog.shard_id(file_ids[0], 0)), tmp_path, dropped={7})
-    with project_db.get_session() as session:
-        session.add(DockingRun(id=1, engine="vina"))
-        session.flush()
-        session.add(ScreeningTarget(docking_run_id=1, receptor_molecule_id=7, ligands_done=1800, hits=12))
-        session.commit()
+    from strata_seed import strata_add
+
+    strata_add(
+        project_db,
+        DockingRun(id=1, engine="vina"),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=7, ligands_done=1800, hits=12),
+    )
 
     stats = library_stats(project_db, tmp_path)
     assert (stats.ligands, stats.shards, stats.failed_shards) == (1800, 3, 1)

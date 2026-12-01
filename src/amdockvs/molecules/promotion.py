@@ -19,9 +19,9 @@ from amdockvs.core.jobs import JobSpec
 from amdockvs.core.worker_io import worker_file
 from amdockvs.io.batches import library_names
 from amdockvs.io.shards import shard_key, shard_number, split_shard_key
-from amdockvs.models import ClusteringResult, MoleculeRecord
+from amdockvs.models import ClusteringResult
 from amdockvs.molecules.storage import ShardStore
-from amdockvs.screening.materialize import promote_records
+from amdockvs.screening.materialize import promote_records, promoted_by_source
 
 
 class PromoteJobParams(BaseModel):
@@ -55,48 +55,19 @@ def _wanted(project_db, params: PromoteJobParams) -> dict[int, dict[int, int | N
 
 def promoted_ids(project_db, keys: Iterable[int]) -> dict[int, int]:
     """{key: molecule id} of the keys already promoted."""
-    wanted: dict[int, set[int]] = {}
-    for key in keys:
-        batch, record_id = split_shard_key(int(key))
-        wanted.setdefault(int(batch), set()).add(int(record_id))
-    found: dict[int, int] = {}
-    with project_db.get_session() as session:
-        for batch, record_ids in wanted.items():
-            ordered = sorted(record_ids)
-            for start in range(0, len(ordered), 900):
-                for molecule_id, index in session.exec(
-                    select(MoleculeRecord.id, MoleculeRecord.source_index).where(
-                        MoleculeRecord.is_ligand.is_(True), MoleculeRecord.import_batch_id == batch,
-                        MoleculeRecord.source_index.in_(ordered[start:start + 900]))
-                ).all():
-                    found[shard_key(batch, int(index))] = int(molecule_id)
-    return found
+    found = promoted_by_source(project_db, (split_shard_key(int(key)) for key in keys))
+    return {shard_key(batch, index): molecule_id for (batch, index), molecule_id in found.items()}
 
 
 class PromotionWriter:
-    """Parent-side sink: the records a worker brought become rows (once each), and with a run,
-    the run's rows for the ones it lacks."""
+    """Parent-side sink: the records a worker brought become Strata molecule rows (once each)."""
 
     def __init__(self, *, project_db: Any, params: PromoteJobParams) -> None:
         self.project_db, self.params = project_db, params
 
     def handle(self, chunk_id: str, result: Any) -> None:
         records = list((result or {}).get("records") or [])
-        promoted = promote_records(self.project_db, records)
-        run_id = self.params.cluster_run_id
-        if not promoted or not run_id:
-            return
-        cluster_of = {(r.get("import_batch_id"), int(r["source_index"])): r.get("cluster_id") for r in records}
-        of_run = ClusteringResult.cluster_run_id == run_id
-        with self.project_db.get_session() as session:
-            known = set(session.exec(select(ClusteringResult.molecule_id).where(
-                of_run, ClusteringResult.molecule_id.in_(list(promoted.values())))).all())
-            session.add_all(
-                ClusteringResult(molecule_id=molecule_id, cluster_run_id=run_id, cluster_id=int(cluster_of[key]),
-                                 is_centroid=True, method=self.params.method, fp_type=self.params.fp_type)
-                for key, molecule_id in promoted.items() if molecule_id not in known and cluster_of[key] is not None
-            )
-            session.commit()
+        promote_records(self.project_db, records)
 
     def flush(self) -> None:
         """Every chunk wrote what it brought."""

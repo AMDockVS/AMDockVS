@@ -83,12 +83,18 @@ class _Relative:
         self._sink, self._root = sink, str(root) + os.sep
 
     def write(self, results: list) -> None:
+        self._sink.write([self._relative(result) for result in results])
+
+    def _relative(self, result):
         def cut(text: str) -> str:
             return text[len(self._root):] if text.startswith(self._root) else text
 
-        self._sink.write([swap(result, cut, str) for result in results])
+        return swap(result, cut, str)
 
     def __getattr__(self, name: str):  # `tables`, and `finish` when the sink has one
+        if name == "write_batch":
+            write = getattr(self._sink, name)
+            return lambda job_key, pairs: write(job_key, [(key, self._relative(result)) for key, result in pairs])
         return getattr(self._sink, name)
 
 
@@ -122,7 +128,7 @@ class _Counted:
 
 
 # What of a declaration only the application reads: a copy that changes only these runs the same job.
-_APP_SIDE = frozenset({"executor", "supported_executors", "on_thread"})
+_APP_SIDE = frozenset({"executor", "supported_executors", "on_thread", "chunks_per_task"})
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,14 @@ class JobDefinition:
     where: str = ""  # `module:qualname` of this declaration
     # What a chunk goes through, in order, a line each, or `(params) -> lines`: the monitor shows them.
     steps: Any = ()
+    chunks_per_task: int | None = None
+
+    def task_batch_options(self, executor: str, window: int | None = None) -> dict:
+        if self.chunks_per_task is not None:
+            # The thread executor already takes one chunk per task and rejects a batch size.
+            batch = min(self.chunks_per_task, window) if window is not None else self.chunks_per_task
+            return {"batch": None if executor == "thread" else batch, "autobatch": False}
+        return {}
 
     def with_options(self, **changes) -> "JobDefinition":
         known = {field.name for field in fields(self)}
@@ -200,7 +214,11 @@ class JobDefinition:
         if self.result_handler_factory is not None:
             def output(params, project):
                 params = self.validate_params(params)
-                return _Handled(self.result_handler_factory(params, configs[project]))
+                handled = _Handled(self.result_handler_factory(params, configs[project]))
+                if self.relative_paths:
+                    root = Path(configs[project]["project_context"].path).expanduser().resolve()
+                    return _Relative(handled, root)
+                return handled
         elif self.relative_paths:
             def output(params, project):
                 root = Path(configs[project]["project_context"].path).expanduser().resolve()
@@ -237,6 +255,11 @@ class _Handled:
             return
         for result in results:
             self._handler.handle("", result)
+
+    def __getattr__(self, name):
+        if name == "write_batch":
+            return getattr(self._handler, name)
+        raise AttributeError(name)
 
     def on_error(self, key, error) -> None:
         self._failed += 1
@@ -282,8 +305,13 @@ class JobSpec:
 
     @classmethod
     def _own(cls, name: str) -> Callable[..., Any] | None:
-        value = getattr(cls, name) if name in cls.__dict__ else None
-        return value if callable(value) else None
+        for base in cls.__mro__:
+            if base is JobSpec:
+                break
+            if name in base.__dict__:
+                value = getattr(cls, name)
+                return value if callable(value) else None
+        return None
 
     @classmethod
     def to_job_definition(cls) -> JobDefinition:
@@ -321,7 +349,8 @@ def task(*, name: Optional[str] = None, executor: str = "compute", supported_exe
 def job(*, task, name: Optional[str] = None, params_model: Any = None, executor: str = "",
         supported_executors: Iterable[str] = (), cpu_required: Optional[int] = None, finalize=None,
         output_spec: Any = None, result_handler_factory=None, task_label: Any = None,
-        relative_paths: bool = False, count_chunks=None, steps: Any = (), **_described):
+        relative_paths: bool = False, count_chunks=None, steps: Any = (), chunks_per_task: int | None = None,
+        **_described):
     """Declare the job a chunker feeds: its payloads go to `task`. `steps`: what a chunk goes through,
     a line each, or `(params) -> lines`."""
     def declare(chunker) -> JobDefinition:
@@ -341,6 +370,7 @@ def job(*, task, name: Optional[str] = None, params_model: Any = None, executor:
             relative_paths=relative_paths,
             where=f"{chunker.__module__}:{chunker.__qualname__}",
             steps=steps if callable(steps) else tuple(steps),
+            chunks_per_task=chunks_per_task,
         )
     return declare
 

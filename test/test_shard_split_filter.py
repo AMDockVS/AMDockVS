@@ -34,12 +34,14 @@ def _stored_names(runtime, path, prefilter):
     from sqlmodel import select
 
     from ms_flow.core.database.project_models import CatalogFile
+    from ms_flow.strata import resolve_path
 
     jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", prefilter=prefilter)
     states = runtime.wait_for_jobs(list(jobs), timeout_s=60)
     assert all(str(state.status).endswith("completed") for state in states.values()), states
-    with runtime.workspace.project_db.get_session() as session:
-        paths = [row.path for row in session.exec(select(CatalogFile)).all()]
+    db = runtime.workspace.project_db
+    with db.get_session() as session:
+        paths = [resolve_path(db, row.path) for row in session.exec(select(CatalogFile)).all()]
     names = []
     for shard_path in paths:
         with Shard.open(shard_path) as shard:

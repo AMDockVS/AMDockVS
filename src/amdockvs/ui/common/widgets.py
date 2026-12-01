@@ -364,7 +364,7 @@ class LigandSources(QWidget):
             row.addWidget(box)
             row.addWidget(count, 1)
             layout.addLayout(row)
-        self.set_counts("Ligand rows", "Screening library")
+        self.set_counts("Catalog ligands", "Screening library")
 
     def sources(self) -> set[str]:
         return {source for source, box in self.boxes.items() if box.isChecked()}

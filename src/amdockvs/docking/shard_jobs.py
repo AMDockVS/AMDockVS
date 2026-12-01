@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func
 from sqlmodel import select
 
 from ms_flow.core.data.exclusions import active_exclusions
@@ -62,9 +61,10 @@ from amdockvs.screening.campaign import (
     target_keys,
 )
 from amdockvs.screening.materialize import HitGate, PAYLOAD_LIGHT, ingest_hits
-from amdockvs.models import DockingResultRecord, DockingRun, ScreeningTarget
-from amdockvs.molecules.storage import ShardStore, iter_prepared_shards
+from amdockvs.models import DockingRun
+from amdockvs.molecules.storage import iter_prepared_shards
 from amdockvs.core.vocab import TargetState
+from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
 
 # Poses of a campaign live apart from `vs` results: shard record ids and molecule ids both start
 # at 0, and the pose file name is built from the ligand id.
@@ -93,37 +93,47 @@ def _count_imported(project_db, docking_run_id: int | None, rows: list[dict[str,
     results: hits that come twice (a campaign submitted again, a replay) are counted once."""
     run = int(docking_run_id or 0)
     receptor_ids = {int(row.get("receptor_molecule_id") or 0) for row in rows}
-    with project_db.get_session() as session:
-        for target in session.exec(select(ScreeningTarget).where(
-                ScreeningTarget.docking_run_id == run, ScreeningTarget.receptor_molecule_id.in_(receptor_ids))).all():
-            target.imported = int(session.exec(select(func.count()).select_from(DockingResultRecord).where(
-                DockingResultRecord.docking_run_id == run,
-                DockingResultRecord.receptor_molecule_id == target.receptor_molecule_id)).one())
-            session.add(target)
-        session.commit()
+    if not run or not receptor_ids:
+        return
+    target_store = ScreeningTargetStore(project_db)
+    result_store = DockingResultStore(project_db)
+    run_results = result_store.list(docking_run_id=run)
+    counts_by_receptor: dict[int, int] = {}
+    for res in run_results:
+        rid = int(res.get("receptor_molecule_id") or 0)
+        if rid in receptor_ids:
+            counts_by_receptor[rid] = counts_by_receptor.get(rid, 0) + 1
+    updates = []
+    for target in target_store.list(docking_run_id=run):
+        rid = int(target.get("receptor_molecule_id") or 0)
+        if rid in receptor_ids:
+            updates.append({**target, "imported": int(counts_by_receptor.get(rid, 0))})
+    if updates:
+        target_store.upsert(updates)
 
 
 def _materialized_count(project_db, *, run_id: str, protocol_hash: str) -> int:
     with project_db.get_session() as session:
-        statement = select(func.count()).select_from(DockingResultRecord).where(
-            DockingResultRecord.docking_run_id.in_(runs_where(run_id=str(run_id), protocol_hash=str(protocol_hash))),
-        )
-        return int(session.exec(statement).one())
+        run_ids = [int(r) for r in session.exec(runs_where(run_id=str(run_id), protocol_hash=str(protocol_hash))).all()]
+    if not run_ids:
+        return 0
+    return len(DockingResultStore(project_db).list(docking_run_ids=run_ids))
 
 
 def recoverable_ranked_runs(project_db, *, project_root: str | Path | None = None) -> list[dict[str, Any]]:
     """Terminal ranked campaigns whose completed result shards have not been materialized."""
+    all_targets = ScreeningTargetStore(project_db).list()
+    targets = [t for t in all_targets if str(t.get("state_keys") or "") != ""]
+    target_states: dict[int, set[str]] = {}
+    for target in all_targets:
+        target_states.setdefault(int(target["docking_run_id"]), set()).add(str(target.get("state") or ""))
     with project_db.get_session() as session:
-        targets = session.exec(select(ScreeningTarget).where(ScreeningTarget.state_keys != "")).all()
-        target_states: dict[int, set[str]] = {}
-        for target in session.exec(select(ScreeningTarget)).all():
-            target_states.setdefault(int(target.docking_run_id), set()).add(str(target.state))
         submit_ids = {int(row.id): (str(row.run_id or ""), str(row.protocol_hash or ""))
                       for row in session.exec(select(DockingRun)).all()}
 
-    groups: dict[int, list[ScreeningTarget]] = {}
+    groups: dict[int, list[dict[str, Any]]] = {}
     for target in targets:
-        groups.setdefault(int(target.docking_run_id), []).append(target)
+        groups.setdefault(int(target["docking_run_id"]), []).append(target)
 
     candidates: list[dict[str, Any]] = []
     active = {TargetState.SCHEDULED, TargetState.RUNNING}
@@ -147,7 +157,7 @@ def recoverable_ranked_runs(project_db, *, project_root: str | Path | None = Non
         candidates.append({
             "run_id": run_id,
             "protocol_hash": protocol_hash,
-            "protocol_label": str(protocol.get("label") or protocol.get("program") or rows[0].engine),
+            "protocol_label": str(protocol.get("label") or protocol.get("program") or rows[0].get("engine") or ""),
             "status": ", ".join(sorted(target_states.get(run, {"terminal"}))),
             "top_n": max(0, int(selection.get("cap") or 0)),
             "threshold": float(selection.get("threshold", RANKED_PREFILTER_SCORE)),
@@ -244,8 +254,6 @@ class ShardHitWriter:
         self,
         *,
         project_db: Any,
-        hit_cap: int,
-        hit_threshold: float,
         payload: str = PAYLOAD_LIGHT,
         run_id: str = "",
         engine: str = "",
@@ -259,18 +267,12 @@ class ShardHitWriter:
         self.engine = str(engine)
         self.protocol_hash = str(protocol_hash or "")
         self._docking_run_id: int | None = None
-        self.hit_cap = int(hit_cap)
-        self.hit_threshold = float(hit_threshold)
         self.selected_from_receptor_id = (
             int(selected_from_receptor_id) if selected_from_receptor_id else None
         )
         self.terminal_status = "completed"
         self._writers: dict[tuple[str, Any], Any] = {}  # (key, generation): its PairWriter, open over the run
-        self.store = ShardStore(
-            project_db,
-            gate=HitGate(cap=self.hit_cap, threshold=self.hit_threshold),
-            payload=payload,
-        )
+        self.payload = payload
 
     @property
     def docking_run_id(self) -> int | None:
@@ -289,7 +291,7 @@ class ShardHitWriter:
             self.project_db,
             _public(rows),
             gate=HitGate(cap=len(rows)),
-            payload=self.store.payload,
+            payload=self.payload,
             reuse_existing=True,
         )
         _count_imported(self.project_db, self.docking_run_id, materialized)
@@ -379,9 +381,8 @@ class ShardHitWriter:
 
 
 def shard_hit_writer(params: dict, config: dict) -> ShardHitWriter:
-    """`result_handler_factory` of the docking of shards: the gate, from the run's params."""
     return ShardHitWriter(
-        project_db=config["project_db"], hit_cap=params["hit_cap"], hit_threshold=params["hit_threshold"],
+        project_db=config["project_db"],
         payload=params["payload"], run_id=params["run_id"],
         engine=params["engine"], protocol_hash=str(params["protocol_metadata"].get("hash") or ""),
         selected_from_receptor_id=params["selected_from_receptor_id"],
@@ -762,9 +763,11 @@ class TopNJobSpec(JobSpec):
         parsed = TopNJobParams(**params)
         project_db = dict(config or {})["project_db"]
         run = _top_n_run(project_db, parsed) or 0
-        with project_db.get_session() as session:
-            receptor_ids = sorted({int(row) for row in session.exec(select(ScreeningTarget.receptor_molecule_id).where(
-                ScreeningTarget.docking_run_id == run, ScreeningTarget.state_keys != "")).all()})
+        receptor_ids = sorted({
+            int(row["receptor_molecule_id"])
+            for row in ScreeningTargetStore(project_db).list(docking_run_id=run)
+            if str(row.get("state_keys") or "") != ""
+        })
         emitted = False
         for receptor_id in receptor_ids:
             refs = hit_refs(project_db, keys=target_keys(project_db, [run], receptor_id=receptor_id),

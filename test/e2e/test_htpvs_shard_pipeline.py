@@ -72,7 +72,7 @@ def test_htpvs_import_shards_and_the_pipeline_runs_over_them(tmp_path, monkeypat
         for row in done:
             output = Path(row["path"])
             assert output.is_file()
-            assert output.parent.parent.relative_to(runtime.active_context.path).as_posix() == "datos/ligandos/v1"
+            assert output.parent.parent.relative_to(runtime.active_context.path).as_posix() == "data/ligands/v1"
         assert not set(row["path"] for row in done) & set(row["path"] for row in shards)
         # 3D is what the pipeline was asked for, so the shard now carries conformers...
         from amdockvs.chemistry.shards import read_shard

@@ -11,7 +11,6 @@ from typing import Any, Callable, Iterator, Mapping
 
 from pydantic import BaseModel, Field
 
-from ms_flow.sinks import graph_sink, table_sink
 from ms_flow.specs import InputSource
 from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.tasks import dock_pairs, dock_together, dock_with_interactions
@@ -59,8 +58,9 @@ from amdockvs.docking.results.repository import (
     existing_result_pairs,
 )
 from amdockvs.docking.protocols import DockingProtocolMetadata
-from ms_flow.query import db_count
 from amdockvs.models import DockingResultRecord, InteractionsResult
+from amdockvs.project.strata_query import strata_count
+from amdockvs.project.strata_sinks import strata_graph_handler, strata_table_handler
 
 
 def _with_docking_run(chunks: Iterator[dict], project_db, run_kind: str) -> Iterator[dict]:
@@ -168,7 +168,7 @@ def count_pending_docking_pairs(
                for target in ([{**row, "binding_site_id": 0}] if explicit_box else site_targets(row))]
 
     def _count(extra_filters: Mapping[str, Any] | None = None) -> int:
-        return db_count(
+        return strata_count(
             project_db,
             molecule_scope_spec(
                 entity_kind="ligand",
@@ -809,8 +809,14 @@ class DockingJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
     # One node per step of `dock_with_interactions`; a pose in both is stored once.
-    output_spec = graph_sink(nodes=({"name": "docking_results", "model": DockingResultRecord},
-                                    {"name": "interaction_results", "model": InteractionsResult}))
+    result_handler_factory = staticmethod(
+        strata_graph_handler(
+            nodes=(
+                {"name": "docking_results", "model": DockingResultRecord},
+                {"name": "interaction_results", "model": InteractionsResult},
+            )
+        )
+    )
     # Batch result rows per flush: flush_every=1 with the sink's >=1 MiB payload budget triggers
     # the framework's "small costly flushes" guardrail. Result rows are tiny and docking is slow
     # per pair, so 25 stays timely while avoiding the tiny-flush amplification.
@@ -863,7 +869,7 @@ class RedockingJobSpec(JobSpec):
     params_model = RedockingJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
-    output_spec = table_sink(model=DockingResultRecord, write_mode="bulk")
+    result_handler_factory = staticmethod(strata_table_handler(model=DockingResultRecord))
     # Batch result rows per flush: flush_every=1 with the sink's >=1 MiB payload budget triggers
     # the framework's "small costly flushes" guardrail. Result rows are tiny and docking is slow
     # per pair, so 25 stays timely while avoiding the tiny-flush amplification.

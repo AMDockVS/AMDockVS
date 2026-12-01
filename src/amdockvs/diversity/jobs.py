@@ -17,15 +17,13 @@ from typing import Any, Iterator
 
 from pydantic import BaseModel, Field
 
-from ms_flow.engine import writer
-from ms_flow.query import QuerySpec, db_rows
-from ms_flow.sinks import table_sink
+from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import job
 from amdockvs.diversity.tasks import cluster_molecules_task, shard_fingerprints_task
 
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.io.shards import shard_number
-from amdockvs.molecules.storage import ShardStore, as_store, store_from_config
+from amdockvs.molecules.storage import ShardStore
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
@@ -33,11 +31,11 @@ from amdockvs.core.constants import (
     TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
 )
-from amdockvs.models import ClusteringResult
 from amdockvs.models.descriptors import FingerprintType
 from amdockvs.docking.repository import molecule_set_spec
 from amdockvs.core.paths import set_default_project_root
 from amdockvs.diversity.clustering import fp_matrix_from_bitstrings
+from amdockvs.project.strata_query import strata_count, strata_pages, strata_rows
 
 
 def _fp_type_for_radius(radius: int) -> str:
@@ -93,21 +91,18 @@ def _scope_spec(params: SelectionClusterJobParams) -> QuerySpec:
     )
 
 
-def scope_molecule_rows(source, params: SelectionClusterJobParams) -> Iterator[dict[str, Any]]:
-    """The molecules in the scope, in keyset pages. Flat rows: whoever wants to wrap them
-    does so on the consumer side. `source` is the ligand store or the project db."""
-    return as_store(source).iter_rows(_scope_spec(params), batch_size=int(params.batch_size))
+def scope_molecule_rows(project_db, params: SelectionClusterJobParams) -> Iterator[dict[str, Any]]:
+    return strata_pages(project_db, _scope_spec(params), page_size=int(params.batch_size))
 
 
-def scope_molecule_count(source, params: SelectionClusterJobParams) -> int:
-    """How many molecules the scope holds — a COUNT, not a walk over the whole library."""
-    return as_store(source).count(_scope_spec(params))
+def scope_molecule_count(project_db, params: SelectionClusterJobParams) -> int:
+    return strata_count(project_db, _scope_spec(params))
 
 
 def activity_values(project_db, endpoint: str) -> dict[int, float]:
     """The latest value of an activity endpoint per ligand. Measured ligands only, so it is
     small next to the library."""
-    rows = db_rows(
+    rows = strata_rows(
         project_db, TABLE_ACTIVITIES, fields=("id", "molecule_id", "value"),
         filters={"activity_type": str(endpoint)}, order=("id",),
     )
@@ -119,9 +114,9 @@ def stored_fingerprints_for_ids(project_db, molecule_ids: list[int], *, radius: 
     Used by the interactive preview so it stays cheap even when the library has millions of rows."""
     ids = [int(i) for i in molecule_ids]
     out: dict[int, bytes] = {}
-    for start in range(0, len(ids), 900):  # stay well under SQLite's bound-parameter limit
+    for start in range(0, len(ids), 900):
         chunk = ids[start:start + 900]
-        rows = db_rows(
+        rows = strata_rows(
             project_db,
             TABLE_FINGERPRINTS,
             fields=("molecule_id", "fp_binary", "payload_id"),
@@ -153,7 +148,7 @@ def _fingerprint_from_structure(project_db, row: dict[str, Any], *, radius: int,
 
 
 def _write_packed_fingerprints(
-    project_db, params: SelectionClusterJobParams, *, out_dir: Path, store=None
+    project_db, params: SelectionClusterJobParams, *, out_dir: Path
 ) -> tuple[Path, Path, int]:
     """Dumps the scope to ``fingerprints.npy`` (bit-packed) + ``ids.npy``, in batches.
 
@@ -164,7 +159,7 @@ def _write_packed_fingerprints(
     """
     import numpy as np
 
-    total = scope_molecule_count(store or project_db, params)
+    total = scope_molecule_count(project_db, params)
     out_dir.mkdir(parents=True, exist_ok=True)
     fp_path, ids_path = out_dir / "fingerprints.npy", out_dir / "ids.npy"
     if not total:
@@ -175,7 +170,7 @@ def _write_packed_fingerprints(
     ids_out = np.lib.format.open_memmap(ids_path, mode="w+", dtype=np.int64, shape=(total,))
     written = 0
     try:
-        for batch in batched(scope_molecule_rows(store or project_db, params), int(params.batch_size)):
+        for batch in batched(scope_molecule_rows(project_db, params), int(params.batch_size)):
             ids = [int(row["id"]) for row in batch]
             # bounded `molecule_id__in` per batch instead of a scan of the whole fingerprint table
             stored = stored_fingerprints_for_ids(project_db, ids, radius=params.fp_radius, nbits=nbits)
@@ -229,11 +224,7 @@ def _concat_shard_fingerprints(src: Path, *, out_dir: Path, nbits: int) -> tuple
 
 
 def _assignments(params, project):
-    """The sink of the job, for chunks that return their rows beside the sidecar they wrote.
-    A run over shards writes none here: its representatives are library records, and the
-    promotion job chained after this one makes them rows (`DiversityAPI.cluster_job`)."""
-    sink = writer(table_sink(model=ClusteringResult, write_mode="bulk"), project)
-    parsed = SelectionClusterJobParams.model_validate(params)
+    """The sink of the job: publishes Strata clustering containers (`snapshots.publish`)."""
 
     def write(results) -> None:
         from amdockvs.diversity.snapshots import publish
@@ -241,9 +232,8 @@ def _assignments(params, project):
         for result in results:
             if result and result["graph_parts"]:
                 publish(project, result["run_id"], result["graph_parts"])
-        sink.write([] if parsed.shards else [result["rows"] for result in results if result])
 
-    return SimpleNamespace(tables=sink.tables, write=write)
+    return SimpleNamespace(tables=("ms_containers",), write=write)
 
 
 def _drop_fingerprints(params: dict, config: dict) -> None:
@@ -318,7 +308,7 @@ def cluster_molecules_job(params: dict, config: dict | None = None) -> Iterator[
         fp_path, ids_path, count = _concat_shard_fingerprints(run_dir / "shards", out_dir=run_dir, nbits=parsed.fp_nbits)
     else:
         fp_path, ids_path, count = _write_packed_fingerprints(
-            project_db, parsed, out_dir=run_dir, store=store_from_config(config_map),
+            project_db, parsed, out_dir=run_dir,
         )
     if not count:
         return

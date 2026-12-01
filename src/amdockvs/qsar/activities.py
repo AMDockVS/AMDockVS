@@ -12,11 +12,16 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
-from sqlmodel import select
-
 from amdockvs.core.normalize import PathLike
 from amdockvs.core.vocab import ReprType
-from amdockvs.models import ActivityRecord, MoleculeRecord, MoleculeRepresentation
+from amdockvs.models import ActivityRecord
+from amdockvs.project.strata_query import strata_query_rows, strata_query_scalar
+from amdockvs.project.strata_store import (
+    ROLE_LIGAND,
+    ActivityStore,
+    MoleculeRepresentationStore,
+    StrataMoleculeStore,
+)
 
 # Concentration units -> molar factor, for pX = -log10(M) transforms.
 _UNIT_TO_MOLAR = {"m": 1.0, "mm": 1e-3, "um": 1e-6, "µm": 1e-6, "nm": 1e-9, "pm": 1e-12, "": 1.0}
@@ -80,43 +85,34 @@ class ActivitiesMixin:
         endpoint_text = str(endpoint or "").strip()
         if not endpoint_text:
             raise ValueError("set_activity requires endpoint.")
-        with self.runtime.workspace.project_db.get_session() as session:
-            molecule = session.get(MoleculeRecord, int(ligand_id))
-            if molecule is None:
-                raise ValueError(f"Molecule {ligand_id} does not exist.")
-            if replace:
-                existing = session.exec(
-                    select(ActivityRecord)
-                    .where(ActivityRecord.molecule_id == int(ligand_id))
-                    .where(ActivityRecord.activity_type == endpoint_text)
-                ).all()
-                for row in existing:
-                    session.delete(row)
-            record = ActivityRecord(
-                molecule_id=int(ligand_id),
-                value=float(value),
-                unit=str(unit or ""),
-                activity_type=endpoint_text,
-                description=str(description or ""),
-                source=str(source or ""),
-            )
-            session.add(record)
-            session.commit()
-            session.refresh(record)
-            return record
+        db = self.runtime.workspace.project_db
+        molecule = StrataMoleculeStore(db).get(int(ligand_id))
+        if molecule is None:
+            raise ValueError(f"Molecule {ligand_id} does not exist.")
+        store = ActivityStore(db)
+        if replace:
+            store.delete_for_molecules([int(ligand_id)], activity_type=endpoint_text)
+        (aid,) = store.insert([
+            {
+                "molecule_id": int(ligand_id),
+                "value": float(value),
+                "unit": str(unit or ""),
+                "activity_type": endpoint_text,
+                "description": str(description or ""),
+                "source": str(source or ""),
+            }
+        ])
+        record = store.get(aid)
+        assert record is not None
+        return record
 
     def delete_activity(self, *, ligand_id: int, endpoint: str | None = None) -> int:
         """Delete a ligand's activities (all, or only for one endpoint). Returns count removed."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            statement = select(ActivityRecord).where(ActivityRecord.molecule_id == int(ligand_id))
-            if endpoint is not None:
-                statement = statement.where(ActivityRecord.activity_type == str(endpoint))
-            rows = session.exec(statement).all()
-            for row in rows:
-                session.delete(row)
-            session.commit()
-            return len(rows)
+        return ActivityStore(self.runtime.workspace.project_db).delete_for_molecules(
+            [int(ligand_id)],
+            activity_type=None if endpoint is None else str(endpoint),
+        )
 
     def list_activities(
         self,
@@ -125,69 +121,76 @@ class ActivitiesMixin:
         ligand_id: int | None = None,
     ) -> list[ActivityRecord]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            statement = select(ActivityRecord)
-            if endpoint is not None:
-                statement = statement.where(ActivityRecord.activity_type == str(endpoint))
-            if ligand_id is not None:
-                statement = statement.where(ActivityRecord.molecule_id == int(ligand_id))
-            return list(session.exec(statement.order_by(ActivityRecord.id)))
+        return ActivityStore(self.runtime.workspace.project_db).list_records(
+            activity_type=None if endpoint is None else str(endpoint),
+            molecule_id=None if ligand_id is None else int(ligand_id),
+        )
 
     def activity_rows(self, *, endpoint: str | None = None) -> list[dict[str, Any]]:
         """Activities joined with the ligand name, for the editor table:
         [{molecule_id, name, value, unit}] ordered by ligand id."""
         self.runtime._require_active_project()
-        # Four columns in one join: whole records (and an IN list of every id for the names) took
-        # ~1.4 s for 39k activities.
-        with self.runtime.workspace.project_db.get_session() as session:
-            statement = (
-                select(ActivityRecord.molecule_id, MoleculeRecord.name, ActivityRecord.value, ActivityRecord.unit)
-                .join(MoleculeRecord, MoleculeRecord.id == ActivityRecord.molecule_id, isouter=True)
-            )
-            if endpoint is not None:
-                statement = statement.where(ActivityRecord.activity_type == str(endpoint))
-            rows = session.exec(statement.order_by(ActivityRecord.molecule_id)).all()
+        sql = (
+            "SELECT a.molecule_id, m.name, a.value, a.unit "
+            "FROM amd_ligand_activities a "
+            "LEFT JOIN amd_molecules m ON m.id = a.molecule_id"
+        )
+        params: list[Any] = []
+        if endpoint is not None:
+            sql += " WHERE a.activity_type = ?"
+            params.append(str(endpoint))
+        sql += " ORDER BY a.molecule_id"
+        rows = strata_query_rows(self.runtime.workspace.project_db, sql, params)
         return [
-            {"molecule_id": int(mid), "name": str(name or ""), "value": float(value), "unit": str(unit or "")}
-            for mid, name, value, unit in rows
+            {
+                "molecule_id": int(r["molecule_id"]),
+                "name": str(r["name"] or ""),
+                "value": float(r["value"]),
+                "unit": str(r["unit"] or ""),
+            }
+            for r in rows
         ]
 
     def has_activities(self) -> bool:
         """Whether any activity is recorded here — a one-row lookup, like `molecules.has_receptors`."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return session.exec(select(ActivityRecord.id).limit(1)).first() is not None
+        return strata_query_scalar(
+            self.runtime.workspace.project_db,
+            "SELECT 1 FROM amd_ligand_activities LIMIT 1",
+        ) is not None
 
     def list_endpoints(self) -> list[str]:
         """Distinct activity endpoints present in the project."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return sorted({
-                str(r) for r in session.exec(select(ActivityRecord.activity_type)).all() if str(r or "").strip()
-            })
+        rows = strata_query_rows(
+            self.runtime.workspace.project_db,
+            "SELECT DISTINCT activity_type FROM amd_ligand_activities "
+            "WHERE TRIM(COALESCE(activity_type, '')) <> '' ORDER BY activity_type",
+        )
+        return [str(r["activity_type"]) for r in rows]
 
-    def _structural_ligand_index(self, session) -> tuple[dict[str, int], dict[str, int]]:
+    def _structural_ligand_index(self, session=None) -> tuple[dict[str, int], dict[str, int]]:
         """(inchikey->id, canonical_smiles->id) over all ligands, from their representations; a
         molecule with neither is read from its structure."""
+        db = self.runtime.workspace.project_db
         identity: dict[tuple[int, str], str] = {
-            (int(molecule_id), str(repr_type)): str(value)
-            for molecule_id, repr_type, value in session.exec(
-                select(MoleculeRepresentation.molecule_id, MoleculeRepresentation.repr_type,
-                       MoleculeRepresentation.value)
-                .where(MoleculeRepresentation.repr_type.in_((ReprType.INCHI_KEY, ReprType.SMILES_CANONICAL)))
+            (int(r["molecule_id"]), str(r["repr_type"])): str(r["value"])
+            for r in MoleculeRepresentationStore(db).list(
+                repr_types=(ReprType.INCHI_KEY, ReprType.SMILES_CANONICAL)
             )
         }
         inchikey_to_id: dict[str, int] = {}
         smiles_to_id: dict[str, int] = {}
-        for mol in session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True))):
-            canon = identity.get((int(mol.id), ReprType.SMILES_CANONICAL))
-            ikey = identity.get((int(mol.id), ReprType.INCHI_KEY))
+        for mol in StrataMoleculeStore(db).iter_records(role_mask_any=ROLE_LIGAND, include_excluded=True):
+            mid = int(mol.id or 0)
+            canon = identity.get((mid, ReprType.SMILES_CANONICAL))
+            ikey = identity.get((mid, ReprType.INCHI_KEY))
             if not (canon or ikey):
-                canon, ikey = _structural_keys_from_row(self.runtime.workspace.project_db, mol)
+                canon, ikey = _structural_keys_from_row(db, mol)
             if ikey:
-                inchikey_to_id.setdefault(ikey, int(mol.id))
+                inchikey_to_id.setdefault(ikey, mid)
             if canon:
-                smiles_to_id.setdefault(canon, int(mol.id))
+                smiles_to_id.setdefault(canon, mid)
         return inchikey_to_id, smiles_to_id
 
     @staticmethod
@@ -238,25 +241,28 @@ class ActivitiesMixin:
         if smiles_col is None:
             raise ValueError("import_missing needs a SMILES column in the CSV.")
         mode, key_col = self._detect_match(fieldnames, match_by, key_column)
-        with self.runtime.workspace.project_db.get_session() as session:
-            if mode == "name":
-                existing = {
-                    str(r.name) for r in session.exec(
-                        select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True))
-                    ) if r.name
-                }
+        db = self.runtime.workspace.project_db
+        mol_store = StrataMoleculeStore(db)
+        if mode == "name":
+            existing = {
+                str(r["name"])
+                for r in mol_store.iter_molecules(
+                    role_mask_any=ROLE_LIGAND, include_excluded=True, columns=("name",)
+                )
+                if r.get("name")
+            }
 
-                def is_present(row) -> bool:
-                    return str(row.get(key_col) or "").strip() in existing
-            else:
-                inchikey_to_id, smiles_to_id = self._structural_ligand_index(session)
+            def is_present(row) -> bool:
+                return str(row.get(key_col) or "").strip() in existing
+        else:
+            inchikey_to_id, smiles_to_id = self._structural_ligand_index()
 
-                def is_present(row) -> bool:
-                    key = str(row.get(key_col) or "").strip()
-                    if mode == "inchikey":
-                        return key.upper() in inchikey_to_id
-                    canon, ikey = _structural_keys_from_smiles(key)
-                    return bool((ikey and ikey in inchikey_to_id) or (canon and canon in smiles_to_id))
+            def is_present(row) -> bool:
+                key = str(row.get(key_col) or "").strip()
+                if mode == "inchikey":
+                    return key.upper() in inchikey_to_id
+                canon, ikey = _structural_keys_from_smiles(key)
+                return bool((ikey and ikey in inchikey_to_id) or (canon and canon in smiles_to_id))
 
         missing: list[tuple[str, str]] = []
         seen: set[str] = set()
@@ -278,14 +284,13 @@ class ActivitiesMixin:
         tmp.write_text("SMILES,Name\n" + "\n".join(f"{s},{n}" for s, n in missing) + "\n")
 
         def _ligand_count() -> int:
-            with self.runtime.workspace.project_db.get_session() as session:
-                return len(session.exec(
-                    select(MoleculeRecord.id).where(MoleculeRecord.is_ligand.is_(True))
-                ).all())
+            return StrataMoleculeStore(self.runtime.workspace.project_db).count(
+                role_mask_any=ROLE_LIGAND, include_excluded=True
+            )
 
         before = _ligand_count()
         try:
-            jobs = self.runtime.loader.load_ligands([tmp], executor_name=executor_name)
+            jobs = self.runtime.loader.load_ligands([tmp], executor_name=executor_name, primary_context="reference")
             self.runtime.wait_for_jobs(list(jobs))
         finally:
             tmp.unlink(missing_ok=True)
@@ -336,81 +341,79 @@ class ActivitiesMixin:
         if delimiter is None:
             delimiter = "\t" if file_path.suffix.lower() == ".tsv" else ","
         loaded = skipped_missing = skipped_invalid = 0
-        with self.runtime.workspace.project_db.get_session() as session:
-            with file_path.open("r", encoding="utf-8", newline="") as handle:
-                reader = csv.DictReader(handle, delimiter=delimiter)
-                if reader.fieldnames is None:
-                    raise ValueError(f"Activity file has no header: {file_path}")
-                mode, key_col = self._detect_match(reader.fieldnames, match_by, key_column)
-                name_to_id: dict[str, int] = {}
-                inchikey_to_id: dict[str, int] = {}
-                smiles_to_id: dict[str, int] = {}
-                if mode == "name":
-                    name_to_id = {
-                        str(r.name): int(r.id)
-                        for r in session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand.is_(True)))
-                        if r.id is not None
-                    }
-                else:
-                    inchikey_to_id, smiles_to_id = self._structural_ligand_index(session)
+        db = self.runtime.workspace.project_db
+        with file_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter=delimiter)
+            if reader.fieldnames is None:
+                raise ValueError(f"Activity file has no header: {file_path}")
+            mode, key_col = self._detect_match(reader.fieldnames, match_by, key_column)
+            name_to_id: dict[str, int] = {}
+            inchikey_to_id: dict[str, int] = {}
+            smiles_to_id: dict[str, int] = {}
+            if mode == "name":
+                name_to_id = {
+                    str(r["name"]): int(r["id"])
+                    for r in StrataMoleculeStore(db).iter_molecules(
+                        role_mask_any=ROLE_LIGAND, include_excluded=True, columns=("id", "name")
+                    )
+                    if r.get("id") is not None
+                }
+            else:
+                inchikey_to_id, smiles_to_id = self._structural_ligand_index()
 
-                rows_to_add: list[tuple[int, float, str, str]] = []  # (lid, value, unit, description)
-                for raw in reader:
-                    key = str(raw.get(key_col) or "").strip()
-                    if mode == "name":
-                        lid = name_to_id.get(key)
-                    elif mode == "inchikey":
-                        lid = inchikey_to_id.get(key.upper())
-                    else:  # smiles — canonicalize the CSV smiles, prefer InChIKey identity
-                        canon, ikey = _structural_keys_from_smiles(key)
-                        lid = (inchikey_to_id.get(ikey) if ikey else None) or (smiles_to_id.get(canon) if canon else None)
-                    if lid is None:
-                        skipped_missing += 1
-                        continue
-                    try:
-                        raw_value = float(str(raw.get(value_key) or "").strip())
-                    except ValueError:
+            rows_to_add: list[tuple[int, float, str, str]] = []  # (lid, value, unit, description)
+            for raw in reader:
+                key = str(raw.get(key_col) or "").strip()
+                if mode == "name":
+                    lid = name_to_id.get(key)
+                elif mode == "inchikey":
+                    lid = inchikey_to_id.get(key.upper())
+                else:  # smiles — canonicalize the CSV smiles, prefer InChIKey identity
+                    canon, ikey = _structural_keys_from_smiles(key)
+                    lid = (inchikey_to_id.get(ikey) if ikey else None) or (smiles_to_id.get(canon) if canon else None)
+                if lid is None:
+                    skipped_missing += 1
+                    continue
+                try:
+                    raw_value = float(str(raw.get(value_key) or "").strip())
+                except ValueError:
+                    skipped_invalid += 1
+                    continue
+                row_unit = str((raw.get(unit_key) if unit_key else unit) or "").strip()
+                if transform:
+                    transformed = _to_pchem(raw_value, row_unit)
+                    if transformed is None:
                         skipped_invalid += 1
                         continue
-                    row_unit = str((raw.get(unit_key) if unit_key else unit) or "").strip()
-                    if transform:
-                        transformed = _to_pchem(raw_value, row_unit)
-                        if transformed is None:
-                            skipped_invalid += 1
-                            continue
-                        rows_to_add.append((lid, transformed, transform, f"raw={raw_value} {row_unit}".strip()))
-                    else:
-                        rows_to_add.append((lid, raw_value, row_unit, ""))
+                    rows_to_add.append((lid, transformed, transform, f"raw={raw_value} {row_unit}".strip()))
+                else:
+                    rows_to_add.append((lid, raw_value, row_unit, ""))
 
-            # 'auto' -> categorical when every value is a 0/1 label, else continuous.
-            effective_kind = str(kind or "continuous")
-            if effective_kind == "auto":
-                effective_kind = "categorical" if rows_to_add and all(
-                    v in (0.0, 1.0) for _, v, *_ in rows_to_add
-                ) else "continuous"
+        # 'auto' -> categorical when every value is a 0/1 label, else continuous.
+        effective_kind = str(kind or "continuous")
+        if effective_kind == "auto":
+            effective_kind = "categorical" if rows_to_add and all(
+                v in (0.0, 1.0) for _, v, *_ in rows_to_add
+            ) else "continuous"
 
-            touched = {lid for lid, *_ in rows_to_add}
-            if replace and touched:
-                for stale in session.exec(
-                    select(ActivityRecord)
-                    .where(ActivityRecord.activity_type == endpoint_text)
-                    .where(ActivityRecord.molecule_id.in_(touched))
-                ).all():
-                    session.delete(stale)
-            for lid, value, value_unit, description in rows_to_add:
-                session.add(
-                    ActivityRecord(
-                        molecule_id=lid,
-                        value=value,
-                        unit=value_unit,
-                        activity_type=endpoint_text,
-                        kind=effective_kind,
-                        source=str(source or file_path.name),
-                        description=description,
-                    )
-                )
-                loaded += 1
-            session.commit()
+        touched = {lid for lid, *_ in rows_to_add}
+        act_store = ActivityStore(db)
+        if replace and touched:
+            act_store.delete_for_molecules(list(touched), activity_type=endpoint_text)
+        if rows_to_add:
+            act_store.insert([
+                {
+                    "molecule_id": lid,
+                    "value": value,
+                    "unit": value_unit,
+                    "activity_type": endpoint_text,
+                    "kind": effective_kind,
+                    "source": str(source or file_path.name),
+                    "description": description,
+                }
+                for lid, value, value_unit, description in rows_to_add
+            ])
+            loaded = len(rows_to_add)
         return {
             "file": str(file_path),
             "endpoint": endpoint_text,
@@ -482,8 +485,9 @@ class ActivitiesMixin:
     def endpoint_kinds(self) -> dict[str, str]:
         """{endpoint: 'categorical'|'continuous'} so the model UI can default the task."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(
-                select(ActivityRecord.activity_type, ActivityRecord.kind).distinct()
-            ).all()
-        return {str(ep): str(k or "continuous") for ep, k in rows if str(ep or "").strip()}
+        rows = strata_query_rows(
+            self.runtime.workspace.project_db,
+            "SELECT DISTINCT activity_type, kind FROM amd_ligand_activities "
+            "WHERE TRIM(COALESCE(activity_type, '')) <> ''",
+        )
+        return {str(r["activity_type"]): str(r["kind"] or "continuous") for r in rows}

@@ -47,13 +47,12 @@ def _build_row(
         else MoleculeUsageClass.REFERENCE
     )
     metadata_map = dict(metadata or {})
-    state = metadata_map.get("state") if isinstance(metadata_map.get("state"), dict) else {}
     built = molecule_row(
         source_file=source_file,
         source_index=int(source_index),
-        name=str(name or f"{source_file.stem}_{int(source_index)}"),
+        name=name,
         molecule_type=str(molecule_kind or "unknown"),
-        n_atoms=max(0, int(n_atoms)),
+        n_atoms=int(n_atoms),
         import_batch_id=import_batch_id,
         stored_payload_id=stored,
         current_payload_id=current,
@@ -75,10 +74,6 @@ def _build_row(
         "complex_spec": None,
         "activity_spec": None,
         "binding_site_specs": [],
-        "has_3d": bool(state.get("has_3d", bool(built.get("has_3d")))),
-        "has_hs": bool(state.get("has_hs", bool(built.get("has_hs")))),
-        "is_minimized": bool(state.get("is_minimized", bool(built.get("is_minimized")))),
-        "conformer_count": max(0, int(state.get("conformer_count", int(built.get("conformer_count") or 0)) or 0)),
     }
 
 def share_current(row: dict[str, Any], current: Payload) -> None:

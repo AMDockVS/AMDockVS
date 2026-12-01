@@ -13,11 +13,12 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.types import TypeDecorator
 from sqlmodel import Field, SQLModel
 
+from amdockvs.core.constants import TABLE_CODES
 from amdockvs.core.vocab import CODES
 
 
 class CodeRecord(SQLModel, table=True):
-    __tablename__ = "codes"
+    __tablename__ = TABLE_CODES
     __table_args__ = (UniqueConstraint("domain", "name"),)
 
     id: int = Field(primary_key=True)
@@ -38,7 +39,9 @@ def ensure_codes(project) -> None:
     """Add the codes appended to `CODES` since the project was made (no-op when none)."""
     from ms_flow.core.database import resolve_project_store
 
-    with resolve_project_store(project).get_session() as session:
+    store = resolve_project_store(project)
+    store.ensure_tables(CodeRecord)
+    with store.get_session() as session:
         session.exec(insert(CodeRecord.__table__).on_conflict_do_nothing(), params=_code_rows())
         session.commit()
 
@@ -50,7 +53,7 @@ def code_id(domain: str, name: str) -> int:
 
 def code_name_sql(column: str) -> str:
     """A SQL expression reading the coded `column` back as its name ('' for NULL)."""
-    return f"COALESCE((SELECT name FROM codes WHERE id = {column}), '')"
+    return f"COALESCE((SELECT name FROM {TABLE_CODES} WHERE id = {column}), '')"
 
 
 class CodeType(TypeDecorator):
@@ -76,4 +79,4 @@ class CodeType(TypeDecorator):
 
 
 def code_field(domain: str, default: str = "", **kwargs: Any) -> Any:
-    return Field(default=default, sa_type=CodeType(domain), foreign_key="codes.id", nullable=True, **kwargs)
+    return Field(default=default, sa_type=CodeType(domain), foreign_key=f"{TABLE_CODES}.id", nullable=True, **kwargs)

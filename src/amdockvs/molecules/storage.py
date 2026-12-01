@@ -1,70 +1,21 @@
-"""Where the ligands of a project live.
+"""Job feeds for catalog entities and the screening collection in a Strata project.
 
-Every difference between `vs` and `htpvs` is the same question asked at a different stage:
-import asks *where do I write*, preprocessing/diversity/preparation/docking ask *where do I
-read*, analysis asks *when do I write*. Six bullet points, one seam. Receptors are rows in
-both modes, so the seam is ligands only.
-
-`DbStore` is `vs`: the ligands are rows in the project database and the store is exactly the
-`db_pages` / `db_count` pair that every feed already called by hand. `ShardStore` is `htpvs`:
-the rows are shards, not molecules, and one shard is one unit of work.
-
-The two are **not** interchangeable behind the same tool. A `DbStore` feed is asked for
-molecule rows by a molecule `QuerySpec`; a `ShardStore` feed answers with shards, and its
-consumer runs `transform_ligand_shard`, not `transform_ligand_rows`. A tool declares which one
-it consumes — that is the type gate, and it is why nothing here dispatches on a project flag.
-
-**The invariant**: one screening library per project, in one store. Curated molecules
-(receptors, reference ligands, a QSAR training set) are always rows; the screening library is
-either rows or shards, never both. That is what keeps a scope from ever having to span the two,
-and `has_shards()` reads it off the data instead of off a flag chosen before there was any
-data. `io/api.py` is where it is enforced, at import.
+Entity jobs resolve references, sets and results through the SQLite catalog. The structures
+they refer to are IPC payloads. Screening jobs take whole IPC shards from the active generation.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Iterator
 
 from ms_flow.core.data import catalog
 from ms_flow.core.data.catalog import active_generation_id, create_generation, shard_spec
 from ms_flow.core.data.exclusions import active_exclusions, exclude
-from ms_flow.query import QuerySpec, db_count, db_pages
+from ms_flow.query import QuerySpec, db_count
 
 from amdockvs.core.constants import TABLE_MOLECULES
-from amdockvs.screening.materialize import HitGate, PAYLOAD_LIGHT, ingest_hits
 from amdockvs.core.vocab import MoleculeType, MoleculeUsageClass
-
-
-class LigandStore(Protocol):
-    """What a feed needs from the ligand library, whatever holds it."""
-
-    def iter_rows(self, spec: QuerySpec, *, batch_size: int = 128) -> Iterator[dict[str, Any]]:
-        """The rows in `spec`, streamed. Never materializes the library."""
-
-    def count(self, spec: QuerySpec) -> int:
-        """How many rows `spec` matches, without walking them."""
-
-    def materialize(self, rows) -> list[dict[str, Any]]:
-        """Turn results into project rows. A no-op in `vs`, a promotion in `htpvs`."""
-
-
-class DbStore:
-    """`vs`: the ligands are rows in the project database."""
-
-    def __init__(self, project_db):
-        self.project_db = project_db
-
-    def iter_rows(self, spec: QuerySpec, *, batch_size: int = 128) -> Iterator[dict[str, Any]]:
-        yield from db_pages(self.project_db, spec, page_size=max(1, int(batch_size)))
-
-    def count(self, spec: QuerySpec) -> int:
-        return db_count(self.project_db, spec)
-
-    def materialize(self, rows) -> list[dict[str, Any]]:
-        """Already materialized. This no-op is what lets the analysis code be the same in
-        both modes instead of branching on where the hit came from."""
-        return [dict(row) for row in rows]
 
 
 def shard_generation_progress(project_db, generation_id: int) -> tuple[int, int]:
@@ -83,14 +34,10 @@ def shard_scope_spec() -> QuerySpec:
 
 
 class ShardStore:
-    """`htpvs`: the ligands are records inside shard files; the db only indexes the shards."""
+    """Stream the active screening collection's IPC shards."""
 
-    def __init__(self, project_db, *, gate: HitGate | None = None, payload: str = PAYLOAD_LIGHT):
+    def __init__(self, project_db):
         self.project_db = project_db
-        # No gate, no promotion: in `htpvs` the cap is not an option, it is what keeps the
-        # project database from filling with the library it exists to keep out.
-        self.gate = gate
-        self.payload = payload
 
     def iter_rows(
         self, spec: QuerySpec | None = None, *, batch_size: int = 1, whole: bool = False
@@ -108,69 +55,21 @@ class ShardStore:
         """Leave records out by `io.shards.shard_key`, without touching a shard: the cut is a
         sidecar ms_flow keeps. Its artifact id (to undo it), None when nothing was cut."""
         from amdockvs.io.shards import split_shard_key
-        from ms_flow.strata import RecordRanges
 
         by_batch: dict[int, list[int]] = {}
         for key in keys:
             batch, record_id = split_shard_key(key)
             by_batch.setdefault(int(batch), []).append(int(record_id))
-        ranges = RecordRanges(self.project_db)
-        return exclude(self.project_db, by_batch, reason=reason, producer_job_id=producer_job_id,
-                       ipc_sidecar=any(ranges.for_scope(scope) for scope in by_batch))
+        return exclude(self.project_db, by_batch, reason=reason, producer_job_id=producer_job_id, ipc_sidecar=True)
 
     def record_count(self, spec: QuerySpec | None = None, *, whole: bool = False) -> int:
         """How many molecules those shards hold, without opening a single file."""
         return catalog.record_count(self.project_db, spec, whole=whole)
 
-    def materialize(self, rows) -> list[dict[str, Any]]:
-        """Promote hits into `molecules` + `docking_results`, threshold and cap enforced.
 
-        Incremental: call it per batch of returned hits. The gate lives on the store, so the
-        cap holds across calls for the whole campaign.
-        """
-        if self.gate is None:
-            raise ValueError(
-                "ShardStore.materialize needs a HitGate: promoting hits without a cap is the "
-                "failure mode this exists to prevent. ShardStore(db, gate=HitGate(cap=...))."
-            )
-        return ingest_hits(
-            self.project_db,
-            rows,
-            gate=self.gate,
-            payload=self.payload,
-        )
-
-    def finalize(self) -> list[dict[str, Any]]:
-        """Write whatever a ranked gate held back until the end (nothing, for a streaming one).
-
-        The drained rows already went through the gate, so the one here only sizes the write.
-        """
-        rows = [] if self.gate is None else self.gate.drain()
-        if not rows:
-            return []
-        return ingest_hits(
-            self.project_db,
-            rows,
-            gate=HitGate(cap=len(rows)),
-            payload=self.payload,
-        )
-
-
-
-
-def as_store(source) -> LigandStore:
-    """Accept a store or a bare project db; a project db means `vs`.
-
-    Feeds are called both from a job (which has a config, so a real store) and from the UI's
-    inline previews (which have only `project_db`). Without this every one of those call sites
-    would need the store threaded through it to keep doing exactly what it already does.
-    """
-    return source if hasattr(source, "iter_rows") else DbStore(source)
-
-
-def has_shards(project_db) -> bool:
-    """Does this project hold a sharded screening library?"""
-    return catalog.has_files(project_db)
+def has_shards(project_db, *, include_pending: bool = False) -> bool:
+    """Does the project hold a library, including one whose import has just been queued?"""
+    return catalog.has_files(project_db) or (include_pending and active_generation_id(project_db) is not None)
 
 
 # Beside the input, in a folder named after the family: a campaign's stages read as a chain of folders.
@@ -282,60 +181,66 @@ GENERAL_LIGAND_FILTERS = {
     "molecule_type": MoleculeType.SMALL_MOLECULE,
 }
 
-LIBRARY_ROWS = "rows"
-LIBRARY_SHARDS = "shards"
-
-
 def general_ligand_count(project_db) -> int:
-    """How many screening ligands are rows in this project."""
-    return db_count(
+    """How many screening ligands are in the project's Strata molecule containers."""
+    from amdockvs.project.strata_query import strata_count
+
+    return strata_count(
         project_db,
         QuerySpec(table=TABLE_MOLECULES, fields=("id",), filters=dict(GENERAL_LIGAND_FILTERS)),
     )
 
 
 def has_ligand_rows(project_db) -> bool:
-    """Is any ligand a row here — screening, reference or promoted hit?
-
-    Wider than `general_ligand_count` on purpose: this answers "is the Ligands table worth
-    opening", and a project whose only ligands are reference cocrystals still is. One row
-    answers it: counting them all is a scan of millions.
-    """
+    """Is any live ligand present in the Strata molecule containers?"""
     return _has_row(project_db, "is_ligand")
 
 
 def has_receptor_rows(project_db) -> bool:
-    """Is any receptor a row here? One row answers it, like `has_ligand_rows`."""
+    """Is any live receptor present in the Strata molecule containers?"""
     return _has_row(project_db, "is_receptor")
 
 
 def _has_row(project_db, role: str) -> bool:
-    return db_count(
-        project_db,
-        QuerySpec(table=TABLE_MOLECULES, fields=("id",), filters={role: True, "excluded": False}, limit=1),
-    ) > 0
+    from amdockvs.project.strata_store import (
+        MOLECULE_COLLECTIONS,
+        ROLE_LIGAND,
+        ROLE_RECEPTOR,
+        StrataMoleculeStore,
+    )
 
-
-def store_from_config(config: Mapping[str, Any] | None) -> LigandStore:
-    """A chunk feed gets a `config`, not the runtime — this is where it resolves its store.
-
-    Always rows: these are the row tools (chemistry over molecules, descriptors, diversity).
-    The shard tools do not go through here — they build a `ShardStore` explicitly, because
-    consuming shards is a different feed, not the same feed against another backend.
-    """
-    return as_store(dict(config or {}).get("project_db"))
+    mask = ROLE_LIGAND if role == "is_ligand" else ROLE_RECEPTOR
+    # O(1) container-level bitmask check first
+    has_candidate = False
+    for col_name, _ in MOLECULE_COLLECTIONS.values():
+        ver = catalog.active_version_id(project_db, col_name)
+        if ver is None:
+            continue
+        if any(
+            True
+            for _ in catalog.files(
+                project_db,
+                catalog.shard_spec(role=col_name, generation_id=ver),
+                role_mask_any=mask,
+            )
+        ):
+            has_candidate = True
+            break
+    if not has_candidate:
+        return False
+    return next(
+        StrataMoleculeStore(project_db).iter_molecules(
+            role_mask_any=mask, include_excluded=False, columns=("id",)
+        ),
+        None,
+    ) is not None
 
 
 __all__ = [
-    "DbStore",
     "active_generation_id",
     "create_generation",
-    "LigandStore",
     "ShardStore",
     "GENERAL_LIGAND_FILTERS",
-    "LIBRARY_ROWS",
-    "LIBRARY_SHARDS",
-    "as_store",
     "general_ligand_count",
     "has_shards",
     "shard_generation_progress",
@@ -349,5 +254,4 @@ __all__ = [
     "prepared_role",
     "prepared_shard_record_count",
     "shard_scope_spec",
-    "store_from_config",
 ]

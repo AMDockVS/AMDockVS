@@ -1,5 +1,5 @@
-"""The deferred indexes of `molecules`: a bulk import builds them at its end, opening a project
-builds the ones an import that died left missing, and the retired ones are gone."""
+"""Strata-only catalog layout: zero SQLite domain content tables, typed molecule containers under
+`data/`, safe no-op index helpers, and container-level `role_mask` pruning for role-scoped reads."""
 import os
 import sys
 from pathlib import Path
@@ -7,66 +7,222 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from amdockvs.models.molecules import DEFERRED_INDEXES, RETIRED_INDEXES, drop_deferred_indexes
+from ms_flow.core.data import catalog
+
+from amdockvs.core.vocab import MoleculeType
+from amdockvs.models import CONTENT_MODELS, CONTROL_MODELS
+from amdockvs.models.molecules import (
+    drop_deferred_indexes,
+    ensure_molecule_indexes,
+    molecule_indexes_ready,
+)
+from amdockvs.project.strata_store import (
+    MOLECULE_COLLECTIONS,
+    ROLE_BOTH,
+    ROLE_LIGAND,
+    ROLE_RECEPTOR,
+    StrataMoleculeStore,
+)
 from amdockvs.runtime import AMDockVSRuntime
 
 
-def _indexes(rt) -> set[str]:
+EXPECTED_MS_TABLES = {
+    "_schema_versions",
+    "ms_project_meta",
+    "ms_locations",
+    "ms_collections",
+    "ms_collection_versions",
+    "ms_containers",
+    "ms_payloads",
+    "ms_payload_dicts",
+    "ms_artifacts",
+}
+EXPECTED_CONTROL_TABLES = {
+    "amd_codes",
+    "amd_import_batches",
+    "amd_docking_runs",
+    "amd_qsar_models",
+    "amd_clustering_runs",
+    "amd_molecule_sets",
+}
+
+
+def _tables(rt) -> set[str]:
     with rt.workspace.project_db.engine.connect() as conn:
-        return {row[0] for row in conn.exec_driver_sql(
-            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='molecules'")}
+        return {
+            row[0]
+            for row in conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
 
 
-def test_import_and_open_build_the_deferred_indexes(tmp_path, monkeypatch):
+def test_strata_catalog_layout_has_zero_domain_tables_and_typed_molecule_containers(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     library = tmp_path / "lib.smi"
     library.write_text("CCO a\nc1ccccc1O b\nCC(=O)Nc1ccc(O)cc1 c\n")
+    receptor = tmp_path / "rec.pdb"
+    receptor.write_text(
+        "ATOM      1  N   MET A   1      11.104  13.207  10.147  1.00 20.00           N\n"
+        "ATOM      2  CA  MET A   1      12.560  13.100  10.350  1.00 20.00           C\n"
+        "END\n"
+    )
     rt = AMDockVSRuntime()
-    project = rt.create_project(name="indexes", folder=tmp_path / "project")
+    project_dir = tmp_path / "project"
+    project = rt.create_project(name="strata-layout", folder=project_dir)
     try:
-        rt.wait_for_jobs(rt.loader.load_ligands([library]), timeout_s=300)
-        assert set(DEFERRED_INDEXES) <= _indexes(rt)
-        assert not _indexes(rt) & set(RETIRED_INDEXES)
+        db = rt.workspace.project_db
+        assert {m.__tablename__ for m in CONTROL_MODELS} == EXPECTED_CONTROL_TABLES
+        assert _tables(rt) == (EXPECTED_MS_TABLES | EXPECTED_CONTROL_TABLES)
+        assert not (_tables(rt) & {m.__tablename__ for m in CONTENT_MODELS})
+        assert molecule_indexes_ready(db) is True
 
-        drop_deferred_indexes(rt.workspace.project_db)  # an import that died halfway
+        jobs = [
+            *rt.loader.load_ligands([library], primary_context="reference", executor_name="thread"),
+            *rt.loader.load_receptors([receptor], executor_name="thread"),
+        ]
+        rt.wait_for_jobs(jobs, timeout_s=300)
+
+        # Delivery adds one small receipt ledger, with domain rows still outside SQLite.
+        assert list((project_dir / "data" / "molecules" / "small").rglob("*.arrows"))
+        assert list((project_dir / "data" / "molecules" / "proteins").rglob("*.arrows"))
+        assert _tables(rt) == (EXPECTED_MS_TABLES | EXPECTED_CONTROL_TABLES | {"ms_commits"})
+        assert StrataMoleculeStore(db).count(role_mask_any=ROLE_LIGAND) == 3
+        assert StrataMoleculeStore(db).count(role_mask_any=ROLE_RECEPTOR) == 1
+
+        # Legacy index helpers are safe no-ops and reopen preserves the Strata-only layout.
+        drop_deferred_indexes(db)
+        ensure_molecule_indexes(db)
+        assert molecule_indexes_ready(db) is True
         rt.close_project()
         rt.open_project(project.id)
-        assert set(DEFERRED_INDEXES) <= _indexes(rt)
+        reopened = rt.workspace.project_db
+        assert _tables(rt) == (EXPECTED_MS_TABLES | EXPECTED_CONTROL_TABLES | {"ms_commits"})
+        assert StrataMoleculeStore(reopened).count(role_mask_any=ROLE_LIGAND) == 3
+        assert StrataMoleculeStore(reopened).count(role_mask_any=ROLE_RECEPTOR) == 1
     finally:
         rt.close_project()
 
 
-def test_role_scopes_never_scan_the_table(tmp_path, monkeypatch):
-    """With no table stats SQLite picks the index matching the most `=` terms: a receptor
-    query or a ligand count must find its own index, and a page in id order must not sort
-    (a sort is the whole table before the first row, ~5 s for a descending page of 4M)."""
+def test_role_scopes_prune_typed_containers_by_role_mask(tmp_path, monkeypatch):
+    """In Strata-only mode, role-scoped queries prune unrelated typed molecule containers via
+    container-level `role_mask` bitmasks in `ms_containers` without scanning other molecule types."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     rt = AMDockVSRuntime()
-    rt.create_project(name="plans", folder=tmp_path / "project")
+    rt.create_project(name="role-pruning", folder=tmp_path / "project")
     try:
-        engine = rt.workspace.project_db.engine
-        from amdockvs.models.molecules import ensure_molecule_indexes
-        ensure_molecule_indexes(rt.workspace.project_db)
-        scope = "molecule_type = ? AND usage_class = ? AND excluded = ?"
-        plans = [
-            (f"SELECT COUNT(*) FROM molecules WHERE is_receptor = ? AND {scope}",
-             (True, "protein", "general", False), "idx_mol_receptor"),
-            ("SELECT id FROM molecules WHERE is_receptor = 1 AND usage_class = ? ORDER BY id LIMIT 21",
-             ("general",), "idx_mol_receptor"),
-            ("SELECT id FROM molecules WHERE is_receptor = 1 ORDER BY id", (), "idx_mol_receptor_id"),
-            (f"SELECT COUNT(*) FROM molecules WHERE is_ligand = ? AND {scope}",
-             (True, "small_molecule", "general", False), "COVERING INDEX idx_mol_role_scope"),
-            ("SELECT * FROM molecules WHERE is_ligand = 1 AND excluded = 0 AND usage_class = ? ORDER BY id DESC LIMIT 21",
-             ("general",), "ix_molecules_usage_class"),
-            # PayloadStore's referrer check: `col = id` lets the partial (IS NOT NULL) index in
-            ("SELECT id FROM ms_payloads WHERE NOT EXISTS (SELECT 1 FROM molecules WHERE current_payload_id = ms_payloads.id)",
-             (), "idx_mol_current_payload"),
-            ("SELECT id FROM ms_payloads WHERE NOT EXISTS (SELECT 1 FROM molecules WHERE properties_payload_id = ms_payloads.id)",
-             (), "idx_mol_properties_payload"),
-        ]
-        with engine.connect() as conn:
-            for sql, params, index in plans:
-                plan = " ".join(row[-1] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}", params))
-                assert index in plan and "TEMP B-TREE" not in plan, (sql, plan)
+        db = rt.workspace.project_db
+        mols = StrataMoleculeStore(db)
+        mols.append(
+            [{"name": f"lig_{i}", "smiles": "CCO", "record": f"L{i}".encode()} for i in range(4)],
+            molecule_type=MoleculeType.SMALL_MOLECULE,
+            role_mask=ROLE_LIGAND,
+        )
+        prot_ids = mols.append(
+            [{"name": f"prot_{i}", "format": "pdb", "record": f"P{i}".encode()} for i in range(2)],
+            molecule_type=MoleculeType.PROTEIN,
+            role_mask=ROLE_RECEPTOR,
+        )
+
+        small_col = MOLECULE_COLLECTIONS[MoleculeType.SMALL_MOLECULE][0]
+        prot_col = MOLECULE_COLLECTIONS[MoleculeType.PROTEIN][0]
+        small_ver = catalog.active_version_id(db, small_col)
+        prot_ver = catalog.active_version_id(db, prot_col)
+
+        # Receptor queries skip small-molecule containers; ligand queries skip protein containers.
+        assert list(catalog.files(db, catalog.shard_spec(role=small_col, generation_id=small_ver), role_mask_any=ROLE_RECEPTOR)) == []
+        assert len(list(catalog.files(db, catalog.shard_spec(role=small_col, generation_id=small_ver), role_mask_any=ROLE_LIGAND))) == 1
+        assert list(catalog.files(db, catalog.shard_spec(role=prot_col, generation_id=prot_ver), role_mask_any=ROLE_LIGAND)) == []
+        assert len(list(catalog.files(db, catalog.shard_spec(role=prot_col, generation_id=prot_ver), role_mask_any=ROLE_RECEPTOR))) == 1
+
+        assert mols.count(role_mask_any=ROLE_LIGAND) == 4
+        assert mols.count(role_mask_any=ROLE_RECEPTOR) == 2
+
+        # Promoting a protein to ROLE_BOTH makes its container visible to ligand queries too.
+        mols.set_roles({prot_ids[0]: ROLE_BOTH})
+        assert len(list(catalog.files(db, catalog.shard_spec(role=prot_col, generation_id=prot_ver), role_mask_any=ROLE_LIGAND))) == 1
+        assert mols.count(role_mask_any=ROLE_LIGAND) == 5
+        assert mols.count(role_mask_any=ROLE_RECEPTOR) == 2
+        assert _tables(rt) == (EXPECTED_MS_TABLES | EXPECTED_CONTROL_TABLES)
     finally:
         rt.close_project()
+
+
+def test_catalog_pages_read_only_the_requested_shards_and_apply_overlays(tmp_path, monkeypatch):
+    from ms_components.ms_table import FilterOperator, FilterSpec
+    from ms_flow.core.data import container
+    from ms_flow.core.database import ProjectStore
+
+    from amdockvs.models import MoleculeRecord
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.ui.catalog.common import batch_columns
+    from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
+
+    db = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(db)
+        store = StrataMoleculeStore(db)
+        for start in range(0, 3072, 1024):
+            store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
+        config = molecule_table_config(
+            batch_columns(MoleculeRecord), page_size=20,
+            default_filters=[
+                FilterSpec("is_ligand", FilterOperator.EQ, True),
+                FilterSpec("excluded", FilterOperator.EQ, False),
+            ],
+        )
+        builder = _CatalogQuery(db, config)
+        calls = []
+        read_table = container.read_table
+
+        def tracked(path, info, entries, columns=None, **options):
+            entries = list(entries)
+            calls.extend((path, entry["shard"]) for entry in entries
+                         if (info.get("app") or {}).get("molecule_type"))
+            return read_table(path, info, entries, columns, **options)
+
+        monkeypatch.setattr(container, "read_table", tracked)
+        assert builder.count() == 3072
+        assert calls == []
+        page, more = builder.fetch_window_at(100)
+        assert more and [row["id"] for row in page] == list(range(2001, 2021))
+        assert len(calls) == 1
+        page, more = builder.fetch_window_after(builder.cursor_of(page[-1]))
+        assert more and [row["id"] for row in page] == list(range(2021, 2041))
+
+        store.update([{"id": 1025, "excluded": True}])
+        store.delete([1026])
+        store.set_roles({1027: ROLE_RECEPTOR})
+        calls.clear()
+        assert builder.count() == 3069
+        assert len(set(calls)) == 1  # recompute only the affected shard
+        page, _ = builder.fetch_window_at(100)
+        assert [row["id"] for row in page] == list(range(2004, 2024))
+        assert len(set(calls)) == 2
+
+        from amdockvs.project.molecule_pages import MoleculePageIndex
+
+        opened = []
+        open_index = MoleculePageIndex.open
+
+        def track_index(*args):
+            opened.append(True)
+            return open_index(*args)
+
+        monkeypatch.setattr(MoleculePageIndex, "open", staticmethod(track_index))
+        builder.reset_native_snapshot()
+        assert builder.count() == 3069
+        builder.fetch_window_at(1)
+        builder.fetch_window_at(100)
+        assert len(opened) == 1
+        builder.reset_native_snapshot()
+        assert builder.count() == 3069 and len(opened) == 2
+
+        store.append_records([{"id": 3074, "name": "later"}, {"id": 3073, "name": "earlier"}])
+        builder.reset_native_snapshot()
+        assert builder._native_index() is None
+        assert builder.count() == 3071
+        page, more = builder.fetch_window_at(153)
+        assert not more and [row["id"] for row in page[-4:]] == [3071, 3072, 3073, 3074]
+    finally:
+        db.disconnect()

@@ -100,7 +100,6 @@ def test_strata_extends_an_underestimated_import_in_blocks(runtime, tmp_path, mo
     from amdockvs.io import api, jobs
 
     monkeypatch.setattr(api, "count_import_records", lambda *_args, **_kw: 1)
-    monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 2)
     monkeypatch.setattr(jobs, "STRATA_BLOCK", 4)
     source = tmp_path / "long.smi"
     source.write_text("".join(f"CCO item{i}\n" for i in range(9)))
@@ -108,7 +107,7 @@ def test_strata_extends_an_underestimated_import_in_blocks(runtime, tmp_path, mo
     extra.write_text("CCN extra\n")
 
     for path in (source, extra):
-        submitted = runtime.loader.shard_ligands([path], executor_name="thread", strata=True)
+        submitted = runtime.loader.shard_ligands([path], span_size=2, executor_name="thread", strata=True)
         states = runtime.wait_for_jobs(submitted, timeout_s=60)
         assert all(state.status == "completed" for state in states.values()), states
 
@@ -177,8 +176,8 @@ def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path
     path = Path(prepared[0]["prepared_path"])
     if strata:
         project = runtime.active_context.path
-        assert path.parent.parent.relative_to(project).as_posix() == "datos/ligandos/preparados/ad4/v1"
-        assert not list((project / "datos").rglob("prepared_ad4"))
+        assert path.parent.parent.relative_to(project).as_posix() == "data/ligands/prepared/ad4/v1"
+        assert not list((project / "data").rglob("prepared_ad4"))
     assert all(row["part"] for row in container.read_index(path)[1])
     assert sorted(p.name for p in path.parent.iterdir() if p.suffix != ".lock") == [path.name, path.name + ".index"]
     seen = []

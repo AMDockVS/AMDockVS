@@ -31,24 +31,38 @@ def test_reopened_prediction_keeps_plddt_and_colors_the_saved_prediction(tmp_pat
     predicted = seed_payload(store, PDB, "pdb")
     prepared = seed_payload(store, PDB.replace("90.00", " 0.00"), "pdb") if prepared_source else None
     metrics = seed_payload(store, '{"plddt_mean": 90, "ptm": 0.8, "pae": [[0]]}', "json")
-    with store.get_session() as db:
-        molecule = MoleculeRecord(name="prediction", molecule_type="protein", is_receptor=True,
-                                  stored_payload_id=predicted, current_payload_id=prepared, has_3d=True)
-        db.add(molecule)
-        db.commit()
-        db.refresh(molecule)
-        molecule_id = molecule.id
-        db.add(MoleculeModel(molecule_id=molecule_id, payload_id=older_prediction, source="esmfold"))
-        db.add(MoleculeModel(molecule_id=molecule_id, payload_id=predicted, source="esmfold",
-                             data_payload_id=metrics))
-        if prepared_source:
-            db.add(MoleculeModel(molecule_id=molecule_id, payload_id=prepared, source=prepared_source))
-        experimental = MoleculeRecord(name="experimental", molecule_type="protein", is_receptor=True,
-                                      stored_payload_id=predicted, has_3d=True)
-        db.add(experimental)
-        db.commit()
-        db.refresh(experimental)
-        experimental_id = experimental.id
+    from strata_seed import strata_add
+
+    molecule = strata_add(
+        store,
+        MoleculeRecord(
+            name="prediction",
+            molecule_type="protein",
+            is_receptor=True,
+            stored_payload_id=predicted,
+            current_payload_id=prepared,
+            has_3d=True,
+        ),
+    )
+    molecule_id = molecule.id
+    strata_add(
+        store,
+        MoleculeModel(molecule_id=molecule_id, payload_id=older_prediction, source="esmfold"),
+        MoleculeModel(molecule_id=molecule_id, payload_id=predicted, source="esmfold", data_payload_id=metrics),
+    )
+    if prepared_source:
+        strata_add(store, MoleculeModel(molecule_id=molecule_id, payload_id=prepared, source=prepared_source))
+    experimental = strata_add(
+        store,
+        MoleculeRecord(
+            name="experimental",
+            molecule_type="protein",
+            is_receptor=True,
+            stored_payload_id=predicted,
+            has_3d=True,
+        ),
+    )
+    experimental_id = experimental.id
     runtime.shutdown()
 
     # Use a completely new runtime: no prediction-completed signal or in-memory state.

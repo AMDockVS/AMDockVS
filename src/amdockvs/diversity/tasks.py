@@ -59,6 +59,7 @@ def cluster_molecules_task(payload: dict) -> dict | list:
         run_id=str(payload.get("cluster_run_id") or ""),
         x_matrix=x_matrix, molecule_ids=molecule_ids, labels=labels, centroids=centroids,
         similarity=similarity, centrality=centrality,
+        method=method, fp_type=str(payload.get("fp_type") or ""),
     )
     # ponytail: assignments are returned as a list — that is the task contract, and the sink
     # writes them in bulk. It is the last point proportional to n on this path (~300 B/mol);
@@ -121,7 +122,7 @@ def shard_fingerprints_task(payload: dict) -> dict:
 
 def _write_graph_sidecar(
     *, output_dir: str, run_id: str, x_matrix, molecule_ids: list[int], labels, centroids: set,
-    similarity=None, centrality=None,
+    similarity=None, centrality=None, method: str = "", fp_type: str = "",
 ) -> list[Path]:
     """Write the run's chemical-universe graph (x, y, molecule_id, cluster_id, is_centroid) and each
     member's rankings (similarity, centrality: what representatives are picked from later) to
@@ -160,6 +161,10 @@ def _write_graph_sidecar(
         # The axes' explained variance travels in the file's own metadata, so registering the run
         # can label the saved plot with what this projection actually captured.
         frame.attrs["evr"] = [float(value) for value in list(_evr)[:2]]
+        if method:
+            frame.attrs["method"] = str(method)
+        if fp_type:
+            frame.attrs["fp_type"] = str(fp_type)
         return stage(output_dir, frame)
     except Exception:  # noqa: BLE001 — the graph is a nicety; never fail the clustering over it
         return []

@@ -1,5 +1,35 @@
 # Disposición física de Strata
 
+## Strata v2 en desarrollo
+
+Los proyectos nuevos usan el esquema 3 de `ms_flow` y las colecciones de datos bajo
+`data/`. AMDockVS v2 requiere un build de `ms_flow` a partir de `0.13.1.dev0`
+y declara DuckDB como dependencia. Strata v2 empieza con proyectos nuevos.
+La apertura de un proyecto del esquema 2 se rechaza antes de escribir en él.
+
+El catálogo de colecciones tipadas guarda conteos y rangos de IDs por contenedor.
+La vista usa esos conteos para localizar la página ordenada por ID y consulta el
+índice Arrow solo en los contenedores necesarios. Los cambios de rol, uso o
+exclusión recalculan los conteos de los shards afectados.
+Con un millón de filas sintéticas, contar y leer la primera página de 50 filas
+tomó 19 ms. Ir a la fila 900.001 tomó 11 ms. Las búsquedas de texto, los demás
+órdenes y los contenedores sin resumen usan la consulta general de DuckDB.
+
+La importación de receptores envía hasta cuatro chunks a una tarea del executor
+de procesos. Cada chunk conserva su progreso y recibo individual. En la prueba
+local de 1.111 PDB, la mediana bajó de 12,88 a 12,11 segundos con ocho workers,
+con el mismo SHA-256 de las estructuras originales y activas. Cada estructura
+conserva su compresión individual para facilitar la lectura aleatoria en lote.
+
+Las importaciones nuevas de bibliotecas Strata guardan el plan de lectura de
+SMILES y SDF en `shards/.range-manifests`. El coordinador lo escribe por rangos
+antes de despachar ese archivo y lo reutiliza al reanudar. Se verifica la
+identidad local del archivo y los parámetros del job fijan los límites originales.
+`shard_ligands(..., span_size=32768)` permite probar chunks más grandes con el
+mismo tamaño de shard. El valor predeterminado sigue siendo 1.024 registros.
+
+## Esquema 2
+
 AMDockVS configura las colecciones al abrir o crear un proyecto. Los nuevos contenedores de ligandos y los datos binarios publicados mediante `ms_flow.payloads` se guardan así. Los IDs compactos de nuevas importaciones por shards están activados por defecto.
 
 ```text

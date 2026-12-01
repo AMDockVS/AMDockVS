@@ -65,9 +65,11 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         runtime.create_project(name="clusters", folder=tmp_path / "clusters", description="clusters view")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\nCCCC c\nc1ccccc1 d\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], batch_size=4, executor_name="thread"), timeout_s=120)
-        with runtime.workspace.project_db.get_session() as session:
-            ids = sorted(session.exec(select(MoleculeRecord.id)).all())
+        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], primary_context="reference",
+                                                   batch_size=4, executor_name="thread"), timeout_s=120)
+        from amdockvs.project.strata_store import StrataMoleculeStore
+
+        ids = sorted(int(m.id) for m in StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=True))
         assert len(ids) == 4
 
         # Two clusters: {ids[0] (rep), ids[1]} and {ids[2] (rep), ids[3]}.
@@ -77,10 +79,6 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
             cluster_stats=[{"cluster_id": 0, "size": 2, "tightness": 0.0}, {"cluster_id": 1, "size": 2, "tightness": 0.0}],
             evr=[0.5, 0.2], method="bitbirch", threshold=0.35, scope_label="All ligands",
         )
-        with runtime.workspace.project_db.get_session() as session:
-            session.add_all(ClusteringResult(**row) for row in ClusteringResult.build_rows(
-                run_id, [{"molecule_id": m, "cluster_id": c, "is_centroid": r} for m, c, r in layout]))
-            session.commit()
 
         runtime.qsar.set_activity(ligand_id=ids[0], endpoint="pIC50", value=6.0)
         window = AMDockVSMainWindow(runtime=runtime)
@@ -255,8 +253,11 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         # ...and "Exclude non-representatives" is what excludes.
         view.exclude_button.click()
         _wait(app, lambda: "Excluded 2" in view.status.text())
-        with runtime.workspace.project_db.get_session() as session:
-            excluded = sorted(session.exec(select(MoleculeRecord.id).where(MoleculeRecord.excluded == True)).all())  # noqa: E712
+        excluded = sorted(
+            int(m.id)
+            for m in StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=True)
+            if m.excluded
+        )
         assert excluded == [ids[1], ids[3]]
     finally:
         if window is not None:
