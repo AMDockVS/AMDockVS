@@ -45,7 +45,7 @@ def _gz(source, tmp_path):
 
 
 @pytest.mark.parametrize("name,heavy_atoms,smiles", [
-    ("ccd_component_7EP.cif", 26, "COc1cccc(OC)c1C(=O)NC(C=O)C1NC(C(=O)O)C(C)(C)S1"),
+    ("ccd_component_7EP.cif", 26, "COc1cccc(OC)c1C(=O)N[C@H](C=O)[C@@H]1N[C@@H](C(=O)O)C(C)(C)S1"),
     # Its pyrazole NH only kekulizes with the hydrogens the component lists.
     ("ccd_component_LIG.cif", 18, "c1ccc2c(c1)Cc1c-2n[nH]c1-c1ccncc1"),
 ])

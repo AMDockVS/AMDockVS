@@ -162,7 +162,27 @@ def ligand_from_cif(source_file: Path, ligand_pdb: Path, resname: str) -> Any | 
         # Another component that shares the atom names can pass the bond count with loose pieces.
         if mol is not None and len(Chem.GetMolFrags(mol)) > 1:
             mol = None
+    if mol is not None:
+        _assign_stereo(mol)
     return mol
+
+
+def _assign_stereo(mol) -> None:
+    """Mark the stereo the coordinates show, as RDKit's own file readers do.
+
+    A Mol built atom by atom carries coordinates and no chiral tags: its SMILES is flat, and 3D
+    generation from it picks an enantiomer.
+    """
+    from rdkit import Chem
+
+    Chem.AssignStereochemistryFrom3D(mol)
+    # Which oxygen of a phosphate or sulfonate is drawn =O is arbitrary: not a stereocenter.
+    acids = [atom for atom in mol.GetAtoms() if atom.GetSymbol() in {"P", "S"}
+             and sum(n.GetSymbol() == "O" and n.GetDegree() == 1 for n in atom.GetNeighbors()) > 1]
+    for atom in acids:
+        atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    if acids:
+        Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
 
 
 def _has_every_aromatic_atom(model, bonds: list[tuple[str, str, str, bool]]) -> bool:
