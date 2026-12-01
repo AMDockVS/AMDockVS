@@ -2,16 +2,21 @@
 [tool]
 name = "unidock"
 label = "Uni-Dock"
-purpose = "GPU-batched Vina/Vinardo/AD4 docking: one process docks many ligands on an NVIDIA GPU."
-footprint = "~1 GB (isolated conda environment with the CUDA runtime; NVIDIA driver for CUDA 12.9+)"
-version = "1.2.0"
+purpose = "GPU-batched Vina/Vinardo docking: one process docks many ligands on an NVIDIA GPU, and a seeded run repeats."
+footprint = "~38 MB (one binary; needs an NVIDIA GPU and its driver)"
+version = "1.2.0-amdock.1"
 prefix = "{tools_home}/docking/{name}/{version}"
 
+# No PATH lookup: a `unidock` there is most likely upstream's, whose seeded runs do not repeat and
+# whose scores differ. $AMDOCK_UNIDOCK or Settings > Docking > Uni-Dock names another one on purpose.
 [locate]
-paths = ["{bin}/unidock"]
-commands = ["unidock"]
+paths = ["{prefix}/unidock"]
 check = ["{exe}", "--version"]
 
-# conda-forge builds it for linux-64 only (CUDA).
-[env]
-conda = ["unidock={version}"]
+# The AMDockVS build of Uni-Dock 1.2.0 (https://github.com/AMDockVS/Uni-Dock): code for every NVIDIA
+# GPU from Maxwell to Blackwell, no conda, Boost or CUDA toolkit. Linux x86_64 is the only build.
+[[install]]
+name = "download Uni-Dock 1.2.0-amdock.1"
+to = "{prefix}/unidock"
+timeout = 1800
+download.linux-64 = { url = "https://github.com/AMDockVS/Uni-Dock/releases/download/v1.2.0-amdock.1/unidock-1.2.0-amdock.1-linux-x86_64", sha256 = "682cf4395bb693ab64f942cfd641c601e18646c683463a0ed1ee5bb418d466a0" }

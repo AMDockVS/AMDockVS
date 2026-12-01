@@ -130,7 +130,7 @@ class UniDockSettings(BaseModel):
     path: str = Field(
         "",
         title="Executable",
-        description="Path to the Uni-Dock binary; empty uses $AMDOCK_UNIDOCK, the managed install, then PATH.",
+        description="Path to the Uni-Dock binary; empty uses $AMDOCK_UNIDOCK, then the managed install.",
     )
     batch_size: int = Field(
         32,
