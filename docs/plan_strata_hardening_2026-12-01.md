@@ -168,17 +168,31 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
 
 ## P2 · Writes
 
-- [ ] M2.1 `ContainerWriter.commit_parts` appends shards to the open container of the
+- [x] M2.1 `ContainerWriter.commit_parts` appends shards to the open container of the
       collection version (same pattern as `strata_payloads._open_container`); rotate at a size
       or shard limit; share the code with `strata_payloads`.
-- [ ] Recovery: `discard_unpublished` cuts index rows the catalog never published in an
+      Built as: opt-in `ContainerWriter(append_in_publication=True)` (DeltaCollection passes it):
+      inside a publication `_open` reuses the last READY container; rotation is the existing
+      `MAX_SHARDS`/`MAX_BYTES`. Not shared with `strata_payloads` (its appender is per-record,
+      not per-part); left as is.
+- [x] Recovery: `discard_unpublished` cuts index rows the catalog never published in an
       appended container (not just whole unpublished files). Crash test: kill between data sync
       and catalog commit.
-- [ ] M2.2 Tiered compaction: merge small containers of a version when idle (size tiers);
+      Built as: `_Publication.on_rollback` hooks (run newest first, before `rollback`, under the
+      write lock) cut what a rolled-back publication appended; an open in this mode cuts the
+      index back to the catalog's `n_rows` (a killed one). Readers never pass `n_rows` anyway.
+- [x] M2.2 Tiered compaction: merge small containers of a version when idle (size tiers);
       DeltaCollections also drop superseded rows and tombstones. Needs M0.2 first (physical ids
       move).
-- [ ] AMDockVS: trigger compaction from the existing idle hook (`compact_if_idle`).
-- [ ] Test: 1000 single-row upserts → bounded container count; reads equal before/after.
+      Built as: `compact_deltas(db)` (`ms_flow.strata`): a delta whose shards exceed
+      2·ceil(live/rows_per_shard)+8, or whose dead rows exceed max(live, 256), is rewritten to a
+      new version (`DeltaCollection.compact`). Size tiers for non-delta collections not built:
+      appends already keep their containers few; `catalog.merge` stays the explicit button.
+- [x] AMDockVS: trigger compaction from the existing idle hook (`compact_if_idle`): returns
+      `deltas` (names compacted).
+- [x] Test: 1000 single-row upserts → bounded container count; reads equal before/after.
+      (`ms_flow/tests/test_delta_append.py`: 300 upserts → 1 container, rollback and kill
+      tails, idle compaction; AMDockVS `test_project_storage.py` idle compaction.)
 
 ## P3 · Relations (optional)
 
@@ -228,3 +242,9 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
   P2's fewer containers lower it.
   Suites: ms_flow 562 passed / 2 skipped; AMDockVS 1630 passed / 23 skipped / 1 failed
   (`test_manifest_uses_distribution_version`, stale installed version metadata only).
+- 2026-12-01: P2 done. `ensure_collection` now lets a series a layout registered as a plain
+  `dataset` (empty policy) take its typed owner's domain and policy: AMDockVS's deltas were all
+  `dataset`, so `compact_deltas` saw none. Warm full reads skip the tombstone filter when no key
+  is deleted (it copied the whole table: 1M warm full 15 ms → 0.6 ms). Bench, 1M rows (P1 → P2):
+  cold `get(id)` 44 → 3.4 ms (101 containers → 1), cold full 310 → 237 ms, warm unchanged.
+  Suites: ms_flow 566 passed / 2 skipped; AMDockVS 1631 passed / 23 skipped / 1 env failure.

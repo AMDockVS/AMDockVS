@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ms_flow.core.data import container
 from ms_flow.payloads import HEADER, PayloadStore, Report
+from ms_flow.strata import compact_deltas
 
 from amdockvs.core.payloads import payload_store
 from amdockvs.models.molecules import molecule_indexes_ready
@@ -194,21 +195,25 @@ def repair_if_idle(project_db, *, busy: bool) -> Report:
 def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> dict | None:
     """Once no job runs: release what no row points to any more (a structure a job replaced, an
     emptied volume, an orphan file), then compact the volumes that are `min_dead` dead or more.
-    Returns the stats (`released` structures plus what `compact` reports), or None when there was
-    nothing to do. Merging small volumes is left to the explicit button: it would run after every job.
+    Returns the stats (`released` structures plus what `compact` reports, `deltas`: the delta
+    collections compacted), or None when there was nothing to do. Merging small volumes is left to
+    the explicit button: it would run after every job.
 
     An import's job is terminal before its finalizer rebuilds the deferred `molecules` indexes; a
     check planned without them scans the table once per payload (hours at millions of rows)."""
     store = payload_store(project_db)
     if busy or not molecule_indexes_ready(project_db):
         return None
+    deltas = compact_deltas(project_db)
     report = store.check()
     released = len(report.unreferenced)
     if released or report.empty or report.orphans or report.strata_orphans:
         report = store.repair(report)
-    if not any(dead >= min_dead for dead in report.dead.values()):
-        return {"released": released, "volumes": 0, "moved": 0, "read_mb": 0.0, "written_mb": 0.0} if released else None
-    return {**store.compact(min_dead, small=0), "released": released}
+    if any(dead >= min_dead for dead in report.dead.values()):
+        return {**store.compact(min_dead, small=0), "released": released, "deltas": deltas}
+    if released or deltas:
+        return {"released": released, "volumes": 0, "moved": 0, "read_mb": 0.0, "written_mb": 0.0, "deltas": deltas}
+    return None
 
 
 __all__ = [

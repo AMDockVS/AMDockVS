@@ -149,3 +149,16 @@ def test_storage_upkeep_waits_for_active_jobs_without_sqlite_molecule_indexes(tm
         assert repair_if_idle(store, busy=False).clean
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_idle_upkeep_compacts_delta_collections_of_many_small_writes(tmp_path):
+    store, mols = _project(tmp_path)
+    try:
+        for name in ("a", "b", "c") * 10:  # thirty single-row state writes, one live row
+            strata_update_molecule(store, mols[0].id, name=name)
+        assert compact_if_idle(store, busy=True) is None
+        assert "molecule_state" in compact_if_idle(store, busy=False)["deltas"]
+        assert compact_if_idle(store, busy=False) is None
+        assert strata_all_molecules(store)[0].name == "c"
+    finally:
+        ProjectStore.clear_cached_stores()
