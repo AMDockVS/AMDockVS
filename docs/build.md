@@ -45,6 +45,10 @@ Choose a method and, for methods that predict protonation states, a **pH**:
 - **Explicit Hs (RDKit)** adds hydrogens while preserving the current charge
   states. The pH control is disabled for this method.
 
+A ligand that already has a 3D structure keeps its coordinates and its
+stereochemistry: protonation only adds hydrogens and changes charges. Enable
+3D generation to build new coordinates instead.
+
 These operations retain one state per molecule rather than adding separate
 records for alternative protonation microstates. OpenBabel and pKasso report
 their runtime availability in the panel; install missing runtimes through

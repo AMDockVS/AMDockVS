@@ -9,6 +9,8 @@ from typing import Any, Mapping, Sequence
 
 from ms_flow.payloads import scratch_file
 
+from amdockvs.chemistry.state import mol_has_3d
+
 # pKasso runs in its own interpreter, so its bridge is handed over as a file and never imported
 # here. Named from the package root: it moved out of `chemistry/` once, and a path built beside
 # this module kept naming the old place. And never `pkasso.py`: Python puts a script's own folder
@@ -211,6 +213,84 @@ def _pkasso(
         return _read_sdf_by_id(output_path)
 
 
+def _onto_input_atoms(source, protonated):
+    """`protonated`'s charges, hydrogens and bonds on `source`'s atoms: its pose and its stereo.
+
+    Dimorphite and pKasso work from a SMILES, so what they return has no coordinates, and pKasso
+    also drops the chirality beside a group it ionizes. Returns `protonated` as it came when its
+    atoms are not the input's or the result would not be the molecule the tool returned.
+    """
+    from rdkit import Chem
+
+    try:
+        state, mol = Chem.RemoveHs(protonated), Chem.RWMol(Chem.RemoveHs(source))
+        order = _matching_atoms(mol, state)
+        if order is None:
+            return protonated
+        Chem.Kekulize(state, clearAromaticFlags=True)
+        Chem.Kekulize(mol, clearAromaticFlags=True)
+        for atom, index in zip(state.GetAtoms(), order):
+            own = mol.GetAtomWithIdx(index)
+            own.SetFormalCharge(atom.GetFormalCharge())
+            own.SetNumRadicalElectrons(atom.GetNumRadicalElectrons())
+            # Every H stated: the counts are the tool's, not what a valence model would fill in.
+            own.SetNumExplicitHs(atom.GetTotalNumHs())
+            own.SetNoImplicit(True)
+        for bond in state.GetBonds():
+            own = mol.GetBondBetweenAtoms(order[bond.GetBeginAtomIdx()], order[bond.GetEndAtomIdx()])
+            if own.GetBondType() != bond.GetBondType():
+                own.SetBondType(bond.GetBondType())
+                own.SetStereo(Chem.BondStereo.STEREONONE)
+        Chem.SanitizeMol(mol)
+        # A center the tool made planar (another tautomer) is a center no more.
+        Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+        same = _flat_smiles(mol) == _flat_smiles(protonated)
+    except Exception:  # noqa: BLE001 - RDKit raises a family of errors; the tool's answer stands
+        return protonated
+    return mol.GetMol() if same else protonated
+
+
+def _matching_atoms(mol, state) -> tuple[int, ...] | None:
+    """For each atom of `state`, the atom of `mol` it is, or None when they are not one skeleton.
+
+    The same bond orders first: they tell a carboxylate's two oxygens apart. Any order next, for a
+    tool that returned another tautomer, taking the match that changes the fewest bonds.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import rdqueries
+
+    if (mol.GetNumAtoms(), mol.GetNumBonds()) != (state.GetNumAtoms(), state.GetNumBonds()):
+        return None
+    query = Chem.RWMol()
+    for atom in state.GetAtoms():
+        query.AddAtom(rdqueries.AtomNumEqualsQueryAtom(atom.GetAtomicNum()))
+    for bond in state.GetBonds():
+        query.AddBond(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetBondType())
+    exact = mol.GetSubstructMatch(query)
+    if exact:
+        return exact
+    for bond in list(query.GetBonds()):
+        query.ReplaceBond(bond.GetIdx(), Chem.BondFromSmarts("~"))
+    # ponytail: capped, so a very symmetric molecule may not get the fewest changed bonds.
+    matches = mol.GetSubstructMatches(query, uniquify=False, maxMatches=1000)
+
+    def changed(order) -> int:
+        return sum(
+            bond.GetBondType() != mol.GetBondBetweenAtoms(
+                order[bond.GetBeginAtomIdx()], order[bond.GetEndAtomIdx()]).GetBondType()
+            for bond in state.GetBonds()
+        )
+
+    return min(matches, key=changed, default=None)
+
+
+def _flat_smiles(mol) -> str:
+    """Its SMILES without stereo, through one parse: how an H was written is not a difference."""
+    from rdkit import Chem
+
+    return Chem.CanonSmiles(Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=False))
+
+
 def protonate_molecule_batch(
     molecules: Sequence[tuple[int, Any]],
     *,
@@ -249,6 +329,15 @@ def protonate_molecule_batch(
 
     from rdkit import Chem
 
+    if normalized in {"dimorphite", "pkasso"}:
+        sources = dict(entries)
+        # Dimorphite keeps the stereo its SMILES states, so without a pose there is nothing to
+        # carry: a SMILES library, where the 2 ms per ligand count, skips it.
+        results = {
+            entity_id: _onto_input_atoms(sources[entity_id], molecule)
+            if normalized == "pkasso" or mol_has_3d(sources[entity_id]) else molecule
+            for entity_id, molecule in results.items()
+        }
     return {entity_id: Chem.AddHs(Chem.Mol(molecule), addCoords=True) for entity_id, molecule in results.items()}
 
 
