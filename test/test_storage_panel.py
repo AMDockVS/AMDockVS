@@ -62,7 +62,6 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
     from ms_flow.artifacts import ArtifactRegistry
     from ms_flow.core.data.exclusions import active_exclusions, exclude
     from ms_flow.payloads import Payload
-    from ms_flow.strata_payloads import CODEC
 
     from amdockvs import AMDockVSRuntime
     from amdockvs.chemistry.repository import sequences_by_molecule_ids
@@ -95,7 +94,8 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
                 "SELECT path FROM ms_containers WHERE role LIKE 'payload:%'"
             ).all()]
             assert paths and all(not p.startswith("/") and p.startswith("data/") for p in paths)
-            assert session.connection().exec_driver_sql("SELECT DISTINCT codec FROM ms_payloads").all() == [(CODEC,)]
+            assert session.connection().exec_driver_sql(
+                "SELECT count(*) FROM ms_payloads WHERE container_id IS NULL OR volume_id IS NOT NULL").scalar() == 0
 
         runtime.close_project()
         runtime.open_project(project.id)

@@ -112,14 +112,20 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
 `length` = row, `codec = -1`, `crc32 = 1`. 22 sites tell the two kinds apart with
 `codec >= 0` / `== _STRATA_CODEC`.
 
-- [ ] Decided (Mario, 2026-12-01): ms_flow is app-agnostic and keeps its three modes (plain
+- [x] Decided (Mario, 2026-12-01): ms_flow is app-agnostic and keeps its three modes (plain
       SQLite, SQLite + volumes, Strata); "Strata only" applies to AMDockVS, not to ms_flow. So
-      the volume path stays: explicit nullable columns (`container_id`, `shard`, `row`) in
-      `ms_payloads`, or a separate `ms_strata_payloads` table (pick while building).
-- [ ] Update `payloads.py` and `strata_payloads.py`; no migration (dev schema).
+      the volume path stays. Built: nullable `container_id`, `shard`, `row` in `ms_payloads`
+      (same table: `release()`/`_unreferenced()` and app FKs keep one id space). A volume row
+      sets `volume_id`/`offset`/`length`/`codec`/`crc32`; a Strata row sets only
+      `container_id`/`shard`/`row` (the volume fields are NULL). Kind test = `container_id IS
+      NOT NULL` / `volume_id IS NOT NULL`; `_STRATA_CODEC` and `_DIRECT_CRC` are gone.
+- [x] `payloads.py` and `strata_payloads.py` updated; no migration (dev schema). The legacy v1
+      Strata payload containers (`base_id` bisect, `crc32 == 0`) were dropped with their test:
+      nothing writes them and the new columns cannot express them.
 - [x] (already correct: encode before the lock, append under it) Fix the `strata_payloads.put()` docstring (it says the append runs outside the SQLite
-      lock; it runs after `_lock_writes`).
-- [ ] Tests: `test_strata_payloads`, payload GC/compaction tests.
+      lock; it runs after `_lock_writes`). The module docstring said the same; fixed too.
+- [x] Tests: `test_strata_payloads` asserts the explicit columns (volume row + Strata rows in one
+      project); payload, compaction and Strata tests green (90).
 
 ### P0 · Retries
 
@@ -180,3 +186,9 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
   562 passed / 2 skipped (5:39); AMDockVS 1629 passed / 23 skipped / 1 env failure (2:58).
   Not committed yet.
 - 2026-12-01: M0.3 direction fixed: keep all three ms_flow modes, give Strata payloads explicit pointers.
+- 2026-12-01: M0.3 done in ms_flow (`project_models.py`, `payloads.py`, `strata_payloads.py`,
+  `tests/test_strata_payloads.py`; AMDockVS `test/test_storage_panel.py` checks the columns
+  instead of `codec = -1`). Suites: ms_flow 560 passed / 32 skipped / 1 Ray flake under -n 8
+  (`test_runner.py` alone 10/10); AMDockVS 1629 passed / 23 skipped / 1 env failure (stale
+  dist version in `test_manifest_uses_distribution_version`). Not committed yet. P0 complete;
+  next P1 (M1.1 vectorized latest-wins).
