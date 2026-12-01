@@ -28,16 +28,8 @@ _ACCENT = QColor("#5EEAD4")  # teal — reads "molecular / next-gen"
 _TAGLINE = "For Virtual Screening"
 _IMAGE_CREDIT = "ArtWork by Paco Enguita"
 
-_ASSET_DIR = Path(__file__).resolve().parent / "resources" / "images"
-# ponytail: single artwork shipped; keep the list so more can be dropped in and randomised.
-_IMAGE_LIST = [
-    "image1.png",
-    "image1-1.png",
-    "image1-4.png",
-    "image1-6.png",
-    "image1-15.png",
-    "image1-67.png",
-]
+_ASSET_DIR = Path(__file__).resolve().parent.parent / "resources" / "images"
+_IMAGE_LIST = ["1.webp", "2.webp", "3.webp", "5.webp", "6.webp", "7.webp", "8.webp"]
 _PROTEIN_IMAGE = _ASSET_DIR / random.choice(_IMAGE_LIST)
 
 
@@ -257,12 +249,12 @@ def _build_pixmap() -> QPixmap:
 
     # Permanent image credit, bottom-right.
     credit_font = QFont(painter.font().family())
-    credit_font.setBold(True)
+    credit_font.setBold(False)
     credit_font.setPixelSize(10)
     painter.setFont(credit_font)
     painter.setPen(QColor(235, 239, 246, 145))
     painter.drawText(
-        QRectF(_WIDTH * 0.50, _HEIGHT - 28, _WIDTH * 0.50 - 14, 20),
+        QRectF(_WIDTH * 0.50, _HEIGHT - 20, _WIDTH * 0.50 - 14, 20),
         Qt.AlignRight | Qt.AlignVCenter,
         _IMAGE_CREDIT,
     )
