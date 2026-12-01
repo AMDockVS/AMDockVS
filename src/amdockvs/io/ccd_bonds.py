@@ -154,7 +154,21 @@ def ligand_from_cif(source_file: Path, ligand_pdb: Path, resname: str) -> Any | 
                 mol = Chem.RemoveHs(with_h)
             except Exception:  # noqa: BLE001 - RDKit sanitization errors
                 mol = None
+    if mol is None and _has_every_aromatic_atom(heavy[0], bonds):
+        # A deposited PDB lists no hydrogens, so an indole or pyrazole NH still has nowhere to go.
+        # The component's own single/double bonds say where. Only a retry: a component drawn with
+        # charged ring atoms (JZ8) sanitizes as aromatic bonds and not as these.
+        mol = _mol_from_named_atoms(heavy[0], [(a, b, order, False) for a, b, order, _ in bonds])
+        # Another component that shares the atom names can pass the bond count with loose pieces.
+        if mol is not None and len(Chem.GetMolFrags(mol)) > 1:
+            mol = None
     return mol
+
+
+def _has_every_aromatic_atom(model, bonds: list[tuple[str, str, str, bool]]) -> bool:
+    """False when a ring atom is unresolved: its single/double bonds would pass as an open chain."""
+    names = {atom.name for chain in model for residue in chain for atom in residue}
+    return all(a in names and b in names for a, b, _order, aromatic in bonds if aromatic)
 
 
 def _mol_from_named_atoms(model, bonds: list[tuple[str, str, str, bool]]) -> Any | None:
