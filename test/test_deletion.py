@@ -1,6 +1,7 @@
 """Cascade row deletion: deleting a molecule also removes its docking results and complexes;
 deleting a complex removes its results but keeps the molecules."""
 from ms_flow.core.database.project import ProjectStore
+from ms_flow.strata import orphans
 from payload_seed import seed_payload
 from strata_seed import strata_add, strata_all_molecules
 
@@ -54,8 +55,11 @@ def _counts(db):
 def test_delete_molecule_cascades_results_and_complexes(tmp_path):
     db = _seed(tmp_path)
     try:
+        assert orphans(db, {"molecules": [1]}) == {   # the check sees what would dangle
+            ("complexes", "ligand_molecule_id"): [2], ("docking_results", "ligand_molecule_id"): [2]}
         deleted = delete_molecules(db, [2])  # delete the ligand
         assert deleted == 1
+        assert orphans(db, {"molecules": [1]}) == {}   # the declared relations left no dangling row
         mols, complexes, results = _counts(db)
         assert mols == 1            # only the receptor remains
         assert complexes == 0       # the pair referencing the ligand is gone

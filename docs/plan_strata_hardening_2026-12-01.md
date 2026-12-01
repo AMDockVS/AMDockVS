@@ -1,4 +1,4 @@
-# Strata hardening: P0 integrity, P1 reads, P2 writes (P3 relations optional)
+# Strata hardening: P0 integrity, P1 reads, P2 writes, P3 relations
 
 Working file shared across sessions. Update the checkboxes and the **Log** at the end of
 every session. Branch `feat/strata-v2` in both `ms_flow` and `AMDockVS`.
@@ -194,12 +194,26 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
       (`ms_flow/tests/test_delta_append.py`: 300 upserts → 1 container, rollback and kill
       tails, idle compaction; AMDockVS `test_project_storage.py` idle compaction.)
 
-## P3 · Relations (optional)
+## P3 · Relations
 
-- [ ] Catalog table of declared relations (child collection, column → parent collection,
+- [x] Catalog table of declared relations (child collection, column → parent collection,
       `on_delete` cascade/restrict/set-null); domain-free in ms_flow.
-- [ ] Generic cascade in one publication; orphan check.
-- [ ] AMDockVS declares its relations in the stores; `deletion.py` shrinks to calls.
+      Built as: `ms_relations` (catalog table, key child+column+parent) and
+      `declare_relations(db, [Relation(...)])` (idempotent, writes only new tuples). A parent is
+      just a name: a delta collection or something the app deletes itself (AMDockVS
+      `"molecules"`, the molecule_state tombstones).
+- [x] Generic cascade in one publication; orphan check.
+      Built as: `cascade_delete(db, parent, deleted_rows, only=None)` walks the relations
+      transitively in one publication (`Restricted` rolls everything back) and returns the
+      removed rows per child; `orphans(db, parents)` lists child values no live parent holds.
+      `open_delta(db, name)` reopens a delta from its catalog row (also used by `compact_deltas`).
+- [x] AMDockVS declares its relations in the stores; `deletion.py` shrinks to calls.
+      Built as: `strata_store.RELATIONS` (declared in `configure_strata_storage`),
+      `DERIVED_COLLECTIONS` (`clear_derived` = `only=`) and `PAYLOAD_COLUMNS` (what removed rows
+      release). Kept outside the relations, as before: docking results by binding site or
+      complex, `complexes.activity_id`, molecule sets (control table), P2Rank folders.
+      Eight unused `delete_for_*` store methods removed. The orphan check is not wired into the
+      UI storage check (test only: `test_deletion.py`).
 
 ## Open questions
 
@@ -248,3 +262,9 @@ Strata payloads reuse `ms_payloads` columns: `volume_id` = container id, `offset
   is deleted (it copied the whole table: 1M warm full 15 ms → 0.6 ms). Bench, 1M rows (P1 → P2):
   cold `get(id)` 44 → 3.4 ms (101 containers → 1), cold full 310 → 237 ms, warm unchanged.
   Suites: ms_flow 566 passed / 2 skipped; AMDockVS 1631 passed / 23 skipped / 1 env failure.
+- 2026-12-01: P3 done. ms_flow: `ms_relations` + `relations.py` (`declare_relations`,
+  `cascade_delete`, `orphans`), `open_delta`; test `tests/test_relations.py`. AMDockVS:
+  `RELATIONS`/`DERIVED_COLLECTIONS`/`PAYLOAD_COLUMNS` in `strata_store.py`, `deletion.py` on
+  `cascade_delete` (410 → 353 lines), unused `delete_for_*` removed; the catalog now has 16
+  tables (`ms_relations`). Suites: ms_flow 567 passed / 2 skipped; AMDockVS 1631 passed /
+  23 skipped / 1 env failure (`test_manifest_uses_distribution_version`).

@@ -29,7 +29,9 @@ from ms_flow.core.data import catalog, container
 from ms_flow.core.data.exclusions import active_exclusions
 from ms_flow.core.database import resolve_project_store
 from ms_flow.strata import (
+    SET_NULL,
     DeltaCollection,
+    Relation,
     active_role_overrides,
     add_to_entity_set,
     delete_entity_set,
@@ -1167,15 +1169,6 @@ class MoleculeModelStore:
     def delete(self, ids: Sequence[int]) -> int:
         return self.delta.delete([(int(i),) for i in ids]) if ids else 0
 
-    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return []
-        rows = self.list(molecule_ids=list(mset))
-        pids = [int(p) for r in rows for p in (r.get("payload_id"), r.get("data_payload_id")) if p is not None]
-        self.delete([int(r["id"]) for r in rows])
-        return pids
-
     def list(
         self,
         *,
@@ -1234,15 +1227,6 @@ class MoleculeRepresentationStore:
 
     def delete(self, keys: Sequence[tuple[int, str]]) -> int:
         return self.delta.delete([(int(m), str(rt)) for m, rt in keys]) if keys else 0
-
-    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return []
-        rows = self.list(molecule_ids=list(mset))
-        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
-        self.delete([(int(r["molecule_id"]), str(r["repr_type"])) for r in rows])
-        return pids
 
     def list(
         self,
@@ -1746,19 +1730,6 @@ class FingerprintStore:
             })
         return self.delta.upsert(norm)
 
-    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return []
-        rows = self.list(molecule_ids=list(mset))
-        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
-        if rows:
-            self.delta.delete([
-                (int(r["molecule_id"]), str(r["fp_type"]), int(r["nbits"]), int(r["radius_key"]))
-                for r in rows
-            ])
-        return pids
-
     def list(
         self,
         *,
@@ -1819,16 +1790,6 @@ class DescriptorBlockStore:
             for r in rows
         ]
         return self.delta.upsert(norm)
-
-    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return []
-        rows = self.list(molecule_ids=list(mset))
-        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
-        if rows:
-            self.delta.delete([(int(r["molecule_id"]), str(r["block"])) for r in rows])
-        return pids
 
     def list(
         self,
@@ -1978,34 +1939,6 @@ class ReceptorPrepStore:
 
     def delete(self, keys: Sequence[tuple[int, str, int]]) -> int:
         return self.delta.delete([(int(m), str(f), int(s)) for m, f, s in keys]) if keys else 0
-
-    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> list[int]:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return []
-        rows = self.list(receptor_molecule_ids=list(mset))
-        pids = [
-            int(p)
-            for r in rows
-            for p in (r.get("rigid_payload_id"), r.get("flex_payload_id"))
-            if p is not None
-        ]
-        self.delete([(int(r["receptor_molecule_id"]), str(r["family"]), int(r["binding_site_id"])) for r in rows])
-        return pids
-
-    def delete_for_sites(self, site_ids: Sequence[int]) -> list[int]:
-        sset = {int(s) for s in site_ids}
-        if not sset:
-            return []
-        rows = [r for r in self.list() if int(r["binding_site_id"]) in sset]
-        pids = [
-            int(p)
-            for r in rows
-            for p in (r.get("rigid_payload_id"), r.get("flex_payload_id"))
-            if p is not None
-        ]
-        self.delete([(int(r["receptor_molecule_id"]), str(r["family"]), int(r["binding_site_id"])) for r in rows])
-        return pids
 
     def list(
         self,
@@ -2356,13 +2289,6 @@ class QSARModelMemberStore:
         rows = self.list(model_ids=list(mset))
         return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
 
-    def delete_for_molecules(self, molecule_ids: Sequence[int]) -> int:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return 0
-        rows = self.list(molecule_ids=list(mset))
-        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
-
     def list(
         self,
         *,
@@ -2455,13 +2381,6 @@ class QSARPredictionStore:
         if not mset:
             return 0
         rows = self.list(model_ids=list(mset))
-        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
-
-    def delete_for_molecules(self, molecule_ids: Sequence[int], *, model_id: int | None = None) -> int:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return 0
-        rows = self.list(model_id=model_id, molecule_ids=list(mset))
         return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
 
     def list(
@@ -2602,6 +2521,50 @@ class MoleculeSetStore:
 # Payload reference provider for ms_flow.PayloadStore.check / release / compact
 # ---------------------------------------------------------------------------
 
+MOLECULES = "molecules"  # the parent AMDockVS deletes itself (molecule_state tombstones)
+
+# What deleting a row of a parent does to the stores that refer to it (declared at project open).
+RELATIONS = (
+    *(Relation(child, column, MOLECULES) for child, column in (
+        ("molecule_models", "molecule_id"),
+        ("molecule_representations", "molecule_id"),
+        ("fingerprint_records", "molecule_id"),
+        ("descriptor_blocks", "molecule_id"),
+        ("ligand_preps", "molecule_id"),
+        ("receptor_preps", "receptor_molecule_id"),
+        ("qsar_predictions", "molecule_id"),
+        ("docking_results", "receptor_molecule_id"),
+        ("docking_results", "ligand_molecule_id"),
+        ("ligand_activities", "molecule_id"),
+        ("qsar_model_members", "molecule_id"),
+        ("complexes", "receptor_molecule_id"),
+        ("complexes", "ligand_molecule_id"),
+        ("binding_sites", "molecule_id"),
+    )),
+    Relation("interaction_results", "pose_payload_id", "docking_results", "pose_payload_id"),
+    Relation("receptor_preps", "binding_site_id", "binding_sites"),
+    Relation("complexes", "binding_site_id", "binding_sites", "id", SET_NULL),
+)
+
+# Computed from a molecule's structure: what `clear_derived` drops.
+DERIVED_COLLECTIONS = frozenset((
+    "molecule_models", "molecule_representations", "fingerprint_records", "descriptor_blocks",
+    "ligand_preps", "receptor_preps", "qsar_predictions", "docking_results", "interaction_results",
+))
+
+# The payloads a store's rows own: released once the rows are gone.
+PAYLOAD_COLUMNS = {
+    "molecule_models": ("payload_id", "data_payload_id"),
+    "molecule_representations": ("payload_id",),
+    "fingerprint_records": ("payload_id",),
+    "descriptor_blocks": ("payload_id",),
+    "ligand_preps": ("payload_id",),
+    "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
+    "docking_results": ("pose_payload_id",),
+    "complexes": ("reference_receptor_payload_id", "reference_ligand_payload_id"),
+}
+
+
 def referenced_strata_payload_ids(payload_store) -> set[int]:
     """Collect every live ``ms_payloads.id`` referenced by Strata domain stores."""
     store = payload_store.project
@@ -2654,6 +2617,10 @@ _PayloadStore.register_reference_provider(referenced_strata_payload_ids, name="a
 
 
 __all__ = [
+    "DERIVED_COLLECTIONS",
+    "MOLECULES",
+    "PAYLOAD_COLUMNS",
+    "RELATIONS",
     "ACTIVITY_SCHEMA",
     "ActivityStore",
     "BINDING_SITE_SCHEMA",

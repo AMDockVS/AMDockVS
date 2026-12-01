@@ -257,7 +257,7 @@ def test_the_library_generations_are_gone_back_to_and_deleted_from_the_project_d
 
 
 def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
-    """Strata project.db creates ONLY 15 tables (9 ms_* catalog + 6 O(ops) amd_* control),
+    """Strata project.db creates ONLY 16 tables (10 ms_* catalog + 6 O(ops) amd_* control),
     persists storage_mode='strata' across reopens, and keeps all 17 high-cardinality tables lazy."""
     from ms_flow.core.data import catalog
     from ms_flow.core.database.project import ProjectStore
@@ -296,6 +296,7 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
             "ms_payloads",
             "ms_payload_dicts",
             "ms_artifacts",
+            "ms_relations",
         }
         expected_amd_control = {
             "amd_codes",
@@ -307,7 +308,7 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
         }
         assert {m.__tablename__ for m in CONTROL_MODELS} == expected_amd_control
         content_names = {m.__tablename__ for m in CONTENT_MODELS}
-        assert len(tables) == 15
+        assert len(tables) == 16
         assert tables == (expected_ms | expected_amd_control)
         assert not (tables & content_names)
         for moved in (
@@ -341,7 +342,7 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
     finally:
         store.disconnect()
 
-    # Reopening without storage_mode preserves persisted storage_mode='strata' (still 15 tables).
+    # Reopening without storage_mode preserves persisted storage_mode='strata' (still 16 tables).
     reopened = ProjectStore.open_at(db_path)
     try:
         with reopened.engine.connect() as conn:
@@ -351,7 +352,7 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                 )
             }
-        assert len(reopened_tables) == 15
+        assert len(reopened_tables) == 16
         assert reopened_tables == (expected_ms | expected_amd_control)
         # All 17 content models are pure Pydantic/SQLModel DTOs (never SQLite tables).
         assert all(getattr(m, "__table__", None) is None for m in CONTENT_MODELS)
@@ -362,7 +363,7 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
 def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets(tmp_path):
     """End-to-end test of typed molecular containers, per-molecule role overlays, DeltaCollection
     stores (binding sites, complexes, activities, screening targets), and Arrow set sidecars
-    on a pure 15-table Strata project.db."""
+    on a pure 16-table Strata project.db."""
     from ms_flow.core.data import catalog
     from ms_flow.core.database.project import ProjectStore
 
@@ -506,7 +507,7 @@ def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets
         assert all(r["state"] == TargetState.DONE for r in finished)
         assert ScreeningTargetStore(store).compact() == 2
 
-        # Verify project.db STILL has strictly 15 tables after all operations
+        # Verify project.db STILL has strictly 16 tables after all operations
         with store.engine.connect() as conn:
             final_tables = {
                 row[0]
@@ -514,13 +515,13 @@ def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                 )
             }
-        assert len(final_tables) == 15
+        assert len(final_tables) == 16
     finally:
         store.disconnect()
 
 
-def test_runtime_create_and_reopen_strata_project_keeps_15_tables(tmp_path, monkeypatch):
-    """AMDockVSRuntime.create_project(..., storage_mode='strata') and subsequent reopen keep 15 tables."""
+def test_runtime_create_and_reopen_strata_project_keeps_16_tables(tmp_path, monkeypatch):
+    """AMDockVSRuntime.create_project(..., storage_mode='strata') and subsequent reopen keep 16 tables."""
     from amdockvs.runtime import AMDockVSRuntime
 
     monkeypatch.setenv("MS_FLOW_HOME", str(tmp_path / "ms_home"))
@@ -534,7 +535,7 @@ def test_runtime_create_and_reopen_strata_project_keeps_15_tables(tmp_path, monk
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                 )
             }
-        assert len(tables_create) == 15
+        assert len(tables_create) == 16
         assert rt.general_ligand_count() == 0
         assert not rt.has_shards()
         rt.close_project()
@@ -548,7 +549,7 @@ def test_runtime_create_and_reopen_strata_project_keeps_15_tables(tmp_path, monk
                 )
             }
         assert tables_reopen == tables_create
-        assert len(tables_reopen) == 15
+        assert len(tables_reopen) == 16
     finally:
         if rt.workspace.active_context is not None:
             rt.close_project()

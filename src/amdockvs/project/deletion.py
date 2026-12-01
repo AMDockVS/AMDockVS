@@ -1,7 +1,8 @@
 """Cascade-aware deletion for Strata-only AMDockVS — pure/off-thread-safe (no Qt).
 
-Deleting a molecule drops every dependent row across all Strata stores and releases any
-payloads that are no longer referenced anywhere (guarded by ``referenced_strata_payload_ids``).
+What a deletion drops in the other stores is the declared ``RELATIONS`` (ms_flow
+``cascade_delete``); this module adds the payloads, prediction folders and molecule sets.
+Payloads are released only when nothing references them (``referenced_strata_payload_ids``).
 
 Each public function is one catalog transaction (``ProjectStore.publish()``): a failure halfway
 leaves every collection as it was. Payload release and file removal wait for the commit, so a
@@ -13,7 +14,10 @@ import os
 import shutil
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
+
+import pyarrow as pa
+from ms_flow.strata import cascade_delete
 
 from amdockvs.core.payloads import PAYLOAD_CACHE, payload_store
 from amdockvs.project.transactions import after_commit, transactional
@@ -21,26 +25,36 @@ from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.models import BindingSite
 from amdockvs.project.strata_query import StrataScope, strata_query_rows
 from amdockvs.project.strata_store import (
-    ActivityStore,
+    DERIVED_COLLECTIONS,
+    MOLECULES,
+    PAYLOAD_COLUMNS,
     BindingSiteStore,
     ComplexStore,
-    DescriptorBlockStore,
     DockingResultStore,
-    FingerprintStore,
-    InteractionStore,
     LigandPrepStore,
-    MoleculeModelStore,
-    MoleculeRepresentationStore,
     MoleculeSetStore,
-    QSARModelMemberStore,
-    QSARPredictionStore,
-    ReceptorPrepStore,
     StrataMoleculeStore,
 )
 
 
 def _ids(values: Iterable[int]) -> set[int]:
     return {int(v) for v in values if v is not None and int(v) > 0}
+
+
+def _released(removed: dict[str, pa.Table]) -> set[int]:
+    """The payloads the removed rows owned."""
+    held: set[int] = set()
+    for name, table in removed.items():
+        for column in PAYLOAD_COLUMNS.get(name, ()):
+            held.update(table[column].drop_null().to_pylist())
+    return _ids(held)
+
+
+def _site_dirs(rows: pa.Table | None) -> set[Path]:
+    """The P2Rank prediction folders of removed binding-site rows."""
+    if rows is None:
+        return set()
+    return {d for d in (_prediction_dir(BindingSiteStore.to_record(r)) for r in rows.to_pylist()) if d is not None}
 
 
 def release(project_db, payload_ids: Iterable[int]) -> None:
@@ -76,16 +90,13 @@ def delete_results_by_ids(project_db, result_ids: Iterable[int]) -> int:
     if not ids:
         return 0
     dstore = DockingResultStore(project_db)
-    rows = [r for r in dstore.list() if int(r["id"]) in ids]
-    if not rows:
+    rows = dstore.delta.read_latest(filters={"id": sorted(ids)})
+    if not rows.num_rows:
         return 0
-    poses = _ids(r.get("pose_payload_id") for r in rows)
-    deleted_ids = [int(r["id"]) for r in rows]
-    if poses:
-        InteractionStore(project_db).delete_by_pose_payloads(list(poses))
-    dstore.delete(deleted_ids)
-    release(project_db, poses)
-    return len(deleted_ids)
+    cascade_delete(project_db, "docking_results", rows)
+    dstore.delete(rows["id"].to_pylist())
+    release(project_db, _released({"docking_results": rows}))
+    return rows.num_rows
 
 
 @transactional
@@ -203,64 +214,15 @@ def delete_binding_sites(project_db, binding_site_ids: Iterable[int]) -> int:
     if not ids:
         return 0
     bstore = BindingSiteStore(project_db)
-    target_sites = [s for s in bstore.list_records() if s.id is not None and int(s.id) in ids]
-    if not target_sites:
+    rows = bstore.delta.read_latest(filters={"id": sorted(ids)})
+    if not rows.num_rows:
         return 0
-    candidates: set[Path] = set()
-    for site in target_sites:
-        directory = _prediction_dir(site)
-        if directory is not None:
-            candidates.add(directory)
-    # Clear ComplexRecord.binding_site_id pointers
-    cstore = ComplexStore(project_db)
-    affected_complexes = [r for r in cstore.list() if r.get("binding_site_id") in ids]
-    if affected_complexes:
-        cstore.upsert([{**r, "binding_site_id": None} for r in affected_complexes])
-    # Drop per-site receptor preparations & release their payloads
-    prep_pids = ReceptorPrepStore(project_db).delete_for_sites(list(ids))
-    bstore.delete([int(s.id) for s in target_sites if s.id is not None])
-    release(project_db, prep_pids)
+    removed = cascade_delete(project_db, "binding_sites", rows)  # per-site preps; complexes lose the pointer
+    bstore.delete(rows["id"].to_pylist())
+    release(project_db, _released(removed))
+    candidates = _site_dirs(rows)
     after_commit(project_db, lambda: _drop_unreferenced_predictions(project_db, candidates))
-    return len(target_sites)
-
-
-def _owned_payloads(project_db, ids: set[int], *, structure: bool) -> set[int]:
-    held: set[int] = set()
-    id_list = sorted(ids)
-    for row in MoleculeModelStore(project_db).list(molecule_ids=id_list):
-        held.update(filter(None, (row.get("payload_id"), row.get("data_payload_id"))))
-    for row in LigandPrepStore(project_db).list(molecule_ids=id_list):
-        if row.get("payload_id") is not None:
-            held.add(int(row["payload_id"]))
-    for row in ReceptorPrepStore(project_db).list(receptor_molecule_ids=id_list):
-        held.update(filter(None, (row.get("rigid_payload_id"), row.get("flex_payload_id"))))
-    for row in FingerprintStore(project_db).list(molecule_ids=id_list):
-        if row.get("payload_id") is not None:
-            held.add(int(row["payload_id"]))
-    for row in DescriptorBlockStore(project_db).list(molecule_ids=id_list):
-        if row.get("payload_id") is not None:
-            held.add(int(row["payload_id"]))
-    for row in MoleculeRepresentationStore(project_db).list(molecule_ids=id_list):
-        if row.get("payload_id") is not None:
-            held.add(int(row["payload_id"]))
-    if structure:
-        for row in StrataMoleculeStore(project_db).iter_molecules(
-            include_excluded=True,
-            columns=("id", "stored_payload_id", "current_payload_id", "properties_payload_id"),
-        ):
-            if int(row["id"]) in ids:
-                held.update(
-                    filter(
-                        None,
-                        (row.get("stored_payload_id"), row.get("current_payload_id"), row.get("properties_payload_id")),
-                    )
-                )
-        for row in ComplexStore(project_db).list():
-            if int(row["receptor_molecule_id"]) in ids or int(row["ligand_molecule_id"]) in ids:
-                held.update(
-                    filter(None, (row.get("reference_receptor_payload_id"), row.get("reference_ligand_payload_id")))
-                )
-    return _ids(held)
+    return rows.num_rows
 
 
 @transactional
@@ -270,21 +232,10 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     ids = _ids(molecule_ids)
     if not ids:
         return 0
-    id_list = sorted(ids)
-    owned = _owned_payloads(project_db, ids, structure=False)
-    ReceptorPrepStore(project_db).delete_for_molecules(id_list)
-    LigandPrepStore(project_db).delete_for_molecules(id_list)
-    DescriptorBlockStore(project_db).delete_for_molecules(id_list)
-    FingerprintStore(project_db).delete_for_molecules(id_list)
-    MoleculeModelStore(project_db).delete_for_molecules(id_list)
-    QSARPredictionStore(project_db).delete_for_molecules(id_list)
-    MoleculeRepresentationStore(project_db).delete_for_molecules(id_list)
-    results = delete_results_where(
-        project_db,
-        lambda r: int(r["receptor_molecule_id"]) in ids or int(r["ligand_molecule_id"]) in ids,
-    )
-    release(project_db, owned)
-    return results
+    removed = cascade_delete(project_db, MOLECULES, {"id": sorted(ids)}, only=DERIVED_COLLECTIONS)
+    release(project_db, _released(removed))
+    results = removed.get("docking_results")
+    return 0 if results is None else results.num_rows
 
 
 @transactional
@@ -343,28 +294,20 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     if not present:
         return 0
     id_list = sorted(present)
-    structures = _owned_payloads(project_db, present, structure=True)
-    clear_derived(project_db, present)
-
-    ActivityStore(project_db).delete_for_molecules(id_list)
+    structures: set[int] = set()
+    for row in mstore.iter_molecules(
+        include_excluded=True,
+        columns=("id", "stored_payload_id", "current_payload_id", "properties_payload_id"),
+    ):
+        if int(row["id"]) in present:
+            structures.update((row.get("stored_payload_id"), row.get("current_payload_id"), row.get("properties_payload_id")))
+    removed = cascade_delete(project_db, MOLECULES, {"id": id_list})
     MoleculeSetStore(project_db).remove_from_all(id_list)
-    QSARModelMemberStore(project_db).delete_for_molecules(id_list)
-
-    cstore = ComplexStore(project_db)
-    cids = [
-        int(r["id"])
-        for r in cstore.list()
-        if int(r["receptor_molecule_id"]) in present or int(r["ligand_molecule_id"]) in present
-    ]
-    if cids:
-        cstore.delete(cids)
-
-    sites = [int(s["id"]) for s in BindingSiteStore(project_db).list(molecule_ids=id_list)]
-    if sites:
-        delete_binding_sites(project_db, sites)
-
     mstore.delete(id_list)
-    release(project_db, structures)
+    release(project_db, _ids(v for v in structures if v is not None) | _released(removed))
+    candidates = _site_dirs(removed.get("binding_sites"))
+    if candidates:
+        after_commit(project_db, lambda: _drop_unreferenced_predictions(project_db, candidates))
     return len(present)
 
 

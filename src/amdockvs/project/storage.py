@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ms_flow.core.data import container
 from ms_flow.payloads import HEADER, PayloadStore, Report
-from ms_flow.strata import compact_deltas
+from ms_flow.strata import compact_deltas, declare_relations
 
 from amdockvs.core.payloads import payload_store
 from amdockvs.models.molecules import molecule_indexes_ready
@@ -26,9 +26,10 @@ def configure_strata_storage(project_db) -> None:
     """Configure unified Strata collection and payload storage under the project's ``data/`` root."""
     from ms_flow.strata import configure_project
     from amdockvs.models import ensure_control_tables
-    from amdockvs.project.strata_store import referenced_strata_payload_ids
+    from amdockvs.project.strata_store import RELATIONS, referenced_strata_payload_ids
 
     ensure_control_tables(project_db)
+    declare_relations(project_db, RELATIONS)
     PayloadStore.register_reference_provider(referenced_strata_payload_ids, name="amdockvs")
     PayloadStore.require_reference_provider(project_db, "amdockvs")
     mib = 1 << 20

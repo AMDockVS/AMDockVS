@@ -36,6 +36,7 @@ EXPECTED_MS_TABLES = {
     "ms_payloads",
     "ms_payload_dicts",
     "ms_artifacts",
+    "ms_relations",
 }
 EXPECTED_CONTROL_TABLES = {
     "amd_codes",
