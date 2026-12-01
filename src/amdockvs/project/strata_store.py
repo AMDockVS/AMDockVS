@@ -13,10 +13,11 @@ molecule set headers).
 from __future__ import annotations
 
 import json
+from contextlib import suppress
+from pathlib import Path
 import math
 from bisect import bisect_left
 from collections import Counter
-from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ from sqlmodel import select
 from ms_flow.core.data import catalog, container
 from ms_flow.core.data.exclusions import active_exclusions
 from ms_flow.core.database import resolve_project_store
+from ms_flow.strata_layout import for_project
 from ms_flow.strata import (
     SET_NULL,
     DeltaCollection,
@@ -88,11 +90,11 @@ MOLECULE_SHARD_SIZES: dict[str, int] = {
     MoleculeType.POLYMER: 16,
 }
 MOLECULE_COLLECTIONS: dict[str, tuple[str, str]] = {
-    MoleculeType.SMALL_MOLECULE: ("molecules:small_molecule", "data/molecules/small"),
-    MoleculeType.PEPTIDE: ("molecules:peptide", "data/molecules/peptides"),
-    MoleculeType.PROTEIN: ("molecules:protein", "data/molecules/proteins"),
-    MoleculeType.NUCLEOTIDE: ("molecules:nucleotide", "data/molecules/nucleic"),
-    MoleculeType.POLYMER: ("molecules:polymer", "data/molecules/polymers"),
+    MoleculeType.SMALL_MOLECULE: ("molecules:small_molecule", "molecules/small"),
+    MoleculeType.PEPTIDE: ("molecules:peptide", "molecules/peptides"),
+    MoleculeType.PROTEIN: ("molecules:protein", "molecules/proteins"),
+    MoleculeType.NUCLEOTIDE: ("molecules:nucleotide", "molecules/nucleic"),
+    MoleculeType.POLYMER: ("molecules:polymer", "molecules/polymers"),
 }
 
 _ENTITY_ID_SHIFT = 32  # pack_entity_id(cid >= 1, ...) is always >= 2**32
@@ -565,7 +567,6 @@ class StrataMoleculeStore:
             "molecule_state",
             schema=MOLECULE_STATE_SCHEMA,
             key=("id",),
-            directory="data/molecules/state",
             records_per_shard=256,
         )
 
@@ -590,7 +591,7 @@ class StrataMoleculeStore:
             col_name,
             domain="dataset",
             mode="strata",
-            directory=directory,
+            directory=f"data/{directory}",
             policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True),
             immutable=True,
         )
@@ -599,11 +600,12 @@ class StrataMoleculeStore:
             ver = catalog.create_version(self.db, collection=col_name, step="import")
             catalog.activate_version(self.db, ver)
 
-        root = Path(self.db.db_path).parent
-        folder = root / directory / f"v{int(ver)}"
+        # The layout's series root (configure_strata_storage): the containers land there too.
+        layout = for_project(self.db)
+        folder = layout.root(col_name) if layout is not None else None
+        if folder is None:  # a bare project store (no layout configured)
+            folder = Path(self.db.db_path).parent / "data" / directory / f"v{int(ver)}"
         folder.mkdir(parents=True, exist_ok=True)
-        tmp_dir = folder / ".tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
 
         need_ids = sum(1 for r in records if r.get("id") is None)
         next_id = next_ids(self.db, "molecules", need_ids) if need_ids else 0
@@ -663,6 +665,8 @@ class StrataMoleculeStore:
 
         table = pa.Table.from_pylist(rows, schema=MOLECULE_SCHEMA)
         ordered_ids = seq_ids[0] > 0 and all(a < b for a, b in zip(seq_ids, seq_ids[1:]))
+        tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
+        tmp_dir.mkdir(parents=True, exist_ok=True)
         part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
         entity_ids: list[int] = []
         try:
@@ -715,6 +719,8 @@ class StrataMoleculeStore:
         finally:
             for p in (part_path, container.index_path(part_path)):
                 p.unlink(missing_ok=True)
+            with suppress(OSError):
+                tmp_dir.rmdir()
         return seq_ids, entity_ids
 
     def append(
@@ -1140,7 +1146,6 @@ class MoleculeModelStore:
             "molecule_models",
             schema=MOLECULE_MODEL_SCHEMA,
             key=("id",),
-            directory="data/molecules/models",
             records_per_shard=256,
         )
 
@@ -1207,7 +1212,6 @@ class MoleculeRepresentationStore:
             "molecule_representations",
             schema=MOLECULE_REPR_SCHEMA,
             key=("molecule_id", "repr_type"),
-            directory="data/molecules/representations",
             records_per_shard=256,
         )
 
@@ -1274,7 +1278,6 @@ class BindingSiteStore:
             "binding_sites",
             schema=BINDING_SITE_SCHEMA,
             key=("id",),
-            directory="data/annotations/binding_sites",
             records_per_shard=256,
         )
 
@@ -1438,7 +1441,6 @@ class ComplexStore:
             "complexes",
             schema=COMPLEX_SCHEMA,
             key=("id",),
-            directory="data/annotations/complexes",
             records_per_shard=256,
         )
 
@@ -1564,7 +1566,6 @@ class ActivityStore:
             "ligand_activities",
             schema=ACTIVITY_SCHEMA,
             key=("id",),
-            directory="data/annotations/activities",
             records_per_shard=256,
         )
 
@@ -1708,7 +1709,6 @@ class FingerprintStore:
             "fingerprint_records",
             schema=FINGERPRINT_SCHEMA,
             key=("molecule_id", "fp_type", "nbits", "radius_key"),
-            directory="data/properties/fingerprints_idx",
             records_per_shard=256,
         )
 
@@ -1773,7 +1773,6 @@ class DescriptorBlockStore:
             "descriptor_blocks",
             schema=DESCRIPTOR_BLOCK_SCHEMA,
             key=("molecule_id", "block"),
-            directory="data/properties/descriptors_idx",
             records_per_shard=256,
         )
 
@@ -1829,7 +1828,6 @@ class LigandPrepStore:
             "ligand_preps",
             schema=LIGAND_PREP_SCHEMA,
             key=("molecule_id", "family"),
-            directory="data/docking/preps/ligands",
             records_per_shard=256,
         )
 
@@ -1899,7 +1897,6 @@ class ReceptorPrepStore:
             "receptor_preps",
             schema=RECEPTOR_PREP_SCHEMA,
             key=("receptor_molecule_id", "family", "binding_site_id"),
-            directory="data/docking/preps/receptors",
             records_per_shard=64,
         )
 
@@ -1989,7 +1986,6 @@ class ScreeningTargetStore:
             "screening_targets",
             schema=SCREENING_TARGET_SCHEMA,
             key=("docking_run_id", "receptor_entity_id"),
-            directory="data/docking/targets",
             records_per_shard=256,
         )
 
@@ -2064,7 +2060,6 @@ class DockingResultStore:
             "docking_results",
             schema=DOCKING_RESULT_SCHEMA,
             key=("id",),
-            directory="data/docking/results",
             records_per_shard=256,
         )
 
@@ -2174,7 +2169,6 @@ class InteractionStore:
             "interaction_results",
             schema=INTERACTION_SCHEMA,
             key=("id",),
-            directory="data/docking/interactions",
             records_per_shard=256,
         )
 
@@ -2259,7 +2253,6 @@ class QSARModelMemberStore:
             "qsar_model_members",
             schema=QSAR_MODEL_MEMBER_SCHEMA,
             key=("model_id", "molecule_id"),
-            directory="data/qsar/model_members",
             records_per_shard=256,
         )
 
@@ -2339,7 +2332,6 @@ class QSARPredictionStore:
             "qsar_predictions",
             schema=QSAR_PREDICTION_SCHEMA,
             key=("model_id", "molecule_id"),
-            directory="data/qsar/predictions_idx",
             records_per_shard=256,
         )
 

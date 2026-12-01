@@ -87,7 +87,7 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
 
         # Verify unified relative data/ layout and zero legacy .vol files
         project_dir = tmp_path / "project"
-        assert list((project_dir / "data/receptors/v1").rglob("*.arrows"))
+        assert list((project_dir / "data/molecules/structures/receptors/v1").rglob("*.arrows"))
         assert not list((project_dir / "volumes").glob("*.vol"))
         with db.get_session() as session:
             paths = [row[0] for row in session.connection().exec_driver_sql(
@@ -325,9 +325,9 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
             assert moved not in tables
 
         # Control tables link directly to ms_collections via FK.
-        lig_col_id = catalog.ensure_collection(store, "source", domain="dataset", directory="data/ligands")
-        dock_col_id = catalog.ensure_collection(store, "summary", domain="dataset", directory="data/docking/summary")
-        qsar_col_id = catalog.ensure_collection(store, "prediction", domain="dataset", directory="data/qsar/predictions")
+        lig_col_id = catalog.ensure_collection(store, "source", domain="dataset", directory="data/library/records")
+        dock_col_id = catalog.ensure_collection(store, "summary", domain="dataset", directory="data/docking/library/summary")
+        qsar_col_id = catalog.ensure_collection(store, "prediction", domain="dataset", directory="data/qsar/library")
         clust_col_id = catalog.ensure_collection(store, "clustering", domain="dataset", directory="data/diversity/clustering")
 
         with store.get_session() as session:

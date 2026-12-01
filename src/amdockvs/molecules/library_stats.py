@@ -75,7 +75,7 @@ def library_stats(project_db, shards_root: str | Path | None = None) -> LibraryS
             folder = layout.root(role)
             if folder is None:
                 continue
-            # Prepared engines live under data/ligands/prepared/<engine>/v1 (parent of v1).
+            # Prepared engines live under data/preparation/library/<engine>/v1 (parent of v1).
             candidate = folder.parent if role == "prepared" else folder
             if candidate.is_dir() and not any(candidate.is_relative_to(existing) for existing in folders):
                 folders = [existing for existing in folders if not existing.is_relative_to(candidate)]

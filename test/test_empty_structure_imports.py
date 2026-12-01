@@ -66,7 +66,7 @@ def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path
     assert sorted(rows) == [("a", 4), ("b", 4)]
     db = runtime.workspace.project_db
     project = runtime.active_context.path
-    path, = (project / "data/receptors/v1/0000").glob("*.arrows")
+    path, = (project / "data/molecules/structures/receptors/v1/0000").glob("*.arrows")
     assert max(row["n_records"] for row in read_index(path)[1]) <= 4
     assert not list((project / "volumes").glob("*.vol"))
     stored = [m.stored_payload_id for m in strata_all_molecules(db) if m.is_receptor]

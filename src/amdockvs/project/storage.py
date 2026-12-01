@@ -26,57 +26,55 @@ def configure_strata_storage(project_db) -> None:
     """Configure unified Strata collection and payload storage under the project's ``data/`` root."""
     from ms_flow.strata import configure_project
     from amdockvs.models import ensure_control_tables
-    from amdockvs.project.strata_store import RELATIONS, referenced_strata_payload_ids
+    from amdockvs.project.strata_store import MOLECULE_COLLECTIONS, RELATIONS, referenced_strata_payload_ids
 
     ensure_control_tables(project_db)
     declare_relations(project_db, RELATIONS)
     PayloadStore.register_reference_provider(referenced_strata_payload_ids, name="amdockvs")
     PayloadStore.require_reference_provider(project_db, "amdockvs")
     mib = 1 << 20
+    # One folder per domain; things of the row store sit directly in it, the sharded library's
+    # under its `library/`. New projects only: an existing project keeps the layout it was made with.
     configure_project(
         project_db,
         collections={
-            "molecules:small_molecule": "molecules/small",
-            "molecules:peptide": "molecules/peptides",
-            "molecules:protein": "molecules/proteins",
-            "molecules:nucleotide": "molecules/nucleic",
-            "molecules:polymer": "molecules/polymers",
+            **{name: folder for name, folder in MOLECULE_COLLECTIONS.values()},
             "molecule_state": "molecules/state",
             "molecule_models": "molecules/models",
             "molecule_representations": "molecules/representations",
             "binding_sites": "annotations/binding_sites",
             "complexes": "annotations/complexes",
             "ligand_activities": "annotations/activities",
-            "fingerprint_records": "properties/fingerprints_idx",
-            "descriptor_blocks": "properties/descriptors_idx",
-            "ligand_preps": "docking/preps/ligands",
-            "receptor_preps": "docking/preps/receptors",
+            "fingerprint_records": "properties/fingerprints/index",
+            "descriptor_blocks": "properties/descriptors/index",
+            "ligand_preps": "preparation/ligands",
+            "receptor_preps": "preparation/receptors",
             "screening_targets": "docking/targets",
             "docking_results": "docking/results",
             "interaction_results": "docking/interactions",
-            "qsar_model_members": "qsar/model_members",
-            "qsar_predictions": "qsar/predictions_idx",
-            "source": "ligands",
-            "prepared": "ligands/prepared",
-            "summary": "docking/summary",
-            "payload": "docking/poses",
-            "properties": "properties",
-            "prediction": "qsar/predictions",
+            "qsar_model_members": "qsar/members",
+            "qsar_predictions": "qsar/predictions",
+            "source": "library/records",
+            "prepared": "preparation/library",
+            "summary": "docking/library/summary",
+            "payload": "docking/library/poses",
+            "properties": "properties/library",
+            "prediction": "qsar/library",
             "clustering": "diversity/clustering",
         },
         payloads={
             "default": ("assets", 64, 8 * mib),
-            "receptors": ("receptors", 4, 2 * mib),
-            "molecules": ("ligands/structures", 256, 4 * mib),
-            "prepared": ("prepared/structures", 64, 4 * mib),
-            "poses": ("docking/individual_poses", 64, 4 * mib),
-            "references": ("references/structures", 4, 2 * mib),
+            "receptors": ("molecules/structures/receptors", 4, 2 * mib),
+            "molecules": ("molecules/structures/ligands", 256, 4 * mib),
+            "references": ("molecules/structures/references", 4, 2 * mib),
+            "sequences": ("molecules/sequences", 64, 2 * mib),
+            "prepared": ("preparation/structures", 64, 4 * mib),
+            "poses": ("docking/poses", 64, 4 * mib),
             "aux": ("assets/models", 16, 4 * mib),
             "properties": ("properties/imported", 32, 4 * mib),
-            "fingerprints": ("properties/fingerprints", 256, 4 * mib),
-            "descriptors": ("properties/descriptors", 256, 4 * mib),
+            "fingerprints": ("properties/fingerprints/data", 256, 4 * mib),
+            "descriptors": ("properties/descriptors/data", 256, 4 * mib),
             "qsar_models": ("qsar/models", 8, 4 * mib),
-            "sequences": ("sequences", 64, 2 * mib),
         },
         directory="data",
     )

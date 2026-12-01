@@ -56,7 +56,7 @@ def test_shard_predictions_reads_batched_strata_containers(runtime):
     role = "prediction:1"
     with catalog.ContainerWriter(
         db,
-        runtime.active_context.path / "data" / "qsar" / "predictions" / "1",
+        runtime.active_context.path / "data" / "qsar" / "library" / "1",
         generation_id=shards[0]["generation_id"],
         role=role,
         prefix="prediction:",
@@ -130,7 +130,7 @@ def test_qsar_scores_the_shards_by_reference_and_promotes_the_cut(runtime, tmp_p
 
     _completed(runtime, runtime.qsar.predict_shards(model=model, executor_name="thread"))
     project = runtime.active_context.path
-    assert list((project / "data/qsar/predictions" / str(model.id)).rglob("*.arrows"))
+    assert list((project / "data/qsar/library" / str(model.id)).rglob("*.arrows"))
     assert not list((project / "models").rglob("*.parquet"))
     frame = runtime.qsar.shard_predictions(model=model)
     assert len(frame) == len(LIBRARY) and all(is_shard_key(k) for k in frame["key"])

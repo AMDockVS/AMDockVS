@@ -176,7 +176,7 @@ def test_shards_sharing_a_file_prepare_each_into_its_own_shard(runtime, tmp_path
     path = Path(prepared[0]["prepared_path"])
     if strata:
         project = runtime.active_context.path
-        assert path.parent.parent.relative_to(project).as_posix() == "data/ligands/prepared/ad4/v1"
+        assert path.parent.parent.relative_to(project).as_posix() == "data/preparation/library/ad4/v1"
         assert not list((project / "data").rglob("prepared_ad4"))
     assert all(row["part"] for row in container.read_index(path)[1])
     assert sorted(p.name for p in path.parent.iterdir() if p.suffix != ".lock") == [path.name, path.name + ".index"]

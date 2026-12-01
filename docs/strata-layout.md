@@ -32,22 +32,25 @@ mismo tamaño de shard. El valor predeterminado sigue siendo 1.024 registros.
 
 AMDockVS configura las colecciones al abrir o crear un proyecto. Los nuevos contenedores de ligandos y los datos binarios publicados mediante `ms_flow.payloads` se guardan así. Los IDs compactos de nuevas importaciones por shards están activados por defecto.
 
+Folder layout of new projects (2026-12-01; existing projects keep theirs). One folder per
+domain: row-store data sits directly in it, the sharded library's under its `library/`. Each
+series holds `v1/<bucket>/cNNNNNN.arrows` (`v1` = physical format, buckets of 128 containers).
+
 ```text
 project.db
-containers/
-  receptors/v1/0000/c000001.arrows
-  receptors/v1/0000/c000001.arrows.index
-datos/
-  ligandos/v1/0000/c000001.arrows
-  ligandos/v1/0000/c000001.arrows.index
-  ligandos/v1/0001/c000129.arrows
-  ligandos/preparados/ad4/v1/0000/…
-  docking/resumen/<clave>/v1/0000/…
-  docking/poses/<clave>/v1/0000/…
-  propiedades/…
-  qsar/modelos/v1/0000/…
-  qsar/predicciones/<modelo>/v1/0000/…
-  diversidad/agrupamientos/<revisión>/v1/0000/…
+data/
+  molecules/    small/ peptides/ proteins/ nucleic/ polymers/   (molecule rows, by type)
+                state/ models/ representations/
+                structures/{ligands,receptors,references}/  sequences/   (payloads)
+  library/      records/                         (imported library shards)
+  preparation/  ligands/ receptors/              (prep rows)  structures/ (prepared payloads)
+                library/<engine>/                (prepared library shards)
+  annotations/  binding_sites/ complexes/ activities/
+  properties/   fingerprints/{index,data}/ descriptors/{index,data}/ imported/ library/
+  docking/      targets/ results/ interactions/ poses/   library/{summary,poses}/<run>/
+  qsar/         models/ members/ predictions/ library/<model>/
+  diversity/    clustering/
+  assets/       models/
 ```
 
 Hay hasta 128 nombres de contenedor por carpeta numerada. Cada contenedor puede tener hasta 4.096 shards o 4 GiB de datos comprimidos dentro de los límites del escritor existente. El contador de nombres pertenece a la colección. `v1` identifica el formato físico. El catálogo conserva las generaciones, el estado y los conteos por archivo. El índice Arrow del contenedor conserva los offsets y demás datos de cada shard. Los archivos anteriores siguen abriendo desde sus rutas registradas. Los resultados remotos que conserva el ejecutor de campañas mantienen su almacenamiento actual.

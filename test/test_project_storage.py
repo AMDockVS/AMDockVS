@@ -100,7 +100,7 @@ def test_the_check_reports_by_how_bad_it_is(tmp_path):
             repair_if_idle(store, busy=True)
         assert repair_if_idle(store, busy=False).clean and check_storage(store)[0] == "info"
         seed_payload(store, "nobody holds this")
-        arrows = list((Path(store.db_path).parent / "data" / "ligands" / "structures").rglob("*.arrows"))
+        arrows = list((Path(store.db_path).parent / "data" / "molecules" / "structures" / "ligands").rglob("*.arrows"))
         assert arrows
         arrows[0].unlink()
         assert check_storage(store)[0] == "error"
