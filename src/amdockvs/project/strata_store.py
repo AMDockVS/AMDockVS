@@ -724,16 +724,16 @@ class StrataMoleculeStore:
         default_role_mask: int = ROLE_LIGAND,
         import_batch_id: int = 0,
     ) -> list[int]:
-        """Append homogeneous molecules and return their physical composite ``entity_id``s."""
+        """Append homogeneous molecules and return their sequential ``id``s (stable across repacks)."""
         if not records:
             return []
         effective_default = default_role_mask if role_mask is None else int(role_mask)
         mtype = _normalize_mol_type(molecule_type)
         with self.db.publish():
-            _seq_ids, entity_ids = self._write_typed_batch(
+            seq_ids, _entity_ids = self._write_typed_batch(
                 records, mtype=mtype, effective_default_mask=effective_default, import_batch_id=import_batch_id
             )
-        return entity_ids
+        return seq_ids
 
     def append_records(
         self,
@@ -813,6 +813,7 @@ class StrataMoleculeStore:
         }
         upserts = []
         role_changes: dict[int, int] = {}
+        role_containers: dict[int, int] = {}
         for patch in patches:
             mid = _opt_int(patch.get("id"))
             if mid is None or mid not in current:
@@ -828,7 +829,8 @@ class StrataMoleculeStore:
                         mask = (mask | ROLE_LIGAND) if patch["is_ligand"] else (mask & ~ROLE_LIGAND)
                     if "is_receptor" in patch:
                         mask = (mask | ROLE_RECEPTOR) if patch["is_receptor"] else (mask & ~ROLE_RECEPTOR)
-                role_changes[int(merged["entity_id"])] = mask
+                role_changes[mid] = mask
+                role_containers[mid] = unpack_entity_id(int(merged["entity_id"]))[0]
             for field_name in MOLECULE_STATE_SCHEMA.names:
                 if field_name == "id":
                     continue
@@ -864,7 +866,7 @@ class StrataMoleculeStore:
             current[mid] = {**merged, **state_row}
             upserts.append(state_row)
         if role_changes:
-            set_role_overrides(self.db, role_changes)
+            set_role_overrides(self.db, role_changes, containers=role_containers)
         return self.state.upsert(upserts) if upserts else 0
 
     def delete(self, ids: Sequence[int]) -> int:
@@ -873,23 +875,34 @@ class StrataMoleculeStore:
         return self.state.delete(clean, create=True) if clean else 0
 
     def set_roles(self, overrides: Mapping[int, int], *, reason: str = "") -> int | None:
-        """Override ``role_mask`` for specific molecules (accepts sequential ``id`` or physical ``entity_id``)."""
+        """Override ``role_mask`` for specific molecules (sequential ``id`` or physical ``entity_id``).
+
+        Overrides are stored by sequential ``id``, so they survive a repack of the containers.
+        """
         if not overrides:
             return None
+        wanted = {int(k): int(v) & 0xFF for k, v in overrides.items()}
         resolved: dict[int, int] = {}
-        need_lookup: dict[int, int] = {}
-        for k, v in overrides.items():
-            ik = int(k)
-            if is_entity_id(ik):
-                resolved[ik] = int(v) & 0xFF
-            else:
-                need_lookup[ik] = int(v) & 0xFF
-        if need_lookup:
-            for row in self.iter_molecules(include_excluded=True, columns=("id",)):
-                mid = int(row["id"])
-                if mid in need_lookup:
-                    resolved[int(row["entity_id"])] = need_lookup[mid]
-        return set_role_overrides(self.db, resolved, reason=reason) if resolved else None
+        containers: dict[int, int] = {}
+        for batch in self._molecule_batches(ids=set(wanted), include_excluded=True, columns=("id",)):
+            for mid, eid in zip(batch["id"].to_pylist(), batch["entity_id"].to_pylist()):
+                mask = wanted.get(int(mid), wanted.get(int(eid)))
+                resolved[int(mid)] = mask
+                containers[int(mid)] = unpack_entity_id(int(eid))[0]
+        return set_role_overrides(self.db, resolved, containers=containers, reason=reason) if resolved else None
+
+    def logical_ids(self, ids: Iterable[int]) -> list[int]:
+        """Sequential ``id``s for ``ids``; physical ``entity_id``s are resolved, order kept."""
+        out = [int(i) for i in ids]
+        physical = {i for i in out if is_entity_id(i)}
+        if not physical:
+            return out
+        mapping = {
+            int(eid): int(mid)
+            for batch in self._molecule_batches(ids=physical, include_excluded=True, columns=("id",))
+            for mid, eid in zip(batch["id"].to_pylist(), batch["entity_id"].to_pylist())
+        }
+        return [mapping.get(i, i) if i in physical else i for i in out]
 
     def _molecule_batches(
         self,
@@ -919,8 +932,13 @@ class StrataMoleculeStore:
         state_map, deleted_ids, overrides = overlays
         state = pa.Table.from_pylist(list(state_map.values()), schema=MOLECULE_STATE_SCHEMA) if state_map else None
         deleted = pa.array(sorted(deleted_ids), type=pa.int64()) if deleted_ids else None
-        override_ids = pa.array(list(overrides), type=pa.uint64()) if overrides else None
-        override_masks = pa.array(list(overrides.values()), type=pa.uint8()) if overrides else None
+        # Overrides are keyed by sequential id; sidecars written before that hold entity ids.
+        by_id = {k: v for k, v in overrides.items() if not is_entity_id(k)}
+        by_entity = {k: v for k, v in overrides.items() if is_entity_id(k)}
+        override_ids = pa.array(list(by_id), type=pa.int64()) if by_id else None
+        override_masks = pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None
+        legacy_ids = pa.array(list(by_entity), type=pa.uint64()) if by_entity else None
+        legacy_masks = pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None
         exclusions = None if include_excluded else active_exclusions(self.db)
         logical = sorted(i for i in ids if not is_entity_id(i)) if ids else []
         wanted_ids = pa.array(logical, type=pa.int64()) if ids else None
@@ -1003,9 +1021,10 @@ class StrataMoleculeStore:
                         if name != "id" and name in data:
                             data[name] = pc.if_else(has_state, pc.take(state[name], index), data[name])
                 roles = pc.fill_null(data["role_mask"], 0)
+                if legacy_ids is not None:
+                    roles = pc.coalesce(pc.take(legacy_masks, pc.index_in(entity_ids, value_set=legacy_ids)), roles)
                 if override_ids is not None:
-                    index = pc.index_in(entity_ids, value_set=override_ids)
-                    roles = pc.coalesce(pc.take(override_masks, index), roles)
+                    roles = pc.coalesce(pc.take(override_masks, pc.index_in(data["id"], value_set=override_ids)), roles)
                 data["role_mask"] = roles
                 for name, flag in (("is_ligand", ROLE_LIGAND), ("is_receptor", ROLE_RECEPTOR),
                                    ("is_reference", ROLE_REFERENCE)):
@@ -2509,6 +2528,10 @@ class MoleculeSetStore:
     def _set_key(set_id: int) -> str:
         return f"set:{int(set_id)}"
 
+    def _ids(self, entity_ids: Iterable[int]) -> list[int]:
+        # Members are sequential molecule ids: physical ids move on a repack.
+        return StrataMoleculeStore(self.db).logical_ids(entity_ids)
+
     def create(
         self,
         name: str,
@@ -2519,17 +2542,19 @@ class MoleculeSetStore:
     ) -> int:
         from amdockvs.models import MoleculeSet
 
-        with self.db.get_session() as session:
-            row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
-            session.add(row)
-            session.commit()
-            session.refresh(row)
-            set_id = int(row.id)
-        write_entity_set(self.db, self._set_key(set_id), entity_ids)
+        members = self._ids(entity_ids)
+        with self.db.publish():
+            with self.db.get_session() as session:
+                row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
+                session.add(row)
+                session.commit()
+                session.refresh(row)
+                set_id = int(row.id)
+            write_entity_set(self.db, self._set_key(set_id), members)
         return set_id
 
     def replace(self, set_id: int, entity_ids: Iterable[int]) -> int:
-        return write_entity_set(self.db, self._set_key(set_id), entity_ids)
+        return write_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
 
     def members(self, set_id: int) -> list[int]:
         return read_entity_set(self.db, self._set_key(set_id)).tolist()
@@ -2545,10 +2570,10 @@ class MoleculeSetStore:
         return out
 
     def add(self, set_id: int, entity_ids: Iterable[int]) -> int:
-        return add_to_entity_set(self.db, self._set_key(set_id), entity_ids)
+        return add_to_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
 
     def remove(self, set_id: int, entity_ids: Iterable[int]) -> int:
-        return remove_from_entity_set(self.db, self._set_key(set_id), entity_ids)
+        return remove_from_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
 
     def remove_from_all(self, entity_ids: Iterable[int]) -> None:
         from amdockvs.models import MoleculeSet

@@ -354,7 +354,8 @@ class MoleculeAPI:
         from amdockvs.core.payloads import payload_store
         from amdockvs.io.rows import identity_representations, structure_fields
         from amdockvs.molecules.editing import edited_structure
-        from amdockvs.project.deletion import clear_derived
+        from amdockvs.project.deletion import clear_derived, release
+        from amdockvs.project.transactions import atomic
 
         project_db = self.runtime.workspace.project_db
         mstore = StrataMoleculeStore(project_db)
@@ -367,46 +368,47 @@ class MoleculeAPI:
         fields = structure_fields(mol)
         identity = {key: fields.pop(key) for key in ("inchikey", "canonical_smiles")}
         store = payload_store(project_db)
-        if not copy:
-            clear_derived(project_db, [molecule.id])
-            ActivityStore(project_db).delete_for_molecules([int(molecule.id)])
+        with atomic(project_db):  # one transaction: a failure keeps the old structure and its data
+            if not copy:
+                clear_derived(project_db, [molecule.id])
+                ActivityStore(project_db).delete_for_molecules([int(molecule.id)])
 
-        with project_db.get_session() as session:
-            edited_payload, = store.put(session, [sdf_payload(mol)])
-            session.commit()
+            with project_db.get_session() as session:
+                edited_payload, = store.put(session, [sdf_payload(mol)])
+                session.commit()
 
-        if copy:
-            row_dict = molecule.model_dump(exclude={"id", "ro5_violations"})
-            row_dict["name"] = f"{molecule.name} (edited)"
-            row_dict["stored_payload_id"] = edited_payload
-            row_dict["current_payload_id"] = edited_payload
-            row_dict["in_set"] = False
-            row_dict["is_minimized"] = False
-            row_dict["extra_data"] = {"edited_from": int(molecule.id), "edited": True}
-            row_dict.update(fields)
-            (edited_id,) = mstore.append_records([row_dict])
-            replaced = None
-        else:
-            metadata = sanitize_molecule_extra_data(molecule.extra_data)
-            for stale in ("chemistry", "history", "state"):
-                metadata.pop(stale, None)
-            metadata["edited"] = True
-            replaced = molecule.current_payload_id
-            patch = {
-                "id": int(molecule.id),
-                "current_payload_id": edited_payload,
-                "is_minimized": False,
-                "extra_data": metadata,
-                **fields,
-            }
-            mstore.update([patch])
-            edited_id = int(molecule.id)
+            if copy:
+                row_dict = molecule.model_dump(exclude={"id", "ro5_violations"})
+                row_dict["name"] = f"{molecule.name} (edited)"
+                row_dict["stored_payload_id"] = edited_payload
+                row_dict["current_payload_id"] = edited_payload
+                row_dict["in_set"] = False
+                row_dict["is_minimized"] = False
+                row_dict["extra_data"] = {"edited_from": int(molecule.id), "edited": True}
+                row_dict.update(fields)
+                (edited_id,) = mstore.append_records([row_dict])
+                replaced = None
+            else:
+                metadata = sanitize_molecule_extra_data(molecule.extra_data)
+                for stale in ("chemistry", "history", "state"):
+                    metadata.pop(stale, None)
+                metadata["edited"] = True
+                replaced = molecule.current_payload_id
+                patch = {
+                    "id": int(molecule.id),
+                    "current_payload_id": edited_payload,
+                    "is_minimized": False,
+                    "extra_data": metadata,
+                    **fields,
+                }
+                mstore.update([patch])
+                edited_id = int(molecule.id)
 
-        reps = identity_representations(identity, molecule_id=edited_id)
-        if reps:
-            MoleculeRepresentationStore(project_db).upsert(reps)
-        if replaced:
-            store.release([replaced])
+            reps = identity_representations(identity, molecule_id=edited_id)
+            if reps:
+                MoleculeRepresentationStore(project_db).upsert(reps)
+            if replaced:
+                release(project_db, [replaced])  # after the commit
         return edited_id
 
     def _selection(self, scope: MoleculeScope) -> Selection[MoleculeRecord]:
@@ -552,7 +554,8 @@ class MoleculeAPI:
         from amdockvs.core.payloads import payload_store
         from amdockvs.io.rows import identity_representations, structure_fields
         from amdockvs.molecules.fragments import fragments_of
-        from amdockvs.project.deletion import clear_derived
+        from amdockvs.project.deletion import clear_derived, release
+        from amdockvs.project.transactions import atomic
 
         project_db = self.runtime.workspace.project_db
         mstore = StrataMoleculeStore(project_db)
@@ -566,31 +569,32 @@ class MoleculeAPI:
         if fragment is None:
             raise ValueError(f"Fragment {fragment_index} does not exist for molecule {molecule_id}.")
         store = payload_store(project_db)
-        clear_derived(project_db, [molecule.id])
-        with project_db.get_session() as session:
-            fragment_payload, = store.put(session, [sdf_payload(fragment)])
-            session.commit()
+        with atomic(project_db):  # one transaction: a failure keeps the current structure and its data
+            clear_derived(project_db, [molecule.id])
+            with project_db.get_session() as session:
+                fragment_payload, = store.put(session, [sdf_payload(fragment)])
+                session.commit()
 
-        replaced = molecule.current_payload_id
-        metadata = sanitize_molecule_extra_data(molecule.extra_data)
-        if isinstance(metadata.get("fragmentation"), dict):
-            metadata["fragmentation"] = {**metadata["fragmentation"], "selected_fragment_index": int(fragment_index)}
-        for stale in ("chemistry", "history", "state"):
-            metadata.pop(stale, None)
-        fields = structure_fields(fragment)
-        identity = {key: fields.pop(key) for key in ("inchikey", "canonical_smiles")}
-        mstore.update([{
-            "id": int(molecule.id),
-            "extra_data": metadata,
-            "current_payload_id": fragment_payload,
-            "is_minimized": False,
-            **fields,
-        }])
-        reps = identity_representations(identity, molecule_id=int(molecule.id))
-        if reps:
-            MoleculeRepresentationStore(project_db).upsert(reps)
-        if replaced:
-            store.release([replaced])
+            replaced = molecule.current_payload_id
+            metadata = sanitize_molecule_extra_data(molecule.extra_data)
+            if isinstance(metadata.get("fragmentation"), dict):
+                metadata["fragmentation"] = {**metadata["fragmentation"], "selected_fragment_index": int(fragment_index)}
+            for stale in ("chemistry", "history", "state"):
+                metadata.pop(stale, None)
+            fields = structure_fields(fragment)
+            identity = {key: fields.pop(key) for key in ("inchikey", "canonical_smiles")}
+            mstore.update([{
+                "id": int(molecule.id),
+                "extra_data": metadata,
+                "current_payload_id": fragment_payload,
+                "is_minimized": False,
+                **fields,
+            }])
+            reps = identity_representations(identity, molecule_id=int(molecule.id))
+            if reps:
+                MoleculeRepresentationStore(project_db).upsert(reps)
+            if replaced:
+                release(project_db, [replaced])  # after the commit
         return mstore.get(int(molecule.id))
 
     def select(

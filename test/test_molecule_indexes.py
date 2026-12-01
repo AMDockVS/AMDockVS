@@ -226,3 +226,34 @@ def test_catalog_pages_read_only_the_requested_shards_and_apply_overlays(tmp_pat
         assert not more and [row["id"] for row in page[-4:]] == [3071, 3072, 3073, 3074]
     finally:
         db.disconnect()
+
+
+def test_roles_and_sets_survive_moved_physical_ids(tmp_path, monkeypatch):
+    """Role overrides and set members are stored by sequential id: when a repack moves the
+    physical ``entity_id``s, they still resolve to the same molecules."""
+    from amdockvs.project import strata_store
+    from amdockvs.project.strata_store import MoleculeSetStore
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    rt = AMDockVSRuntime()
+    rt.create_project(name="moved-ids", folder=tmp_path / "project")
+    try:
+        db = rt.workspace.project_db
+        mols = StrataMoleculeStore(db)
+        ids = mols.append([{"name": f"lig_{i}", "smiles": "CCO", "record": f"L{i}".encode()} for i in range(4)],
+                          molecule_type=MoleculeType.SMALL_MOLECULE, role_mask=ROLE_LIGAND)
+        physical = {r["id"]: r["entity_id"] for r in mols.iter_molecules(columns=("id",))}
+        mols.set_roles({physical[ids[0]]: ROLE_BOTH})  # a physical handle from a page
+        mols.update([{"id": ids[1], "is_receptor": True}])
+        sid = MoleculeSetStore(db).create("hits", [physical[ids[2]], ids[3]])
+
+        real = strata_store.pack_entity_id
+        monkeypatch.setattr(strata_store, "pack_entity_id", lambda c, s, r: real(c + 7, s, r))
+        moved = {r["id"]: r["entity_id"] for r in mols.iter_molecules(columns=("id",))}
+        assert set(moved) == set(ids) and not set(moved.values()) & set(physical.values())
+
+        receptors = {r["id"] for r in mols.iter_molecules(role_mask_any=ROLE_RECEPTOR)}
+        assert receptors == {ids[0], ids[1]}
+        assert sorted(MoleculeSetStore(db).members(sid)) == sorted([ids[2], ids[3]])
+    finally:
+        rt.close_project()

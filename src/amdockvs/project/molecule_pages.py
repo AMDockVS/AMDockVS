@@ -57,13 +57,16 @@ class MoleculePageIndex:
     def _apply_changes(self, files):
         # Recount only shards where a delta can change membership in the requested view.
         state, deleted, roles = self.overlays
-        changes = sorted(deleted | set(state) if {"usage_class", "excluded"} & self.filters.keys() else deleted)
+        changes = set(deleted | set(state) if {"usage_class", "excluded"} & self.filters.keys() else deleted)
         role_changes = defaultdict(set)
         if {"is_ligand", "is_receptor"} & self.filters.keys():
             for identifier in roles:
-                if is_entity_id(identifier):
+                if is_entity_id(identifier):  # sidecars written before sequential-id keys
                     cid, shard, _ = unpack_entity_id(identifier)
                     role_changes[cid].add(shard)
+                else:
+                    changes.add(identifier)
+        changes = sorted(changes)
         visible = []
         for first, last, file, count in files:
             cid, path = file["id"], file["path"]

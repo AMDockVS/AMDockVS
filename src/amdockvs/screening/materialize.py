@@ -19,6 +19,8 @@ from amdockvs.core.payloads import payload_store
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models import DockingResult, MoleculeModel
 from amdockvs.core.vocab import ModelSource, MoleculeType, ReprType
+from amdockvs.project.deletion import release
+from amdockvs.project.transactions import transactional
 from amdockvs.project.strata_query import strata_query_rows
 from amdockvs.project.strata_store import (
     DockingResultStore,
@@ -143,6 +145,7 @@ def _build_promoted_row(record, structure_id, *, payload=PAYLOAD_LIGHT) -> dict[
     return row
 
 
+@transactional
 def ingest_hits(
     project_db,
     hits: Iterable[Mapping[str, Any]],
@@ -263,10 +266,11 @@ def ingest_hits(
     if model_upserts:
         model_store.upsert(model_upserts)
     if replaced:
-        store.release(replaced)
+        release(project_db, replaced)  # after the commit
     return materialized
 
 
+@transactional
 def promote_records(project_db, records: Iterable[Mapping[str, Any]]) -> dict[tuple[int | None, int], int]:
     """Library records into Strata `molecules` rows and nothing else."""
     pending = {_source_key(record): record for record in records}

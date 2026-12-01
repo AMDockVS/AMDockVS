@@ -2,6 +2,10 @@
 
 Deleting a molecule drops every dependent row across all Strata stores and releases any
 payloads that are no longer referenced anywhere (guarded by ``referenced_strata_payload_ids``).
+
+Each public function is one catalog transaction (``ProjectStore.publish()``): a failure halfway
+leaves every collection as it was. Payload release and file removal wait for the commit, so a
+rollback never loses data that is still referenced.
 """
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from amdockvs.core.payloads import PAYLOAD_CACHE, payload_store
+from amdockvs.project.transactions import after_commit, transactional
 from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.models import BindingSite
 from amdockvs.project.strata_query import StrataScope, strata_query_rows
@@ -39,10 +44,17 @@ def _ids(values: Iterable[int]) -> set[int]:
 
 
 def release(project_db, payload_ids: Iterable[int]) -> None:
-    """Release payloads that no live Strata/SQL row references any more, plus cached files."""
+    """Release payloads that no live Strata/SQL row references any more, plus cached files.
+
+    Inside ``atomic`` this waits for the commit: the reference check must see the deletions.
+    """
     ids = _ids(payload_ids)
     if not ids or getattr(project_db, "db_path", None) is None:
         return
+    after_commit(project_db, lambda: _release_now(project_db, ids))
+
+
+def _release_now(project_db, ids: set[int]) -> None:
     store = payload_store(project_db)
     store.release(ids)
     cached: dict[int, list[str]] = {}
@@ -57,6 +69,7 @@ def release(project_db, payload_ids: Iterable[int]) -> None:
                 os.unlink(path)
 
 
+@transactional
 def delete_results_by_ids(project_db, result_ids: Iterable[int]) -> int:
     """Delete docking results by ID along with their interactions and pose payloads."""
     ids = _ids(result_ids)
@@ -75,6 +88,7 @@ def delete_results_by_ids(project_db, result_ids: Iterable[int]) -> int:
     return len(deleted_ids)
 
 
+@transactional
 def delete_results_where(project_db, predicate: Any) -> int:
     """Delete docking results matching ``predicate``.
 
@@ -182,6 +196,7 @@ def _drop_unreferenced_predictions(project_db, candidates: set[Path]) -> None:
             directory.parent.rmdir()
 
 
+@transactional
 def delete_binding_sites(project_db, binding_site_ids: Iterable[int]) -> int:
     """Delete binding sites, clear complex pointers, drop per-site receptor preps and prediction dirs."""
     ids = _ids(binding_site_ids)
@@ -205,7 +220,7 @@ def delete_binding_sites(project_db, binding_site_ids: Iterable[int]) -> int:
     prep_pids = ReceptorPrepStore(project_db).delete_for_sites(list(ids))
     bstore.delete([int(s.id) for s in target_sites if s.id is not None])
     release(project_db, prep_pids)
-    _drop_unreferenced_predictions(project_db, candidates)
+    after_commit(project_db, lambda: _drop_unreferenced_predictions(project_db, candidates))
     return len(target_sites)
 
 
@@ -248,6 +263,7 @@ def _owned_payloads(project_db, ids: set[int], *, structure: bool) -> set[int]:
     return _ids(held)
 
 
+@transactional
 def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     """Drop what was computed from the molecules' structure (models, preps, descriptors, FPs,
     docking results, QSAR predictions, representations), releasing orphaned payloads."""
@@ -271,6 +287,7 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     return results
 
 
+@transactional
 def clear_ligand_preparations(project_db, molecule_ids: Iterable[int]) -> int:
     """Drop the ligands' docking preparations and release their payloads."""
     ids = _ids(molecule_ids)
@@ -311,6 +328,7 @@ def _unshared_reference_ligands(project_db, receptor_ids: set[int]) -> list[int]
     return sorted(candidates - shared - receptor_ids)
 
 
+@transactional
 def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     """Delete molecules and all dependent Strata records, unshared references, and payloads."""
     ids = _ids(molecule_ids)
@@ -350,6 +368,7 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     return len(present)
 
 
+@transactional
 def delete_complexes(project_db, complex_ids: Iterable[int]) -> int:
     """Delete complex pairs and their docking results (the molecules themselves are kept)."""
     ids = _ids(complex_ids)

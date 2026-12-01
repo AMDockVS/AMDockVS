@@ -200,3 +200,41 @@ def test_deleting_a_ligand_row_takes_its_run_poses_only(tmp_path):
         assert left == {(2, 2), (3, 1)}
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_a_failed_cascade_leaves_the_project_unchanged(tmp_path, monkeypatch):
+    db, stored, cached = _project(tmp_path)
+    try:
+        before = (
+            {m.id for m in strata_all_molecules(db)},
+            len(ComplexStore(db).list()), len(ActivityStore(db).list()),
+            len(MoleculeModelStore(db).list()), len(LigandPrepStore(db).list()),
+            stored(), cached(),
+        )
+        files = {p for p in tmp_path.rglob("*") if p.is_file()}
+
+        def boom(self, ids):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(StrataMoleculeStore, "delete", boom)   # the last step of the cascade
+        try:
+            delete_molecules(db, [2, 3])
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the injected failure did not reach the caller")
+        monkeypatch.undo()
+
+        after = (
+            {m.id for m in strata_all_molecules(db)},
+            len(ComplexStore(db).list()), len(ActivityStore(db).list()),
+            len(MoleculeModelStore(db).list()), len(LigandPrepStore(db).list()),
+            stored(), cached(),
+        )
+        assert after == before
+        assert {p for p in tmp_path.rglob("*") if p.is_file()} - files <= {
+            p for p in tmp_path.rglob("*") if p.suffix in {".db-wal", ".db-shm"} or p.name.endswith(("-wal", "-shm"))
+        }
+        assert delete_molecules(db, [2, 3]) == 2   # and the same call still works afterwards
+    finally:
+        ProjectStore.clear_cached_stores()
