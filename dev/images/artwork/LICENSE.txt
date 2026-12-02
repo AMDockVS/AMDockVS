@@ -1,0 +1,10 @@
+AMDockVS artwork permissions
+
+Copyright © Dr. Francisco J. “Paco” Enguita. All rights reserved.
+
+Dr. Enguita granted the AMDockVS project permission to use and distribute these
+illustrations as part of the AMDockVS application and its documentation.
+
+Commercial use and any other reuse, reproduction, modification, or distribution
+require prior written permission from Dr. Enguita. The AMDockVS MIT License
+applies to the software. These illustrations are governed by the terms above.
