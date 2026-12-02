@@ -134,6 +134,33 @@ predictions, and applicability to new compounds.
 
 ![QSAR model analysis with training and test metrics and an observed-versus-predicted plot](docs/images/AMDockVS_QSAR_workflow_Analysis1.png)
 
+## Molecular artwork
+
+We thank **Dr. Francisco J. “Paco” Enguita** for sharing his molecular artwork
+with AMDockVS. A molecular biologist and artist, he leads the Laboratory of
+Genetics at the Lisbon School of Medicine, University of Lisbon. His
+illustrations draw on experimentally determined structures to show how proteins
+and small molecules interact.
+
+<p align="center">
+  <img src="src/amdockvs/ui/resources/images/1.webp" width="240" height="240" alt="A ball-and-stick model of PPSC-002 surrounded by ribbons of the BAF60A protein">
+  <br>
+  <em>BAF60A bound to PPSC-002. Illustration by Paco Enguita.</em>
+</p>
+
+**Works shared with AMDockVS**
+
+- [BAF60A (SMARCD1) bound to PPSC-002 (9PSR)](https://www.instagram.com/p/Db0sdrLiMBC/?img_index=1)
+- [Galectin-3 bound to a small-molecule inhibitor (8RRC)](https://www.instagram.com/paco.enguita/p/DFZfS0PIHsW/)
+- [SARS-CoV-2 main protease bound to bofutrelvir (8Y4E)](https://www.instagram.com/paco.enguita/p/DEkUnM-o5uX/)
+- [Flavin-dependent thymidylate synthase with FAD (8REN)](https://www.instagram.com/paco.enguita/p/DEUmoW5oPcD/)
+- [Designed apixaban-binding protein (8VFQ)](https://www.instagram.com/paco.enguita/p/DEHMPIvICMy/)
+- [Human PD-L1 bound to a small-molecule inhibitor (9ERY)](https://www.instagram.com/paco.enguita/p/C-AvD_GIYSA/?img_index=1)
+- [Mouse antibody bound to cocaine (1Q72)](https://www.instagram.com/paco.enguita/p/C7HIdlWoZjV/?img_index=3)
+
+Explore more of his work on [Instagram (@paco.enguita)](https://www.instagram.com/paco.enguita/) and [Behance](https://www.behance.net/fenguita).
+
 ## License
 
-Released under the [MIT License](https://github.com/AMDockVS/AMDockVS/blob/main/LICENSE).
+The AMDockVS software is released under the [MIT License](https://github.com/AMDockVS/AMDockVS/blob/main/LICENSE).
+The splash-screen illustrations are covered by [separate artwork terms](src/amdockvs/ui/resources/images/LICENSE.txt).
