@@ -735,7 +735,7 @@ class DockingResultsWidget(QWidget):
     @staticmethod
     def _current(table: SmartTableView, objects: list):
         """The row last clicked among the selected ones: detail and poses follow it."""
-        current = table._model.get_raw_object(table._table.currentIndex().row())
+        current = table.current_object()
         return current if any(obj is current for obj in objects) else objects[0]
 
     def _scene_epoch(self) -> int:
@@ -753,9 +753,7 @@ class DockingResultsWidget(QWidget):
         selection itself stays whole: export and the other actions still see every row."""
         if len(objects) <= MAX_SCENE_ROWS:
             return objects
-        rows = sorted(index.row() for index in table._table.selectionModel().selectedRows())
-        shown = [obj for obj in (table._model.get_raw_object(row) for row in rows) if obj is not None]
-        shown = shown[:MAX_SCENE_ROWS]
+        shown = objects[:MAX_SCENE_ROWS]  # get_selected_objects is in table order
         current = self._current(table, objects)
         if not any(obj is current for obj in shown):
             shown[-1] = current

@@ -397,7 +397,7 @@ def test_selected_ligands_share_the_scene_and_leave_it_when_deselected(viewer_sc
 
     def pick(row, command):
         viewer.select_table_row(page.ligand_table._table, additive=command != QItemSelectionModel.ClearAndSelect)
-        selection.select(page.ligand_table._model.index(row, 0), command | QItemSelectionModel.Rows)
+        selection.select(page.ligand_table._table.model().index(row, 0), command | QItemSelectionModel.Rows)
 
     pick(0, QItemSelectionModel.ClearAndSelect)
     pick(1, QItemSelectionModel.Select)
@@ -609,7 +609,8 @@ def test_a_large_selection_shows_the_first_rows_in_table_order_and_the_clicked_o
     page.ligand_table._model.load_data([  # table order: result 6 first, then 5, ... 1
         {"id": rid, "__raw__": SimpleNamespace(id=rid, ligand_molecule_id=50 + rid, docking_run_id=1, score=-rid)}
         for rid in sorted(hits, reverse=True)], 6, 1)
-    view, model = page.ligand_table._table, page.ligand_table._model
+    view = page.ligand_table._table
+    model = view.model()  # the view's own model: infinite tables show a viewport-sized one
     selection = view.selectionModel()
 
     def poses():
@@ -659,7 +660,8 @@ def test_growing_or_shrinking_a_selection_only_loads_or_removes_the_rows_that_ch
     page.ligand_table._model.load_data([
         {"id": rid, "__raw__": SimpleNamespace(id=rid, ligand_molecule_id=50 + rid, docking_run_id=1, score=-7.0)}
         for rid in hits], 6, 1)
-    view, model = page.ligand_table._table, page.ligand_table._model
+    view = page.ligand_table._table
+    model = view.model()  # the view's own model: infinite tables show a viewport-sized one
     selection = view.selectionModel()
 
     def settle():
