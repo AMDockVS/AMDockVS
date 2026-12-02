@@ -128,7 +128,7 @@ def test_browse_table_loads_and_searches_shard_rows(library, monkeypatch):
 
     widget = LigandWidget(runtime=library)
     widget.table._builder.set_page_size(2)
-    model = widget.table.view.model()
+    model = widget.table._model  # full-table rows; the view itself shows a viewport-sized model
     name = widget.table._config.column_by_field("name")
     monkeypatch.setattr("amdockvs.ui.catalog.common._depict", lambda *args, **kwargs: "")
     try:
@@ -227,7 +227,7 @@ def test_ligands_table_pages_from_catalog_references_into_the_library(library, t
     monkeypatch.setattr("amdockvs.ui.catalog.common._depict", lambda *args, **kwargs: "")
     widget = LigandWidget(runtime=library)
     widget.table._builder.set_page_size(2)
-    model = widget.table.view.model()
+    model = widget.table._model  # full-table rows; the view itself shows a viewport-sized model
 
     def wait_for_row(row_number):
         deadline = monotonic() + 5
