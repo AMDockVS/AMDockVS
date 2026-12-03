@@ -61,6 +61,14 @@ class DockingSubmissionService:
         else:
             if request.ligand_scope is None or request.receptor_scope is None:
                 raise ValueError("Docking requires ligand and receptor scopes.")
+            # A queue docks what is packed when the run is submitted, and the reference's Top-N is
+            # not ranked yet: the two stages go there one after the other, not chained.
+            if (request.offtarget_reference_id is not None and len(ready_receptor_ids) >= 2
+                    and self.runtime.is_queue(request.executor_name)):
+                raise ValueError(
+                    "An off-target run on a cluster's queue goes in two submissions: dock the reference "
+                    "there first, then select its top ligands in Results and dock the other receptors "
+                    "against that set.")
             for index, protocol in enumerate(request.protocols):
                 config = dict(protocol.config)
                 program = get_docking_program(protocol.program)

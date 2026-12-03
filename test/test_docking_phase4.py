@@ -241,7 +241,8 @@ def test_redocking_readiness_counts_distinct_receptors_and_keeps_picked_pairs_wh
 
 
 def test_an_offtarget_reference_chains_a_top_n_stage_after_the_target():
-    runtime = SimpleNamespace(molecules=_SubmissionMolecules(), docking=_SubmissionDocking())
+    runtime = SimpleNamespace(molecules=_SubmissionMolecules(), docking=_SubmissionDocking(),
+                              is_queue=lambda _name: False)
     protocol = DockingProtocol.from_mapping({"program": "vina", "label": "Vina", "config": {}})
     request = DockingRunRequest(
         run_kind="docking",
@@ -260,6 +261,26 @@ def test_an_offtarget_reference_chains_a_top_n_stage_after_the_target():
     assert "selected_from_receptor_id" not in target
     assert off["receptor_set"] == request.receptor_scope
     assert (off["depends_on"], off["selected_from_receptor_id"], off["selected_top_n"]) == (["job-1"], 10, 50)
+
+
+def test_an_offtarget_run_is_not_chained_onto_a_queue():
+    """Nothing is submitted: the reference stage would be queued and the off-target one refused."""
+    import pytest
+
+    runtime = SimpleNamespace(molecules=_SubmissionMolecules(), docking=_SubmissionDocking(),
+                              is_queue=lambda name: name == "hpc")
+    request = DockingRunRequest(
+        run_kind="docking",
+        ligand_scope=MoleculeScope(filters={"is_ligand": True}),
+        receptor_scope=MoleculeScope(filters={"is_receptor": True}),
+        protocols=(DockingProtocol.from_mapping({"program": "vina", "label": "Vina", "config": {}}),),
+        offtarget_reference_id=10,
+        offtarget_top_n=50,
+        executor_name="hpc",
+    )
+    with pytest.raises(ValueError, match="two submissions"):
+        DockingSubmissionService(runtime).submit(request, ready_receptor_ids=(10, 11))
+    assert runtime.docking.run_calls == []
 
 
 def test_a_protocol_label_leaves_out_its_empty_fields():

@@ -65,7 +65,20 @@ small, self-contained and ticked here when it lands.
       included); a receptor's structural change moves its prep payload, which `input_key`
       already carries. Tests: `test_chemistry_state.py` (protonate discards, minimize keeps),
       `test_skip_existing_inputs.py` (the result records the structure it docked).
-- [ ] **C. Off-target on a queue (HPC).**
+- [x] **C. Off-target on a queue (HPC).**
+      Built as: the refusal in `DockingAPI._check_queue` is now a condition — an off-target
+      stage goes to a queue once its reference has results for the protocol
+      (`count_docked_pairs`), because the queue packs the pairs when the run is submitted and
+      the funnel's subquery (`top_ligands_spec`) resolves right there, in the packing job. So
+      `move_to_queue` works on an off-target run as well, and so does
+      `docking.run(selected_from_receptor_id=...)` against a queue.
+      What is refused instead: the UI's two stages chained onto a queue
+      (`DockingSubmissionService.submit`), before anything is submitted — the reference's
+      Top-N does not exist yet when the pair list is made. On a queue the off-target run is a
+      second submission: dock the reference, then B's "Select top ligands…" and a run of the
+      other receptors against that set (or the same stage again, now that the results are in).
+      Tests: `test_dock_rows_campaign.py` (the gate opens when the reference is docked),
+      `test_docking_phase4.py` (nothing is submitted for the chained form).
 - [ ] **D. Repack.** Needed on its own and needed by the HPC copy.
 - [ ] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).
 - [ ] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred

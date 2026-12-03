@@ -147,6 +147,7 @@ def test_offtarget_replacement_happens_only_in_the_reference_stage():
         docking=SimpleNamespace(check_protocol=lambda **_kwargs: None,
                                 run=lambda **kwargs: calls.append(kwargs) or f"job-{len(calls)}"),
         molecules=SimpleNamespace(filter=lambda scope, **_kwargs: scope),
+        is_queue=lambda _name: False,
     )
     request = DockingRunRequest(run_kind="docking", ligand_scope=object(), receptor_scope=object(),
                                protocols=(DockingProtocol("vina", "Vina"),), replace_existing=True,

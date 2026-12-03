@@ -171,3 +171,42 @@ def test_the_pack_job_runs_through_the_engine(tmp_path, monkeypatch):
         assert campaign.packed_manifest(params) == expected
     finally:
         runtime.close_project()
+
+
+def test_an_offtarget_run_reaches_a_queue_once_its_reference_is_docked(tmp_path):
+    """What an off-target stage docks is the reference's Top-N, ranked when the run is packed and
+    not while it runs: on a queue the reference has to be docked already, and the refusal says so."""
+    import pytest
+    from types import SimpleNamespace
+
+    from ms_flow.core.database.project import ProjectStore
+
+    from amdockvs.docking.api import DockingAPI
+    from amdockvs.docking.jobs import DockingJobParams
+    from amdockvs.docking.results.repository import docking_run_id
+    from amdockvs.models.docking import DockingResult
+    from amdockvs.models.molecules import MoleculeRecord
+    from amdockvs.project.strata_store import DockingResultStore
+
+    from strata_seed import strata_add
+
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    reference = MoleculeRecord(name="ref", is_receptor=True)
+    ligand = MoleculeRecord(name="lig", is_ligand=True)
+    strata_add(store, reference, ligand)
+    api = DockingAPI(SimpleNamespace(workspace=SimpleNamespace(project_db=store),
+                                     _require_active_project=lambda: None,
+                                     resolve_job_dependencies=lambda *a: None))
+    params = DockingJobParams(output_dir=str(tmp_path / "docking"), engine="vina", preparation_engine="ad4",
+                              protocol_metadata={"program": "vina", "hash": "ph1"},
+                              selected_from_receptor_id=reference.id, selected_top_n=5)
+    with pytest.raises(ValueError, match="dock the reference first"):
+        api._check_queue(params)
+
+    run = docking_run_id(store, run_id="r1", engine="vina", run_kind="screening",
+                         protocol={"hash": "ph1", "program": "vina"})
+    DockingResultStore(store).upsert([DockingResult.build_row(
+        docking_run_id=run, receptor_molecule_id=reference.id, ligand_molecule_id=ligand.id,
+        pose_rank=1, score=-9.0)])
+    api._check_queue(params)  # the Top-N resolves now, so the pairs can be packed
+    store.dispose()

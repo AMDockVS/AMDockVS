@@ -1172,9 +1172,14 @@ class DockingAPI:
 
     def _check_queue(self, params: DockingJobParams, depends_on=None) -> None:
         """What keeps a run over rows from a cluster's queue, raised."""
-        if params.selected_from_receptor_id is not None:
-            raise ValueError("An off-target stage over ligand rows does not run on a cluster's queue yet: "
-                             "dock the reference there, then the off-targets here or as a run of their own.")
+        # An off-target stage reads the reference's Top-N when the run is packed, not while it runs:
+        # on a queue the pairs are made now, so the reference has to be docked already.
+        if params.selected_from_receptor_id is not None and not results_repo.count_docked_pairs(
+                self._project_db(), engine=params.engine,
+                receptor_ids=[int(params.selected_from_receptor_id)],
+                protocol_hash=params.protocol_metadata.hash or None):
+            raise ValueError("An off-target stage ranks the reference's results when it is submitted to a "
+                             "cluster's queue: dock the reference first, then submit the off-targets there.")
         if params.interactions:
             raise ValueError("Interactions are not computed on a cluster's queue: compute them once the "
                              "results are back.")
