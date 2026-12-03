@@ -367,6 +367,17 @@ class AMDockVSRuntime(AppRuntime):
             self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
         )
 
+    def repack_molecules(self) -> int:
+        """The molecule collections rewritten without their deleted molecules
+        (`StrataMoleculeStore.repack`); how many rows went. Refused while a job is active: it
+        changes the molecules' physical ids under whatever reads them."""
+        from amdockvs.project.strata_store import StrataMoleculeStore
+
+        self._require_active_project()
+        if self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
+            raise RuntimeError("Jobs are running; repack the molecules once they end.")
+        return sum(StrataMoleculeStore(self.workspace.project_db).repack().values())
+
     def merge_containers(self) -> int:
         """The project's small containers (and those with retired shards) merged into few, role by
         role, their shards copied as bytes (`catalog.merge`); how many went. Refused while a job is

@@ -614,13 +614,21 @@ class StrataMoleculeStore:
                 row[col_name_d] = _opt_float(val) if pa.types.is_floating(col_type) else _opt_int(val)
             rows.append(row)
 
+        entity_ids = self._commit_part(rows, mtype=mtype, col_name=col_name, ver=ver, folder=folder,
+                                       shard_size=shard_size, union_mask=union_mask,
+                                       scope=int(import_batch_id) if import_batch_id else None)
+        return seq_ids, entity_ids
+
+    def _commit_part(self, rows: list[dict], *, mtype: str, col_name: str, ver: int, folder: Path,
+                     shard_size: int, union_mask: int, scope: int | None) -> list[int]:
+        """``rows`` (MOLECULE_SCHEMA) as one part committed into version ``ver`` of ``col_name``;
+        their physical entity ids, in order."""
         tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
         tmp_dir.mkdir(parents=True, exist_ok=True)
         part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
         entity_ids: list[int] = []
         try:
-            chunk_sizes = write_part(part_path, rows, molecule_type=mtype, shard_size=shard_size,
-                                     scope=int(import_batch_id) if import_batch_id else None)
+            chunk_sizes = write_part(part_path, rows, molecule_type=mtype, shard_size=shard_size, scope=scope)
             with catalog.ContainerWriter(self.db, folder, generation_id=ver, role=col_name,
                                          index_summary=_molecule_index_summary) as writer:
                 receipt = catalog.file_row(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
@@ -640,7 +648,83 @@ class StrataMoleculeStore:
                 p.unlink(missing_ok=True)
             with suppress(OSError):
                 tmp_dir.rmdir()
-        return seq_ids, entity_ids
+        return entity_ids
+
+    def repack(self, *, min_dead: float = 0.0, part_rows: int = 65536) -> dict[str, int]:
+        """Rewrite the base rows of each molecule collection without its deleted molecules.
+
+        A deletion is a tombstone in ``molecule_state``: the immutable base containers keep the
+        row (and its record bytes) until this. A collection whose deleted rows are more than
+        ``min_dead`` of its rows (any, at 0) gets a new version holding only the live ones, ids
+        kept and in id order, then made the active one. Each row takes its current state and
+        effective role with it, so the new containers' role masks prune as before. Excluded
+        molecules stay: a cut is undone by including them again, not by importing them again.
+
+        Changes the physical entity ids: only when no job reads the molecules (the caller's
+        check). The version it replaces, and its files, go at once. Returns, per collection
+        repacked, the rows dropped."""
+        _state, deleted = self._state_map()
+        if deleted is None:
+            return {}
+        dropped: dict[str, int] = {}
+        for mtype, (col_name, directory) in MOLECULE_COLLECTIONS.items():
+            ver = catalog.active_version_id(self.db, col_name)
+            if ver is None:
+                continue
+            # Every live shard, in id order: the pager wants the new shards disjoint and ascending.
+            shards, total = [], 0
+            for crow in catalog.files(self.db, catalog.shard_spec(role=col_name, generation_id=ver)):
+                info, entries = container.read_index(crow["path"])
+                for entry in entries[:crow["n_rows"]]:
+                    if not entry["retired"]:
+                        first = _json_load(entry["meta"], {}).get("first_id", 0)
+                        shards.append((first, int(crow["id"]), crow["path"], info, entry))
+                        total += int(entry["n_records"]) + int(entry["n_dropped"])
+            dead = sum(pc.sum(pc.is_in(batch["id"], value_set=deleted)).as_py() or 0
+                       for batch in self._molecule_batches(
+                           molecule_types=[mtype], include_excluded=True, columns=("id",),
+                           overlays=(None, None, {})))
+            if not dead or dead <= min_dead * total:
+                continue
+            shards.sort(key=lambda item: item[0])
+            new_ver = catalog.create_version(self.db, collection=col_name, step="repack")
+            layout = for_project(self.db)
+            folder = layout.root(col_name) if layout is not None else None
+            if folder is None:
+                folder = Path(self.db.db_path).parent / "data" / directory / f"v{int(new_ver)}"
+            folder = Path(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+            names = MOLECULE_SCHEMA.names
+            rows: list[dict] = []
+
+            def flush() -> None:
+                mask = 0
+                for row in rows:
+                    mask |= int(row["role_mask"] or 0)
+                batches = {row["import_batch_id"] for row in rows}
+                scope = int(next(iter(batches)) or 0) if len(batches) == 1 else 0
+                self._commit_part(rows, mtype=mtype, col_name=col_name, ver=new_ver, folder=folder,
+                                  shard_size=MOLECULE_SHARD_SIZES[mtype], union_mask=mask, scope=scope or None)
+                rows.clear()
+
+            with self.db.publish():
+                # Each row as it reads now (state and role merged in), deleted ones left out.
+                for batch in self._molecule_batches(
+                        include_excluded=True, columns=names,
+                        sources=((cid, path, info, [entry]) for _first, cid, path, info, entry in shards)):
+                    rows.extend(batch.sort_by("id").select(names).to_pylist())
+                    if len(rows) >= part_rows:
+                        flush()
+                if rows:
+                    flush()
+                # Not a derivation: the old rows go now rather than one version later.
+                from ms_flow.core.database.project_models import CollectionVersion
+                with self.db.get_session() as session:
+                    session.get(CollectionVersion, int(new_ver)).parent_id = None
+                    session.commit()
+                catalog.activate_version(self.db, new_ver)
+            dropped[col_name] = int(dead)
+        return dropped
 
     def append(
         self,

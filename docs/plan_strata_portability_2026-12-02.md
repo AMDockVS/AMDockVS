@@ -79,7 +79,22 @@ small, self-contained and ticked here when it lands.
       other receptors against that set (or the same stage again, now that the results are in).
       Tests: `test_dock_rows_campaign.py` (the gate opens when the reference is docked),
       `test_docking_phase4.py` (nothing is submitted for the chained form).
-- [ ] **D. Repack.** Needed on its own and needed by the HPC copy.
+- [x] **D. Repack.** Needed on its own and needed by the HPC copy.
+      Built as: `StrataMoleculeStore.repack(min_dead=0.0)` — a deleted molecule is only a
+      tombstone in `molecule_state`, so its base row (record bytes included) stayed in the
+      immutable `molecules:<type>` containers. Repack writes a new version of each collection
+      with deleted rows (more than `min_dead` of the rows), holding the live rows with their
+      current state and effective role baked in, ids kept, shards read in id order so the new
+      shards stay disjoint and ascending (the pager needs that); the old version and its files
+      go at once (its `parent_id` is cleared before `activate_version`, so it is not kept one
+      step back). Excluded (cut) molecules stay: a cut is undone by including them again; to
+      make it final, delete them first. Same writer as the import (`_commit_part`, split out of
+      `_write_typed_batch`). Physical entity ids change, so `runtime.repack_molecules()`
+      refuses while a job is active; the storage panel's Compact runs it before
+      `merge_containers` and reports the rows dropped. Not run automatically
+      (`compact_if_idle`): add it there with a threshold if deletions pile up unnoticed.
+      Test: `test_molecule_repack.py` (threshold, rows dropped, reads and pager unchanged,
+      old container gone from disk).
 - [ ] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).
 - [ ] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred
       2.1/2.2 of `plan_one_granular_mode_2026-12-02.md` (feeds carrying bytes).
