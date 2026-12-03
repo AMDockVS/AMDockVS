@@ -93,7 +93,7 @@ def test_cif_source_recovers_the_descriptors_a_pdb_loses(monkeypatch, tmp_path):
     mol = ligand_from_cif(cif, pdb, "JXM")
     assert mol is not None
     assert Chem.MolToSmiles(Chem.RemoveHs(mol)) == (
-        "O=c1cc(N2CCOCC2)nc2n1CCC(C(F)(F)F)N2CC(O)c1ccccc1"
+        "O=c1cc(N2CCOCC2)nc2n1CC[C@@H](C(F)(F)F)N2C[C@H](O)c1ccccc1"
     )
 
     rich = cocrystal_ligand_descriptors(pdb, source_file=cif, resname="JXM")
