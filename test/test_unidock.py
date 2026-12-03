@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -145,3 +146,23 @@ def test_a_project_folder_with_a_space_still_docks_the_whole_task(tmp_path, monk
     })
     assert [row["error"] for row in rows] == [None] * len(rows), rows
     assert {row["ligand_molecule_id"] for row in rows} == {1, 2, 3, 4}
+
+
+def test_only_the_amdockvs_build_or_a_chosen_path_is_used(tmp_path, monkeypatch):
+    """Upstream's `unidock` on PATH is not picked up: its seeded runs do not repeat."""
+    from ms_env import MISSING, READY, locate
+
+    stock = tmp_path / "bin" / "unidock"
+    stock.parent.mkdir()
+    stock.write_text("#!/bin/sh\nexit 0\n")
+    stock.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stock.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("AMDOCK_TOOLS_HOME", str(tmp_path / "tools"))
+    monkeypatch.delenv("AMDOCK_UNIDOCK", raising=False)
+
+    recipe = unidock.unidock_recipe()
+    assert recipe.commands == () and locate(recipe) == (MISSING, "")
+    assert recipe.prefix.endswith("docking/unidock/1.2.0-amdock.1")
+
+    monkeypatch.setenv("AMDOCK_UNIDOCK", str(stock))  # chosen on purpose
+    assert locate(unidock.unidock_recipe()) == (READY, str(stock))
