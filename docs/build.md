@@ -38,12 +38,19 @@ after conformer generation when both are enabled.
 Choose a method and, for methods that predict protonation states, a **pH**:
 
 - **Dimorphite-DL** assigns a single pH-dependent state using protonation rules.
+  It is the fast choice for large libraries. Its rules treat each group on its
+  own, so it often deprotonates phenols and protonates both nitrogens of a
+  piperazine; check the molecules you keep with pKasso.
 - **OpenBabel** performs pH-dependent protonation through its command-line tool.
 - **pKasso** selects the most probable state at the chosen pH. Choose
   **MolGpKa (fast)** or **MolGpKa + Uni-pKa (precise)**, set the thread count,
   and optionally request a GPU for the mixed model.
 - **Explicit Hs (RDKit)** adds hydrogens while preserving the current charge
   states. The pH control is disabled for this method.
+
+A ligand that already has a 3D structure keeps its coordinates and its
+stereochemistry: protonation only adds hydrogens and changes charges. Enable
+3D generation to build new coordinates instead.
 
 These operations retain one state per molecule rather than adding separate
 records for alternative protonation microstates. OpenBabel and pKasso report

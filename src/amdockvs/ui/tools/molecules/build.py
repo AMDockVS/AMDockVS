@@ -199,7 +199,8 @@ class MoleculeBuildWidget(QWidget):
         status_layout.addWidget(self.protonation_settings_button)
         status_layout.addStretch(1)
         dimorphite_note = _WrappingHint(
-            "Rule-based, pH-aware single-state assignment. Ambiguous microstates are not retained.", small
+            "Rule-based, pH-aware single-state assignment. Ambiguous microstates are not retained. Often "
+            "deprotonates phenols and doubly protonates piperazines: check hits with pKasso.", small
         )
         openbabel_note = _WrappingHint("Fast pH-aware protonation through the OpenBabel command-line tool.", small)
         pkasso_note = _WrappingHint(
