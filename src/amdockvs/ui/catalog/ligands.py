@@ -85,7 +85,6 @@ class LigandWidget(StrataMoleculeWidget):
         super().__init__(
             runtime=runtime,
             config=config or _ligand_table_config(runtime=runtime, window=lambda: self.window()),
-            browse_library=config is None,
             show_locations=config is None,
             empty_text="Open or create a project to inspect ligands.",
             parent=parent,

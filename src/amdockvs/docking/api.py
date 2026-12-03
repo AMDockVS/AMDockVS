@@ -12,11 +12,10 @@ from ms_flow.payloads import scratch_file
 from ms_flow.selection import Selection
 
 import amdockvs.docking.results.repository as results_repo
-from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, app_config, batch_size_for
+from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, app_config, auto_chunk_size, batch_size_for
 from amdockvs.core.constants import (
     DEFAULT_LOCAL_CPU_EXECUTOR,
     DEFAULT_VINA_COMMAND,
-    SHARDS_PRIORITY,
 )
 from amdockvs.docking.repository import (
     count_entity_rows,
@@ -63,37 +62,21 @@ from amdockvs.docking.results.jobs import (
     diagram_job,
     interactions_job,
 )
-from amdockvs.docking.protocols import DockingProtocolMetadata
 from amdockvs.docking.rescore_jobs import RescoreJobParams, rescore_job
 from amdockvs.docking.rerun import (
     check_protocol_conflict, clear_previous_docking, resolved_protocol, stored_protocol_hash)
-from amdockvs.docking.shard_jobs import (
-    DockShardsJobParams,
-    TopNJobParams,
-    dock_shards_job,
-    recover_ranked_hits,
-    recoverable_ranked_runs,
-    select_hits as select_shard_hits,
-    shard_top_n_job,
-)
-from amdockvs.molecules.storage import has_shards
 from amdockvs.docking.campaign import (
-    DockCampaignParams, dock_rows_campaign, dock_shards_campaign, drop_transport, pack_params, pack_rows_job,
+    dock_rows_campaign, drop_transport, pack_params, pack_rows_job,
     packed_manifest, transport_folder,
 )
-from amdockvs.screening.materialize import PAYLOAD_LIGHT
-from amdockvs.docking.results.tables import receptor_progress
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
-    PrepareLigandShardsJobParams,
-    _shards_to_prepare,
-    prepare_ligand_shards_job,
     prepare_ligands_job,
     prepare_receptors_job,
 )
 from amdockvs.core.normalize import PathLike
 from amdockvs.molecules.scopes import MoleculeScope, is_molecule_scope, scope_payload
-from amdockvs.binding_sites.repository import active_site as _active_site, active_sites, site_payload
+from amdockvs.binding_sites.repository import active_sites, site_payload
 from amdockvs.docking.residues import residues_in_box
 from amdockvs.core.payloads import molecule_payload_id, read_structure
 from amdockvs.io.formats import as_pdb
@@ -212,66 +195,6 @@ class DockingAPI:
         older project's hash for an unchanged configuration), without checking for a conflict."""
         return stored_protocol_hash(
             self._project_db(), program=self.get_program_spec(program), protocol_hash=str(protocol_hash or ""))
-
-    def live_campaign_progress(
-        self,
-        *,
-        job_ids: list[str] | tuple[str, ...] = (),
-        receptor_ids: list[int] | tuple[int, ...] = (),
-        protocol_hash: str = "",
-    ) -> dict[int, dict[str, Any]]:
-        """Ligands/docked/state of these receptors for one program ("" = summed over all)."""
-        self.runtime._require_active_project()
-        # ponytail: the engine does not list the chunks a job has in flight, so the totals count
-        # what is written; `job_ids` comes back when it does.
-        cells = receptor_progress(self.runtime.workspace.project_db, receptor_ids, protocol_hash)
-        return {receptor_id: {**values, "docked": values.pop("progress")} for receptor_id, values in cells.items()}
-
-    def recoverable_ranked_runs(self) -> list[dict[str, Any]]:
-        """Interrupted top-N campaigns recoverable from completed result shards."""
-        self.runtime._require_active_project()
-        return recoverable_ranked_runs(self.runtime.workspace.project_db)
-
-    def select_hits(
-        self,
-        *,
-        run_id: str,
-        protocol_hash: str,
-        filters: dict[str, Any] | None = None,
-        top_n: int,
-    ) -> list[dict[str, Any]]:
-        """Select a recomputable Top-N from the durable HTP result dataset."""
-        from amdockvs.docking.results.repository import find_docking_run
-        from amdockvs.screening.campaign import target_keys
-
-        self.runtime._require_active_project()
-        project_db = self.runtime.workspace.project_db
-        run = find_docking_run(project_db, run_id=run_id, engine="", run_kind="screening",
-                               protocol_hash=protocol_hash)
-        return select_shard_hits(
-            project_db,
-            keys=target_keys(project_db, [run or 0]),
-            filters=filters,
-            top_n=top_n,
-        )
-
-    def recover_ranked_hits(
-        self,
-        *,
-        run_id: str,
-        protocol_hash: str,
-        top_n: int,
-        threshold: float = 0.0,
-    ) -> dict[str, int]:
-        """Materialize the best available N without submitting docking work."""
-        self.runtime._require_active_project()
-        return recover_ranked_hits(
-            self.runtime,
-            run_id=run_id,
-            protocol_hash=protocol_hash,
-            top_n=top_n,
-            threshold=threshold,
-        )
 
     def preparation_summary(
             self,
@@ -503,7 +426,7 @@ class DockingAPI:
             program: str = VINA_PROGRAM.key,
             ligands: MoleculeSetRef | MoleculeScope | Selection[MoleculeRecord] | int | None = None,
             ligand_set: MoleculeSetRef | MoleculeScope | int | None = None,
-            batch_size: int | None = None,  # None -> settings (batch_sizes.ligand)
+            batch_size: int | None = None,  # None -> automatic from the scope size
             force: bool = False,
             executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
             depends_on: list[str] | None = None,
@@ -516,15 +439,6 @@ class DockingAPI:
         program_spec = self.get_program_spec(program)
         if not program_spec.requires_ligand_preparation:
             raise ValueError(f"Docking program '{program_spec.key}' does not require ligand preparation.")
-        if ligand_set is None:
-            self.runtime._require_active_project()
-            if has_shards(self.runtime.workspace.project_db, include_pending=True):
-                return self.prepare_ligand_shards(
-                    program=program_spec.key,
-                    force=force,
-                    executor_name=executor_name,
-                    depends_on=depends_on,
-                )
         # In a deferred pipeline (workflow) prepare is submitted up-front to WAIT for the 3D job,
         # so a submit-time has_3d gate would always fail — pass check_required=False to skip it;
         # the prepare job's chunk build runs after its dependencies and sees the 3D ligands.
@@ -549,6 +463,11 @@ class DockingAPI:
             self.runtime, ligand_set, name="prepare_ligands_input")
         ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
         ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
+        if not batch_size:
+            batch_size = auto_chunk_size(count_entity_rows(
+                self.runtime.workspace.project_db, entity_kind="ligand", engine=program_spec.preparation_engine,
+                set_id=None if ligand_set_ref is None else int(ligand_set_ref.id), filters=ligand_filters,
+            ))
         params = PreparationJobParams(
             batch_size=batch_size,
             ligand_set_id=None if ligand_set_ref is None else int(ligand_set_ref.id),
@@ -561,197 +480,6 @@ class DockingAPI:
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
-        )
-
-    def prepare_ligand_shards(
-            self,
-            *,
-            program: str = VINA_PROGRAM.key,
-            force: bool = False,
-            file_ids: list[int] | None = None,
-            executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
-            depends_on: list[str] | None = None,
-    ) -> str:
-        """`prepare_ligands` for a sharded library: the unit of work is a shard, not a row.
-
-        `file_ids` narrows it to the shards of those library files (the Shards table selection);
-        None = every file. One shard is one task.
-        """
-        self.runtime._require_active_project()
-        program_spec = self.get_program_spec(program)
-        if not program_spec.requires_ligand_preparation:
-            raise ValueError(f"Docking program '{program_spec.key}' does not require ligand preparation.")
-        if not program_spec.supports_shards:
-            raise ValueError(f"Docking program '{program_spec.key}' does not support sharded libraries.")
-        params = PrepareLigandShardsJobParams(
-            engine=program_spec.preparation_engine,
-            force=force,
-            file_ids=None if file_ids is None else [int(value) for value in file_ids],
-            run=uuid4().hex[:12],
-        )
-        # Listed once: the job's chunks, and the ligands they hold for the monitor's rate.
-        sizes = [int(row["n_records"]) for row in _shards_to_prepare(params, {"project_db": self._project_db()})]
-        job_id = self.runtime.submit_job(
-            prepare_ligand_shards_job,
-            params=params.model_dump(mode="python"),
-            executor_name=executor_name,
-            depends_on=depends_on,
-            priority=SHARDS_PRIORITY,
-            total_chunks=max(1, len(sizes)),
-        )
-        if sizes:  # ponytail: a shard counts as the mean of them when it ends; exact at the end
-            self.runtime.track_chunk_items(job_id, sum(sizes), -(-sum(sizes) // len(sizes)), unit="ligands")
-        return job_id
-
-    def run_shards(
-            self,
-            *,
-            program: str = VINA_PROGRAM.key,
-            receptor_set: MoleculeSetRef | MoleculeScope | int | None = None,
-            hit_threshold: float,
-            hit_cap: int,
-            output_dir: PathLike | None = None,
-            exhaustiveness: int = 8,
-            num_modes: int = 9,
-            box_center: tuple[float, float, float] | None = None,
-            box_size: tuple[float, float, float] | None = None,
-            scoring_function: str = "vina",
-            vina_command: str = DEFAULT_VINA_COMMAND,
-            vina_cpu: int = 1,
-            seed: int = 0,
-            spacing: float = 0.375,
-            energy_range: float = 3.0,
-            min_rmsd: float = 1.0,
-            run_id: str | None = None,
-            protocol_metadata: dict | None = None,
-            engine_config: dict[str, Any] | None = None,
-            executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
-            depends_on: list[str] | None = None,
-            skip_existing: bool = True,
-            payload: str = PAYLOAD_LIGHT,
-            check_required: bool = True,
-            selected_from_receptor_id: int | None = None,
-            selected_top_n: int | None = None,
-            replace_existing: bool = False,
-            off_target_set: MoleculeSetRef | MoleculeScope | int | None = None,
-    ) -> str:
-        """`run` for a sharded library: the campaign, with the gate that makes it end.
-
-        No ligand scope — the library is the inventory of prepared shards. When the run ends, the
-        best `hit_cap` ligands per receptor that pass the `hit_threshold` prefilter become rows;
-        both are required, not defaulted: a campaign without them writes back everything it
-        scored, which is the failure mode `htpvs` exists to prevent. A dependent off-target
-        stage sets `selected_from_receptor_id`; its deferred chunker reads that receptor's
-        durable Top-N and extracts only those records from the source shards.
-
-        On a cluster's queue (`executor_name` of kind `queue`) the whole of it is one job of the
-        queue (`amdockvs.docking.campaign`): with `off_target_set`, the best `hit_cap` of the one
-        receptor of `receptor_set` are docked against those receptors there too, and no
-        dependent stage is submitted here.
-        """
-        self.runtime._require_active_project()
-        queue = self.runtime.is_queue(executor_name)
-        if off_target_set is not None and not queue:
-            raise ValueError("off_target_set is for a cluster's queue; here the off-target stage is its own run "
-                             "(selected_from_receptor_id).")
-        if queue and (depends_on or selected_from_receptor_id is not None):
-            raise ValueError("A campaign on a cluster's queue runs its off-target stage itself: use off_target_set.")
-        if selected_top_n is not None and selected_from_receptor_id is None:
-            raise ValueError("selected_top_n requires selected_from_receptor_id.")
-        if selected_from_receptor_id is not None and not str(run_id or "").strip():
-            raise ValueError("Off-target selection requires the reference run_id.")
-        if (box_center is None) ^ (box_size is None):
-            raise ValueError("docking.run requires both box_center and box_size when either one is provided.")
-        if box_center is not None and (problem := box_error(box_center, box_size)) is not None:
-            raise ValueError(problem)
-        program_spec = self.get_program_spec(program)
-        if not program_spec.supports_shards:
-            raise ValueError(f"Docking program '{program_spec.key}' does not support sharded libraries.")
-        knobs = dict(
-            exhaustiveness=exhaustiveness,
-            num_modes=num_modes,
-            scoring_function=scoring_function,
-            vina_command=vina_command,
-            vina_cpu=vina_cpu,
-            seed=seed,
-            spacing=spacing,
-            energy_range=energy_range,
-            min_rmsd=min_rmsd,
-        )
-        resolved_engine_config = _validated_engine_config(program_spec, engine_config, **knobs)
-        protocol_metadata = self.check_protocol(
-            program=program_spec.key, engine_config=resolved_engine_config,
-            protocol_metadata=protocol_metadata, replace_existing=replace_existing,
-        )
-        reset_results = replace_existing and check_protocol_conflict(
-            self.runtime.workspace.project_db, program=program_spec, protocol=protocol_metadata, replace_existing=True,
-        )
-        if reset_results and selected_from_receptor_id is not None:
-            raise ValueError("Changing docking configuration requires rerunning the reference stage before off-target docking.")
-        receptor_set_ref = self._set_ref(receptor_set, name="docking_receptor_input")
-        receptor_scope = scope_payload(receptor_set) if is_molecule_scope(receptor_set) else {}
-        receptor_filters = self._program_scope_filters(receptor_scope, role="receptor", program=program_spec)
-        params = DockShardsJobParams(
-            output_dir=self._output_dir(output_dir),
-            engine=program_spec.docking_engine,
-            preparation_engine=program_spec.preparation_engine,
-            receptor_set_id=None if receptor_set_ref is None else int(receptor_set_ref.id),
-            receptor_filters=receptor_filters,
-            box_center=box_center,
-            box_size=box_size,
-            **_engine_fields(resolved_engine_config, knobs),
-            run_id=str(run_id or uuid4().hex),
-            protocol_metadata=DockingProtocolMetadata.from_mapping(protocol_metadata or {}),
-            engine_config=resolved_engine_config,
-            hit_threshold=float(hit_threshold),
-            hit_cap=int(hit_cap),
-            payload=str(payload),
-            selected_from_receptor_id=selected_from_receptor_id,
-            selected_top_n=(int(selected_top_n) if selected_top_n is not None else int(hit_cap)),
-            skip_existing=skip_existing,
-            check_required=check_required,
-        )
-        if reset_results:
-            if check_required and not depends_on:
-                dock_shards_job.count_chunks(
-                    params.model_dump(mode="python"), config={"project_db": self.runtime.workspace.project_db},
-                )
-            clear_previous_docking(self.runtime.workspace.project_db, program=program_spec)
-        cpu = program_spec.resource_requirements(resolved_engine_config)["cpu_required"]
-        if queue:
-            off_ref = self._set_ref(off_target_set, name="docking_off_target_input")
-            off_scope = scope_payload(off_target_set) if is_molecule_scope(off_target_set) else {}
-            campaign_params = DockCampaignParams(
-                **params.model_dump(mode="python"),
-                off_receptor_set_id=None if off_ref is None else int(off_ref.id),
-                off_receptor_filters=self._program_scope_filters(off_scope, role="receptor", program=program_spec)
-                if off_target_set is not None else {},
-                cpu_required=cpu,
-                executor=str(executor_name),
-            )
-            return self.runtime.submit_campaign(dock_shards_campaign, params=campaign_params.model_dump(mode="python"),
-                                                executor_name=executor_name, priority=SHARDS_PRIORITY)
-        docking = self.runtime.submit_job(
-            dock_shards_job,
-            queue_behind="docking",
-            params=params.model_dump(mode="python"),
-            executor_name=executor_name,
-            depends_on=depends_on,
-            priority=SHARDS_PRIORITY,
-            cpu_required=cpu,
-        )
-        if selected_from_receptor_id is not None:  # an off-target stage streams its hits
-            return docking
-        # The Top-N, chained: it starts once the docking completed, and its end is the run's. Its
-        # id is the run's, so whoever waits for it waits for the hits.
-        return self.runtime.submit_job(
-            shard_top_n_job,
-            params=TopNJobParams(run_id=params.run_id, engine=params.engine,
-                                 protocol_hash=str(params.protocol_metadata.hash or ""), hit_cap=params.hit_cap,
-                                 hit_threshold=params.hit_threshold, payload=params.payload).model_dump(mode="python"),
-            executor_name=DEFAULT_LOCAL_CPU_EXECUTOR,
-            depends_on=[docking],
-            priority=SHARDS_PRIORITY,
         )
 
     def prepare_receptors(
@@ -1246,21 +974,18 @@ class DockingAPI:
             compute_interactions: bool = False,
             hit_threshold: float | None = None,
             hit_cap: int = 0,
-            payload: str = PAYLOAD_LIGHT,
             selected_from_receptor_id: int | None = None,
             selected_top_n: int | None = None,
             selected_max_score: float | None = None,
             replace_existing: bool = False,
     ) -> str:
-        """Run docking over the active library, selecting its row or shard adapter.
+        """Run docking over ligands (None = every ligand) against receptors.
 
-        ``hit_threshold``/``hit_cap`` are optional for materialized rows and mandatory for a
-        sharded library, where returning every scored molecule would defeat the storage model.
+        ``hit_threshold``/``hit_cap`` optionally stop the run once that many hits are found.
         ``compute_interactions`` finds each pose's interactions in the chunk that docked it.
         An off-target stage sets ``selected_from_receptor_id``/``selected_top_n``: the other
         receptors dock only that receptor's Top-N ligands, read when the job starts — so it
-        `depends_on` the target's job. Over rows, ``selected_max_score`` keeps only those at
-        or below it (a sharded library uses ``hit_threshold`` for that).
+        `depends_on` the target's job. ``selected_max_score`` keeps only those at or below it.
         """
         if selected_top_n is not None and selected_from_receptor_id is None:
             raise ValueError("selected_top_n requires selected_from_receptor_id.")
@@ -1284,37 +1009,6 @@ class DockingAPI:
             energy_range=energy_range,
             min_rmsd=min_rmsd,
         )
-        if ligand_set is None and has_shards(self.runtime.workspace.project_db, include_pending=True):
-            if hit_threshold is None or int(hit_cap) <= 0:
-                raise ValueError(
-                    "docking.run over a sharded library requires hit_threshold and hit_cap."
-                )
-            if compute_interactions:
-                raise ValueError(
-                    "compute_interactions is not available during sharded docking; compute "
-                    "interactions after hits have been materialized."
-                )
-            return self.run_shards(
-                program=program,
-                receptor_set=receptor_set,
-                hit_threshold=float(hit_threshold),
-                hit_cap=int(hit_cap),
-                output_dir=output_dir,
-                box_center=box_center,
-                box_size=box_size,
-                **knobs,
-                run_id=run_id,
-                protocol_metadata=protocol_metadata,
-                engine_config=engine_config,
-                executor_name=executor_name,
-                depends_on=depends_on,
-                skip_existing=skip_existing,
-                payload=payload,
-                check_required=check_required,
-                selected_from_receptor_id=selected_from_receptor_id,
-                selected_top_n=selected_top_n,
-                replace_existing=replace_existing,
-            )
         if selected_from_receptor_id is not None and not selected_top_n:
             raise ValueError("An off-target stage over ligand rows requires selected_top_n.")
         if hit_cap and hit_threshold is None:

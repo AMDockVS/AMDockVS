@@ -21,7 +21,7 @@ from amdockvs.ui.registry import (
 )
 from amdockvs.ui.resources.icons import icon as load_icon
 from ms_components.ms_dockwidget.widget import Region
-from amdockvs.ui.view_ids import SHARDS_VIEW_ID, WORKFLOW_VIEW_ID
+from amdockvs.ui.view_ids import WORKFLOW_VIEW_ID
 
 
 class ViewCoordinator:
@@ -182,13 +182,6 @@ class ViewCoordinator:
         self.w.dock_manager.left_toolbar.layout().insertWidget(0, ToolbarSeparator())
 
     def sync_catalog_availability(self) -> None:
-        """Show the container inventory when the project has a screening collection."""
-        sharded, _ = self._library_shape()
-        action = self.catalog_actions.get(SHARDS_VIEW_ID)
-        if action is not None:
-            action.setVisible(sharded)
-            if not sharded:
-                self.w.central_widget.close_view(SHARDS_VIEW_ID)
         self._sync_contextual_chrome()
 
     def _sync_contextual_chrome(self) -> None:
@@ -209,19 +202,6 @@ class ViewCoordinator:
             return bar.addWidget(widget)
 
         return pad(), bar.addSeparator(), pad()
-
-    def _library_shape(self) -> tuple[bool, int]:
-        """`(library is sharded, any ligand row exists)` — two one-row lookups.
-
-        ponytail: read on every badge sync (project open + end of each job) rather than cached;
-        both flip exactly when a job finishes, which is when this runs.
-        """
-        if not self.w._has_active_project():
-            return False, 0
-        try:
-            return self.w.runtime.molecules.library_shape()
-        except Exception:  # noqa: BLE001 - a project that cannot be read shows the plain bar
-            return False, 0
 
     def _add_data_action(self, bar, label: str, view_id: str, icon_name: str, before=None):
         action = QAction(load_icon(icon_name), label, bar)

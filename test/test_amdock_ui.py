@@ -42,7 +42,6 @@ from amdockvs.ui.view_ids import (
     PREP_STATUS_VIEW_ID,
     RECEPTOR_VIEW_ID,
     REDOCKING_VIEW_ID,
-    SHARDS_VIEW_ID,
 )
 
 
@@ -748,51 +747,6 @@ def _pump_until(app, condition, timeout_s: float = 30.0) -> None:
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_preparing_ligands_without_3d_offers_to_generate_it(tmp_path, monkeypatch):
-    """SMILES ligands have no coordinates. Preparation used to stop there with an API hint; it
-    now asks, and one answer generates the 3D and prepares behind it."""
-    pytest.importorskip("ms_adtools")
-    _patch_fake_home(monkeypatch, tmp_path / "home")
-    monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
-    app = QApplication.instance() or QApplication(["amdockvs-ui"])
-    window = None
-    runtime = AMDockVSRuntime()
-    try:
-        runtime.create_project(name="no3d", folder=tmp_path / "no3d", description="prepare without 3D")
-        smiles = tmp_path / "ligands.smi"
-        smiles.write_text("CCO a\nCCN b\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_molecules([smiles], primary_role="ligand", molecule_kind="small_molecule",
-                                                            batch_size=4, executor_name="thread"), timeout_s=120)
-        window = AMDockVSMainWindow(runtime=runtime)
-        window.show()
-        studio = window.tools.open_tool(DOCKING_VIEW_ID)
-        studio.stepper.set_current_index(1)
-        app.processEvents()
-
-        asked = []
-        monkeypatch.setattr(studio, "_ask_missing_3d", lambda count: asked.append(count) or "")
-        studio._prepare_ligands()  # cancelled: nothing is submitted, the step stays
-        _pump_until(app, lambda: asked)  # the submit runs off the GUI thread
-        assert asked == [2] and not studio.ligand_prep_jobs.job_ids and studio.stepper.current_index == 1
-
-        monkeypatch.setattr(studio, "_ask_missing_3d", lambda count: "generate")
-        studio._prepare_ligands()
-        _pump_until(app, lambda: studio.stepper.current_index == 2)
-        job_ids = list(studio.ligand_prep_jobs.job_ids)
-        assert len(job_ids) == 2  # the 3D job, then the preparation waiting for it
-        runtime.wait_for_jobs(job_ids, timeout_s=180)
-        assert [str(runtime.get_job_status(job_id).status).lower().rsplit(".", 1)[-1] for job_id in job_ids] == [
-            "completed", "completed"]
-        scope = studio._prep_ligand_scope()
-        state = studio.readiness_service.preparation(scope, role_type="ligand", engine="ad4")
-        assert (state.ready, state.failed) == (2, 0)
-    finally:
-        if window is not None:
-            window.close()
-        runtime.shutdown()
-
-
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_prep_status_role_swaps_the_page_in_place(tmp_path, monkeypatch):
     """Ligand/receptor prep status is one registered view with a page per table
     (`ligand_preps`, `receptor_preps`): the studio step swaps the page."""
@@ -849,79 +803,34 @@ def test_ui_is_locked_until_a_project_is_open(tmp_path, monkeypatch):
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_prepare_ligands_from_table_and_shards(tmp_path, monkeypatch):
-    """A project with rows and shards prepares from either store or both, and the Shards
-    selection narrows the shard job. The rows are general: shards don't make them reference."""
-    from amdockvs.models import ImportBatch
-    from catalog_seed import seed_library
-
+def test_prepare_ligands_submits_granular_jobs(tmp_path, monkeypatch):
+    """Prepare submits the per-molecule job over the scope, chunk size left automatic."""
     _patch_fake_home(monkeypatch, tmp_path / "home")
     monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
     app = QApplication.instance() or QApplication(["amdockvs-ui"])
     window = None
     runtime = AMDockVSRuntime()
     try:
-        runtime.create_project(name="two_stores", folder=tmp_path / "two_stores", description="rows and shards")
+        runtime.create_project(name="granular", folder=tmp_path / "granular", description="one mode")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\n", encoding="utf-8")
         runtime.wait_for_jobs(runtime.loader.load_molecules([smiles], primary_role="ligand", molecule_kind="small_molecule",
                                                             batch_size=4, executor_name="thread"), timeout_s=120)
-        with runtime.workspace.project_db.get_session() as session:
-            batch = ImportBatch(source="library.smi", quick_hash="x", format="smiles", kind="shards")
-            session.add(batch)
-            session.commit()
-            batch_id = int(batch.id)
-        file_ids = [seed_library(runtime.workspace.project_db, tmp_path, scope=batch_id, records=10, name=f"s{index}")[0]
-                    for index in range(2)]
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
-        assert window.central_widget.open_view(SHARDS_VIEW_ID) is not None  # a project with shards opens on them too
         studio = window.tools.open_tool(DOCKING_VIEW_ID)
         studio.stepper.set_current_index(1)
         studio.refresh()
         app.processEvents()
 
-        assert not studio.ligand_source_section.isHidden() and studio.ligand_sources.boxes["rows"].isEnabled()
-        assert studio._ligand_sources() == {"rows", "shards"}  # both stores by default
-        window.selection.set("shard", file_ids[:1])
-        deadline = time.monotonic() + 10
-        while "1 selected" not in studio.ligand_sources.counts["shards"].text() and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert "2 shard(s)" in studio.ligand_sources.counts["shards"].text()
-        assert "1 selected" in studio.ligand_sources.counts["shards"].text()
-        assert "2 ligand(s)" in studio.ligand_sources.counts["rows"].text()
-        headline = studio.ligand_bar.headline.text()  # the bar counts both stores
-        assert "2 ligand(s) in the table" in headline and "2 shard(s)" in headline and "20 molecule(s)" in headline
-
         calls = []
-        monkeypatch.setattr(runtime.docking, "prepare_ligand_shards",
-                            lambda **kw: calls.append(("shards", kw.get("file_ids"), kw.get("depends_on"))) or "shard-job")
         monkeypatch.setattr(runtime.docking, "prepare_ligands",
-                            lambda **kw: calls.append(("rows", None)) or "row-job")
+                            lambda **kw: calls.append(("rows", kw.get("batch_size"))) or "row-job")
         monkeypatch.setattr(studio.ligand_prep_jobs, "follow", lambda jobs, **_kw: calls.append(("follow", [j[1] for j in jobs])))
         studio._prepare_ligands()
         _pump_until(app, lambda: calls and calls[-1][0] == "follow")
-        # The table first, then the shards, waiting on it: one job after the other.
-        assert calls == [("rows", None), ("shards", file_ids[:1], None), ("follow", ["row-job", "shard-job"])]
-
-        # Preview & Run counts both stores too: the boxes are the experiment's choice.
-        studio.stepper.set_current_index(3)
-        deadline = time.monotonic() + 10
-        while "shard(s) prepared" not in studio.req_ligands_count.text() and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert "0 / 2 shard(s) prepared" in studio.req_ligands_count.text()
-        assert "/ 2 prepared" in studio.req_ligands_count.text()  # the table's two ligands
-
-        # A workflow step keeps the same boxes: with only Shards ticked it prepares only shards.
-        import amdockvs.ui.tools.workflow_panel as workflow_panel
-        saved = []
-        monkeypatch.setattr(workflow_panel, "save_to_workflow", lambda *_a, submit, **_kw: saved.append(submit))
-        studio.ligand_sources.boxes["rows"].setChecked(False)
-        studio._save_prepare_ligands_to_workflow()
-        calls.clear()
-        assert saved[-1](runtime)[-1] == "shard-job" and calls == [("shards", file_ids[:1], None)]
+        assert calls[:-1] and set(calls[:-1]) == {("rows", None)}
+        assert set(calls[-1][1]) == {"row-job"}
     finally:
         if window is not None:
             window.close()

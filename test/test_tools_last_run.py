@@ -83,7 +83,6 @@ def test_build_reopens_on_its_last_ligand_run(project):
     assert build.ligand_embed_method.currentData() == "sretkdgv3" and build.ligand_embed_attempts.value() == 3
     assert build.ligand_random_seed.value() == 42
     assert build.ligand_forcefield.currentData() == "uff" and build.ligand_max_iters.value() == 300
-    assert build.batch_size_ligands.value() == 64
 
 
 def test_build_reopens_each_protein_step_on_its_last_run(project):
@@ -173,24 +172,6 @@ def test_diversity_reopens_on_its_last_cluster_not_on_a_preview(project):
     threshold = diversity._method_widgets["bitbirch"]["threshold"]
     assert threshold.value() == 0.5 and diversity._cluster_params()["threshold"] == 0.5
     assert diversity.radius_spin.value() == 3 and diversity.nbits_spin.value() == 1024
-
-
-def test_a_run_over_table_and_shards_keeps_what_only_the_table_takes(project):
-    from amdockvs.chemistry.jobs import (
-        LigandChemistryJobParams, ShardChemistryJobParams, ligand_chemistry_job, shard_chemistry_job)
-
-    protonate = ["protonate", {"method": "openbabel", "ph": 6.8}]
-    table = [protonate, ["generate_3d", {"random_seed": 11, "method": "etkdgv3", "attempts": 1}],
-             ["conformers", {"num_conformers": 3, "random_seed": 11, "prune_rms_thresh": 0.7}]]
-    shards = [protonate, ["generate_3d", {"random_seed": 11, "method": "etkdgv3", "attempts": 1}]]
-    # One Run: the table's job first, the shards' last (MoleculeBuildWidget._cfg_build_ligands).
-    _submit(project, ligand_chemistry_job,
-            LigandChemistryJobParams(operation=table, batch_size=7).model_dump(mode="python"))
-    _submit(project, shard_chemistry_job, ShardChemistryJobParams(operation=shards).model_dump(mode="python"))
-    build = _build(project)
-    assert build.ligand_conformers_section.isChecked() and build.ligand_num_conformers.value() == 3
-    assert build.ligand_prune_rms.value() == 0.7 and build.batch_size_ligands.value() == 7
-    assert build.ligand_protonation_ph.value() == 6.8 and build.ligand_random_seed.value() == 11
 
 
 def test_an_open_preview_pile_wins_whole_and_the_next_preview_extends_it(project):

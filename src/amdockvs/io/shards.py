@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from ms_flow.core.data.shard import SUFFIX, Group, PartWriter
+from ms_flow.core.data.shard import SUFFIX
 from amdockvs.core.constants import ShardKind
 
 from amdockvs.io.parsers import iter_record_span
@@ -54,24 +54,20 @@ def payload_kind_for(input_format: str) -> int:
 
 FORMAT_FOR_KIND = {kind: fmt for fmt, kind in _PAYLOAD_KIND.items()}
 
-# A library molecule is (import batch, record id), and a run over the library that needs one int
-# per molecule (a fingerprint matrix, a prediction file) packs the pair into one int64.
-# ponytail: record ids below 2**32 per batch; a molecule row id never reaches 2**32, which is
-# what `is_shard_key` tells the two apart by.
-_RECORD_BITS = 32
+# A library record has a local id (its position in its import, the `id` column of its shard) and
+# a project-wide one: the import's ranges (`ms_flow.strata.reserve`) map one to the other, from the
+# same sequence the molecules take theirs from. So one int tells a library record from a molecule,
+# and the project-wide id is what a table, a set, a fingerprint matrix or a prediction file keeps.
 
 
-def shard_key(import_batch_id: int | None, record_id: int) -> int:
-    return (int(import_batch_id or 0) << _RECORD_BITS) | int(record_id)
+def library_id(ranges, local_id: int) -> int:
+    """The project-wide id of a record, from its import's ranges (`RecordRanges.for_scope`)."""
+    from ms_flow.strata import record_id
 
-
-def split_shard_key(key: int) -> tuple[int, int]:
-    """`(import_batch_id, record_id)`; the record id is the molecule's `source_index`."""
-    return int(key) >> _RECORD_BITS, int(key) & ((1 << _RECORD_BITS) - 1)
-
-
-def is_shard_key(key: int) -> bool:
-    return int(key) >> _RECORD_BITS > 0
+    found = record_id(tuple(ranges), int(local_id))
+    if found is None:
+        raise KeyError(f"library record {local_id} has no project-wide id")
+    return found
 
 
 def shard_number(row: Any) -> int | None:
@@ -81,13 +77,6 @@ def shard_number(row: Any) -> int | None:
     get = row.get if isinstance(row, Mapping) else (lambda key: getattr(row, key, None))
     number = get("shard_index")
     return None if number is None else int(number)
-
-
-def shard_file_name(path: str | Path, shard: int | None = None) -> str:
-    """The name of a file made from one shard (its prepared twin, a step's output): the source's
-    own for a whole-file shard, ``<stem>.<shard number><suffix>`` for one of the many in a file."""
-    path = Path(path)
-    return path.name if shard is None else f"{path.stem}.{int(shard)}{path.suffix}"
 
 
 def mol_from_record(raw: str, input_format: str):
@@ -312,7 +301,7 @@ def _stored_record(mol, stored_format: str) -> str:
 # Ids a record may take: its own and its fragments' (ordinal * F + k). F = 1 without fan-out.
 FAN_OUT = 8
 STRATA_BLOCK = 65_536  # Local positions reserved when an input grows beyond its estimate.
-_ID_LIMIT = 1 << _RECORD_BITS  # a record id fits the low half of `shard_key`
+_ID_LIMIT = 1 << 32  # local ids of one import (the project-wide ones are int64)
 
 
 def fan_out(prefilter) -> int:
@@ -320,14 +309,19 @@ def fan_out(prefilter) -> int:
 
 
 def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[str, Any]]:
-    """One span of a source file -> one part of shards, written here; its receipt goes back.
+    """One span of a source file -> one part of molecule rows, written here; its receipt goes back.
 
-    ``payload["part"]``: where (``dir``), as what (``id``, ``generation_id``) and how big
-    (``shard_records`` source records a shard). A shard covers ``shard_records`` ordinals from
-    the span's start, so its range never depends on the filter. More than F molecules from one
-    record: the record is a drop with its reason, the import goes on.
+    ``payload["part"]``: where (``dir``), as what (``id``, ``role``, ``generation_id``), how big
+    (``shard_records`` rows a shard) and the import's id ranges (``ranges``: [start, stop, first
+    id] of its local ids, reserved by the feed). A row's project id is its local one (ordinal * F
+    + k) through those ranges, so it depends neither on task order nor on what a filter dropped.
+    More than F molecules from one record: the record is skipped, the import goes on.
     """
-    from ms_flow.core.data.catalog import SOURCE, file_row
+    from ms_flow.core.data.catalog import file_row
+    from ms_flow.strata import RecordRange, record_id
+
+    from amdockvs.core.vocab import MoleculeType, MoleculeUsageClass
+    from amdockvs.project.molecule_schema import ROLE_LIGAND, write_part
 
     payload = dict(payload)
     part = dict(payload.pop("part"))
@@ -336,44 +330,56 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
     if version is not None:
         verify_source_version(batch.file_path, version)
     width = fan_out(batch.prefilter)
-    spanned = batch.span_count > 0 and batch.span_offset >= 0
-    first = batch.span_first_index if spanned else None
-    end = batch.span_first_index + batch.span_count if spanned else None
-    if end is not None and end * width > _ID_LIMIT:
-        raise ValueError(_over_the_bits(batch.file_path, end, width))
+    if batch.span_count > 0 and batch.span_offset >= 0:
+        end = batch.span_first_index + batch.span_count
+        if end * width > _ID_LIMIT:
+            raise ValueError(_over_the_bits(batch.file_path, end, width))
     (group,) = filter_ligand_span(payload)
     if version is not None:
         verify_source_version(batch.file_path, version)
     records = group["records"]
     if not records:
         return []
-    if first is None:
-        first, end = records[0][0], records[-1][0] + 1
-        if end * width > _ID_LIMIT:
-            raise ValueError(_over_the_bits(batch.file_path, end, width))
-    size = max(1, int(part["shard_records"]))
-    path = Path(part["dir"]) / f".part-{uuid4().hex[:16]}{SUFFIX}"
+    fmt = group["input_format"]
+    scope = int(batch.import_batch_id)
+    ranges = tuple(RecordRange(scope, *map(int, item)) for item in part["ranges"])
+    mtype = str(batch.molecule_kind or MoleculeType.SMALL_MOLECULE)
+    rows, at = [], 0
+    while at < len(records):
+        ordinal = records[at][0]
+        texts = []
+        while at < len(records) and records[at][0] == ordinal:
+            texts.append(records[at][1])
+            at += 1
+        if len(texts) > width:  # ponytail: skipped uncounted; report a count when someone asks
+            continue
+        for k, text in enumerate(texts):
+            mid = record_id(ranges, ordinal * width + k)
+            if mid is None:
+                raise ValueError(f"{Path(batch.file_path).name}: record {ordinal} has no reserved id")
+            name, smiles = _record_name(text, fmt)
+            rows.append({
+                "id": mid, "name": name, "molecule_type": mtype, "usage_class": MoleculeUsageClass.GENERAL,
+                "role_mask": ROLE_LIGAND, "format": fmt, "record": text.encode("utf-8"),
+                "import_batch_id": scope, "source_index": ordinal, "n_atoms": 0, "has_3d": False,
+                "has_hs": False, "is_minimized": False, "conformer_count": 0, "excluded": False,
+                "exclusion_reason": "", "in_set": False, "extra_data_json": "{}", "smiles": smiles,
+                "inchikey": "",
+            })
+    path = Path(part["dir"]) / f".part-{uuid4().hex[:16]}.arrows"
     path.parent.mkdir(parents=True, exist_ok=True)
-    span = Group(base_id=first * width, slot_count=max(1, (end - first) * width), n_records=0, scope=None)
-    with PartWriter(path, kind=payload_kind_for(group["input_format"]), like=span, group_size=size * width,
-                    meta={"input_format": group["input_format"]}, scope=batch.import_batch_id) as writer:
-        at = 0
-        while at < len(records):
-            ordinal = records[at][0]
-            texts = []
-            while at < len(records) and records[at][0] == ordinal:
-                texts.append(records[at][1])
-                at += 1
-            if len(texts) > width:
-                writer.drop(ordinal * width, f"{len(texts)} molecules from one record, at most {width}")
-                continue
-            for k, text in enumerate(texts):
-                writer.add(ordinal * width + k, text.encode("utf-8"), source_index=ordinal)
-    receipt = file_row(path, part=str(part["id"]), role=SOURCE, generation_id=part["generation_id"])
-    receipt["import_batch_id"] = batch.import_batch_id
-    if "strata_capacity" in part and end * width > part["strata_capacity"]:
-        receipt["strata_stop"] = end * width
+    write_part(path, rows, molecule_type=mtype, shard_size=max(1, int(part["shard_records"])), scope=scope)
+    receipt = file_row(path, part=str(part["id"]), role=str(part["role"]), generation_id=part["generation_id"])
+    receipt["import_batch_id"] = scope
     return [receipt]
+
+
+def _record_name(text: str, fmt: str) -> tuple[str, str]:
+    """(name, smiles) read off a stored record's text, without parsing it."""
+    if fmt == FileFormat.SMILES:
+        tokens = text.strip().split(maxsplit=1)
+        return (tokens[1].strip() if len(tokens) > 1 else ""), (tokens[0] if tokens else "")
+    return text.split("\n", 1)[0].strip(), ""
 
 
 def _over_the_bits(path, records: int, width: int) -> str:
@@ -382,36 +388,45 @@ def _over_the_bits(path, records: int, width: int) -> str:
 
 
 class ShardImportWriter:
-    """The import's sink: the parts the workers wrote, committed into the generation's containers
-    (`ms_flow.sinks.CatalogWriter`), idempotent by part id. Holds no record.
+    """The import's sink: the parts the workers wrote, committed into the molecule containers of
+    their ``(version, role)`` (one `catalog.ContainerWriter` each), idempotent by part id. Holds
+    no row.
 
     A batch's `n_imported` is what its committed shards hold, read from the catalog when the job
     ends or stops: set, never added to, so a replay or a resume counts nothing twice.
     """
 
-    def __init__(self, *, project_db: Any, generation_id: int | None) -> None:
-        from ms_flow.sinks import CatalogWriter
-
-        self._project_db, self._generation_id = project_db, generation_id
-        self._sink = CatalogWriter(project_db)
+    def __init__(self, *, project_db: Any, generation_id: int | None, prefix: str = "") -> None:
+        self._project_db, self._generation_id, self._prefix = project_db, generation_id, prefix
+        self._writers: dict[tuple[int, str], Any] = {}
         self._batches: set[int] = set()
+        self._role: str | None = None
+        self.failed: list[str] = []
 
     def write(self, results: list) -> None:
-        receipts = [list(result or []) for result in results]
-        self._batches.update(int(r["import_batch_id"]) for group in receipts for r in group
-                             if r.get("import_batch_id") is not None)
-        extra = {}
-        for group in receipts:
-            for receipt in group:
-                if stop := receipt.get("strata_stop"):
-                    scope = int(receipt["import_batch_id"])
-                    extra[scope] = max(stop, extra.get(scope, 0))
-        if extra:
-            from ms_flow.strata import reserve
+        from ms_flow.core.data import catalog
 
-            for scope, stop in extra.items():
-                reserve(self._project_db, scope, stop, block_size=STRATA_BLOCK, limit=_ID_LIMIT)
-        self._sink.write([group for group in receipts if group])
+        from amdockvs.project.molecule_schema import ROLE_LIGAND
+        from amdockvs.project.strata_store import _molecule_index_summary
+
+        groups: dict[tuple[int, str], list[dict]] = {}
+        for result in results:
+            for receipt in list(result or []):
+                if receipt.get("import_batch_id") is not None:
+                    self._batches.add(int(receipt["import_batch_id"]))
+                groups.setdefault((int(receipt["generation_id"]), str(receipt["role"])), []).append(receipt)
+                self._role = str(receipt["role"])
+        for (version, role), receipts in groups.items():
+            writer = self._writers.get((version, role))
+            if writer is None:
+                writer = self._writers[(version, role)] = catalog.ContainerWriter(
+                    self._project_db, Path(receipts[0]["path"]).parent, generation_id=version, role=role,
+                    prefix=self._prefix, index_summary=_molecule_index_summary)
+            done = writer.commit_parts(receipts)
+            self.failed += [r["error"] for r in done if r.get("error")]
+            files = {catalog.split_shard_id(s)[0] for r in done for s in r.get("shards") or ()}
+            if files:
+                catalog.or_container_role_mask(self._project_db, files, ROLE_LIGAND)
 
     def handle(self, chunk_id: str, result: Any) -> None:
         self.write([result])
@@ -421,108 +436,42 @@ class ShardImportWriter:
 
     def flush(self) -> None:
         try:
-            self._sink.finish()
+            self.close()
+            if self.failed:
+                raise RuntimeError(f"{len(self.failed)} part(s) not committed, first: {self.failed[0]}")
         finally:
             self._count()
 
     def close(self) -> None:
         """What a stopped job keeps: what committed, counted."""
-        self._sink.close()
+        for writer in self._writers.values():
+            writer.close()
+        self._writers.clear()
         self._count()
 
     def _count(self) -> None:
         from amdockvs.io.batches import set_imported
 
-        set_imported(self._project_db, self._batches, generation_id=self._generation_id)
+        if self._role is not None:
+            set_imported(self._project_db, self._batches, role=self._role, generation_id=self._generation_id)
 
 
 def shard_import_writer(params: dict, config: dict) -> ShardImportWriter:
     """`result_handler_factory` of the import."""
-    return ShardImportWriter(project_db=config["project_db"], generation_id=params.get("generation_id"))
-
-
-class ShardGenerationWriter:
-    """The result sink of any step that rewrites the library: new files, new generation.
-
-    Replaces an upsert on `(source, shard_index)`. That upsert repointed the inventory one
-    chunk at a time, so a job that died at shard 600 of 1000 left a library that was 60% the
-    new step and 40% the old one, with no way to tell which was which.
-
-    Here each worker's file is a part, appended to the containers of a generation nothing reads
-    yet as its group arrives (`ms_flow.sinks.CatalogWriter`), and `flush()` — which MolSuite
-    calls once, when the job actually completes — makes it the library. A failed job leaves an
-    inert generation behind, not a corrupted one.
-    """
-
-    def __init__(self, *, project_db: Any, generation_id: int) -> None:
-        from ms_flow.sinks import CatalogWriter
-
-        self._project_db = project_db
-        self._generation_id = int(generation_id)
-        self._sink = CatalogWriter(project_db)
-
-    def write(self, results: list) -> None:
-        from ms_flow.core.data.catalog import SOURCE
-
-        # A part per source shard: its file's name is that shard's, once per generation.
-        self._sink.write([[{"part": f"{self._generation_id}:{Path(row['path']).name}", "path": row["path"],
-                            "role": SOURCE, "generation_id": self._generation_id} for row in result or []]
-                          for result in results])
-
-    def handle(self, chunk_id: str, result: Any) -> None:
-        self.write([result])
-
-    def on_error(self, chunk_id: str, error: str) -> None:
-        """A failed shard contributes no file, so it is simply absent from the generation.
-
-        ponytail: the generation is still activated with a hole in it. Whether a partial
-        rewrite should be rejected outright is a policy question — today a failed shard is
-        reported per chunk and the user re-runs the step, which refills it.
-        """
-
-    def flush(self) -> None:
-        """The switch. One UPDATE, and the grandparent is forgotten.
-
-        Refuses an empty generation. A step where every molecule failed reports a clean chunk
-        per shard — `n_records=0` is a valid shard — so without this check the job completes
-        and the switch silently replaces the library with nothing. That is the one outcome a
-        rewrite must never be allowed to reach.
-        """
-        from ms_flow.core.data.catalog import activate_generation, record_count, shard_spec
-
-        self._sink.finish()  # a part that could not be committed fails the rewrite: the library stays
-        written = record_count(self._project_db, shard_spec(generation_id=self._generation_id), whole=True)
-        if written <= 0:
-            raise RuntimeError(
-                f"Shard generation {self._generation_id} ended with 0 molecules: refusing to "
-                "replace the library with an empty one. Every molecule failed the step; the "
-                "previous generation is still the library."
-            )
-        activate_generation(self._project_db, self._generation_id)
-
-    def close(self) -> None:
-        self._sink.close()
-
-
-def shard_generation_writer(params: dict, config: dict) -> ShardGenerationWriter:
-    """`result_handler_factory` of a step that rewrites the library into `generation_id`."""
-    return ShardGenerationWriter(project_db=config["project_db"], generation_id=params["generation_id"])
+    return ShardImportWriter(project_db=config["project_db"], generation_id=params.get("generation_id"),
+                             prefix=f"{params.get('run') or ''}:")
 
 
 __all__ = [
     "FORMAT_FOR_KIND",
     "SHARD_SUFFIX",
-    "ShardGenerationWriter",
     "ShardImportWriter",
     "fan_out",
-    "shard_generation_writer",
+    "library_id",
     "filter_ligand_span",
-    "is_shard_key",
     "mol_from_record",
     "payload_kind_for",
-    "shard_key",
     "shard_import_writer",
     "write_ligand_span",
     "smiles_record",
-    "split_shard_key",
 ]

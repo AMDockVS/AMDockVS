@@ -15,10 +15,6 @@ from amdockvs.core.jobs import JobDefinition
 # Why each one has no sink or result_handler_factory. If one gains one, this test fails and its line must be deleted.
 WITHOUT_SINK = {
     "amdock_diagram_job": "writes no rows: it leaves PNG/SVG on disk.",
-    "amdock_shard_fingerprints_job": (
-        "writes no rows: each shard's fingerprints go to .npy files the clustering job that "
-        "depends on it reads and deletes."
-    ),
 }
 
 

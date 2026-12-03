@@ -45,7 +45,6 @@ class MoleculeWidget(StrataMoleculeWidget):
         )
 
     def _select_rows(self, objects) -> None:
-        objects = self._catalog_records(objects)
         super()._select_rows(objects)
         store = self._store()
         if store is None or self.selection_role:

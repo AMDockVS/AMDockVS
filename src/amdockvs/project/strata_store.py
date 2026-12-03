@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 import math
 from bisect import bisect_left
@@ -27,7 +28,6 @@ import pyarrow.compute as pc
 from sqlmodel import select
 
 from ms_flow.core.data import catalog, container
-from ms_flow.core.data.exclusions import active_exclusions
 from ms_flow.core.database import resolve_project_store
 from ms_flow.strata_layout import for_project
 from ms_flow.strata import (
@@ -36,6 +36,7 @@ from ms_flow.strata import (
     Relation,
     active_role_overrides,
     add_to_entity_set,
+    allocate,
     delete_entity_set,
     pack_entity_id,
     read_entity_set,
@@ -54,6 +55,18 @@ from amdockvs.core.vocab import (
     SetPurpose,
     TargetState,
 )
+from amdockvs.project.molecule_schema import (
+    DESCRIPTOR_COLUMNS,
+    MOLECULE_COLLECTIONS,
+    MOLECULE_SCHEMA,
+    MOLECULE_SHARD_SIZES,
+    ROLE_BOTH,
+    ROLE_LIGAND,
+    ROLE_NONE,
+    ROLE_RECEPTOR,
+    ROLE_REFERENCE,
+    write_part,
+)
 from amdockvs.models import (
     BindingSite,
     ComplexRecord,
@@ -69,33 +82,7 @@ from amdockvs.models import (
     QSARModelMember,
     QSARPrediction,
     ReceptorPrep,
-    ScreeningTarget,
 )
-
-# ---------------------------------------------------------------------------
-# Bitmask roles & physical shard sizing per molecular class
-# ---------------------------------------------------------------------------
-
-ROLE_NONE = 0
-ROLE_LIGAND = 1 << 0
-ROLE_RECEPTOR = 1 << 1
-ROLE_REFERENCE = 1 << 2
-ROLE_BOTH = ROLE_LIGAND | ROLE_RECEPTOR
-
-MOLECULE_SHARD_SIZES: dict[str, int] = {
-    MoleculeType.SMALL_MOLECULE: 256,
-    MoleculeType.PEPTIDE: 64,
-    MoleculeType.PROTEIN: 4,
-    MoleculeType.NUCLEOTIDE: 4,
-    MoleculeType.POLYMER: 16,
-}
-MOLECULE_COLLECTIONS: dict[str, tuple[str, str]] = {
-    MoleculeType.SMALL_MOLECULE: ("molecules:small_molecule", "molecules/small"),
-    MoleculeType.PEPTIDE: ("molecules:peptide", "molecules/peptides"),
-    MoleculeType.PROTEIN: ("molecules:protein", "molecules/proteins"),
-    MoleculeType.NUCLEOTIDE: ("molecules:nucleotide", "molecules/nucleic"),
-    MoleculeType.POLYMER: ("molecules:polymer", "molecules/polymers"),
-}
 
 _ENTITY_ID_SHIFT = 32  # pack_entity_id(cid >= 1, ...) is always >= 2**32
 
@@ -178,22 +165,46 @@ def _normalize_mol_type(molecule_type: str | None) -> str:
     return value
 
 
-def _molecule_facets(rows) -> list:
-    counts = Counter((row["role_mask"], row["usage_class"], row["excluded"]) for row in rows)
-    return [[*facet, count] for facet, count in counts.items()]
+def molecule_version(db, molecule_type: str) -> tuple[str, int, Path, int]:
+    """The collection of ``molecule_type`` (made on first use) and where its writes go:
+    ``(collection, active version, folder, shard rows)``. The import's workers write there too."""
+    mtype = _normalize_mol_type(molecule_type)
+    col_name, directory = MOLECULE_COLLECTIONS[mtype]
+    shard_size = MOLECULE_SHARD_SIZES[mtype]
+    catalog.ensure_collection(
+        db,
+        col_name,
+        domain="dataset",
+        mode="strata",
+        directory=f"data/{directory}",
+        policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True),
+        immutable=True,
+    )
+    ver = catalog.active_version_id(db, col_name)
+    if ver is None:
+        ver = catalog.create_version(db, collection=col_name, step="import")
+        catalog.activate_version(db, ver)
+    # The layout's series root (configure_strata_storage): the containers land there too.
+    layout = for_project(db)
+    folder = layout.root(col_name) if layout is not None else None
+    if folder is None:  # a bare project store (no layout configured)
+        folder = Path(db.db_path).parent / "data" / directory / f"v{int(ver)}"
+    folder.mkdir(parents=True, exist_ok=True)
+    return col_name, int(ver), Path(folder), shard_size
 
 
 def _molecule_index_summary(index: pa.Table) -> str:
-    first = None
-    last = 0
+    # Import parts commit in completion order: shards need not be id-ascending, only disjoint.
+    first = last = None
     facets = Counter()
     for meta, retired in zip(index["meta"].to_pylist(), index["retired"].to_pylist()):
+        if retired:
+            continue
         shard = _json_load(meta, {})
-        if retired or not shard.get("facets") or shard["first_id"] <= last:
+        if not shard.get("facets"):
             return ""
-        if first is None:
-            first = shard["first_id"]
-        last = shard["last_id"]
+        first = shard["first_id"] if first is None else min(first, shard["first_id"])
+        last = shard["last_id"] if last is None else max(last, shard["last_id"])
         for mask, usage, excluded, count in shard["facets"]:
             facets[mask, usage, excluded] += count
     if first is None:
@@ -204,51 +215,6 @@ def _molecule_index_summary(index: pa.Table) -> str:
 # ---------------------------------------------------------------------------
 # Arrow Schemas
 # ---------------------------------------------------------------------------
-
-DESCRIPTOR_COLUMNS = (
-    ("mw", pa.float64()),
-    ("logp", pa.float64()),
-    ("hbd", pa.int32()),
-    ("hba", pa.int32()),
-    ("tpsa", pa.float64()),
-    ("rotatable_bonds", pa.int32()),
-    ("fragment_count", pa.int32()),
-    ("ring_count", pa.int32()),
-    ("aromatic_ring_count", pa.int32()),
-    ("hetero_atom_count", pa.int32()),
-    ("heavy_atom_count", pa.int32()),
-    ("formal_charge", pa.int32()),
-    ("fraction_csp3", pa.float64()),
-)
-_DESCRIPTOR_NAMES = tuple(name for name, _ in DESCRIPTOR_COLUMNS)
-
-MOLECULE_SCHEMA = pa.schema([
-    pa.field("id", pa.int64()),
-    pa.field("name", pa.string()),
-    pa.field("molecule_type", pa.string()),
-    pa.field("usage_class", pa.string()),
-    pa.field("role_mask", pa.uint8()),
-    pa.field("format", pa.string()),
-    pa.field("record", pa.binary()),
-    pa.field("stored_payload_id", pa.int64()),
-    pa.field("current_payload_id", pa.int64()),
-    pa.field("properties_payload_id", pa.int64()),
-    pa.field("import_batch_id", pa.int64()),
-    pa.field("source_index", pa.int64()),
-    pa.field("n_atoms", pa.int32()),
-    pa.field("has_3d", pa.bool_()),
-    pa.field("has_hs", pa.bool_()),
-    pa.field("is_minimized", pa.bool_()),
-    pa.field("conformer_count", pa.int32()),
-    pa.field("excluded", pa.bool_()),
-    pa.field("exclusion_reason", pa.string()),
-    pa.field("in_set", pa.bool_()),
-    *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
-    pa.field("pains_matches_json", pa.string()),
-    pa.field("extra_data_json", pa.string()),
-    pa.field("smiles", pa.string()),
-    pa.field("inchikey", pa.string()),
-])
 
 MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("id", pa.int64()),
@@ -522,6 +488,8 @@ def _molecule_record_from_dict(row: Mapping[str, Any]) -> MoleculeRecord:
         stored_payload_id=_opt_int(row.get("stored_payload_id")),
         current_payload_id=_opt_int(row.get("current_payload_id")),
         properties_payload_id=_opt_int(row.get("properties_payload_id")),
+        format=str(row.get("format") or ""),
+        record=row.get("record") or None,
         n_atoms=int(row.get("n_atoms") or 0),
         pains_matches=_pains_from_json(row.get("pains_matches_json")),
         conformer_count=int(row.get("conformer_count") or 0),
@@ -585,30 +553,12 @@ class StrataMoleculeStore:
         import_batch_id: int = 0,
     ) -> tuple[list[int], list[int]]:
         """Write homogeneous ``mtype`` batch; returns ``(sequential_ids, physical_entity_ids)``."""
-        col_name, directory, shard_size = self.collection_info(mtype)
-        catalog.ensure_collection(
-            self.db,
-            col_name,
-            domain="dataset",
-            mode="strata",
-            directory=f"data/{directory}",
-            policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True),
-            immutable=True,
-        )
-        ver = catalog.active_version_id(self.db, col_name)
-        if ver is None:
-            ver = catalog.create_version(self.db, collection=col_name, step="import")
-            catalog.activate_version(self.db, ver)
-
-        # The layout's series root (configure_strata_storage): the containers land there too.
-        layout = for_project(self.db)
-        folder = layout.root(col_name) if layout is not None else None
-        if folder is None:  # a bare project store (no layout configured)
-            folder = Path(self.db.db_path).parent / "data" / directory / f"v{int(ver)}"
-        folder.mkdir(parents=True, exist_ok=True)
+        col_name, ver, folder, shard_size = molecule_version(self.db, mtype)
 
         need_ids = sum(1 for r in records if r.get("id") is None)
-        next_id = next_ids(self.db, "molecules", need_ids) if need_ids else 0
+        # One sequence with the library ranges (`io.jobs`): a molecule and a library record
+        # never share an ID, so the mixed molecule table can show both.
+        next_id = allocate(self.db, need_ids) if need_ids else 0
 
         rows = []
         seq_ids: list[int] = []
@@ -663,45 +613,13 @@ class StrataMoleculeStore:
                 row[col_name_d] = _opt_float(val) if pa.types.is_floating(col_type) else _opt_int(val)
             rows.append(row)
 
-        table = pa.Table.from_pylist(rows, schema=MOLECULE_SCHEMA)
-        ordered_ids = seq_ids[0] > 0 and all(a < b for a, b in zip(seq_ids, seq_ids[1:]))
         tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
         tmp_dir.mkdir(parents=True, exist_ok=True)
         part_path = tmp_dir / f"part-{uuid4().hex}.arrows"
         entity_ids: list[int] = []
         try:
-            appender = container.Appender.create(
-                part_path,
-                MOLECULE_SCHEMA,
-                app={"immutable": True, "molecule_type": mtype},
-                durable=False,
-            )
-            entries = []
-            chunk_sizes = []
-            offset = 0
-            for start in range(0, table.num_rows, shard_size):
-                chunk = table.slice(start, shard_size)
-                metadata = json.dumps({
-                    "first_id": seq_ids[start], "last_id": seq_ids[start + chunk.num_rows - 1],
-                    "facets": _molecule_facets(rows[start:start + chunk.num_rows]),
-                }) if ordered_ids else ""
-                entries.append(
-                    container.encode(
-                        MOLECULE_SCHEMA,
-                        chunk.to_batches(),
-                        dict(
-                            base_id=offset,
-                            slot_count=chunk.num_rows,
-                            n_records=chunk.num_rows,
-                            scope=int(import_batch_id) if import_batch_id else None,
-                            meta=metadata,
-                        ),
-                    )
-                )
-                chunk_sizes.append(chunk.num_rows)
-                offset += chunk.num_rows
-            appender.commit(entries)
-
+            chunk_sizes = write_part(part_path, rows, molecule_type=mtype, shard_size=shard_size,
+                                     scope=int(import_batch_id) if import_batch_id else None)
             with catalog.ContainerWriter(self.db, folder, generation_id=ver, role=col_name,
                                          index_summary=_molecule_index_summary) as writer:
                 receipt = catalog.file_row(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
@@ -772,9 +690,12 @@ class StrataMoleculeStore:
                     out_ids[orig_idx] = mid
         return out_ids
 
-    def _state_map(self) -> tuple[pa.Table | None, pa.Array | None]:
-        """``(latest live state rows, deleted ids)`` of ``molecule_state``, in Arrow (None: none)."""
-        latest = self.state.read_latest(tombstones=True)
+    def _state_map(self, ids=None) -> tuple[pa.Table | None, pa.Array | None]:
+        """``(latest live state rows, deleted ids)`` of ``molecule_state``, in Arrow (None: none).
+
+        ``ids`` limits the read to those molecules (pruned by key)."""
+        filters = {"id": sorted(ids)} if ids else None
+        latest = self.state.read_latest(tombstones=True, filters=filters)
         if not latest.num_rows:
             return None, None
         gone = pc.fill_null(latest["__deleted"], False)
@@ -856,6 +777,14 @@ class StrataMoleculeStore:
             set_role_overrides(self.db, role_changes, containers=role_containers)
         return self.state.upsert(upserts) if upserts else 0
 
+    def deleted(self, ids: Iterable[int]) -> set[int]:
+        """Those of ``ids`` a deletion holds: a tombstone keeps the ID, it is never handed out again."""
+        ids = sorted({int(i) for i in ids})
+        if not ids:
+            return set()
+        rows = self.state.read_latest(columns=["id"], filters={"id": ids}, tombstones=True)
+        return {int(i) for i, gone in zip(rows["id"].to_pylist(), rows["__deleted"].to_pylist()) if gone}
+
     def delete(self, ids: Sequence[int]) -> int:
         """Soft-delete molecules by sequential ``id`` via ``molecule_state`` tombstones."""
         clean = [(int(i),) for i in dict.fromkeys(int(x) for x in ids if x is not None)]
@@ -915,7 +844,9 @@ class StrataMoleculeStore:
                 read_cols.append(name)
 
         if overlays is None:
-            overlays = (*self._state_map(), active_role_overrides(self.db))
+            # Entity ids hide their project ids until read: those lookups need the whole state.
+            known = ids if ids and not any(is_entity_id(i) for i in ids) else None
+            overlays = (*self._state_map(known), active_role_overrides(self.db))
         state, deleted, overrides = overlays
         # Overrides are keyed by sequential id; sidecars written before that hold entity ids.
         by_id = {k: v for k, v in overrides.items() if not is_entity_id(k)}
@@ -924,7 +855,6 @@ class StrataMoleculeStore:
         override_masks = pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None
         legacy_ids = pa.array(list(by_entity), type=pa.uint64()) if by_entity else None
         legacy_masks = pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None
-        exclusions = None if include_excluded else active_exclusions(self.db)
         logical = sorted(i for i in ids if not is_entity_id(i)) if ids else []
         wanted_ids = pa.array(logical, type=pa.int64()) if ids else None
         wanted_entities = pa.array([i for i in ids if is_entity_id(i)], type=pa.uint64()) if ids else None
@@ -948,11 +878,18 @@ class StrataMoleculeStore:
                     ver = catalog.active_version_id(self.db, col_name)
                     if ver is None:
                         continue
-                    for crow in catalog.files(self.db, catalog.shard_spec(role=col_name, generation_id=ver),
-                                              role_mask_any=role_mask_any):
+                    spec = catalog.shard_spec(role=col_name, generation_id=ver)
+                    spec = replace(spec, fields=(*spec.fields, "summary_json"))
+                    for crow in catalog.files(self.db, spec, role_mask_any=role_mask_any):
                         cid = int(crow["id"])
-                        if ids and not logical and cid not in physical:
-                            continue
+                        if ids and cid not in physical:
+                            if not logical:
+                                continue
+                            bounds = _json_load(crow.get("summary_json"), {})
+                            if "first_id" in bounds:
+                                at = bisect_left(logical, int(bounds["first_id"]))
+                                if at == len(logical) or logical[at] > int(bounds["last_id"]):
+                                    continue
                         info, entries = container.read_index(crow["path"])
                         yield cid, crow["path"], info, entries
             sources = all_sources()
@@ -972,24 +909,17 @@ class StrataMoleculeStore:
                     name: base[name] if name in available else pa.nulls(n, MOLECULE_SCHEMA.field(name).type)
                     for name in read_cols
                 }
-                positions, kept = [], []
+                positions = []
                 for entry in group:
                     count = int(entry["n_records"]) + int(entry["n_dropped"])
                     shard = int(entry["shard"])
                     eid = pack_entity_id(cid, shard, 0)
                     positions.append(np.arange(eid, eid + count, dtype=np.uint64))
-                    if exclusions:
-                        mask = np.ones(count, dtype=bool)
-                        scope, offset = entry["scope"], int(entry["base_id"])
-                        if scope is not None:
-                            cut = exclusions.in_range(int(scope), offset, offset + int(entry["slot_count"]))
-                            mask[cut - offset] = False
-                        kept.append(mask)
                 entity_ids = pa.array(np.concatenate(positions), type=pa.uint64())
                 data["entity_id"] = entity_ids
                 missing_id = pc.equal(pc.fill_null(data["id"], 0), 0)
                 data["id"] = pc.if_else(missing_id, pc.cast(entity_ids, pa.int64()), data["id"])
-                keep = pa.array(np.concatenate(kept)) if kept else None
+                keep = None
                 if ids:
                     matches = pc.or_(pc.is_in(data["id"], value_set=wanted_ids),
                                      pc.is_in(entity_ids, value_set=wanted_entities))
@@ -1170,6 +1100,34 @@ class MoleculeModelStore:
             })
         self.delta.upsert(norm)
         return ids
+
+    def prune_superseded(self) -> int:
+        """Delete the Build rows a later Build replaced; returns how many. A molecule keeps its
+        original (imported, predicted, NMR) rows and its latest Build: the rows from the one its
+        current structure came from on (an ETKDG ensemble is one Build, current = its first
+        conformer). Their payloads then go with the next Repair, unless a docking result or a
+        complex still holds them. Run when idle: one read of the collection, not one per Build."""
+        rows = self.delta.read_latest(columns=["id", "molecule_id", "payload_id", "source"])
+        rows = rows.filter(pc.is_in(rows["source"], pa.array(sorted(ModelSource.BUILT))))
+        counts = rows.group_by("molecule_id").aggregate([("id", "count")])
+        twice = counts.filter(pc.greater(counts["id_count"], 1))["molecule_id"]
+        if not len(twice):
+            return 0
+        rows = rows.filter(pc.is_in(rows["molecule_id"], twice)).to_pylist()
+        current = {
+            int(r["id"]): r.get("current_payload_id")
+            for batch in StrataMoleculeStore(self.db)._molecule_batches(
+                include_excluded=True, ids={int(m) for m in twice.to_pylist()}, columns=("id", "current_payload_id"))
+            for r in batch.to_pylist()
+        }
+        anchor: dict[int, int] = {}
+        for r in rows:
+            if r["payload_id"] is not None and r["payload_id"] == current.get(r["molecule_id"]):
+                anchor[r["molecule_id"]] = min(r["id"], anchor.get(r["molecule_id"], r["id"]))
+        # ponytail: no anchor (current is the original again) = left alone, nothing says which Build is stale
+        stale = [r["id"] for r in rows if r["id"] < anchor.get(r["molecule_id"], -1)]
+        with self.db.publish():
+            return self.delete(stale)
 
     def delete(self, ids: Sequence[int]) -> int:
         return self.delta.delete([(int(i),) for i in ids]) if ids else 0

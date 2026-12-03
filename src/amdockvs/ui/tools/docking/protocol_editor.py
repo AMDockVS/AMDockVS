@@ -1023,24 +1023,8 @@ class ProtocolEditorWidget:
         if skipped_variants:
             self._setup_notice(f"Saved Redocking variants with unsupported options were skipped ({skipped_variants}).")
 
-    def _sync_ligand_source_choice(self) -> None:
-        """Offer shards vs rows only where both can exist, and only the choices that can run.
-
-        The Ligands step's "Ligands from" boxes, shown in `htpvs` alone: they pick the store(s)
-        for the whole experiment. Rows need curated ligand rows to exist; redocking re-docks
-        the reference cocrystals, which are rows, so it hides the choice.
-        """
-        try:
-            sharded, ligand_rows = self.runtime.molecules.library_shape()
-        except Exception:  # noqa: BLE001 - no project open yet
-            sharded, ligand_rows = False, 0
-        redocking = self._run_kind() == "redocking"
-        self.ligand_source_section.setVisible(bool(sharded) and not redocking)
-        self.ligand_sources.set_rows_available(bool(ligand_rows))
-
     def _on_experiment_config_changed(self) -> None:
         self._swap_pages_for_run_kind()
-        self._sync_ligand_source_choice()
         self._refresh_program_availability()
         self._sync_protocol_ui()
         self._on_run_kind_changed()

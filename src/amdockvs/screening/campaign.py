@@ -10,14 +10,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-from pathlib import Path
 
-import numpy as np
 
-from ms_flow.core.data import catalog, states
 from sqlmodel import select
 
-from amdockvs.docking.results.dataset import DONE_KIND, payload_part, result_roles
 from amdockvs.models import DockingRun
 from amdockvs.core.vocab import TargetState
 from amdockvs.project.strata_store import ScreeningTargetStore
@@ -127,60 +123,6 @@ def stop_run(project_db, *, docking_run_id: int | None, state: str) -> None:
         store.upsert(rows)
 
 
-def done_shards(project_db, key: str, *, narrowed_by: str = "") -> set[int]:
-    """The shards docked for `key`: whole, or — with `narrowed_by` (`Exclusions.key`) — under
-    those cuts too, which is what a shard the same cuts leave partial may skip."""
-    return {int(s) for s in states.done(project_db, DONE_KIND, key, narrowed_by=narrowed_by or None)}
-
-
-def record_docked(project_db, *, key: str, shard_id: int, result_path: str = "", part: str = "",
-                  narrowed_by: str = "", generation_id: int | None = None, force: bool = False,
-                  writer=None, done_ids=None, failed_ids=None) -> bool:
-    """One shard docked for `key`."""
-    from uuid import uuid4
-
-    path = Path(str(result_path or ""))
-    done = states.done(project_db, DONE_KIND, key, narrowed_by=narrowed_by or None)  # sorted
-    at = int(np.searchsorted(done, np.uint64(shard_id)))
-    if not force and at < len(done) and int(done[at]) == int(shard_id):
-        if str(result_path or ""):  # a replay's parts: never committed, never read
-            from ms_flow.core.data.companions import whole
-
-            for name in [*whole(path), *whole(payload_part(path))]:
-                Path(name).unlink(missing_ok=True)
-        return False
-    if str(result_path or "") and path.is_file():
-        part = str(part or uuid4().hex)
-        own = writer is None
-        if own:
-            writer = catalog.PairWriter(project_db, path.parent.parent, generation_id=generation_id,
-                                        roles=result_roles(key), prefix=part)
-        try:
-            (receipt,) = writer.commit_parts([{"part": part, "path": str(path), "bulk": str(payload_part(path))}])
-        finally:
-            if own:
-                writer.close()
-        if "error" in receipt:
-            raise RuntimeError(receipt["error"])
-    records = None if done_ids is None and failed_ids is None else {
-        int(shard_id): (list(done_ids or ()), list(failed_ids or ()))}
-    states.mark_done(project_db, DONE_KIND, key, [int(shard_id)], narrowed_by=str(narrowed_by or ""),
-                     generation_id=generation_id, records=records)
-    return True
-
-
-def target_keys(project_db, docking_run_ids: Iterable[int], *, receptor_id: int | None = None) -> set[str]:
-    """The keys the targets of these runs docked under (of one receptor, with `receptor_id`)."""
-    run_ids = [int(run) for run in docking_run_ids]
-    if not run_ids:
-        return set()
-    rows = ScreeningTargetStore(project_db).list(
-        docking_run_ids=run_ids,
-        receptor_entity_id=int(receptor_id) if receptor_id is not None else None,
-    )
-    return {key for row in rows for key in str(row.get("state_keys") or "").split(",") if key}
-
-
 def list_targets(project_db, *, run_id: str | None = None, active_only: bool = False) -> list[dict[str, Any]]:
     """The campaign as rows for a table: receptor, ligands done of total, hits."""
     with project_db.get_session() as session:
@@ -217,11 +159,8 @@ def list_targets(project_db, *, run_id: str | None = None, active_only: bool = F
 
 __all__ = [
     "advance_target",
-    "done_shards",
     "finish_run",
     "list_targets",
     "plan_targets",
-    "record_docked",
     "stop_run",
-    "target_keys",
 ]

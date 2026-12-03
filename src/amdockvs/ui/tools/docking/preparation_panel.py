@@ -21,7 +21,7 @@ from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.failures import recover_with, show_failures
 from amdockvs.ui.common.job_follower import JobFollower
 from amdockvs.ui.common.naming import NAMED, about
-from amdockvs.ui.common.widgets import LigandSources, add_run_on, gate_workflow_save, split_button
+from amdockvs.ui.common.widgets import add_run_on, gate_workflow_save, split_button
 from ms_components.tool_panel import ToolPanel
 from amdockvs.ui.catalog.common import BoundTableWidget
 from amdockvs.binding_sites.repository import site_name_expr
@@ -38,7 +38,7 @@ from ms_components.ms_table import (
     TableConfig,
     TableLoadMode,
 )
-from amdockvs.ui.view_ids import BUILD_ID, LIGANDS_VIEW_ID, PREP_STATUS_VIEW_ID, RECEPTOR_VIEW_ID
+from amdockvs.ui.view_ids import BUILD_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID
 from amdockvs.ui.tools.docking.protocol_editor import NO_PROGRAM_SELECTED
 
 # Why "Flexible residues" is off before any receptor is picked (see _set_flex_available).
@@ -152,42 +152,8 @@ def _prep_table_config(*, role_type: str) -> TableConfig:
     )
 
 
-def _shard_prep_table_config() -> TableConfig:
-    """The prepared files (catalog role `prepared:<family>`): a shard in one is prepared. A file
-    holds many shards; what failed in them is in the Shards view's details."""
-    from ms_flow.core.database.project_models import CatalogFile
-
-    return TableConfig(
-        model_class=CatalogFile,
-        columns=[
-            ColumnDef("id", label="File", width=70, sortable=True, align=AlignHint.RIGHT, kind=ColumnKind.INTEGER),
-            ColumnDef("role", label="Family", width=130, sortable=True, filterable=True),
-            ColumnDef("n_shards", label="Shards", width=90, sortable=True, align=AlignHint.RIGHT,
-                      kind=ColumnKind.INTEGER),
-            ColumnDef("n_records", label="Prepared", width=90, sortable=True, align=AlignHint.RIGHT,
-                      kind=ColumnKind.INTEGER),
-            ColumnDef("path", label="Path", width=320, sortable=True),
-            ColumnDef("generation_id", label="Generation", width=90, sortable=True, align=AlignHint.RIGHT,
-                      kind=ColumnKind.INTEGER, visible=False),
-        ],
-        default_filters=[FilterSpec("role", FilterOperator.LIKE, "prepared:%", label="prepared")],
-        default_sort=[SortSpec("id", descending=False)],
-        page_size=20,
-        page_size_options=[10, 20, 50, 100],
-        load_mode=TableLoadMode.INFINITE,
-        show_row_numbers=False,
-        show_vertical_header=True,
-        multi_select=False,
-        empty_message="No shard prepared yet",
-    )
-
-
 # One class per table: BoundTableWidget keys its saved column prefs by class.
 class _LigandPrepTable(BoundTableWidget):
-    pass
-
-
-class _ShardPrepTable(BoundTableWidget):
     pass
 
 
@@ -196,7 +162,7 @@ class _ReceptorPrepTable(BoundTableWidget):
 
 
 class PrepStatusView(QStackedWidget):
-    """Prepared/not per (molecule, family), or per (shard, family): one page per role, each over
+    """Prepared/not per (molecule, family): one page per role, each over
     its own table. The Docking Studio step and the tab on screen pick the role (`set_role`);
     one population shows at a time."""
 
@@ -207,8 +173,6 @@ class PrepStatusView(QStackedWidget):
             role: table(runtime=runtime, config=_prep_table_config(role_type=role), empty_text=empty, parent=self)
             for role, table in (("ligand", _LigandPrepTable), ("receptor", _ReceptorPrepTable))
         }
-        self.pages["shard"] = _ShardPrepTable(runtime=runtime, config=_shard_prep_table_config(),
-                                              empty_text=empty, parent=self)
         for page in self.pages.values():
             self.addWidget(page)
         self.role = ""
@@ -247,18 +211,6 @@ class PreparationPanel:
         # gnina and AutoDock-GPU all write a single preparation row with family="ad4", so
         # listing them separately showed three targets for one job. Families not implied by
         # the Programs step are disabled in the list.
-        # Rows and shards are two stores of ligands, not two protocols: prepare from either or
-        # both. Shown once the project has shards (see _sync_ligand_source_choice); each count
-        # links to its table, so no tab has to be frozen on this step.
-        self.ligand_source_section = panel.add_section("Ligands from")
-        # Both ticked: one click prepares everything; the sync unticks the table while it is empty.
-        self.ligand_sources = LigandSources(self.ligand_source_section.body)
-        self.ligand_sources.changed.connect(self._on_prep_sources_changed)
-        self.ligand_sources.show_requested.connect(
-            lambda _source: self._open_catalog_view(LIGANDS_VIEW_ID))
-        self.ligand_source_section.add_row(self.ligand_sources)
-        self.ligand_source_section.setVisible(False)
-
         prep_section = panel.add_section("Ligand preparation")
         prep_box = QWidget(prep_section.body)
         prep_h = QHBoxLayout(prep_box)
@@ -292,9 +244,6 @@ class PreparationPanel:
         prep_section.add_row(prep_box)
 
         advanced = panel.advanced
-        self.prepare_ligand_batch_size = _spinbox(minimum=1, maximum=2048, value=64)
-        self.prepare_ligand_batch_label = QLabel("Batch size", advanced)
-        advanced.add_row(self.prepare_ligand_batch_label, self.prepare_ligand_batch_size)
         self.ligand_prep_destination = add_run_on(advanced, self.runtime)
 
         # The launch button acts on the whole step, not on the option page that happens to be
@@ -309,34 +258,6 @@ class PreparationPanel:
         self.ligand_prep_jobs = JobFollower(self, self.ligand_bar, noun="Ligand preparation")
         self.ligand_prep_jobs.finished.connect(lambda _status: self._report_prep_failures(self.ligand_prep_jobs))
         return panel
-
-    def _on_prep_sources_changed(self) -> None:
-        self.prepare_ligands_button.setEnabled(bool(self._ligand_sources()))
-        self._sync_ligand_table_filter()
-        self._focus_ligand_view()
-        self._dispatch_refresh()
-
-    def _open_catalog_view(self, view_id: str) -> None:
-        opener = getattr(self.window(), "open_or_focus_view", None)
-        if callable(opener):
-            opener(view_id)
-
-    def _selected_file_ids(self) -> list[int] | None:
-        """The files picked in the Shards table (right-click > Select); None = every file."""
-        store = getattr(self.window(), "selection", None)
-        return store.get("shard") if store is not None else None
-
-    def _set_prep_source_counts(self, data: dict) -> None:
-        """Each store's count beside its box, from whatever the last refresh computed."""
-        rows = f"{int(data['ligands_total']):,} ligand(s)" if "ligands_total" in data else "Catalog ligands"
-        if "shards_total" in data:
-            shards = (f"{int(data['shards_total']):,} shard(s) · {int(data['shard_records']):,} molecule(s) · "
-                      f"{int(data['shards_prepared']):,} prepared")
-            if data.get("shards_selected"):
-                shards += f" · {int(data['shards_selected']):,} selected"
-        else:
-            shards = "Screening library"
-        self.ligand_sources.set_counts(rows, shards)
 
     def _prep_families(self, role: str = "ligand") -> dict[str, list]:
         """preparation_engine -> the programs that share it, for programs needing ligand prep.
@@ -674,11 +595,6 @@ class PreparationPanel:
         widget = self._catalog_ligand_widget()
         if widget is None:
             return
-        self._set_sharded_prep_mode(self._ligand_scope_is_sharded())
-        if self._ligand_scope_is_sharded():
-            # The campaign prepares whole shards. Release the previous catalog-row scope.
-            self._release_ligand_table()
-            return
         if not self.isVisible():
             return  # hideEvent hands the table back; built hidden (warm_up), there is no hide
         usage_class = self._scope_usage_class()
@@ -839,19 +755,14 @@ class PreparationPanel:
         if not self._selected_programs():
             self._warn("Prepare Ligands", NO_PROGRAM_SELECTED)
             return
-        sources = self._ligand_sources()
         # The prep-target list picks scope: "General" → all selected engines, else just one.
         target = self._selected_prep_target()
         programs = self._distinct_prep_programs() if target is None else [target]
         job_ids: dict[str, str] = {}
         before: list[tuple[str, str]] = []  # jobs that run ahead of the row preparation (3D)
-        if "rows" not in sources:
-            self._prepare_ligand_shards(programs, [])
-            return
         ligand_scope = self._prep_ligand_scope()
         # Read on the GUI thread; the submits run off it (each is a round trip to the engine).
         options = dict(
-            batch_size=max(1, int(self.prepare_ligand_batch_size.value())),
             force=self.force_prepare_ligands.isChecked(),
             executor_name=self.ligand_prep_destination.executor_name(),
         )
@@ -890,12 +801,6 @@ class PreparationPanel:
 
         def submitted(_result) -> None:
             self.prepare_ligands_button.setEnabled(True)
-            rows = [*before, *((self.ligand_prep_jobs.noun, job_id) for job_id in job_ids.values())]
-            if "shards" in sources:
-                # Side by side: the shard jobs run at a lower priority, so the table's take the
-                # workers they can use and the shards get the rest.
-                self._prepare_ligand_shards(programs, rows)
-                return
             self._follow_prep(self.ligand_prep_jobs, job_ids, before=before)
             self.stepper.set_current_index(2)
 
@@ -938,40 +843,6 @@ class PreparationPanel:
         self.failures_dialog = show_failures(
             self, noun, rows, recover_with(self.runtime, self.refresh),
         ) or self.failures_dialog
-
-    def _set_sharded_prep_mode(self, sharded: bool) -> None:
-        """A physical shard is already the HTP task, so no second batch control applies."""
-        self.prepare_ligand_batch_label.setVisible(not sharded)
-        self.prepare_ligand_batch_size.setVisible(not sharded)
-
-    def _prepare_ligand_shards(self, programs: list[str], before: list[tuple[str, str]]) -> None:
-        """Same button, same programs, shard-sized work: no batch — one shard is one task.
-
-        The Shards selection narrows it; "Force re-prepare" still means what it says. `before`
-        are the row jobs already submitted, followed ahead of the shard jobs.
-        """
-        jobs: list[tuple[str, str, str]] = []
-        options = dict(
-            force=self.force_prepare_ligands.isChecked(),
-            file_ids=self._selected_file_ids(),
-            executor_name=self.ligand_prep_destination.executor_name(),
-        )
-
-        def submit() -> None:
-            for program in programs:
-                jobs.append(("Shard preparation",
-                             self.runtime.docking.prepare_ligand_shards(program=program, **options), "shards"))
-
-        def done(exc: Exception | None) -> None:
-            self.prepare_ligands_button.setEnabled(True)
-            self._follow_prep(self.ligand_prep_jobs, {}, before=[*before, *jobs])
-            if exc is not None:
-                self._error("Prepare Ligands", exc)
-                return
-            self.stepper.set_current_index(2)
-
-        self.prepare_ligands_button.setEnabled(False)
-        run_async(submit, lambda _r: done(None), on_error=done, owner=self)
 
     def _prepare_receptors(self) -> None:
         if not self._selected_programs():
@@ -1165,35 +1036,17 @@ class PreparationPanel:
 
         # Capture current config now (widget-free submit). check_required=False: in a workflow this
         # waits for the 3D step, so the submit-time has_3d gate would always fail.
-        # The "Ligands from" boxes too: a step saved with only Shards ticked prepares only shards.
-        sources = self._ligand_sources()
-        scope = self._prep_ligand_scope() if "rows" in sources else None
-        file_ids = self._selected_file_ids() if "shards" in sources else None
+        scope = self._prep_ligand_scope()
         target = self._selected_prep_target()
         programs = self._distinct_prep_programs() if target is None else [target]
-        batch = max(1, int(self.prepare_ligand_batch_size.value()))
         force = self.force_prepare_ligands.isChecked()
         # Captured now, not at run time: a workflow step keeps the destination it was saved with.
         executor = self.ligand_prep_destination.executor_name()
 
-        def submit(rt, programs=programs, sources=sources, scope=scope, file_ids=file_ids,
-                   batch=batch, force=force, executor=executor):
-            jobs = []
-            if "rows" in sources:
-                jobs += [
-                    rt.docking.prepare_ligands(
-                        program=p, ligand_set=scope, batch_size=batch, force=force,
-                        executor_name=executor, check_required=False,
-                    )
-                    for p in programs
-                ]
-            if "shards" in sources:  # beside the table's, at a lower priority, as from the button
-                jobs += [
-                    rt.docking.prepare_ligand_shards(program=p, force=force, file_ids=file_ids,
-                                                     executor_name=executor)
-                    for p in programs
-                ]
-            return jobs
+        def submit(rt, programs=programs, scope=scope, force=force, executor=executor):
+            return [rt.docking.prepare_ligands(program=p, ligand_set=scope, force=force,
+                                               executor_name=executor, check_required=False)
+                    for p in programs]
 
         save_to_workflow(self.window(), kind="prepare_ligands", name="Prepare ligands", category="prepare", submit=submit)
 

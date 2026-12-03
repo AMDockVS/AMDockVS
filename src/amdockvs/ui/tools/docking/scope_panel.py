@@ -12,39 +12,8 @@ class ScopePanel:
     scope already is the answer.
     """
 
-    def _library_is_sharded(self) -> bool:
-        """Does this project's screening library live in shards instead of rows?
-
-        ponytail: asked on every refresh (one COUNT on a small indexed table) instead of
-        cached — it flips the moment the first shard import finishes, and a stale answer
-        would point the step at the wrong table exactly then.
-        """
-        try:
-            return bool(self.runtime.has_shards())
-        except Exception:  # noqa: BLE001 - no project open yet; the step shows nothing anyway
-            return False
-
-    def _ligand_sources(self) -> set[str]:
-        """`{"rows", "shards"}` or a part of it: where this experiment reads its ligands.
-
-        Rows are the only answer in `vs`, and for redocking everywhere (it re-docks the
-        reference cocrystals, curated rows in both modes). A sharded project reads the Ligands
-        step's "Ligands from" boxes, either store or both, on every step: what is prepared
-        there is what Preview & Run docks. Without the boxes it screens the library.
-        """
-        if not self._library_is_sharded() or self._run_kind() == "redocking":
-            return {"rows"}
-        sources = getattr(self, "ligand_sources", None)
-        return {"shards"} if sources is None else sources.sources()
-
-    def _ligand_scope_is_sharded(self) -> bool:
-        """Does the experiment leave the ligand rows out (shards only, or nothing picked)?"""
-        return "rows" not in self._ligand_sources()
-
     def _ligand_usage_class(self, run_kind: str) -> str:
         """Docking reads the general rows, redocking the reference ones — whatever else is stored.
-
-        Shards beside the rows don't make the rows reference: only the "As Reference" mark does.
         """
         return "reference" if str(run_kind or "") == "redocking" else "general"
 
@@ -56,21 +25,12 @@ class ScopePanel:
         if callable(opener):
             opener(self._ligand_view_id())
 
-    def _sharded_library_message(self, action: str) -> str:
-        """Why this step refuses, in the caller's words ("prepared" / "docked")."""
-        return (
-            f"The screening collection is {action} as a campaign, over whole shards."
-        )
-
     def _ligand_view_id(self) -> str:
         """The catalog table that holds this experiment's ligands."""
         return LIGANDS_VIEW_ID
 
     @property
     def _selected_ligand_ids(self) -> list[int]:
-        # Library jobs take shard scopes; selected catalog IDs only narrow materialized entities.
-        if self._ligand_scope_is_sharded():
-            return []
         widget = self._catalog_ligand_widget()
         return (widget.scope_ids() if widget is not None else None) or []
 

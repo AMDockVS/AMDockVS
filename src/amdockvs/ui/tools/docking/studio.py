@@ -23,7 +23,6 @@ from amdockvs.ui.view_ids import (
     DOCKING_VIEW_ID,
     PREP_STATUS_VIEW_ID,
     RECEPTOR_VIEW_ID,
-    SHARDS_VIEW_ID,
 )
 
 class _WheelGuard(QObject):
@@ -210,14 +209,12 @@ class DockingStudioWidget(
         self._sync_prep_poll()
 
     def _sync_prep_status_role(self, *_args) -> None:
-        """The auxiliary zone follows the table: prepared ligands under Ligands, shards under
-        Shards, receptors under Receptors — on the tab on screen, not just the step's."""
+        """The auxiliary zone follows the step: prepared ligands, or receptors."""
         index = self.stepper.current_index
         aux = getattr(self.window(), "aux", None)
         if index not in (1, 2) or aux is None:
             return
-        current = self.window().central_widget.current_view_id()
-        role = "receptor" if index == 2 else "shard" if current == SHARDS_VIEW_ID else "ligand"
+        role = "receptor" if index == 2 else "ligand"
         aux.page_for(PREP_STATUS_VIEW_ID).set_role(role)
 
     def on_job_finished(self, *_args) -> None:
@@ -326,7 +323,6 @@ class DockingStudioWidget(
         # GUI-thread only: the embedded tables load via their own (paged) models, and the
         # prep-target lists are cheap. Every counting/requirement query is pushed off-thread
         # by _dispatch_refresh so this never blocks, regardless of molecule-set size.
-        self._sync_ligand_source_choice()  # two one-row lookups: the choice follows the data
         self._sync_ligand_table_filter()
         self._sync_receptor_table_filter()
         self._refresh_prep_targets()

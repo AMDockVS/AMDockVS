@@ -57,8 +57,8 @@ _TYPE_CHOICES = (
 
 _TYPE_LABELS = {value: label for label, value in _TYPE_CHOICES}
 _REFERENCE_TIP = (
-    "Curated set (cocrystals, measured actives): imported as rows, never shards, and the "
-    "only files the Activity tab reads measurements from."
+    "Curated set (cocrystals, measured actives): the only files the Activity tab reads "
+    "measurements from."
 )
 
 

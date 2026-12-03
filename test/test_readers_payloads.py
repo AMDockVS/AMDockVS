@@ -41,16 +41,16 @@ def test_diversity_scope_skips_molecules_without_a_structure_and_fingerprints_th
     from amdockvs.chemistry.fingerprints import morgan_fingerprint
     from amdockvs.diversity.jobs import (
         SelectionClusterJobParams,
-        _fingerprint_from_structure,
+        fingerprints_for_rows,
         scope_molecule_rows,
     )
 
     store = _project(tmp_path)
     rows = list(scope_molecule_rows(store, SelectionClusterJobParams()))
-    assert [row["id"] for row in rows] == [1]  # id 2 has no payload
+    assert [row["id"] for row in rows] == [1, 2]  # a row with no payload may hold its record inline
 
-    fp = _fingerprint_from_structure(store, rows[0], radius=2, nbits=1024)
-    assert fp is not None and len(fp) == 1024
+    [(molecule_id, fp)] = fingerprints_for_rows(store, rows, radius=2, nbits=1024)  # id 2 has neither
+    assert molecule_id == 1 and len(fp) == 1024
     propane = morgan_fingerprint(Chem.MolFromSmiles("CCC"), radius=2, n_bits=1024).ToBitString().encode()
     assert fp == propane  # the current structure, not the imported ethanol
     store.dispose()

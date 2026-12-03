@@ -49,7 +49,7 @@ def test_amdock_dual_sdf_import_concurrency_is_stable_and_ordered(tmp_path, monk
         final = runtime.wait_for_jobs(job_ids, timeout_s=240, poll_s=0.05)
         assert all(row.status == "completed" for row in final.values())
 
-        ligands = runtime.shards.molecule_index().page(0, 401)
+        ligands = list(runtime.molecules.stream())
         assert len(ligands) == 400
 
         names = [row.name for row in ligands]

@@ -1,18 +1,15 @@
-"""What a worker runs to change the chemistry of molecules: of rows, of shards, of a predicted structure.
+"""What a worker runs to change the chemistry of molecules: of rows or of a predicted structure.
 
 No SQL and no job declaration here: a worker loads this module and nothing of `jobs`, `api` or `models`.
 """
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 from ms_flow.payloads import scratch_file
 
 from amdockvs.chemistry.service import transform_ligand_rows, transform_receptor_rows
-from amdockvs.chemistry.shards import transform_ligand_shard
-from amdockvs.io.shards import shard_file_name
 from amdockvs.chemistry.tools.esmfold import predict_structure, sequence_from_structure
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS, SERIES_AUX, SERIES_RECEPTORS
 from amdockvs.core.jobs import task
@@ -146,23 +143,3 @@ def receptor_prediction_task(payload: dict, progress_cb=None):
     }
 
 
-@task(
-    name="amdock_shard_chemistry",
-    description="Run the ligand chemistry pipeline over one shard file.",
-    executor="compute",
-    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-)
-def shard_chemistry_task(payload: dict, progress_cb=None) -> list[dict]:
-    shard_path = Path(str(payload["shard_path"])).expanduser().resolve()
-    number = payload.get("shard")
-    output_path = Path(str(payload["output_dir"])).expanduser().resolve() / shard_file_name(shard_path, number)
-    stats = transform_ligand_shard(shard_path, output_path, payload["steps"], number,
-                                   scope=payload.get("import_batch_id"), progress=progress_cb)
-    # A shard whose molecules all failed is still a done shard: it holds zero records now.
-    return [{
-        "import_batch_id": payload.get("import_batch_id"),
-        "shard_index": int(payload["shard_index"]),
-        "path": str(output_path),
-        "n_records": int(stats["n_records"]),
-        "error": "" if not stats["n_failed"] else f"{stats['n_failed']} of {stats['n_input']} molecules failed",
-    }]

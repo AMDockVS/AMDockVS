@@ -7,6 +7,8 @@ import pytest
 
 from amdockvs.runtime import AMDockVSRuntime
 
+_REFERENCE = {"usage_class": "reference"}  # cocrystal rows; no scope would mean the library
+
 
 def test_a_saved_run_reports_the_variance_its_graph_was_projected_with(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -17,7 +19,7 @@ def test_a_saved_run_reports_the_variance_its_graph_was_projected_with(tmp_path,
         smiles.write_text("CCO a\nCCN b\nCCCC c\nc1ccccc1 d\nCC(=O)O e\nc1ccncc1 f\n", encoding="utf-8")
         runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], primary_context="reference", executor_name="thread"), timeout_s=120)
         status, = runtime.wait_for_jobs([runtime.diversity.cluster_job(
-            method="bitbirch", threshold=0.35, cluster_run_id="variance", num_cpus=1, executor_name="thread",
+            molecule_filters=_REFERENCE, method="bitbirch", threshold=0.35, cluster_run_id="variance", num_cpus=1, executor_name="thread",
         )], timeout_s=120).values()
         assert status.status == "completed", status.error
 

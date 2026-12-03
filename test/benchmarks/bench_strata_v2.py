@@ -6,7 +6,7 @@ Compares:
    (100 commits x 10 x 256 B), including concurrent SQLite write-lock contention.
 2. All 4 active storage modes via ``ms_flow.strata.CollectionStore``:
    ``sqlite``, ``sqlite+volumes``, ``ipc``, and ``strata``.
-3. ``ShardMoleculeIndex`` lookup latency: O(1) ``by_entity_id`` vs ``by_strata_id`` across
+3. ``ShardMoleculeIndex`` lookup latency: O(1) ``by_entity_id`` vs ``by_id`` across
    16 containers (container #1, #8, #16).
 4. QSAR ``shard_predictions``: batched container reads vs N+1 per-shard reads (1,000 shards).
 5. Incremental small-commit scaling (1,000 small appends to a Strata container + index cache).
@@ -31,10 +31,9 @@ import sqlalchemy as sa
 from pydantic import BaseModel
 
 from ms_flow.core.data import catalog, container, shard as shard_mod
-from ms_flow.core.data.shard import Serializer, ShardWriter
 from ms_flow.core.database import ProjectStore
 from ms_flow.payloads import Payload, PayloadGroup
-from ms_flow.strata import CollectionStore, configure_project, reserve
+from ms_flow.strata import CollectionStore, configure_project
 
 
 class _BenchLigandModel(BaseModel):
@@ -321,98 +320,6 @@ def bench_four_storage_modes(n_batches: int = 10, batch_rows: int = 2000) -> dic
     return results
 
 
-def bench_entity_id_vs_strata_id(
-    n_containers: int = 16,
-    shards_per_container: int = 8,
-    rows_per_shard: int = 64,
-) -> dict[str, dict[str, float]]:
-    from amdockvs.core.constants import ShardKind
-    from amdockvs.molecules.shard_browser import ShardMoleculeIndex
-
-    with tempfile.TemporaryDirectory(prefix="bench_entity_id_") as td:
-        root = Path(td)
-        db = ProjectStore.open_at(root / "project.db")
-        try:
-            with db.engine.begin() as conn:
-                conn.exec_driver_sql(
-                    "CREATE TABLE IF NOT EXISTS amd_import_batches (id INTEGER PRIMARY KEY, source TEXT, format TEXT)"
-                )
-                for c_idx in range(n_containers):
-                    conn.exec_driver_sql(
-                        "INSERT INTO amd_import_batches (id, source, format) VALUES (?, ?, ?)",
-                        (c_idx + 1, f"bench_{c_idx + 1}.smi", "smiles"),
-                    )
-            gen = catalog.create_generation(db, step="import")
-            catalog.activate_generation(db, gen)
-            probe_targets: dict[int, tuple[int, int]] = {}
-            next_base = 0
-            for c_idx in range(n_containers):
-                scope = c_idx + 1
-                cpath = root / "data" / "ligands" / "v1" / "0000" / f"c{c_idx + 1:06d}.arrows"
-                cpath.parent.mkdir(parents=True, exist_ok=True)
-                local_base = 0
-                with ShardWriter(
-                    cpath,
-                    dataset_id=None,
-                    shard_id=0,
-                    base_id=0,
-                    kind=ShardKind.SMILES,
-                    serializer=Serializer.UTF8,
-                    slot_count=shards_per_container * rows_per_shard,
-                    scope=scope,
-                ) as writer:
-                    for _s_idx in range(shards_per_container):
-                        base = local_base
-                        for rid in range(base, base + rows_per_shard):
-                            writer.add(rid, f"CCO mol_{scope}_{rid}".encode("utf-8"))
-                        writer.end_group(scope=scope, base_id=base, slot_count=rows_per_shard)
-                        local_base += rows_per_shard
-                catalog.add_file(db, cpath, generation_id=gen)
-                reserve(db, scope, shards_per_container * rows_per_shard)
-
-            index = ShardMoleculeIndex(db)
-            assert index.total == n_containers * shards_per_container * rows_per_shard
-            for ordinal in (1, n_containers // 2, n_containers):
-                row_pos = (ordinal - 1) * shards_per_container * rows_per_shard + rows_per_shard + 7
-                row = index.page(row_pos, 1)[0]
-                probe_targets[ordinal] = (row.entity_id, row.strata_id)
-
-            out: dict[str, dict[str, float]] = {}
-            for ordinal, (eid, sid) in probe_targets.items():
-                e_times: list[float] = []
-                s_times: list[float] = []
-                for _ in range(30):
-                    index._load.cache_clear()
-                    t0 = time.perf_counter()
-                    r1 = index.by_entity_id(eid)
-                    e_times.append((time.perf_counter() - t0) * 1000.0)
-                    assert r1 is not None and r1.entity_id == eid
-
-                    index._load.cache_clear()
-                    t1 = time.perf_counter()
-                    r2 = index.by_strata_id(sid)
-                    s_times.append((time.perf_counter() - t1) * 1000.0)
-                    assert r2 is not None and r2.strata_id == sid
-
-                out[f"container_{ordinal}"] = {
-                    "by_entity_id_cold_p50_ms": round(_pct(e_times, 50), 3),
-                    "by_strata_id_cold_p50_ms": round(_pct(s_times, 50), 3),
-                }
-            warm_e: list[float] = []
-            for _ in range(200):
-                eid, _ = probe_targets[n_containers]
-                t0 = time.perf_counter()
-                assert index.by_entity_id(eid) is not None
-                warm_e.append((time.perf_counter() - t0) * 1000.0)
-            out["warm_cache"] = {
-                "by_entity_id_warm_p50_ms": round(_pct(warm_e, 50), 4),
-            }
-            return out
-        finally:
-            db.payloads.close()
-            db.dispose()
-
-
 def bench_qsar_batched_vs_n_plus_1(n_shards: int = 1000, rows_per_shard: int = 32) -> dict[str, float]:
     with tempfile.TemporaryDirectory(prefix="bench_qsar_") as td:
         root = Path(td)
@@ -550,7 +457,6 @@ def main() -> None:
         "payloads_large_400_pdbs": bench_payloads_large(),
         "payloads_small_100x10": bench_payloads_small(),
         "four_storage_modes_20k": bench_four_storage_modes(),
-        "entity_id_vs_strata_id_16c": bench_entity_id_vs_strata_id(),
         "qsar_batched_vs_n_plus_1": bench_qsar_batched_vs_n_plus_1(),
         "incremental_1000_commits": bench_incremental_commits(),
     }

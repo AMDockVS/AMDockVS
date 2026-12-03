@@ -110,42 +110,6 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
         runtime.shutdown()
 
 
-def test_a_sharded_project_shows_its_library_in_the_project_dialog(tmp_path, monkeypatch):
-    """The row counts read zero for a sharded library: its section reads the shard inventory."""
-    from amdockvs import AMDockVSRuntime  # before PySide: pydantic must finish importing first
-
-    pytest.importorskip("PySide6")
-    from PySide6.QtWidgets import QApplication, QDialog, QLabel
-
-    from ms_flow.core.database.project_models import CatalogFile
-    from ms_flow.core.data.catalog import activate_generation, create_generation
-    from amdockvs.ui.shell.project_summary import _library_section
-
-    app = QApplication.instance() or QApplication(["amdockvs-library-section-test"])
-    monkeypatch.setenv("HOME", str(tmp_path))
-    runtime = AMDockVSRuntime()
-    try:
-        runtime.create_project(name="library", folder=tmp_path / "library", description="")
-        project_db = runtime.workspace.project_db
-        generation = create_generation(project_db, step="import", folder=tmp_path)
-        activate_generation(project_db, generation)
-        with project_db.get_session() as session:
-            session.add(CatalogFile(generation_id=generation, path=str(tmp_path / "lib.parquet"),
-                                    n_shards=2, n_records=3000, n_active=3000))
-            session.commit()
-        dlg = QDialog()
-        dlg.setLayout(_library_section(dlg, runtime))
-        values = dlg.findChildren(QLabel, "summaryCountValue")
-        deadline = time.monotonic() + 10
-        while values[0].text() == "…" and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert [label.text() for label in values] == ["3,000", "2", "0", "0"]  # ligands, shards, docked, hits
-        assert any(label.text().startswith("Last step: import") for label in dlg.findChildren(QLabel))
-    finally:
-        runtime.shutdown()
-
-
 def test_the_copies_on_queues_are_brought_and_cleaned_from_the_project_dialog(monkeypatch):
     from amdockvs import AMDockVSRuntime  # noqa: F401  (pydantic before PySide)
 
@@ -212,48 +176,6 @@ def test_compacting_the_project_merges_its_small_containers(tmp_path, monkeypatc
         assert catalog.count(db, catalog.shard_spec(role="prepared:x")) == 3
     finally:
         runtime.shutdown()
-
-
-def test_the_library_generations_are_gone_back_to_and_deleted_from_the_project_dialog(monkeypatch):
-    from amdockvs import AMDockVSRuntime  # noqa: F401  (pydantic before PySide)
-
-    pytest.importorskip("PySide6")
-    from types import SimpleNamespace
-
-    from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton
-
-    from amdockvs.ui.shell import project_summary
-
-    app = QApplication.instance() or QApplication(["amdockvs-generations-test"])
-    calls = []
-    rows = [{"id": 2, "step": "repack", "active": True, "kept": False, "shards": 1, "records": 4},
-            {"id": 1, "step": "import", "active": False, "kept": True, "shards": 3, "records": 12}]
-    loader = SimpleNamespace(library_generations=lambda: rows,
-                             go_back_generation=lambda gen: calls.append(("back", gen)),
-                             delete_generation=lambda gen: calls.append(("delete", gen)))
-    monkeypatch.setattr(project_summary, "_confirm_delete_generation", lambda dlg, row: True)
-    dlg = QDialog()
-    dlg.setLayout(project_summary._generations_section(dlg, SimpleNamespace(loader=loader)))
-
-    def settle(n):
-        deadline = time.monotonic() + 10
-        while len(calls) < n and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-
-    deadline = time.monotonic() + 10
-    while not dlg.findChildren(QPushButton) and time.monotonic() < deadline:
-        app.processEvents()
-        time.sleep(0.01)
-    texts = [w.text() for w in dlg.findChildren(QLabel)]
-    assert any("#2 repack" in t and "active" in t for t in texts) and any("#1 import" in t and "kept" in t for t in texts)
-    buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
-    assert set(buttons) == {"Go back", "Delete…"}  # only for the one that is not the library
-    buttons["Go back"].click()
-    settle(1)
-    buttons["Delete…"].click()
-    settle(2)
-    assert calls == [("back", 1), ("delete", 1)]
 
 
 def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
@@ -370,7 +292,6 @@ def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets
     from amdockvs.core.vocab import MoleculeType, TargetState
     from amdockvs.models import DockingRun
     from amdockvs.models.codes import ensure_codes
-    from amdockvs.molecules.library_stats import library_stats
     from amdockvs.molecules.storage import general_ligand_count, has_ligand_rows, has_receptor_rows
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.project.strata_store import (
@@ -477,29 +398,19 @@ def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets
             store,
             docking_run_id=run_pk,
             receptors=[
-                {"receptor_id": prot_eids[0], "receptor_name": "prot_0", "state_key": "k0"},
-                {"receptor_id": prot_eids[1], "receptor_name": "prot_1", "state_key": "k1"},
+                {"receptor_id": prot_eids[0], "receptor_name": "prot_0"},
+                {"receptor_id": prot_eids[1], "receptor_name": "prot_1"},
             ],
             ligands_total=100,
             engine="vina",
         )
         assert planned == 2
-        assert campaign.target_keys(store, [run_pk]) == {"k0", "k1"}
-        assert campaign.target_keys(store, [run_pk], receptor_id=prot_eids[0]) == {"k0"}
 
         campaign.advance_target(store, docking_run_id=run_pk, receptor_id=prot_eids[0], scored=40, hits=3)
         active = campaign.list_targets(store, run_id="camp-1", active_only=True)
         assert len(active) == 2
         p0 = next(r for r in active if r["receptor_molecule_id"] == prot_eids[0])
         assert p0["ligands_done"] == 40 and p0["pending"] == 60 and p0["hits"] == 3 and p0["state"] == TargetState.RUNNING
-
-        src_gen = catalog.create_generation(store, step="import")
-        catalog.activate_generation(store, src_gen)
-        stats = library_stats(store)
-        assert stats.campaigns == 1
-        assert stats.receptors_docked == 2
-        assert stats.ligands_docked == 40
-        assert stats.hits == 3
 
         campaign.finish_run(store, docking_run_id=run_pk)
         assert campaign.list_targets(store, run_id="camp-1", active_only=True) == []
@@ -537,7 +448,6 @@ def test_runtime_create_and_reopen_strata_project_keeps_16_tables(tmp_path, monk
             }
         assert len(tables_create) == 16
         assert rt.general_ligand_count() == 0
-        assert not rt.has_shards()
         rt.close_project()
 
         rt.open_project(summary.id)

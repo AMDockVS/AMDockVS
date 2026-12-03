@@ -15,17 +15,7 @@ from amdockvs.core.constants import (
     AMDOCKVS_SCOPE_ID,
     RESOURCE_DOCKING_RESULTS,
     RESOURCE_QSAR_MODELS,
-    TABLE_DESCRIPTOR_BLOCKS,
-    TABLE_DOCKING_RESULTS,
-    TABLE_FINGERPRINTS,
-    TABLE_INTERACTION_RESULTS,
-    TABLE_MOLECULE_REPRESENTATIONS,
-    TABLE_MOLECULES,
-    TABLE_PAYLOADS,
-    TABLE_QSAR_MODEL_MEMBERS,
     TABLE_QSAR_MODELS,
-    TABLE_QSAR_PREDICTIONS,
-    TABLE_RECEPTOR_PREPS,
 )
 from amdockvs.manifest import AMDOCKVS_PROJECT_RESOURCES
 from amdockvs.core.configuration import (
@@ -35,7 +25,6 @@ from amdockvs.core.configuration import (
     create_contact_map_configuration,
 )
 import amdockvs.models  # noqa: F401  # Ensure SQLModel metadata is registered before project DB setup.
-from amdockvs.models.molecules import ensure_molecule_indexes
 from amdockvs.models.codes import ensure_codes
 from amdockvs.core.jobs import STATUS as JOB_STATUS
 from amdockvs.core.jobs import configs as job_configs
@@ -43,7 +32,7 @@ from amdockvs.core.job_titles import job_title
 from amdockvs.core.jobs import jobs_setup
 from amdockvs.core.paths import set_default_project_root
 from amdockvs.project.summaries import JobStatus, ProjectSummary
-from amdockvs.molecules.storage import general_ligand_count, has_shards
+from amdockvs.molecules.storage import general_ligand_count
 
 if TYPE_CHECKING:
     from amdockvs.chemistry.api import ChemistryAPI
@@ -54,7 +43,6 @@ if TYPE_CHECKING:
     from amdockvs.qsar.api import QSARAPI
     from amdockvs.binding_sites.api import BindingSiteAPI
     from amdockvs.integrations.api import ToolAPI
-    from amdockvs.shards import ShardAPI
 
 KNOWN_JOB_STATUSES = ("pending", "running", "completed", "failed", "canceled")
 TERMINAL_JOB_STATUSES = {"completed", "failed", "canceled"}
@@ -70,7 +58,7 @@ _JOB_CATEGORY_RULES = (
     ("prepare_", "prepare"),
     ("descriptor", "descriptors"),
     ("docking", "docking"),       # also matches redocking
-    ("_dock_", "docking"),         # amdock_dock_shards_job / future explicit dock_* jobs
+    ("_dock_", "docking"),         # amdock_dock_rows_campaign / future explicit dock_* jobs
     ("load_", "import"),
     ("shard_ligands", "import"),
     ("materialize", "import"),
@@ -131,7 +119,6 @@ class AMDockVSRuntime(AppRuntime):
         self._docking_api: DockingAPI | None = None
         self._binding_sites_api: BindingSiteAPI | None = None
         self._tools_api: ToolAPI | None = None
-        self._shards_api: ShardAPI | None = None
 
     def _host_env(self, address: str, busy=None, on_line=None) -> str:
         from amdockvs.integrations.hosts import prepare_host
@@ -228,15 +215,6 @@ class AMDockVSRuntime(AppRuntime):
         return self._tools_api
 
     @property
-    def shards(self) -> ShardAPI:
-        """Access registered shard containers without wrapping their records."""
-        if self._shards_api is None:
-            from amdockvs.shards import ShardAPI
-
-            self._shards_api = ShardAPI(self)
-        return self._shards_api
-
-    @property
     def diversity(self):
         if getattr(self, "_diversity_api", None) is None:
             from amdockvs.diversity.api import DiversityAPI
@@ -319,12 +297,6 @@ class AMDockVSRuntime(AppRuntime):
         )
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
-
-    def has_shards(self) -> bool:
-        """Does the screening library live in shards? Read off the data, never declared:
-        a project holds a sharded library by holding shards."""
-        self._require_active_project()
-        return has_shards(self.workspace.project_db)
 
     def general_ligand_count(self) -> int:
         """How many screening ligands are rows here — what the importer asks before offering

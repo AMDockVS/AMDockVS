@@ -16,43 +16,20 @@ from amdockvs.ui.view_ids import LIGANDS_VIEW_ID
 
 
 class _Panel(ScopePanel):
-    def __init__(self, mode, run_kind):
-        self.runtime = SimpleNamespace(has_shards=lambda: mode == "htpvs")
+    def __init__(self, run_kind):
+        self.runtime = SimpleNamespace()
         self._kind = run_kind
 
     def _run_kind(self):
         return self._kind
 
 
-@pytest.mark.parametrize(
-    "mode, run_kind, sharded",
-    [
-        ("htpvs", "docking", True),
-        ("htpvs", "redocking", False),
-        ("vs", "docking", False),
-        ("vs", "redocking", False),
-    ],
-)
-def test_ligand_table_follows_experiment_and_library(mode, run_kind, sharded):
-    panel = _Panel(mode, run_kind)
-    assert panel._ligand_view_id() == LIGANDS_VIEW_ID
-    assert panel._ligand_scope_is_sharded() is sharded
+@pytest.mark.parametrize("run_kind", ["docking", "redocking"])
+def test_ligand_table_follows_every_experiment(run_kind):
+    assert _Panel(run_kind)._ligand_view_id() == LIGANDS_VIEW_ID
 
 
-def test_a_sharded_project_can_dock_its_rows():
-    """htpvs: the "Ligands from" boxes may pick rows, or both; shards don't make those rows reference."""
-    panel = _Panel("htpvs", "docking")
-    panel.ligand_sources = SimpleNamespace(sources=lambda: {"rows"})
-    assert panel._ligand_view_id() == LIGANDS_VIEW_ID
-    panel.ligand_sources = SimpleNamespace(sources=lambda: {"rows", "shards"})
-    assert panel._ligand_sources() == {"rows", "shards"}  # on every step, not only Ligands
-    assert not panel._ligand_scope_is_sharded()
+def test_docking_screens_the_library_and_redocking_the_cocrystals():
+    panel = _Panel("docking")
     assert panel._ligand_usage_class("docking") == "general"
     assert panel._ligand_usage_class("redocking") == "reference"
-
-
-def test_no_project_no_shards():
-    """`runtime.has_shards()` blows up with no project open; the step must not."""
-    panel = _Panel(None, "docking")
-    panel.runtime = SimpleNamespace()  # no `.has_shards` at all
-    assert panel._library_is_sharded() is False

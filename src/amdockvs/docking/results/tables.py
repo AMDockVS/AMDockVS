@@ -146,11 +146,7 @@ def _plan_docked_sql(target_alias: str = "t", run_alias: str = "dr") -> str:
         f"WHERE r.receptor_molecule_id = {target_alias}.receptor_entity_id "
         f"AND r.docking_run_id = {run_alias}.id)"
     )
-    return (
-        f"CASE WHEN COALESCE({target_alias}.state_keys, '') != '' "
-        f"THEN {target_alias}.ligands_done "
-        f"ELSE ({target_alias}.ligands_done + {own}) END"
-    )
+    return f"({target_alias}.ligands_done + {own})"
 
 
 def _over_plans_sql(protocol_hash: str, value_sql: str, *, aggregate: str = "SUM") -> str:

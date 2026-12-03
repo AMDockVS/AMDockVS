@@ -460,7 +460,7 @@ def test_amdock_runtime_import_ligands_streams_full_file(tmp_path, monkeypatch):
         )
         _wait_completed(runtime, job_ids)
 
-        ligands = runtime.shards.molecule_index().page(0, 20)
+        ligands = list(runtime.molecules.stream(_role_scope(runtime, "ligand")))
         assert len(ligands) == 12
         assert sorted(item.name for item in ligands) == [f"LIG_{idx:04d}" for idx in range(12)]
 
@@ -594,7 +594,7 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
         assert len(results) == 4
         assert all(item.status == "completed" for item in results)
 
-        # A skip-existing rerun still publishes its top hits from the existing Strata results.
+        # A skip-existing rerun has nothing left to dock and changes no result.
         skipped_job = runtime.docking.run(
             receptor_set=receptor_set,
             hit_threshold=100.0,
@@ -606,7 +606,7 @@ def test_amdock_runtime_prepare_and_dock_with_stored_grid(tmp_path, monkeypatch)
         )
         skipped_status = runtime.wait_for_jobs([skipped_job], timeout_s=20, poll_s=0.05)[skipped_job]
         assert skipped_status.status == "completed"
-        assert skipped_status.chunks_total == skipped_status.chunks_done == 1
+        assert skipped_status.chunks_total == skipped_status.chunks_done
         assert {item.result_id for item in runtime.docking.list_results()} == {item.result_id for item in results}
     finally:
         runtime.shutdown()

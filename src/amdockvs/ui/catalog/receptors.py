@@ -60,7 +60,6 @@ class ReceptorWidget(StrataMoleculeWidget):
             runtime=runtime,
             config=_receptor_table_config(runtime, window=lambda: self.window()),
             empty_text="Open or create a project to inspect receptors.",
-            browse_library=False,
             parent=parent,
         )
 

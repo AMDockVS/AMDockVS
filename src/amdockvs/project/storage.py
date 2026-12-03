@@ -17,6 +17,7 @@ from ms_flow.strata import compact_deltas, declare_relations
 
 from amdockvs.core.payloads import payload_store
 from amdockvs.models.molecules import molecule_indexes_ready
+from amdockvs.project.strata_store import MoleculeModelStore
 
 # Share of a sealed volume's bytes that no row covers before copying the rest is worth it.
 MIN_DEAD = 0.5
@@ -188,6 +189,7 @@ def repair_if_idle(project_db, *, busy: bool) -> Report:
     store = payload_store(project_db)
     if busy or not molecule_indexes_ready(project_db):
         raise RuntimeError("Jobs are running; repair once they end.")
+    MoleculeModelStore(project_db).prune_superseded()
     return store.repair()
 
 
@@ -203,6 +205,7 @@ def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> di
     store = payload_store(project_db)
     if busy or not molecule_indexes_ready(project_db):
         return None
+    MoleculeModelStore(project_db).prune_superseded()
     deltas = compact_deltas(project_db)
     report = store.check()
     released = len(report.unreferenced)

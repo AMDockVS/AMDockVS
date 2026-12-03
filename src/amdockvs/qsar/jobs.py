@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from itertools import batched
 from typing import Any, Iterator
@@ -8,7 +7,6 @@ from typing import Any, Iterator
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
-from ms_flow.sinks import catalog_sink
 from amdockvs.core.jobs import job
 from amdockvs.project.strata_query import strata_pages
 from amdockvs.project.strata_sinks import strata_graph_handler
@@ -18,7 +16,6 @@ from amdockvs.qsar.tasks import (
     calculate_alerts_batch,
     calculate_descriptor_batch,
     predict_rows_task,
-    predict_shard_task,
     train_model_task,
 )
 
@@ -30,7 +27,6 @@ from amdockvs.core.constants import (
     TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
 )
-from amdockvs.core.paths import set_default_project_root
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models import (
     DescriptorBlockRecord,
@@ -41,9 +37,7 @@ from amdockvs.models import (
     QSARModelRecord,
     QSARPredictionRecord,
 )
-from amdockvs.core.worker_io import worker_file, worker_output_dir
-from amdockvs.io.shards import shard_number
-from amdockvs.molecules.storage import ShardStore
+from amdockvs.core.worker_io import worker_file
 from amdockvs.models.descriptors import FingerprintType
 from amdockvs.project.sets import molecule_set_spec, prepared_molecules_spec
 
@@ -105,7 +99,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     filters = dict(params.molecule_filters or {})
     limit = filters.pop("_limit", None)
 
-    resolved: dict[str, Any] = {"is_ligand": True, "excluded": False, "stored_payload_id__is_not_null": True}
+    resolved: dict[str, Any] = {"is_ligand": True, "excluded": False}
     in_specs: list[QuerySpec] = []
     if params.molecule_set_id is not None:
         in_specs.append(molecule_set_spec(int(params.molecule_set_id)))
@@ -225,43 +219,6 @@ def calculate_molecule_alerts_job(params: dict, config: dict | None = None) -> I
     if project_db is None:
         raise ValueError("calculate_molecule_alerts_job requires project_db in config.")
     yield from _iter_descriptor_batches(project_db, parsed)
-
-
-class ShardPredictJobParams(BaseModel):
-    model_path: str
-    output_dir: str
-    model_id: int = Field(ge=1)
-    run: str
-
-
-@job(
-    task=predict_shard_task,
-    name="amdock_qsar_predict_shards_job",
-    params_model=ShardPredictJobParams,
-    executor="compute",
-    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    output_spec=catalog_sink(),
-    store_results=False,
-)
-def predict_shards_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    """Each scored shard is published to the collection of its QSAR model."""
-    parsed = ShardPredictJobParams(**params)
-    project_db = dict(config or {}).get("project_db")
-    if project_db is None:
-        raise ValueError("predict_shards_job requires project_db in config.")
-    for row in ShardStore(project_db).iter_rows():
-        yield {
-            "shard_path": worker_file(row["path"]),
-            "shard": shard_number(row),
-            "record_ids": row.get("record_ids"),  # what the exclusions left of it
-            "shard_id": int(row["id"]),
-            "generation_id": row["generation_id"],
-            "role": f"prediction:{parsed.model_id}",
-            "part": f"{parsed.run}:{int(row['id'])}",
-            "import_batch_id": row.get("scope"),
-            "model_path": worker_file(parsed.model_path),
-            "output_dir": worker_output_dir(parsed.output_dir),
-        }
 
 
 class TrainJobParams(BaseModel):

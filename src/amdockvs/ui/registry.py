@@ -27,7 +27,6 @@ from amdockvs.ui.view_ids import (
     QSAR_BUILD_VIEW_ID,
     RECEPTOR_VIEW_ID,
     SELECTION_VIEW_ID,
-    SHARDS_VIEW_ID,
 )
 
 
@@ -64,7 +63,6 @@ TOOL_VIEW_IDS = frozenset(entry.view_id for entry in TOOLS)
 CATALOG_TABLES = (
     ("Receptors", RECEPTOR_VIEW_ID, "receptor.svg"),
     ("Ligands", LIGANDS_VIEW_ID, "ligands.svg"),
-    ("Shards", SHARDS_VIEW_ID, "cloud.svg"),
     ("Molecules", MOLECULES_VIEW_ID, "catalog.svg"),
 )
 
@@ -110,7 +108,6 @@ REGISTRARS: tuple[str, ...] = (
     "amdockvs.ui.tools.pymol_ribbon:install_pymol_toolbar",
     "amdockvs.ui.catalog:register_receptors_workspace",
     "amdockvs.ui.catalog:register_ligands_workspace",
-    "amdockvs.ui.catalog:register_shards_workspace",
     "amdockvs.ui.catalog:register_complex_pairs_workspace",
     "amdockvs.ui.catalog:register_complexes_workspace",
     "amdockvs.ui.catalog:register_ligand_activity_workspace",

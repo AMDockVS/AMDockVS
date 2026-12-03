@@ -9,8 +9,6 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
 
 pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QSizePolicy
@@ -168,15 +166,6 @@ def test_a_run_in_a_queue_says_what_is_recorded_and_what_was_computed_there():
 
     assert widget.progress_label.text() == (
         "Docking · 3 / 10 tasks recorded · running in the queue (job 7): 5 of 10 done")
-
-
-def test_shard_docking_does_not_mix_chunk_and_molecule_progress():
-    widget = _widget(hits=True, offtarget=False, redocking=False)
-    widget._view_visible = True
-    widget._on_monitor_snapshot(SimpleNamespace(jobs=[
-        _job("amdock_dock_shards_job", done=0, total=6, progress=37.5),
-    ]))
-    assert widget.progress_label.text() == "Docking · 0 / 6 shard tasks"
 
 
 @pytest.mark.parametrize(
@@ -337,10 +326,9 @@ def test_live_hits_refreshes_receptor_aggregates_and_only_the_ligand_count():
     assert "2 records" in widget.ligand_table._result_count_label.text()
 
 
-@pytest.mark.parametrize("sharded", [False, True])
 @pytest.mark.parametrize("selected_protocol", ["quick-8", ""])
 def test_live_protocols_include_resumed_docking_without_resetting_tables(
-    monkeypatch, sharded, selected_protocol,
+    monkeypatch, selected_protocol,
 ):
     QApplication.instance() or QApplication(["amdockvs-live-protocols-test"])
     monkeypatch.setattr(
@@ -369,8 +357,6 @@ def test_live_protocols_include_resumed_docking_without_resetting_tables(
         ),
     ))
     widget.protocol_combo.setCurrentIndex(widget.protocol_combo.findData(selected_protocol))
-    if sharded:
-        widget.set_active_shard_jobs(["resumed-docking"])
     strata_add(
         db,
         DockingRun(id=2, engine="qvina", protocol_hash="quick-1",
@@ -397,90 +383,6 @@ def test_live_protocols_include_resumed_docking_without_resetting_tables(
     assert widget._selected_receptor_id == 41
     assert widget._selected_ligand_id == 101
     assert resets == []
-
-
-def test_live_campaign_progress_patches_cells_without_resetting_or_losing_selection():
-    QApplication.instance() or QApplication(["amdockvs-live-progress-test"])
-    db = _Db()
-    strata_add(
-        db,
-        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-        MoleculeRecord(id=41, name="4UWH", is_receptor=True),
-        ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, receptor_name="4UWH",
-                        ligands_total=1000, ligands_done=0),
-    )
-    widget = DockingResultsWidget(runtime=SimpleNamespace(
-        workspace=SimpleNamespace(project_db=db),
-        docking=SimpleNamespace(
-            result_protocols=lambda **_kwargs: [],
-            hit=lambda **_kwargs: None,
-            live_campaign_progress=lambda **_kwargs: {
-                41: {"ligands": 1000, "docked": 37, "pending": 963},
-            },
-        ),
-    ))
-    widget.set_active_shard_jobs(["job-1"])
-    widget.receptor_table.select_first_row()
-    resets = []
-    widget.receptor_table._model.modelReset.connect(lambda: resets.append(True))
-
-    assert widget.refresh_counts() is True
-
-    row = widget.receptor_table._model.get_row_data(0)
-    assert row["progress"] == 37
-    from PySide6.QtCore import Qt
-    model = widget.receptor_table._model
-    tip = model.data(model.index(0, [c.field for c in model._visible_cols].index("progress")), Qt.ToolTipRole)
-    assert tip == "37 of 1,000 ligands docked, 963 pending"
-    assert widget.receptor_table.get_selected_object().id == 41
-    assert resets == []
-
-
-def test_dependent_offtarget_stage_adds_its_receptors_without_manual_refresh():
-    QApplication.instance() or QApplication(["amdockvs-offtarget-refresh-test"])
-    db = _Db()
-    progress = {
-        41: {"ligands": 1000, "docked": 1000, "pending": 0},
-    }
-    strata_add(
-        db,
-        DockingRun(id=1, engine="vina", protocol_hash="p", protocol_label="Vina"),
-        MoleculeRecord(id=41, name="Reference", is_receptor=True),
-        MoleculeRecord(id=42, name="Off-target", is_receptor=True),
-        ScreeningTarget(docking_run_id=1, receptor_molecule_id=41, receptor_name="Reference",
-                        ligands_total=1000, ligands_done=1000),
-    )
-    widget = DockingResultsWidget(runtime=SimpleNamespace(
-        workspace=SimpleNamespace(project_db=db),
-        docking=SimpleNamespace(
-            result_protocols=lambda **_kwargs: [],
-            hit=lambda **_kwargs: None,
-            live_campaign_progress=lambda **_kwargs: progress,
-        ),
-    ))
-    widget.set_active_shard_jobs(["reference", "off-target"])
-    widget.receptor_table.select_first_row()
-    resets = []
-    widget.receptor_table._model.modelReset.connect(lambda: resets.append(True))
-    assert widget.refresh_counts() is True
-
-    strata_add(
-        db,
-        ScreeningTarget(
-            docking_run_id=1, receptor_molecule_id=42, receptor_name="Off-target",
-            ligands_total=100, ligands_done=0,
-        ),
-    )
-    progress[42] = {"ligands": 100, "docked": 0, "pending": 100}
-
-    assert widget.refresh_counts() is True
-    assert [row.id for row in widget._loaded_objects(widget.receptor_table)] == [41, 42]
-    assert widget.receptor_table.get_selected_object().id == 41
-    assert len(resets) == 1
-
-    assert widget.refresh_counts() is True
-    assert len(resets) == 1
-
 
 
 def test_a_scheduled_receptor_is_listed_before_it_has_any_result():
@@ -807,16 +709,6 @@ def test_the_program_filter_fits_labels_that_arrive_after_it_is_shown():
     assert combo.currentText() == label
     assert combo.width() > combo.fontMetrics().horizontalAdvance(label)
     widget.close()
-
-
-def test_recover_top_n_waits_for_the_docking_to_stop():
-    """Recovering a Top-N is for a run that was cut: while one docks, its results are still coming."""
-    widget = _widget(hits=True)
-    widget._on_monitor_snapshot(SimpleNamespace(jobs=[_job("amdock_dock_shards_campaign", done=2, total=10)]))
-    assert not widget.recover_button.isEnabled()
-    widget._on_monitor_snapshot(SimpleNamespace(jobs=[
-        _job("amdock_dock_shards_campaign", done=4, total=10, status="canceled")]))
-    assert widget.recover_button.isEnabled()
 
 
 def test_a_program_with_no_ligand_yet_leaves_no_poses_of_another_one_listed():

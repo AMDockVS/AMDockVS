@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -204,65 +203,6 @@ class CatalogDetailsView(QWidget):
         self.json_text.setPlainText(json.dumps(metadata, indent=2, ensure_ascii=False, default=str))
         self._sync_actions()
 
-    def show_shard(self, shard) -> None:
-        """A catalog file is inventory, not a molecule: its own row plus what its header says.
-
-        Metadata only, by decision — a file holds millions of records and listing them here
-        would be the library walk that `htpvs` exists to avoid.
-        """
-        self._current_kind = "shard"
-        self._current_molecule = None
-        self._current_complex = None
-        self._current_binding_sites = []
-        self.summary_tree.clear()
-        path = Path(str(getattr(shard, "path", "") or ""))
-        self._add_section(
-            "File",
-            {
-                "ID": getattr(shard, "id", None),
-                "Status": getattr(shard, "status", None),
-                "Shards": getattr(shard, "n_shards", None),
-                "Total": getattr(shard, "n_records", None),
-                "Active": getattr(shard, "n_active", None),
-                "Import batches": getattr(shard, "scopes", None),
-                "Path": str(path),
-                "Size": f"{path.stat().st_size:,} bytes" if path.is_file() else "missing",
-            },
-        )
-        error = str(getattr(shard, "error", "") or "")
-        if error:
-            self._add_section("Error", {"Message": error})
-        preps = self.runtime.molecules.file_preps(int(getattr(shard, "id", 0) or 0))
-        self._add_section("Prepared", {
-            family: f"{prepared:,} record(s)" + (f" · {failed:,} failed" if failed else "")
-            for family, (prepared, failed) in sorted(preps.items())
-        } or {"Status": "not prepared"})
-        header = _shard_header(path)
-        # The one per-molecule thing worth surfacing: why the last preparation dropped ligands.
-        # A sharded library has no per-molecule row to carry an error: the prepared file's
-        # dropped rows hold every id with its reason.
-        reasons = self.runtime.molecules.file_prep_failures(int(getattr(shard, "id", 0) or 0))
-        if reasons:
-            self._add_section("Preparation failures", {reason: str(n) for reason, n in sorted(reasons.items())})
-        self.json_text.setPlainText(json.dumps(header, indent=2, ensure_ascii=False, default=str))
-        self._sync_actions()
-
-    def show_shard_molecule(self, molecule) -> None:
-        self.clear_details()
-        self._add_section("Summary", {
-            "ID": molecule.display_id,
-            "Name": molecule.name,
-            "Usage": molecule.usage_class,
-            "Container ID": molecule.container_id,
-            "Shard": molecule.shard_index,
-            "Source": molecule.source,
-            "Format": molecule.format,
-        })
-        self.json_text.setPlainText(json.dumps({
-            "container": molecule.container_path,
-            "stored_format": molecule.structure[1],
-        }, indent=2, ensure_ascii=False))
-
     def clear_details(self) -> None:
         self._current_kind = ""
         self._current_molecule = None
@@ -376,24 +316,3 @@ class CatalogDetailsView(QWidget):
 __all__ = ["CatalogDetailsView"]
 
 
-def _shard_header(path: Path) -> dict:
-    """What the shard file itself declares: its counts from the header, the rest from its first
-    shard (every shard of a file shares them), so no library walk."""
-    if not path.is_file():
-        return {"error": "shard file not found"}
-    try:
-        from ms_flow.core.data.shard import Shard, file_groups
-
-        groups = [group for group in file_groups(path) if not group.retired]
-        with Shard.open(path, shard=groups[0].shard if groups else None) as shard_file:
-            return {
-                "dataset_id": str(shard_file.dataset_id),
-                "shard_id": shard_file.shard_id,
-                "shards": len(groups),
-                "record_count": sum(group.n_records for group in groups),
-                "kind": shard_file.kind,
-                "serializer": shard_file.serializer,
-                "metadata": shard_file.metadata,
-            }
-    except Exception as exc:  # noqa: BLE001 - a broken shard shows why, it does not blank the panel
-        return {"error": f"{type(exc).__name__}: {exc}"}

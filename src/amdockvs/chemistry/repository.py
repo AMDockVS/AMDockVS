@@ -53,7 +53,9 @@ def iter_ligand_rows(
 ) -> Iterator[dict[str, Any]]:
     yield from strata_pages(
         project_db,
-        scope_spec(role_flag="is_ligand", molecule_set_id=ligand_set_id, filters=filters, fields=fields),
+        # A ligand with no payload holds its imported structure inline (`record`): no payload gate.
+        scope_spec(role_flag="is_ligand", molecule_set_id=ligand_set_id, filters=filters, fields=fields,
+                   require_structure=False),
         page_size=max(1, int(batch_size)),
     )
 

@@ -236,9 +236,8 @@ def test_an_unknown_force_field_is_refused_before_submission():
     api = _api_without_a_project()
     with pytest.raises(ValueError, match="mmff_typo"):
         api.minimize_ligands(forcefield="mmff_typo")
-    for submit in (api.run_ligand_pipeline, api.run_shard_pipeline):
-        with pytest.raises(ValueError, match="mmff_typo"):
-            submit([("generate_3d", {}), ("minimize", {"forcefield": "mmff_typo"})])
+    with pytest.raises(ValueError, match="mmff_typo"):
+        api.run_ligand_pipeline([("generate_3d", {}), ("minimize", {"forcefield": "mmff_typo"})])
 
 
 def test_an_unknown_force_field_never_falls_back_to_uff_in_the_worker():

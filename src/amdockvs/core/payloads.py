@@ -32,6 +32,16 @@ def molecule_payload_id(row: Mapping[str, Any] | Any) -> int | None:
     return get("current_payload_id") or get("stored_payload_id") or None
 
 
+_INLINE_KIND = {"smiles": "smi"}  # a stored format -> the kind (file suffix) a reader knows it by
+
+
+def inline_structure(row: Any) -> tuple[bytes | None, str]:
+    """(bytes, kind) of a molecule's inline imported structure, for a row with no payload."""
+    get = row.get if isinstance(row, Mapping) else lambda key: getattr(row, key, None)
+    fmt = str(get("format") or "")
+    return get("record") or None, _INLINE_KIND.get(fmt, fmt)
+
+
 def payload_store(project: Any):
     """The `PayloadStore` of a runtime, workspace, project store or job `project`."""
     from ms_flow.core.database import resolve_project_store
@@ -60,5 +70,5 @@ def read_structure(project: Any, payload_id: int) -> tuple[str, str]:
     return store.get(payload_id).decode(), store.kinds([payload_id]).get(payload_id, "")
 
 
-__all__ = ["PAYLOAD_CACHE", "molecule_payload_id", "payload_file", "payload_store", "read_structure",
+__all__ = ["PAYLOAD_CACHE", "inline_structure", "molecule_payload_id", "payload_file", "payload_store", "read_structure",
            "series_for", "structure_payload"]

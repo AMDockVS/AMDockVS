@@ -6,21 +6,18 @@ from typing import Any, Iterator, Mapping
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
-from ms_flow.sinks import catalog_sink
 from amdockvs.core.jobs import JobSpec
-from amdockvs.docking.preparation.tasks import prepare_entities, prepare_ligand_shards
+from amdockvs.docking.preparation.tasks import prepare_entities
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY, batch_size_for
-from amdockvs.core.payloads import molecule_payload_id, payload_store
-from amdockvs.core.worker_io import worker_file, worker_output_dir
-from amdockvs.io.shards import shard_number
+from amdockvs.chemistry.structures import inline_records
+from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.docking.repository import (
     iter_entity_rows,
     molecule_scope_spec,
 )
 from amdockvs.models import LigandPrep, MoleculeRecord, ReceptorPrep
-from amdockvs.molecules.storage import prepared_dir, prepared_role
 from amdockvs.project.strata_sinks import strata_graph_handler
 from amdockvs.project.strata_store import BindingSiteStore, ReceptorPrepStore
 
@@ -158,7 +155,13 @@ def _with_structures(project_db, rows: list[dict[str, Any]]) -> list[dict[str, A
     ids = {row["structure_payload_id"] for row in rows} - {None}
     store = payload_store(project_db)
     found, kinds = (store.get_many(ids), store.kinds(ids)) if ids else ({}, {})
+    inline = inline_records(project_db, [row["id"] for row in rows
+                                         if row["structure_payload_id"] is None and not row.get("record")])
     for row in rows:
+        if row["structure_payload_id"] is None:
+            row["structure"], row["structure_kind"] = (inline_structure(row) if row.get("record")
+                                                       else inline.get(row["id"], (None, "")))
+            continue
         row["structure"] = found.get(row["structure_payload_id"])
         row["structure_kind"] = kinds.get(row["structure_payload_id"], "")
     return rows
@@ -267,109 +270,10 @@ class PrepareReceptorsJobSpec(_PrepareEntitiesJobSpec):
         yield from _build_preparation_chunks(params=params, config=config, entity_kind="receptor")
 
 
-class PrepareLigandShardsJobParams(BaseModel):
-    """The sharded twin of `PreparationJobParams`: no set, filters, or sub-batching."""
-
-    engine: str = "ad4"
-    force: bool = False
-    file_ids: list[int] | None = None  # the library files to prepare; None = every file
-    # The part ids' prefix, fixed at submit: a resume makes the same ids and skips what it
-    # committed (trap 17); a new submission is a new run, so a forced redo is no replay.
-    run: str = ""
-
-
-def _shards_to_prepare(parsed: PrepareLigandShardsJobParams, config: dict | None) -> Iterator[dict[str, Any]]:
-    """The source shards the job prepares: those of the picked files (all without a pick) that
-    have no prepared twin yet, or every one with `force`."""
-    from ms_flow.core.data import catalog
-
-    project_db = dict(config or {}).get("project_db")
-    if project_db is None:
-        raise ValueError("prepare_ligand_shards_job requires project_db in config.")
-    picked = None if parsed.file_ids is None else {int(value) for value in parsed.file_ids}
-    # whole: prepared once for everything, so undoing an exclusion needs no re-prep.
-    rows = (catalog.shards(project_db, whole=True) if parsed.force
-            else catalog.underived(project_db, prepared_role(parsed.engine)))
-    # ponytail: filtered here, the files table is small
-    return (row for row in rows if picked is None or int(row["file_id"]) in picked)
-
-
-class PrepareLigandShardsJobSpec(JobSpec):
-    """Whole shards per chunk: molecules in, PDBQT text out, a part per shard, appended to the
-    containers of role `prepared:<family>` as it arrives (`catalog_sink`): what a canceled job
-    made is kept, and its shards are not made again. The catalog is the state: no table of its own."""
-
-    name = "amdock_prepare_ligand_shards_job"
-    task_name = "amdock_prepare_ligand_shards_task"
-    description = "Prepare a sharded screening library with a registered profile."
-    params_model = PrepareLigandShardsJobParams
-    executor = "compute"
-    supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
-    output_spec = catalog_sink()
-    output_flush_every = DEFAULT_OUTPUT_FLUSH_EVERY
-    store_results = False
-    steps = ("read the shard's molecules",
-             "3D for the ones without coordinates: generate_ligand_3d (RDKit ETKDGv3, one embedding, not optimized)",
-             "PDBQT: prepare_ligand_vina_pdbqt_from_mol (ms_adtools); a molecule that fails is dropped",
-             "write a part per shard")
-    required = ()
-    produces = ()
-
-    @staticmethod
-    def count_chunks(params: dict, config: dict | None = None) -> int:
-        """A chunk per shard to prepare, or the one that closes an empty job: the job's total."""
-        return max(1, sum(1 for _ in _shards_to_prepare(PrepareLigandShardsJobParams(**params), config)))
-
-    @staticmethod
-    def build_chunks(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
-        from uuid import uuid4
-
-        from ms_flow.core.data import catalog
-        from ms_flow.strata_layout import for_project
-
-        parsed = PrepareLigandShardsJobParams(**params)
-        project_db = dict(config or {}).get("project_db")
-        role = prepared_role(parsed.engine)
-        todo = list(_shards_to_prepare(parsed, config))
-        layout = for_project(project_db)
-        collection = layout.root(role) if layout else None
-        staging = (layout.directory.parent / "tmp" / "preparation" / collection.parent.name
-                   if collection is not None else None)
-        folders = {row["path"]: staging or prepared_dir(row["path"], parsed.engine) for row in todo}
-        # What a dead run published but never registered goes first. ponytail: a second prep job
-        # of the same family running now would lose its unregistered files; the UI runs one.
-        for folder in set(folders.values()):
-            catalog.sweep(project_db, folder)
-        emitted, run = False, parsed.run or uuid4().hex[:12]  # no run: a caller that is not the API
-        for row in todo:
-            emitted = True
-            yield {"engine": parsed.engine, "role": role, "shards": [{
-                "shard_id": int(row["id"]),
-                "shard_path": worker_file(row["path"]),
-                "shard": shard_number(row),
-                "generation_id": row["generation_id"],
-                "output_dir": worker_output_dir(folders[row["path"]]),
-                "import_batch_id": row["scope"],
-                "shard_index": int(row["shard_index"]),
-                "part": f"{run}:{int(row['id'])}",
-            }]}
-        if not emitted:
-            # MF still needs one chunk to close the job out cleanly when nothing is pending.
-            yield {"shards": [], "engine": parsed.engine, "role": role}
-
-    run_chunk = staticmethod(prepare_ligand_shards)
-
-
 prepare_ligands_job = PrepareLigandsJobSpec.to_job_definition()
 prepare_receptors_job = PrepareReceptorsJobSpec.to_job_definition()
-prepare_ligand_shards_job = PrepareLigandShardsJobSpec.to_job_definition()
-
-
 __all__ = [
     "PreparationJobParams",
-    "PrepareLigandShardsJobParams",
-    "PrepareLigandShardsJobSpec",
-    "prepare_ligand_shards_job",
     "PrepareLigandsJobSpec",
     "PrepareReceptorsJobSpec",
     "prepare_ligands_job",

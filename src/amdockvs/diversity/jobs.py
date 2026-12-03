@@ -19,11 +19,9 @@ from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import job
-from amdockvs.diversity.tasks import cluster_molecules_task, shard_fingerprints_task
+from amdockvs.diversity.tasks import cluster_molecules_task
 
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
-from amdockvs.io.shards import shard_number
-from amdockvs.molecules.storage import ShardStore
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
@@ -57,9 +55,6 @@ class SelectionClusterJobParams(BaseModel):
     # Resolved on the submit side, where a runtime (and so the project's settings layer) exists;
     # a worker only ever sees the number it was handed.
     batch_size: int = Field(default=DEFAULT_LIGAND_BATCH_SIZE, ge=1)
-    # The library's shards instead of the table: the run reads the fingerprints
-    # `shard_fingerprints_job` packed there, and only its representatives become rows.
-    shards: bool = Field(default=False)
 
 
 def _run_dir(project_db, run_id: str) -> Path:
@@ -72,7 +67,7 @@ def _scope_spec(params: SelectionClusterJobParams) -> QuerySpec:
     Set membership is a subquery, not a Python `set` holding every id in the set: that set
     grew with the library and also forced row-by-row filtering outside the db.
     """
-    filters = {"is_ligand": True, "excluded": False, "stored_payload_id__is_not_null": True, **dict(params.molecule_filters or {})}
+    filters = {"is_ligand": True, "excluded": False, **dict(params.molecule_filters or {})}
     filters.pop("_limit", None)
     in_specs: list[QuerySpec] = []
     if params.molecule_set_id is not None:
@@ -135,16 +130,24 @@ def stored_fingerprints_for_ids(project_db, molecule_ids: list[int], *, radius: 
     return out
 
 
-def _fingerprint_from_structure(project_db, row: dict[str, Any], *, radius: int, nbits: int) -> bytes | None:
-    """Compute a Morgan fingerprint bitstring for a molecule whose FingerprintRecord is missing.
-    Fallback path so selection works without a prior fingerprint job (slower — serial, in-process)."""
+def fingerprints_for_rows(project_db, rows: list[dict[str, Any]], *, radius: int, nbits: int) -> list[tuple[int, bytes]]:
+    """`(id, bitstring)` of `rows` in order: the stored fingerprint, else one computed from the
+    structure (read in one pass for the batch). A row without a usable one is left out."""
     from amdockvs.chemistry.fingerprints import morgan_fingerprint
-    from amdockvs.chemistry.structures import molecule_mol
+    from amdockvs.chemistry.structures import mol_from_bytes, with_structures
 
-    mol = molecule_mol(project_db, row)
-    if mol is None:
-        return None
-    return morgan_fingerprint(mol, radius=int(radius), n_bits=int(nbits)).ToBitString().encode("ascii")
+    stored = stored_fingerprints_for_ids(project_db, [int(r["id"]) for r in rows], radius=radius, nbits=nbits)
+    computed: dict[int, bytes] = {}
+    for row in with_structures(project_db, [r for r in rows if int(r["id"]) not in stored]):
+        mol = mol_from_bytes(row.get("structure"), row.get("structure_kind"))
+        if mol is not None:
+            computed[int(row["id"])] = morgan_fingerprint(mol, radius=int(radius), n_bits=int(nbits)).ToBitString().encode("ascii")
+    out = []
+    for row in rows:
+        fp = stored.get(int(row["id"])) or computed.get(int(row["id"]))
+        if fp is not None and len(fp) == int(nbits):
+            out.append((int(row["id"]), fp))
+    return out
 
 
 def _write_packed_fingerprints(
@@ -171,17 +174,9 @@ def _write_packed_fingerprints(
     written = 0
     try:
         for batch in batched(scope_molecule_rows(project_db, params), int(params.batch_size)):
-            ids = [int(row["id"]) for row in batch]
-            # bounded `molecule_id__in` per batch instead of a scan of the whole fingerprint table
-            stored = stored_fingerprints_for_ids(project_db, ids, radius=params.fp_radius, nbits=nbits)
-            keep_ids: list[int] = []
-            bitstrings: list[bytes] = []
-            for molecule_id, row in zip(ids, batch):
-                fp = stored.get(molecule_id) or _fingerprint_from_structure(project_db, row, radius=params.fp_radius, nbits=nbits)
-                if fp is None or len(fp) != nbits:
-                    continue  # unparseable / no structure / wrong width -> excluded from clustering
-                keep_ids.append(molecule_id)
-                bitstrings.append(fp)
+            pairs = fingerprints_for_rows(project_db, list(batch), radius=params.fp_radius, nbits=nbits)
+            keep_ids = [key for key, _ in pairs]
+            bitstrings = [fp for _, fp in pairs]
             if not keep_ids or written >= total:
                 continue
             keep_ids = keep_ids[: total - written]
@@ -194,33 +189,6 @@ def _write_packed_fingerprints(
         ids_out.flush()
         del packed, ids_out
     return fp_path, ids_path, written
-
-
-def _concat_shard_fingerprints(src: Path, *, out_dir: Path, nbits: int) -> tuple[Path, Path, int]:
-    """The per-shard parts into the one ``fingerprints.npy`` + ``ids.npy`` the task reads.
-
-    ponytail: a copy (256 B/mol on disk, never in RAM: memmap to memmap); reading the parts in
-    place would need a PackedFingerprints over many arrays.
-    """
-    import numpy as np
-
-    parts = sorted(src.glob("*.ids.npy"))
-    counts = [int(np.load(part, mmap_mode="r").shape[0]) for part in parts]
-    total = sum(counts)
-    fp_path, ids_path = out_dir / "fingerprints.npy", out_dir / "ids.npy"
-    if total:
-        packed = np.lib.format.open_memmap(fp_path, mode="w+", dtype=np.uint8, shape=(total, (nbits + 7) // 8))
-        ids_out = np.lib.format.open_memmap(ids_path, mode="w+", dtype=np.int64, shape=(total,))
-        at = 0
-        for part, n in zip(parts, counts):
-            packed[at:at + n] = np.load(str(part).replace(".ids.npy", ".fp.npy"), mmap_mode="r")
-            ids_out[at:at + n] = np.load(part, mmap_mode="r")
-            at += n
-        packed.flush()
-        ids_out.flush()
-        del packed, ids_out
-    shutil.rmtree(src, ignore_errors=True)
-    return fp_path, ids_path, total
 
 
 def _assignments(params, project):
@@ -242,41 +210,6 @@ def _drop_fingerprints(params: dict, config: dict) -> None:
     run_id, project_db = str(dict(params).get("cluster_run_id") or ""), config.get("project_db")
     if run_id and getattr(project_db, "db_path", None):
         shutil.rmtree(_run_dir(project_db, run_id), ignore_errors=True)
-
-
-def _drop_failed_fingerprints(params: dict, config: dict) -> None:
-    """A finished fingerprint job hands its parts to the clustering; a failed one, to nobody."""
-    if config.get("terminal_status") != "completed":
-        _drop_fingerprints(params, config)
-
-
-@job(
-    task=shard_fingerprints_task,
-    name="amdock_shard_fingerprints_job",
-    params_model=SelectionClusterJobParams,
-    executor="compute",
-    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    finalize=_drop_failed_fingerprints,
-)
-def shard_fingerprints_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    """One shard per chunk: the fingerprints a clustering over the library reads, packed beside
-    its run. The clustering job waits for this one."""
-    parsed = SelectionClusterJobParams(**params)
-    project_db = dict(config or {}).get("project_db")
-    if project_db is None:
-        raise ValueError("shard_fingerprints_job requires project_db in config.")
-    out_dir = _run_dir(project_db, parsed.cluster_run_id) / "shards"
-    for row in ShardStore(project_db).iter_rows():
-        yield {
-            "shard_path": worker_file(row["path"]),
-            "shard": shard_number(row),
-            "record_ids": row.get("record_ids"),  # what the exclusions left of it
-            "shard_id": int(row["id"]),
-            "import_batch_id": row.get("scope"),
-            "radius": int(parsed.fp_radius),
-            "nbits": int(parsed.fp_nbits),
-            "output_dir": worker_output_dir(out_dir),
-        }
 
 
 @job(
@@ -304,12 +237,9 @@ def cluster_molecules_job(params: dict, config: dict | None = None) -> Iterator[
 
     run_id = parsed.cluster_run_id or uuid.uuid4().hex
     run_dir = Path(project_root or ".") / "clustering_runs" / run_id
-    if parsed.shards:
-        fp_path, ids_path, count = _concat_shard_fingerprints(run_dir / "shards", out_dir=run_dir, nbits=parsed.fp_nbits)
-    else:
-        fp_path, ids_path, count = _write_packed_fingerprints(
-            project_db, parsed, out_dir=run_dir,
-        )
+    # ponytail: fingerprints are packed serially here; a parallel per-chunk job is step 2 of the
+    # one-granular-mode plan.
+    fp_path, ids_path, count = _write_packed_fingerprints(project_db, parsed, out_dir=run_dir)
     if not count:
         return
     # A single chunk (BitBIRCH is single-pass and clustering is global) but the payload is a
@@ -326,7 +256,6 @@ def cluster_molecules_job(params: dict, config: dict | None = None) -> Iterator[
         "cluster_run_id": run_id,
         "output_dir": worker_output_dir(run_dir),
         "fp_type": _fp_type_for_radius(parsed.fp_radius),
-        "by_reference": parsed.shards,
     }
 
 
@@ -335,5 +264,4 @@ __all__ = [
     "activity_values",
     "cluster_molecules_job",
     "cluster_molecules_task",
-    "shard_fingerprints_job",
 ]

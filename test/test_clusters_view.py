@@ -91,11 +91,12 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         app.processEvents()
         ligands = window.central_widget.open_view(LIGANDS_VIEW_ID)
         assert window.central_widget.current_view_id() == LIGANDS_VIEW_ID
+        # Index 0 is the screening library; these ligands are reference rows, so that is the scope.
+        reference = tool.set_combo.findText("Reference")
+        tool.set_combo.setCurrentIndex(reference)
         _wait(app, lambda: "the 4 ligand(s)" in tool.scope_label.text())  # the scope, in words
-        tool.set_combo.setCurrentIndex(tool.set_combo.findText("Reference"))
         assert _filters(ligands)["usage_class"] == "reference"
         assert tool._scope_params()["molecule_filters"] == {"usage_class": "reference"}
-        tool.set_combo.setCurrentIndex(0)
         # Rows picked in the tool's table are what it works on: the choice follows them...
         window.selection.set("ligand", ids[:3])
         assert tool.set_combo.currentText() == "Current selection"
@@ -108,7 +109,7 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         tool.set_combo.setCurrentIndex(tool.set_combo.findText("Current selection"))
         monkeypatch.setattr("amdockvs.ui.tools.molecules.diversity.QMessageBox.information", lambda *a, **k: None)
         assert tool._scope_params() is None and "nothing selected" in tool.scope_label.text()
-        tool.set_combo.setCurrentIndex(0)
+        tool.set_combo.setCurrentIndex(reference)
         # The scope can be narrowed to the ligands measured for an activity.
         assert tool._scope_params()["with_activity"] == ""
         preview_errors = []
@@ -238,9 +239,9 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         assert window.selection.get("ligand") is None
         view.select_button.click()
         _wait(app, lambda: window.selection.get("ligand") == [ids[0], ids[2]])
-        # The tool is on "All ligands", so the table it borrows ignores the selection — a
+        # The tool is on "Reference", so the table it borrows ignores the selection — a
         # selection made here does not move its choice — until the tool gives the table back.
-        assert tool.set_combo.currentIndex() == 0 and "id" not in _filters(ligands)
+        assert tool.set_combo.currentIndex() == reference and "id" not in _filters(ligands)
         window.tools.on_tool_action(SELECTION_VIEW_ID, False)
         app.processEvents()
         assert _filters(ligands)["id"] == [ids[0], ids[2]]

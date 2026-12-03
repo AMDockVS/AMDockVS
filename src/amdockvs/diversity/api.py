@@ -21,10 +21,7 @@ import numpy as np
 from sqlalchemy import update as sql_update
 from sqlmodel import select
 
-from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, SHARDS_PRIORITY
-from amdockvs.io.shards import is_shard_key
-from amdockvs.molecules.storage import ShardStore
-from amdockvs.molecules.promotion import promote, promote_records_job, promoted_ids, promotion_params
+from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.models import ClusteringRun
 from amdockvs.models.sets import SetPurpose
 from amdockvs.project.sets import MoleculeSetRef, create_snapshot_set
@@ -39,14 +36,11 @@ from amdockvs.diversity.clustering import (
 from amdockvs.diversity import snapshots
 from amdockvs.diversity.jobs import (
     SelectionClusterJobParams,
-    _fingerprint_from_structure,
-    _fp_type_for_radius,
+    fingerprints_for_rows,
     activity_values,
     scope_molecule_count,
     scope_molecule_rows,
     cluster_molecules_job,
-    shard_fingerprints_job,
-    stored_fingerprints_for_ids,
 )
 
 from amdockvs.core.configuration import (
@@ -189,7 +183,6 @@ class DiversityAPI:
         num_cpus: int | None = None,
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
-        shards: bool | None = None,
     ) -> str:
         """Submit the clustering job over the DB; results land in ``clustering_results``. Returns
         the job id. The run is tagged with ``cluster_run_id`` (auto if blank) — read it back with
@@ -201,18 +194,8 @@ class DiversityAPI:
 
         ``num_cpus`` sets the parallelism: >1 runs bblean multiround with that many processes and the
         job **requests exactly that many CPUs** (``cpu_required``) so mf schedules it correctly. When
-        None it is derived from the scope size via ``plan_cpus``.
-
-        An unscoped job uses the screening collection when present. A fingerprint job processes
-        it shard by shard, the clustering waits for it, and only the
-        representatives become molecule rows; every member stays in the run's sidecar by
-        ``io.shards.shard_key``. Both jobs run at ``SHARDS_PRIORITY``."""
+        None it is derived from the scope size via ``plan_cpus``."""
         self.runtime._require_active_project()
-        if shards is None:
-            from amdockvs.molecules.storage import has_shards
-
-            shards = (molecule_set is None and not molecule_filters and not with_activity
-                      and has_shards(self.runtime.workspace.project_db, include_pending=True))
         if cluster_run_id and self._run_id_in_use(cluster_run_id):
             # The worker writes the run's graph sidecar before its rows reach the UNIQUE
             # constraint: a second job under this id would fail AND overwrite the first's graph.
@@ -220,8 +203,6 @@ class DiversityAPI:
                 f"Clustering run '{cluster_run_id}' already exists; choose another run id "
                 "(or leave it blank for a new one)."
             )
-        if num_cpus is None and shards:
-            num_cpus = plan_cpus(ShardStore(self.runtime.workspace.project_db).record_count())
         if num_cpus is None:
             num_cpus = plan_cpus(
                 self.scope_count(
@@ -242,33 +223,13 @@ class DiversityAPI:
             with_activity=with_activity,
             cluster_run_id=cluster_run_id or uuid.uuid4().hex,
             num_processes=num_cpus,
-            shards=shards,
         )
-        priority = {}
-        if shards:
-            priority = {"priority": SHARDS_PRIORITY}
-            depends_on = [self.runtime.submit_job(
-                shard_fingerprints_job, params=params.model_dump(mode="python"), executor_name=executor_name,
-                depends_on=depends_on, **priority,
-            )]
-        cluster = self.runtime.submit_job(
+        return self.runtime.submit_job(
             cluster_molecules_job,
             params=params.model_dump(mode="python"),
             executor_name=executor_name,
             cpu_required=num_cpus,
             depends_on=depends_on,
-            **priority,
-        )
-        if not shards:
-            return cluster
-        # The representatives become rows after the run: chained, never waited for in its sink.
-        return self.runtime.submit_job(
-            promote_records_job,
-            params=promotion_params(cluster_run_id=params.cluster_run_id, method=params.method,
-                                    fp_type=_fp_type_for_radius(params.fp_radius)),
-            executor_name=DEFAULT_LOCAL_CPU_EXECUTOR,
-            depends_on=[cluster],
-            **priority,
         )
 
     # --- inline preview: load once (sampled+projected), cluster many times ----
@@ -292,8 +253,6 @@ class DiversityAPI:
         overlay in one comparable space; otherwise fits a new basis and returns it. Heavy (DB read +
         PCA); call off the GUI thread. ``with_activity`` restricts the scope to ligands measured
         for that endpoint, as in ``cluster_job``. Cheap re-clustering then uses ``cluster_loaded``."""
-        import random
-
         from amdockvs.diversity.clustering import fit_project_2d, fp_matrix_from_bitstrings, project_2d_onto
 
         self.runtime._require_active_project()
@@ -314,18 +273,9 @@ class DiversityAPI:
             skip=skip,
         )
         sampled = eligible > int(sample_limit)
-        stored = stored_fingerprints_for_ids(
-            project_db, [int(r["id"]) for r in rows], radius=fp_radius, nbits=fp_nbits
-        )
-        ordered_ids: list[int] = []
-        bitstrings: list[bytes] = []
-        for row in rows:
-            mol_id = int(row["id"])
-            fp = stored.get(mol_id) or _fingerprint_from_structure(project_db, row, radius=fp_radius, nbits=fp_nbits)
-            if fp is None:
-                continue
-            ordered_ids.append(mol_id)
-            bitstrings.append(fp)
+        pairs = fingerprints_for_rows(project_db, list(rows), radius=fp_radius, nbits=fp_nbits)
+        ordered_ids = [key for key, _ in pairs]
+        bitstrings = [fp for _, fp in pairs]
         x_matrix = fp_matrix_from_bitstrings(bitstrings)
         if basis is None:
             projection, evr, basis = fit_project_2d(x_matrix)
@@ -462,18 +412,9 @@ class DiversityAPI:
                 f"on the parallel clustering job (cluster_job), not the inline path."
             )
         total = len(rows)
-        stored = stored_fingerprints_for_ids(
-            project_db, [int(r["id"]) for r in rows], radius=fp_radius, nbits=fp_nbits
-        )
-        ordered_ids: list[int] = []
-        bitstrings: list[bytes] = []
-        for row in rows:
-            mol_id = int(row["id"])
-            fp = stored.get(mol_id) or _fingerprint_from_structure(project_db, row, radius=fp_radius, nbits=fp_nbits)
-            if fp is None:
-                continue
-            ordered_ids.append(mol_id)
-            bitstrings.append(fp)
+        pairs = fingerprints_for_rows(project_db, list(rows), radius=fp_radius, nbits=fp_nbits)
+        ordered_ids = [key for key, _ in pairs]
+        bitstrings = [fp for _, fp in pairs]
         x_matrix = fp_matrix_from_bitstrings(bitstrings)
         universe = UniverseMatrix(
             molecule_ids=ordered_ids, x_matrix=x_matrix, projection=[],
@@ -592,17 +533,6 @@ class DiversityAPI:
         frame = snapshots.read(db, str(cluster_run_id), columns=["molecule_id", "cluster_id", "is_centroid"])
         if frame is None or len(frame) == 0:
             return []
-        mids = [int(v) for v in frame["molecule_id"].tolist()]
-        if mids and is_shard_key(mids[0]):
-            cids = [int(v) for v in frame["cluster_id"].tolist()]
-            flags = [bool(v) for v in frame["is_centroid"].tolist()]
-            rep_keys = [k for k, is_c in zip(mids, flags) if is_c]
-            key_to_mol = promoted_ids(db, rep_keys) if rep_keys else {}
-            return [
-                {"molecule_id": int(key_to_mol[k]), "cluster_id": cid, "is_centroid": True}
-                for k, cid, is_c in zip(mids, cids, flags)
-                if is_c and k in key_to_mol
-            ]
         return [
             {
                 "molecule_id": int(mid),
@@ -647,40 +577,12 @@ class DiversityAPI:
         )
         flags = np.zeros(len(frame), dtype=bool)
         flags[picks] = True
-        picked_ids = [int(i) for i in frame["molecule_id"].to_numpy()[picks]]
-        sharded = bool(picked_ids and is_shard_key(picked_ids[0]))
-        before = frame["is_centroid"].copy() if "is_centroid" in frame else None
         frame["is_centroid"] = flags
         snapshots.write(db, run_id, frame)
-        if sharded:
-            try:
-                self._promote_picks(run_id, picked_ids, frame=frame)
-            except Exception:
-                if before is None:
-                    frame = frame.drop(columns="is_centroid")
-                else:
-                    frame["is_centroid"] = before
-                snapshots.write(db, run_id, frame)
-                raise
         with db.get_session() as session:
             session.exec(sql_update(ClusteringRun).where(ClusteringRun.run_id == run_id).values(n_reps=len(picks)))
             session.commit()
         return {"n_molecules": len(frame), "n_clusters": int(len(np.unique(labels))), "n_reps": len(picks)}
-
-    def _promote_picks(self, run_id: str, keys: list[int], *, frame=None) -> list[int]:
-        """A run over shards: its picks (the sidecar's flags) are library records until they are
-        promoted. A pick without a row yet gets one; one promoted by an earlier pick keeps its
-        row. Returns the picks' molecule ids."""
-        method = str((frame.attrs.get("method") if frame is not None else "") or "")
-        fp_type = str((frame.attrs.get("fp_type") if frame is not None else "") or "")
-        if not method:
-            with self.runtime.workspace.project_db.get_session() as session:
-                run = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == run_id)).first()
-                if run is not None:
-                    method = str(run.method or "")
-                    fp_type = fp_type or _fp_type_for_radius(int(run.fp_radius or 2))
-        promoted = promote(self.runtime, keys, cluster_run_id=run_id, method=method, fp_type=fp_type)
-        return [promoted[key] for key in keys if key in promoted]
 
     def centroid_ids(self, cluster_run_id: str) -> list[int]:
         return [r["molecule_id"] for r in self.get_run(cluster_run_id) if r["is_centroid"]]
@@ -697,8 +599,6 @@ class DiversityAPI:
         else:
             sub = frame.loc[frame["cluster_id"] == int(cluster_id), "molecule_id"]
         ids = [int(v) for v in sub.tolist()]
-        if ids and is_shard_key(ids[0]):
-            ids = list(promoted_ids(db, ids).values())
         if not ids:
             return StrataScope(sql="1 = 0")
         placeholders = ", ".join(str(int(i)) for i in sorted(set(ids)))
@@ -706,19 +606,13 @@ class DiversityAPI:
 
     def exclude_non_representatives(self, cluster_run_id: str) -> int:
         """Mark every non-representative of a run as excluded (the flag Filter uses; reversible).
-        Returns how many were marked. A run over shards excludes its library records through
-        ms_flow (a sidecar of keys, undone from there), read off the run's own sidecar."""
+        Returns how many were marked."""
         self.runtime._require_active_project()
         project_db = self.runtime.workspace.project_db
         with project_db.get_session() as session:
             run = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(cluster_run_id))).first()
         detail = f"{run.method}, t={run.threshold}" if run is not None else str(cluster_run_id)[:8]
         reason = f"diversity: non-representative ({detail})"
-        frame = snapshots.read(project_db, cluster_run_id, columns=["molecule_id", "is_centroid"])
-        if frame is not None:
-            rest = [int(key) for key in frame.loc[~frame["is_centroid"].astype(bool), "molecule_id"]]
-            if rest and is_shard_key(rest[0]):
-                return len(rest) if ShardStore(project_db).exclude(rest, reason=reason) is not None else 0
         non_reps = [r["molecule_id"] for r in self.get_run(cluster_run_id) if not r["is_centroid"]]
         if not non_reps:
             return 0

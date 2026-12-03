@@ -27,16 +27,15 @@ def test_a_file_is_counted_and_not_imported_twice(runtime, tmp_path):
 
     with project_db.get_session() as session:
         (batch,) = session.exec(select(ImportBatch)).all()
-    assert strata_all_molecules(project_db) == []
     assert (batch.n_records, batch.n_imported, batch.format, batch.kind) == (3, 3, "smiles", "shards")
     assert batch.job_id and batch.extra["context"] == "general"
-    assert len(runtime.shards.molecule_index().page(0, 10)) == 3
+    assert runtime.molecules.count() == 3
     assert library_names(project_db) == {batch.id: "lib"}
 
     with pytest.raises(DuplicateImportError):
         runtime.loader.load_ligands([library])
     runtime.wait_for_jobs(runtime.loader.load_ligands([library], force=True), timeout_s=300)
-    assert len(runtime.shards.molecule_index().page(0, 10)) == 6
+    assert runtime.molecules.count() == 6
 
     # A file that grew since is a partial import, not a duplicate: it goes in without force.
     library.write_text("CCO a\nCCN b\nCCC c\nCCCC d\n")

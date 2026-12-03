@@ -609,13 +609,6 @@ class MolecularViewerController(QObject):
             orient=True,
         )
 
-    def show_shard_molecule(self, molecule) -> None:
-        self.w.aux.show_catalog_selection_details("shard_molecule", molecule)
-        self._show_molecule(
-            molecule, source="stored", object_prefix="shard_ligand", orient=True,
-            structure=molecule.structure,
-        )
-
     def show_plddt(self, molecule, payload_id: int | None = None) -> None:
         if molecule is None:
             return
@@ -669,7 +662,11 @@ class MolecularViewerController(QObject):
         payload_id: int | None = None,
         structure: tuple[bytes, str] | None = None,
     ) -> None:
-        identity = (molecule.preview_key if structure is not None
+        if structure is None and not payload_id and molecule_payload_id(molecule) is None:
+            data, kind = self.w.runtime.molecules.structure(molecule)  # its inline record
+            structure = (data, kind) if data else None
+        identity = ((getattr(molecule, "preview_key", None) or ("record", getattr(molecule, "id", None)))
+                    if structure is not None
                     else payload_id or self._structure_id(molecule, str(source or "").strip().lower()))
         if not identity:
             log = _log.warning if getattr(molecule, "has_3d", False) else _log.debug

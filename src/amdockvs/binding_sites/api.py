@@ -19,7 +19,6 @@ from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_POCKET_
 from amdockvs.core.vocab import ComplexPurpose
 from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.models.docking import box_error
-from amdockvs.core.payloads import molecule_payload_id, read_structure
 from amdockvs.binding_sites.boxes import box_from_coords
 from amdockvs.binding_sites.jobs import (
     P2RankPredictionParams, missing_structure_message, normalize_run_id, p2rank_prediction_job,
@@ -519,10 +518,12 @@ class BindingSiteAPI:
         ligand = StrataMoleculeStore(db).get_record(int(ligand_id))
         if ligand is None:
             raise ValueError(f"Molecule {ligand_id} does not exist.")
-        payload_id = molecule_payload_id(ligand)
-        if payload_id is None:
+        from amdockvs.chemistry.structures import molecule_structure
+
+        structure = molecule_structure(db, ligand)
+        if not structure[0]:
             raise ValueError(f"Ligand {ligand_id} has no stored structure.")
-        coords = _read_atom_coords(*read_structure(self.runtime, payload_id))
+        coords = _read_atom_coords(bytes(structure[0]).decode(errors="replace"), structure[1])
         if not coords:
             raise ValueError(f"No atom coordinates found in ligand {ligand_id}.")
         geometry = app_config(self.runtime).binding_sites

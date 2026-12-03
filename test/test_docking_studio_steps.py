@@ -27,9 +27,8 @@ def test_a_step_is_done_or_not_never_failed_or_partial():
         assert step.done is done
 
 
-@pytest.mark.parametrize("mode", ["docking", "sharded"])
 @pytest.mark.parametrize("cap,expected_offtarget", [(2, 4), (20, 10)])
-def test_offtarget_requirement_summary_uses_the_current_hit_cap(mode, cap, expected_offtarget):
+def test_offtarget_requirement_summary_uses_the_current_hit_cap(cap, expected_offtarget):
     panel = RunPanel()
     panel._check_inflight = True
     panel.hit_cap = SimpleNamespace(value=lambda: cap)
@@ -37,14 +36,14 @@ def test_offtarget_requirement_summary_uses_the_current_hit_cap(mode, cap, expec
     panel.req_receptors_count = SimpleNamespace(setText=lambda _text: None)
     panel.req_tasks = SimpleNamespace(setText=lambda _text: None)
     panel._set_offtarget_receptors = lambda _receptors: None
-    panel._set_sharded_run_mode = lambda *_args, **_kwargs: None
+    panel._set_run_mode = lambda *_args, **_kwargs: None
     panel.step_run = _Step()
     summaries, statuses = [], []
     panel._pairs_text = summaries.append
     panel.check_status_label = SimpleNamespace(setText=statuses.append)
 
     panel._apply_check({
-        "mode": mode, "ready": True, "offtarget_reference_id": 1,
+        "mode": "docking", "ready": True, "offtarget_reference_id": 1,
         "ligands": {"ready": 5, "total": 5},
         "receptors": {"ready": 3, "total": 3},
         "records": 5, "pairs": {"total": 15},
@@ -53,7 +52,7 @@ def test_offtarget_requirement_summary_uses_the_current_hit_cap(mode, cap, expec
     assert summaries == [f"5 reference + up to {expected_offtarget} off-target docking(s)"]
     assert panel._check_inflight is False
     assert panel.step_run.done is True
-    assert statuses == ["Ready to run the campaign." if mode == "sharded" else "Ready to run."]
+    assert statuses == ["Ready to run."]
 
 
 def test_the_preview_says_how_many_tasks_each_program_runs(monkeypatch):

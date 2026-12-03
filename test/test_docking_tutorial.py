@@ -26,7 +26,7 @@ def _dock_into_selected_site(grid) -> None:
     sites[-1].setCheckState(0, Qt.Checked)
 from amdockvs.ui.main_window import AMDockVSMainWindow
 from amdockvs.ui.shell.tutorials_panel import TutorialsPanel
-from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, DOCKING_VIEW_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID, SHARDS_VIEW_ID
+from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, DOCKING_VIEW_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID
 
 
 def create_practice_project(runtime, parent):
@@ -234,15 +234,15 @@ def test_tutorials_panel_is_hidden_in_project_workspace(practice):
     app.processEvents()
 
 
-def test_existing_project_opens_tabs_for_its_shards_and_results(practice):
+def test_existing_project_opens_tabs_for_its_results(practice):
     from amdockvs.models import DockingResultRecord, DockingRun, MoleculeRecord
     from ms_flow.core.database.project_models import CatalogFile
 
     app, runtime, window, _messages = practice
-    # The practice project starts empty: the two catalogs open for their Import button.
+    # The practice project starts empty: the catalogs open for their Import button, and the
+    # library tabs open whether or not it holds anything yet.
     assert window.central_widget.open_view(RECEPTOR_VIEW_ID) is not None
     assert window.central_widget.open_view(LIGANDS_VIEW_ID) is not None
-    assert window.central_widget.open_view(SHARDS_VIEW_ID) is None
     assert window.central_widget.open_view(COMPLEXES_VIEW_ID) is None
     from strata_seed import strata_add
 
@@ -256,12 +256,11 @@ def test_existing_project_opens_tabs_for_its_shards_and_results(practice):
     )
     window.views.sync_catalog_availability()
     window._open_default_views()
-    assert window.central_widget.open_view(SHARDS_VIEW_ID) is not None
     assert window.central_widget.open_view(COMPLEXES_VIEW_ID) is not None
     second = AMDockVSMainWindow(runtime=runtime)
     second.show()
     app.processEvents()
-    for view_id in (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, SHARDS_VIEW_ID, COMPLEXES_VIEW_ID):
+    for view_id in (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, COMPLEXES_VIEW_ID):
         assert second.central_widget.open_view(view_id) is not None
     # A project with results opens on them.
     assert second.central_widget.main_content_tabs.currentWidget() is second.central_widget.open_view(COMPLEXES_VIEW_ID)
@@ -269,7 +268,7 @@ def test_existing_project_opens_tabs_for_its_shards_and_results(practice):
     app.processEvents()
 
 
-def test_sharded_project_without_ligand_rows_opens_shards_instead(practice):
+def test_a_library_opens_its_tabs_and_results_open_theirs(practice):
     from ms_flow.core.database.project_models import CatalogFile
 
     app, runtime, _window, _messages = practice
@@ -280,8 +279,7 @@ def test_sharded_project_without_ligand_rows_opens_shards_instead(practice):
     second = AMDockVSMainWindow(runtime=runtime)
     second.show()
     app.processEvents()
-    assert second.central_widget.open_view(SHARDS_VIEW_ID) is not None
-    # In Strata mode, Ligands opens directly over sharded libraries as well.
+    # Ligands opens over the library.
     assert second.central_widget.open_view(LIGANDS_VIEW_ID) is not None
     assert second.central_widget.open_view(COMPLEXES_VIEW_ID) is None
     second.close()

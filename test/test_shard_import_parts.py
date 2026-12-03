@@ -1,18 +1,17 @@
-"""M7: a worker-written import. Each span is filtered, encoded and written by a worker as a part
-with planned ids (source ordinal * F); the parent only commits the parts."""
+"""A worker-written import. Each span is filtered and written by a worker as a part of molecule
+rows with planned project ids (the import's ranges at source ordinal * F); the parent only commits
+the parts."""
 from pathlib import Path
 
 import pytest
 from sqlmodel import select
 
-from ms_flow.core.data import catalog
-from ms_flow.core.data.shard import Shard, read_dropped
-
 import amdockvs.io.jobs as jobs
-from amdockvs.core.constants import RESOURCE_SHARDS
 from amdockvs.io.batches import register_batches
-from amdockvs.io.shards import shard_import_writer, shard_number, write_ligand_span
+from amdockvs.project.molecule_pages import MoleculePageIndex
+from amdockvs.io.shards import shard_import_writer, write_ligand_span
 from amdockvs.models import ImportBatch
+from amdockvs.project.strata_store import StrataMoleculeStore
 from amdockvs.runtime import AMDockVSRuntime
 
 SMILES = ["CCO", "CCN", "CCC", "CCCl", "CCBr", "c1ccccc1", "CC(=O)O", "CCCCO", "OCCO", "NCCN"]
@@ -41,19 +40,13 @@ def _library(folder: Path, name: str, smiles) -> Path:
     return path
 
 
-def _job(rt, files, *, run="r1", shard_size=4, prefilter=None, strata=False, **options):
+def _job(rt, files, *, run="r1", shard_size=4, prefilter=None, **options):
     """(params, config, chunks) of the import, as the job would plan them."""
     db = rt.workspace.project_db
-    gen = catalog.active_generation_id(db)  # an import writes into the active one, as the API does
-    if gen is None:
-        gen = catalog.create_generation(db, step="import", folder=rt.get_project_resource_path(RESOURCE_SHARDS))
-        catalog.activate_generation(db, gen)
-    params = {"file_paths": [str(f) for f in files], "batch_size": shard_size, "generation_id": gen, "run": run,
+    params = {"file_paths": [str(f) for f in files], "batch_size": shard_size, "run": run,
               "import_batch_ids": register_batches(db, files, kind="shards"), **options}
     if prefilter:
         params["prefilter"] = prefilter
-    if strata:
-        params["strata_capacities"] = {}
     config = {"project_db": db, "project_resources": rt.workspace.get_project_resource_map()}
     return params, config, list(jobs.shard_ligand_chunks(params, config))
 
@@ -65,14 +58,11 @@ def _commit(params, config, results, *, finish=True):
     writer.flush() if finish else writer.close()
 
 
-def _records(db):
-    """(batch, id, record, source ordinal) of every live record, and the shard ranges."""
-    records, ranges = [], []
-    for row in catalog.shards(db, catalog.shard_spec(), whole=True):
-        ranges.append((row["scope"], row["base_id"], row["slot_count"]))
-        with Shard.open(row["path"], shard=shard_number(row)) as shard:
-            records += [(row["scope"], record.id, record.load()) for record in shard]
-    return sorted(records), sorted(ranges)
+def _molecules(db):
+    """(batch, source ordinal, id, name, record) of every molecule, in id order."""
+    rows = StrataMoleculeStore(db).iter_molecules(
+        include_excluded=True, columns=["id", "name", "record", "import_batch_id", "source_index"])
+    return sorted((r["import_batch_id"], r["source_index"], r["id"], r["name"], r["record"]) for r in rows)
 
 
 def _imported(db):
@@ -80,26 +70,27 @@ def _imported(db):
         return sorted(int(b.n_imported) for b in session.exec(select(ImportBatch)).all())
 
 
-@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
-def test_ids_do_not_depend_on_completion_order(make_runtime, tmp_path, monkeypatch, strata):
+def test_ids_do_not_depend_on_completion_order(make_runtime, tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 3)
     files = [_library(tmp_path / "src", "a.smi", SMILES), _library(tmp_path / "src", "b.smi", SMILES[:7])]
     seen = []
     for name, order in (("forward", 1), ("backward", -1)):
         rt = make_runtime(name)
-        params, config, chunks = _job(rt, files, strata=strata)
+        params, config, chunks = _job(rt, files)
         assert len(chunks) == 4 + 3
         _commit(params, config, [write_ligand_span(chunk) for chunk in chunks[::order]])
-        records, ranges = _records(rt.workspace.project_db)
-        # the batches are numbered alike in both projects: compare by file
-        ids = sorted((row.id, row.strata_id) for row in rt.shards.molecule_index().page(0, 20))
-        seen.append(([(r[1], r[2]) for r in records], ranges, ids))
-        assert sorted(r[1] for r in records if r[0] == records[0][0]) == list(range(10))  # id = ordinal (F = 1)
-    assert seen[0] == seen[1]
+        seen.append(_molecules(rt.workspace.project_db))
+        # Out-of-order parts still page in id order (shard-level page index).
+        pages = MoleculePageIndex.open(rt.workspace.project_db, {})
+        ids = [row["id"] for row in pages.page(0, 100)]
+        assert ids == sorted(ids) and len(ids) == 17 and pages.offset_after(ids[4]) == 5
+    assert seen[0] == seen[1] and len(seen[0]) == 17
+    first = [m for m in seen[0] if m[0] == seen[0][0][0]]
+    assert [m[1] for m in first] == list(range(10)) and [m[3] for m in first] == [f"m{i}" for i in range(10)]
+    assert first[0][4] == b"CCO m0"  # the record is the molecule's structure
 
 
-@pytest.mark.parametrize("strata", [False, True], ids=["ipc", "strata"])
-def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monkeypatch, strata):
+def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monkeypatch):
     from amdockvs.io import loaders
 
     monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 3)
@@ -107,30 +98,26 @@ def test_a_killed_import_resumes_without_duplicates(make_runtime, tmp_path, monk
     db = rt.workspace.project_db
     source = _library(tmp_path / "src", "a.smi", SMILES)
     manifest = {"source_versions": {str(source): loaders.source_version(source)},
-                "span_records": 3, "span_bytes": jobs.SHARD_MAX_BYTES} if strata else {}
-    params, config, chunks = _job(rt, [source], strata=strata, **manifest)
+                "span_records": 3, "span_bytes": jobs.SHARD_MAX_BYTES}
+    params, config, chunks = _job(rt, [source], **manifest)
     _commit(params, config, [write_ligand_span(chunk) for chunk in chunks[:2]], finish=False)  # killed
-    assert len(_records(db)[0]) == 6
-    # the resumed job runs every task again (the in-flight ones, and some done ones): same part ids
-    ids = {row.id: row.strata_id for row in rt.shards.molecule_index().page(0, 20)}
-    if strata:
-        def rescan(**kwargs):
-            pytest.fail("resume opened the source planner despite having a manifest")
+    before = _molecules(db)
+    assert len(before) == 6
 
-        monkeypatch.setattr(loaders, "iter_record_offsets", rescan)
-        monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 9)
-        monkeypatch.setattr(jobs, "SHARD_MAX_BYTES", 1)
+    def rescan(**kwargs):
+        pytest.fail("resume opened the source planner despite having a manifest")
+
+    monkeypatch.setattr(loaders, "iter_record_offsets", rescan)
+    monkeypatch.setattr(jobs, "SHARD_IMPORT_SPAN_RECORDS", 9)
+    monkeypatch.setattr(jobs, "SHARD_MAX_BYTES", 1)
     resumed = list(jobs.shard_ligand_chunks(params, config))
-    assert resumed == chunks
+    assert resumed == chunks  # same spans, same ids
     _commit(params, config, [write_ligand_span(chunk) for chunk in resumed])
-    records, _ranges = _records(db)
-    assert [r[1] for r in records] == list(range(10))
+    after = _molecules(db)
+    assert [m[1] for m in after] == list(range(10)) and set(before) <= set(after)
     assert _imported(db) == [10]
-    current = {row.id: row.strata_id for row in rt.shards.molecule_index().page(0, 20)}
-    assert {key: current[key] for key in ids} == ids
-    assert set(current.values()) == (set(range(1, 11)) if strata else {None})
-    shard_dir = Path(rt.get_project_resource_path(RESOURCE_SHARDS))
-    assert not [p for p in shard_dir.iterdir() if p.name.startswith(".part-")]  # no part is left behind
+    folder = Path(resumed[0]["part"]["dir"])
+    assert not [p for p in folder.iterdir() if p.name.startswith(".part-")]  # no part is left behind
 
 
 def test_shard_manifest_rejects_a_replaced_source(make_runtime, tmp_path):
@@ -140,6 +127,7 @@ def test_shard_manifest_rejects_a_replaced_source(make_runtime, tmp_path):
         rt.loader.shard_ligands([source], shard_size=1, span_size=32768, executor_name="thread")
     [job] = rt.loader.shard_ligands([source], span_size=4, executor_name="thread")
     assert rt.wait_for_jobs([job], timeout_s=60)[job].status == "completed"
+    assert len(_molecules(rt.workspace.project_db)) == 10
     params = rt.workspace.origin(job)["params"]
     config = {"project_db": rt.workspace.project_db, "project_resources": rt.workspace.get_project_resource_map()}
     chunks = list(jobs.shard_ligand_chunks(params, config))
@@ -154,20 +142,18 @@ def test_shard_manifest_rejects_a_replaced_source(make_runtime, tmp_path):
         write_ligand_span(chunks[0])
 
 
-def test_fan_out_over_the_limit_is_a_listed_drop(make_runtime, tmp_path):
+def test_fan_out_over_the_limit_skips_the_record(make_runtime, tmp_path):
     many = ".".join(f"c1ccccc1{'C' * i}" for i in range(14))  # more than 8 molecules from one record
     rt = make_runtime()
     db = rt.workspace.project_db
     params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", ["CCO", many, "CCN.c1ccccc1O"])],
                                   prefilter={"split_fragments": True})
     _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
-    records, _ranges = _records(db)
-    ids = [r[1] for r in records]
-    assert ids[0] == 0 and not [i for i in ids if 8 <= i < 16] and all(16 <= i < 24 for i in ids[1:])  # ordinal * 8 + k
-    (row,) = catalog.shards(db, catalog.shard_spec(), whole=True)
-    ((dropped_id, reason),) = read_dropped(row["path"], shard_number(row))
-    assert dropped_id == 8 and "at most 8" in reason
-    assert _imported(db) == [len(ids)]  # live records: the dropped one is not counted
+    mols = _molecules(db)
+    assert [m[1] for m in mols] == [0] + [2] * (len(mols) - 1)  # ordinal 1 skipped
+    ids = [m[2] for m in mols]
+    assert ids[1] - ids[0] == 16 and ids[1:] == list(range(ids[1], ids[1] + len(ids) - 1))  # ordinal * 8 + k
+    assert _imported(db) == [len(ids)]
 
 
 def test_imported_counts_are_idempotent(make_runtime, tmp_path):
@@ -177,7 +163,7 @@ def test_imported_counts_are_idempotent(make_runtime, tmp_path):
     results = [write_ligand_span(chunk) for chunk in chunks]
     _commit(params, config, results)
     _commit(params, config, results)  # the same receipts again: committed before, counted once
-    assert _imported(db) == [10]
+    assert _imported(db) == [10] and len(_molecules(db)) == 10
 
 
 def test_the_parent_sees_no_record(make_runtime, tmp_path, monkeypatch):
@@ -190,16 +176,15 @@ def test_the_parent_sees_no_record(make_runtime, tmp_path, monkeypatch):
     def refused(*_a, **_k):
         raise AssertionError("the parent encoded a shard")
 
-    monkeypatch.setattr(container, "encode", refused)
     params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", SMILES)])
-    monkeypatch.setattr(container, "encode", encode)
     results = [write_ligand_span(chunk) for chunk in chunks]  # the worker
     for result in results:
         for receipt in result:
             assert "records" not in receipt and not any(isinstance(v, bytes) for v in receipt.values()), receipt
     monkeypatch.setattr(container, "encode", refused)
     _commit(params, config, results)
-    assert len(_records(db)[0]) == 10
+    monkeypatch.setattr(container, "encode", encode)
+    assert len(_molecules(db)) == 10
 
 
 def test_a_source_over_the_id_bits_is_refused(make_runtime, tmp_path):
@@ -212,55 +197,20 @@ def test_a_source_over_the_id_bits_is_refused(make_runtime, tmp_path):
 
 
 def test_a_filtered_record_leaves_a_hole_and_its_ordinal(make_runtime, tmp_path):
-    from ms_flow.core.data import container
-
     rt = make_runtime()
     db = rt.workspace.project_db
     params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", ["CCO", "CCCCCCCCCC", "CCN"])],
                                   prefilter={"max_heavy_atoms": 5})
     _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
-    assert [r[1] for r in _records(db)[0]] == [0, 2]  # planned ids: the dropped one is a hole
-    (row,) = catalog.shards(db, catalog.shard_spec(), whole=True)
-    info, rows = container.read_index(row["path"])
-    assert container.read_table(row["path"], info, rows, ["source_index"]).column(0).to_pylist() == [0, 2]
+    mols = _molecules(db)
+    assert [m[1] for m in mols] == [0, 2] and mols[1][2] - mols[0][2] == 2  # planned ids: a hole
 
 
-def test_two_sources_share_the_container_not_a_shard(make_runtime, tmp_path):
-    rt = make_runtime()
-    db = rt.workspace.project_db
-    params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", SMILES[:3]),
-                                       _library(tmp_path / "src", "b.smi", SMILES[:3])])
-    _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
-    rows = list(catalog.shards(db, catalog.shard_spec(), whole=True))
-    assert len({row["scope"] for row in rows}) == 2 and len(rows) == 2
-    assert len({row["path"] for row in rows}) == 1
-
-
-def test_a_second_import_does_not_overwrite_the_first(make_runtime, tmp_path):
+def test_two_imports_take_disjoint_ids(make_runtime, tmp_path):
     rt = make_runtime()
     db = rt.workspace.project_db
     for name, run in (("a.smi", "r1"), ("b.smi", "r2")):
         params, config, chunks = _job(rt, [_library(tmp_path / "src", name, SMILES[:2])], run=run)
         _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
-    rows = list(catalog.shards(db, catalog.shard_spec(), whole=True))
-    assert [row["base_id"] for row in rows] == [0, 0] and len({row["scope"] for row in rows}) == 2
-    assert len(_records(db)[0]) == 4
-
-
-def test_a_rewrite_keeps_the_scope_of_its_source(make_runtime, tmp_path):
-    """Planned ids start at 0 in every source: a shard is named by (scope, id), so a rewrite
-    (the chemistry pipeline) that dropped the scope would make two sources' shards collide."""
-    from ms_flow.core.data.shard import file_groups
-
-    from amdockvs.chemistry.tasks import shard_chemistry_task
-
-    rt = make_runtime()
-    db = rt.workspace.project_db
-    params, config, chunks = _job(rt, [_library(tmp_path / "src", "a.smi", SMILES[:2]),
-                                       _library(tmp_path / "src", "b.smi", SMILES[:2])])
-    _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
-    for row in catalog.shards(db, catalog.shard_spec(), whole=True):
-        (out,) = shard_chemistry_task({"shard_path": row["path"], "shard": shard_number(row), "steps": ["standardize"],
-                                       "output_dir": str(tmp_path / "out"), "import_batch_id": row["scope"],
-                                       "shard_index": row["shard_index"]})
-        assert [g.scope for g in file_groups(out["path"])] == [row["scope"]]
+    mols = _molecules(db)
+    assert len(mols) == 4 and len({m[2] for m in mols}) == 4 and len({m[0] for m in mols}) == 2

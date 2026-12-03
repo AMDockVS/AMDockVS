@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -1205,7 +1204,7 @@ class PredictionsWidget(QWidget):
 
 
 class QSARPredictWidget(QWidget):
-    """The tool's Predict tab: score ligands or shards with the ticked models. Reading the
+    """The tool's Predict tab: score ligands with the ticked models. Reading the
     predictions is the QSAR Analysis view's Result analysis tab."""
 
     def __init__(self, *, runtime, parent=None):
@@ -1219,11 +1218,6 @@ class QSARPredictWidget(QWidget):
         row = QHBoxLayout()
         for text, tip, slot in (
             ("Predict all ligands", "Score every ligand with each ticked model.", self._predict),
-            ("Predict shards", "Score the screening library in its shards with each ticked model, as a "
-             "job. The scores stay by reference until 'Promote top…' turns the best into ligand rows.",
-             self._predict_shards),
-            ("Promote top…", "The ticked model's best shard scores become ligand rows, with their "
-             "predictions (tick one; run 'Predict shards' first).", self._promote_shards),
         ):
             button = QPushButton(text, self)
             button.setToolTip(tip)
@@ -1288,38 +1282,6 @@ class QSARPredictWidget(QWidget):
             return [(mid, name, statuses[job].status) for mid, name, job in jobs]
 
         run_async(_work, self._on_predicted, on_error=lambda exc: QMessageBox.warning(self, "QSAR predict", str(exc)))
-
-    def _predict_shards(self) -> None:
-        checked = self._require_checked()
-        if not checked:
-            return
-        try:
-            jobs = [self.runtime.qsar.predict_shards(model=int(m.id)) for m in checked]
-        except Exception as exc:  # noqa: BLE001 — a project without shards, a missing model file
-            QMessageBox.warning(self, "QSAR predict shards", str(exc))
-            return
-        self.status.setText(f"Scoring the shards: {len(jobs)} job(s) - see Jobs. Then 'Promote top…'.")
-
-    def _promote_shards(self) -> None:
-        checked = self._require_checked(exactly_one=True)
-        if not checked:
-            return
-        model_id = int(checked[0].id)
-        top_n, ok = QInputDialog.getInt(self, "Promote top", "Best-scored shard molecules to make ligand rows:",
-                                        100, 1, 1_000_000, 10)
-        if not ok:
-            return
-        higher = checked[0].task != "regression" or QMessageBox.question(
-            self, "Promote top", "Is a higher predicted value better?") == QMessageBox.Yes
-        run_async(
-            lambda: self.runtime.qsar.promote_shard_predictions(model=model_id, top_n=int(top_n),
-                                                                higher_is_better=higher),
-            lambda res: self.status.setText(f"#{model_id}: {res['kept']} of {res['scored']} shard "
-                                            f"molecules promoted to ligand rows, with their predictions."),
-            on_error=lambda exc: QMessageBox.warning(self, "QSAR promote", str(exc)),
-            busy=self,
-        )
-
 
 def _breathe(tabs: QTabWidget) -> None:
     """Room around a tab bar nested in a view, so it doesn't sit flush on the view's own tabs."""

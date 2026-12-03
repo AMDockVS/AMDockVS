@@ -321,6 +321,12 @@ class MoleculeAPI:
 
         return delete_molecules(self.runtime.workspace.project_db, normalize_ids(molecule_ids))
 
+    def structure(self, molecule) -> tuple[bytes | None, str]:
+        """`(bytes, kind)` the molecule row is now: its payload, else its inline imported record."""
+        from amdockvs.chemistry.structures import molecule_structure
+
+        return molecule_structure(self.runtime.workspace.project_db, molecule)
+
     def molblock(self, molecule_id: int) -> str:
         from rdkit import Chem
 
@@ -474,72 +480,17 @@ class MoleculeAPI:
         set_id = int(source.id if isinstance(source, MoleculeSetRef) else source)
         return strata_count(project_db, molecule_set_spec(set_id))
 
-    def library_shape(self) -> tuple[bool, bool]:
-        from amdockvs.molecules.storage import has_ligand_rows, has_shards
-
-        self.runtime._require_active_project()
-        project_db = self.runtime.workspace.project_db
-        return bool(has_shards(project_db)), has_ligand_rows(project_db)
-
     def has_receptors(self) -> bool:
         from amdockvs.molecules.storage import has_receptor_rows
 
         self.runtime._require_active_project()
         return has_receptor_rows(self.runtime.workspace.project_db)
 
-    def shard_counts(self, *, engine: str = "ad4") -> dict[str, int]:
-        from amdockvs.molecules.storage import ShardStore, iter_prepared_shards, shard_scope_spec
+    def has_ligands(self) -> bool:
+        from amdockvs.molecules.storage import has_ligand_rows
 
         self.runtime._require_active_project()
-        store = ShardStore(self.runtime.workspace.project_db)
-        whole = shard_scope_spec()
-        prepared = list(iter_prepared_shards(self.runtime.workspace.project_db, engine=engine))
-        return {
-            "shards": store.count(whole),
-            "records": store.record_count(whole),
-            "prepared": len(prepared),
-            "prepared_records": sum(int(row.get("n_records") or 0) for row in prepared),
-        }
-
-    def shard_exclusions(self) -> list[dict[str, Any]]:
-        from ms_flow.core.data.exclusions import list_exclusions
-
-        self.runtime._require_active_project()
-        return list_exclusions(self.runtime.workspace.project_db)
-
-    def set_shard_exclusion_active(self, exclusion_id: int, active: bool) -> None:
-        from ms_flow.core.data.exclusions import set_exclusion_active
-
-        self.runtime._require_active_project()
-        set_exclusion_active(self.runtime.workspace.project_db, int(exclusion_id), bool(active))
-
-    def library_stats(self):
-        from amdockvs.core.constants import RESOURCE_SHARDS
-        from amdockvs.molecules.library_stats import library_stats
-
-        self.runtime._require_active_project()
-        try:
-            shards_root = self.runtime.get_project_resource_path(RESOURCE_SHARDS)
-        except Exception:
-            shards_root = None
-        return library_stats(self.runtime.workspace.project_db, shards_root)
-
-    def file_preps(self, file_id: int) -> dict[str, tuple[int, int]]:
-        from ms_flow.core.data.catalog import shard_spec
-
-        from amdockvs.molecules.storage import prepared_counts
-
-        self.runtime._require_active_project()
-        return {family: (done, failed) for family, (_n, done, failed) in
-                prepared_counts(self.runtime.workspace.project_db, shard_spec(id=int(file_id))).items()}
-
-    def file_prep_failures(self, file_id: int) -> dict[str, int]:
-        from ms_flow.core.data.catalog import shard_spec
-
-        from amdockvs.molecules.storage import prepared_failures
-
-        self.runtime._require_active_project()
-        return prepared_failures(self.runtime.workspace.project_db, shard_spec(id=int(file_id)))
+        return has_ligand_rows(self.runtime.workspace.project_db)
 
     def list_fragments(self, molecule_id: int) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
@@ -696,16 +647,6 @@ class MoleculeAPI:
         self.runtime._require_active_project()
         project = self.runtime.workspace.project_db
         molecule_ids = list(self.stream_ids(source)) if is_molecule_scope(source) else normalize_ids(source)
-        from amdockvs.io.shards import is_shard_key
-
-        keys = [identifier for identifier in molecule_ids if is_shard_key(identifier)]
-        if keys:
-            from amdockvs.molecules.promotion import promote
-
-            linked = promote(self.runtime, keys)
-            if len(linked) != len(keys) or project is not self.runtime.workspace.project_db:
-                raise ValueError("The selected library molecules changed. Reload the table and try again.")
-            molecule_ids = list(dict.fromkeys(linked.get(identifier, identifier) for identifier in molecule_ids))
         return create_molecule_snapshot_set(
             project,
             name=normalize_set_name(name, fallback="molecule_set"),

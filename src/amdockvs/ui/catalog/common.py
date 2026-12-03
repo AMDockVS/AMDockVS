@@ -8,10 +8,10 @@ from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
+from PySide6.QtWidgets import QWidget, QVBoxLayout
 
 from amdockvs.core.configuration import MAX_2D_PREVIEW_HEAVY_ATOMS_PATH
-from amdockvs.core.payloads import molecule_payload_id, payload_store
+from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store
 from amdockvs.io.batches import batch_field
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.job_follower import JobFollower
@@ -127,9 +127,19 @@ class MoleculePreviews:
     def paint(self, row_data: dict) -> str:
         if not supports_2d_depiction(row_data):
             return ""
-        payload_id = molecule_payload_id(_row_raw_object(row_data) or row_data)
-        if not payload_id:
-            return ""
+        raw = _row_raw_object(row_data) or row_data
+        payload_id = molecule_payload_id(raw)
+        if not payload_id:  # held in the molecule row (`record`), read by id when it is not there
+            identity = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
+            data, kind = inline_structure(raw)
+            if data:
+                return self.paint_structure(("record", identity), (data, kind))
+            if identity is None:
+                return ""
+            from amdockvs.chemistry.structures import molecule_structure
+
+            project = self._runtime.workspace.project_db
+            return self.paint_structure(("record", identity), lambda: molecule_structure(project, {"id": identity}))
         return self.paint_structure(int(payload_id))
 
     def paint_structure(self, identity, structure: tuple[bytes, str] | None = None) -> str:
@@ -144,7 +154,7 @@ class MoleculePreviews:
             store = payload_store(self._runtime) if structure is None else None
 
             def draw() -> str:
-                data, kind = (structure if structure is not None else
+                data, kind = (structure() if callable(structure) else structure if structure is not None else
                               (store.get(identity), store.kinds([identity]).get(identity, "")))
                 return _depict(data, kind, theme=theme, max_heavy_atoms=key[2])
 

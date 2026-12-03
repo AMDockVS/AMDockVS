@@ -21,7 +21,6 @@ from amdockvs.core.constants import (
     AMDOCKVS_LOCAL_EXECUTORS,
     AMDOCKVS_PROCESS_EXECUTORS,
     RESOURCE_IMPORT_STATS,
-    RESOURCE_SHARDS,
     TABLE_MOLECULES,
 )
 from ms_flow.core.data.shard import MAX_RECORDS as MAX_SHARD_RECORDS
@@ -373,12 +372,12 @@ def load_ligands_multithreaded_sdf_job(params: dict, config: dict | None = None)
 
 
 class ShardLigandsParams(LoadFileParams):
-    """The import params, with the batch size read as *source records per shard*."""
+    """The import params, with the batch size read as *records per container part* (file grouping)."""
 
     batch_size: int = Field(ge=1, le=MAX_SHARD_RECORDS)
-    generation_id: int | None = None  # the generation the shards go into
+    generation_id: int | None = None  # the molecules collection version the parts go into
     run: str = ""  # fixed at submit: the parts of a resumed job are the ones it committed
-    strata_capacities: dict[int, int] | None = None
+    strata_capacities: dict[int, int] = Field(default_factory=dict)  # estimated local ids per import
     source_versions: dict[str, list[int]] | None = None
     span_records: int | None = Field(default=None, ge=1, le=MAX_SHARD_RECORDS)
     span_bytes: int | None = Field(default=None, ge=1)
@@ -390,43 +389,50 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
     from uuid import uuid4
 
     params = dict(params or {})
-    estimates = params.get("strata_capacities")
-    if estimates is not None:
-        from ms_flow.strata import reserve
+    from ms_flow.strata import reserve
 
-        estimates = {int(scope): int(size) for scope, size in estimates.items()}
-        db = (config or {})["project_db"]
-        policy = params.get("prefilter")
-        width = fan_out(ImportPrefilterPolicy.model_validate(policy) if policy else None)
-        reserved = {}
-    shard_dir = dict(dict(config or {}).get("project_resources") or {})[RESOURCE_SHARDS]["path"]
+    # Every record gets a project-wide id: its import's ranges are reserved ahead of its spans,
+    # and a worker gets them with its span (the ids are written in the part).
+    from ms_flow.strata import RecordRanges
+
+    from amdockvs.project.strata_store import molecule_version
+
+    estimates = {int(scope): int(size) for scope, size in (params.get("strata_capacities") or {}).items()}
+    db = (config or {})["project_db"]
+    policy = params.get("prefilter")
+    width = fan_out(ImportPrefilterPolicy.model_validate(policy) if policy else None)
+    reserved, ranges = {}, {}
+    molecule_kind = str(params.get("molecule_kind") or "small_molecule")
+    role, version, folder, _rows = molecule_version(db, molecule_kind)
     run = str(params.get("run") or uuid4().hex[:12])
     source_versions = params.get("source_versions") or {}
     params_map = {
         **params,
         "primary_role": "ligand",
-        "molecule_kind": str(params.get("molecule_kind") or "small_molecule"),
+        "molecule_kind": molecule_kind,
         # Keep a resumed job's chunk boundaries even if the submission defaults change.
         "batch_size": params.get("span_records") or SHARD_IMPORT_SPAN_RECORDS,
     }
     for chunk in iter_import_chunks(
         "ligand", params=params_map, config=config, chunk_bytes=params.get("span_bytes") or SHARD_MAX_BYTES,
-        ramp=False, manifest_dir=Path(shard_dir) / ".range-manifests", source_versions=source_versions,
+        ramp=False, manifest_dir=folder / ".range-manifests", source_versions=source_versions,
     ):
-        chunk["part"] = {"dir": worker_output_dir(shard_dir), "generation_id": params.get("generation_id"),
-                         "shard_records": int(params["batch_size"]),
+        scope = int(chunk["import_batch_id"])
+        # Its local ids [low, high). A chunk with no span (one structure file) has no known count:
+        # a block covers it.
+        low = chunk["span_first_index"] * width
+        high = (chunk["span_first_index"] + chunk["span_count"]) * width if chunk["span_count"] else low + STRATA_BLOCK
+        stop = reserved.get(scope, 0)
+        if not stop or high > stop:
+            reserved[scope] = reserve(db, scope, max(high, estimates.get(scope, 0), 1),
+                                     block_size=STRATA_BLOCK if stop else 1, limit=_ID_LIMIT)
+            ranges[scope] = [[r.start, r.stop, r.first_id] for r in RecordRanges(db).for_scope(scope)]
+        mine = [r for r in ranges[scope] if r[0] < high and r[1] > low]
+        chunk["part"] = {"dir": worker_output_dir(folder), "generation_id": version, "role": role,
+                         "shard_records": int(params["batch_size"]), "ranges": mine,
                          "id": f"{run}:{chunk.get('import_batch_id')}:{chunk.get('span_first_index')}"}
-        if version := source_versions.get(str(chunk["file_path"])):
-            chunk["part"]["source_version"] = version
-        if estimates is not None:
-            scope = int(chunk["import_batch_id"])
-            needed = (chunk["span_first_index"] + chunk["span_count"]) * width
-            stop = reserved.get(scope, 0)
-            if not stop or needed > stop:
-                reserved[scope] = reserve(db, scope, max(needed, estimates.get(scope, 0), 1),
-                                         block_size=STRATA_BLOCK if stop else 1, limit=_ID_LIMIT)
-            if not chunk["span_count"]:
-                chunk["part"]["strata_capacity"] = reserved[scope]
+        if source_version := source_versions.get(str(chunk["file_path"])):
+            chunk["part"]["source_version"] = source_version
         yield chunk
 
 
@@ -444,7 +450,7 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
     store_results=False,
 )
 def shard_ligands_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    """`htpvs` import: the library is split, not materialized. `molecules` is never touched."""
+    """Bulk ligand import: workers write `molecules:<type>` parts with raw records (no payloads)."""
     yield from shard_ligand_chunks(params, config)
 
 

@@ -15,7 +15,7 @@ from amdockvs.core.configuration import (
     AMDockConfiguration,
     DEFAULT_DOCKING_BATCH_SIZE,
     DEFAULT_HIT_SAFETY_CAP,
-    DEFAULT_LIGAND_BATCH_SIZE,
+    auto_chunk_size,
     DEFAULT_TEMPERATURE_K,
     app_config,
 )
@@ -37,9 +37,15 @@ def test_pure_box_defaults_match_the_packaged_config():
     assert _defaults(boxes.box_from_coords) == edge_defaults
 
 
+def test_ligand_chunk_size_is_automatic_and_capped():
+    assert auto_chunk_size(10, cpus=16) == 1
+    assert auto_chunk_size(6400, cpus=16) == 100
+    assert auto_chunk_size(33_000_000, cpus=16) == 256
+    assert auto_chunk_size(None, cpus=16) == 256
+
+
 def test_module_level_defaults_come_from_the_config():
     config = app_config()
-    assert DEFAULT_LIGAND_BATCH_SIZE == config.preparation.ligands_per_task
     assert DEFAULT_DOCKING_BATCH_SIZE == config.docking.vina.batch_size
     assert DEFAULT_HIT_SAFETY_CAP == config.shards.hit_cap
     assert DEFAULT_TEMPERATURE_K == config.docking.temperature
@@ -49,7 +55,7 @@ def test_every_promoted_tunable_has_a_settings_field():
     """The sections this pass introduced, so a later edit cannot quietly drop one."""
     promoted = {
         "imports": ("max_inflight",),
-        "preparation": ("ligands_per_task", "receptors_per_task"),
+        "preparation": ("receptors_per_task",),
         "shards": ("max_bytes", "hit_cap"),
         "docking": ("box_size", "temperature", "vina", "gnina", "qvina", "adgpu", "unidock"),
         "binding_sites": ("box_scale", "box_padding", "box_min_edge", "box_max_edge", "residues", "p2rank"),
@@ -93,7 +99,7 @@ def test_legacy_keys_migrate_to_their_new_home(tmp_path, monkeypatch, caplog):
     assert config.docking.vina.exhaustiveness == 32
     assert config.docking.temperature == 310.0
     assert not hasattr(config.docking, "batch_size")  # per program now: the old value is dropped
-    assert config.preparation.ligands_per_task == 7
+    assert not hasattr(config.preparation, "ligands_per_task")  # automatic now
     assert config.binding_sites.residues.max_burial == 12.0
     assert config.docking.vina.path == "/opt/vina"
     assert config.binding_sites.p2rank.home == "/opt/p2rank"

@@ -16,8 +16,6 @@ _LABELS = {
     "amdock_diagram_job": "Interaction diagrams",
     "amdock_prepare_ligands_job": "Prepare ligands",
     "amdock_prepare_receptors_job": "Prepare receptors",
-    "amdock_prepare_ligand_shards_job": "Prepare ligands (library)",
-    "amdock_repack_library_job": "Repack library",
     "amdock_load_molecules_file_job": "Import molecules",
     "amdock_load_ligands_file_job": "Import ligands",
     "amdock_load_ligands_multithreaded_sdf_job": "Import ligands",
@@ -34,7 +32,6 @@ _LABELS = {
     "amdock_calculate_molecule_descriptor_alerts_job": "Structural alerts",
     "amdock_qsar_train_job": "QSAR training",
     "amdock_qsar_predict_rows_job": "QSAR prediction",
-    "amdock_qsar_predict_shards_job": "QSAR prediction (library)",
 }
 _DOCKING = {"amdock_docking_job", "amdock_dock_shards_job", "amdock_redocking_job"}
 _CHEMISTRY = {"amdock_ligand_chemistry_job", "amdock_receptor_chemistry_job", "amdock_shard_chemistry_job"}

@@ -28,7 +28,7 @@ def runtime(tmp_path, monkeypatch):
 
 def _import(runtime, path):
     runtime.wait_for_jobs(runtime.loader.load_ligands([path], executor_name="thread"), timeout_s=60)
-    return [row.structure for row in runtime.shards.molecule_index().page(0, 10)]
+    return [runtime.molecules.structure(molecule) for molecule in runtime.molecules.stream()]
 
 
 def _gz(source, tmp_path):

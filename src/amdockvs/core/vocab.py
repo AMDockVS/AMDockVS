@@ -88,6 +88,8 @@ class ModelSource:
 
     # Predictions: their B-factor column is confidence, not flexibility.
     PREDICTED = frozenset({"esmfold", "alphafold_db", "esm_atlas", "unknown_model"})
+    # Written by a Build: versions of the molecule, the latest Build replaces the earlier ones.
+    BUILT = frozenset({"rdkit", "etkdg", "fixed", "protonated", "minimized"})
 
 class SetPurpose:
     QSAR = "qsar"

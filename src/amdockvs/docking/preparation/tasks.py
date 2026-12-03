@@ -1,10 +1,9 @@
-"""What a worker runs to prepare docking inputs: entities of the project, or shards of a library.
+"""What a worker runs to prepare docking inputs: entities of the project.
 
 No SQL and no job declaration here: a worker loads this module and nothing of `jobs`, `api` or `models`.
 """
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from amdockvs.core.rows import prep_row
@@ -78,29 +77,3 @@ def prepare_entities(payload: dict, progress_cb=None):
     return {f"{entity_kind}_preps": preps, "molecule_failures": failures}
 
 
-def prepare_ligand_shards(payload: dict, progress_cb=None):
-    """Each shard into a part of its own, whose receipt (`part`) is appended to the containers of
-    the role (by `catalog_sink` here, by the runner there). The name is new per run, so a redo never
-    overwrites a part not yet committed."""
-    from uuid import uuid4
-
-    from ms_flow.core.data.catalog import file_row
-
-    engine = str(payload.get("engine") or "ad4")
-    profile = get_preparation_profile(engine)
-    if profile.prepare_shard is None:
-        raise ValueError(f"Preparation profile '{engine}' does not support sharded libraries.")
-    rows: list[dict[str, Any]] = []
-    shards = list(payload.get("shards") or [])
-    for index, shard in enumerate(shards):
-        source = Path(str(shard["shard_path"])).expanduser().resolve()
-        name = f"{int(shard['shard_id'])}-{uuid4().hex[:8]}{source.suffix}"
-        output_path = Path(str(shard["output_dir"])).expanduser().resolve() / name
-        profile.prepare_shard(source, output_path, engine=engine, shard=shard.get("shard"),
-                              scope=shard.get("import_batch_id"), origin=int(shard["shard_id"]),
-                              progress=None if progress_cb is None
-                              else (lambda pct, index=index: progress_cb((index + pct / 100.0) / len(shards) * 100.0)))
-        if output_path.is_file():
-            rows.append(file_row(output_path, role=str(payload["role"]),
-                                 generation_id=shard.get("generation_id"), part=shard.get("part")))
-    return rows

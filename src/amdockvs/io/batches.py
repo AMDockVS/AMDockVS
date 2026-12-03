@@ -121,15 +121,23 @@ def _holds_batch(batch_id):
         literal("%,") + cast(batch_id, String) + literal(",%"))
 
 
-def set_imported(project_db, batch_ids: Iterable[int], *, generation_id: int | None = None) -> None:
-    """Each batch's `n_imported` = the records its committed shards hold (in `generation_id`):
-    read from the catalog, so it is the same however often it is set."""
-    from ms_flow.core.data.catalog import record_count, shard_spec
+def set_imported(project_db, batch_ids: Iterable[int], *, role: str, generation_id: int | None = None) -> None:
+    """Each batch's `n_imported` = the rows its committed shards of ``role`` hold: read from the
+    containers' indexes (no data block), so it is the same however often it is set."""
+    import pyarrow.compute as pc
+    from ms_flow.core.data import catalog, container
 
-    filters = {} if generation_id is None else {"generation_id": int(generation_id)}
-    counts = {int(b): record_count(project_db, shard_spec(scope=int(b), **filters), whole=True) for b in batch_ids}
-    if not counts:
+    wanted = {int(b) for b in batch_ids}
+    if not wanted:
         return
+    filters = {"role": role} if generation_id is None else {"role": role, "generation_id": int(generation_id)}
+    counts = dict.fromkeys(wanted, 0)
+    for row in catalog.files(project_db, catalog.shard_spec(**filters)):
+        _info, index = container.read_index_table(row["path"])
+        index = index.filter(pc.invert(index["retired"]))
+        for scope, n in zip(index["scope"].to_pylist(), index["n_records"].to_pylist()):
+            if scope in counts:
+                counts[scope] += int(n or 0)
     with project_db.get_session() as session:
         for batch_id, n in counts.items():
             session.execute(update(ImportBatch).where(ImportBatch.id == batch_id).values(n_imported=int(n)))

@@ -178,8 +178,6 @@ class DockingResultsWidget(QWidget):
         self._ligand_refreshing = False
         self._auto_select_ligand = False
         self._auto_select_pose = False
-        self._active_shard_job_ids: tuple[str, ...] = ()
-        self._known_campaign_target_ids: set[int] = set()
         self._receptor_program = ""  # the program the receptor counts are scoped to
         self._together: tuple = (None, set(), 0)  # (table, result ids, scene epoch) shown side by side
         self._together_hits: dict = {}  # result id -> its hit, once loaded into that scene
@@ -889,48 +887,12 @@ class DockingResultsWidget(QWidget):
     def refresh_counts(self) -> bool:
         if self._selected_receptor_id is not None:
             self._reload_protocols(auto_select=False, protocols_only=True)
-        if not self._active_shard_job_ids:
-            # Row-mode docking has no campaign target counters; keep its existing SQL refresh.
-            self._receptor_refreshing = True
-            try:
-                self.receptor_table.refresh_preserving_view()
-            finally:
-                self._receptor_refreshing = False
-            return bool(self.ligand_table.refresh_counts())
-        # Patch only the aggregate cells. A model reset here used to repaint the table
-        # and reselect its row every three seconds while docking was running.
-        loaded_ids = {
-            int(getattr(row, "id", 0) or 0)
-            for row in self._loaded_objects(self.receptor_table)
-        }
-        progress = self.runtime.docking.live_campaign_progress(
-            job_ids=self._active_shard_job_ids, protocol_hash=self._receptor_program,
-        )
-        patches = {
-            receptor_id: {
-                "ligands": values["ligands"],
-                "progress": values["docked"],
-                **{key: values[key] for key in ("run_state", "per_program") if key in values},
-            }
-            for receptor_id, values in progress.items()
-        }
-        new_ids = set(patches).difference(self._known_campaign_target_ids)
-        self._known_campaign_target_ids.update(patches)
-        if new_ids.difference(loaded_ids):
-            # A dependent off-target job plans its receptors only when its source becomes
-            # ready. Pull those new rows once; subsequent ticks can keep patching in place.
-            self._receptor_refreshing = True
-            try:
-                self.receptor_table.refresh_preserving_view()
-            finally:
-                self._receptor_refreshing = False
-        changed = self.receptor_table.patch_loaded_rows("id", patches)
-        count_changed = bool(self.ligand_table.refresh_counts())
-        self.data_refreshed.emit(bool(changed or count_changed))
-        return True
-
-    def set_active_shard_jobs(self, job_ids) -> None:
-        self._active_shard_job_ids = tuple(str(job_id) for job_id in job_ids if str(job_id))
+        self._receptor_refreshing = True
+        try:
+            self.receptor_table.refresh_preserving_view()
+        finally:
+            self._receptor_refreshing = False
+        return bool(self.ligand_table.refresh_counts())
 
     def refresh_view(self) -> None:
         self._receptor_refreshing = True

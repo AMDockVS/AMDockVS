@@ -1,141 +1,22 @@
-"""Reading a model's predictions and using them as a filter: list, join with names, cut, promote."""
+"""Reading a model's predictions and using them as a filter: list, join with names, and cut."""
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any, Sequence
 
 from amdockvs.models import QSARModelRecord, QSARPredictionRecord
-from amdockvs.molecules.promotion import promote
-from amdockvs.molecules.storage import ShardStore
 from amdockvs.project.sets import QSARModelRef
 from amdockvs.project.strata_query import strata_query_rows, strata_query_scalar
 from amdockvs.project.strata_store import QSARPredictionStore, StrataMoleculeStore
-from amdockvs.qsar.tasks import PREDICTION_COLUMNS, prediction_schema
+from amdockvs.qsar.tasks import PREDICTION_COLUMNS
 
 
 class ResultsMixin:
-    def shard_predictions(self, *, model: QSARModelRef | int):
-        """A model's predictions over the library's shards, as a frame (key, value, confidence,
-        positive_probability, ad_similarity).
-        Only the active generation's shards are read: an older one is no longer the library.
-
-        ponytail: the whole frame in RAM (~24 B/molecule, 2.4 GB at 10^8); a per-file top-N
-        before the concat when a library gets there."""
-        import pandas as pd
-        from ms_flow.core.data.catalog import shard_spec, shards
-        from ms_flow.core.data.shard import read_rows
-
-        from amdockvs.io.shards import shard_key
-
-        self.runtime._require_active_project()
-        model_id = self._model_id(model)
-        db = self.runtime.workspace.project_db
-        role = f"prediction:{model_id}"
-        spec = shard_spec(role=role)
-        latest = {row["origin"]: row for row in shards(db, spec, whole=True)}
-        library = list(ShardStore(db).iter_rows(batch_size=1000))
-
-        # Group shards by container path so each container is opened and read at most once
-        # for whole shards and once for partially excluded shards (eliminating N+1 reads).
-        whole_by_path: dict[str, list[int]] = defaultdict(list)
-        partial_by_path: dict[str, tuple[list[int], set[int]]] = {}
-        for row in library:
-            stored = latest.get(row["id"])
-            if not stored:
-                continue
-            path = stored["path"]
-            shard_idx = int(stored["shard_index"])
-            record_ids = row.get("record_ids")
-            if record_ids is None:
-                whole_by_path[path].append(shard_idx)
-            else:
-                batch = row.get("scope")
-                indices, allowed = partial_by_path.setdefault(path, ([], set()))
-                indices.append(shard_idx)
-                allowed.update(shard_key(batch, rid) for rid in record_ids)
-
-        frames = []
-        for path, indices in whole_by_path.items():
-            frames.append(read_rows(path, indices).to_pandas())
-        for path, (indices, allowed) in partial_by_path.items():
-            frame = read_rows(path, indices).to_pandas()
-            frames.append(frame[frame["key"].isin(allowed)])
-
-        if not frames:
-            return prediction_schema().empty_table().to_pandas()
-        frame = pd.concat(frames, ignore_index=True)
-        if "ad_similarity" not in frame:  # shards scored before the domain was stored
-            frame["ad_similarity"] = float("nan")
-        return frame
-
     def _is_classifier(self, model_id: int) -> bool:
         with self.runtime.workspace.project_db.get_session() as session:
             record = session.get(QSARModelRecord, model_id)
         if record is None:
             raise ValueError(f"Unknown QSAR model id: {model_id}")
         return record.task == "classification"
-
-    def promote_shard_predictions(
-        self,
-        *,
-        model: QSARModelRef | int,
-        top_n: int | None = None,
-        cutoff: float | None = None,
-        higher_is_better: bool = True,
-        exclude_rest: bool = False,
-    ) -> dict[str, Any]:
-        """The cut of ``cut_predictions`` over the library's predictions: the records kept become
-        molecule rows carrying their prediction, so everything that reads rows (the Predictions
-        view, ``cut_predictions``, docking) has them. Ties break by key. With ``exclude_rest``
-        every other record the model scored leaves the library (an ms_flow exclusion: no shard
-        is rewritten, and it is undone from there). Returns {"scored": n, "kept": n,
-        "excluded": n, "molecule_ids": the kept, best first}."""
-        if top_n is None and cutoff is None:
-            raise ValueError("promote_shard_predictions needs top_n and/or cutoff.")
-        model_id = self._model_id(model)
-        frame = self.shard_predictions(model=model_id)
-        scored = len(frame)
-        all_keys = frame["key"].to_numpy() if exclude_rest else None
-        classification = self._is_classifier(model_id)
-        score = "positive_probability" if classification else "value"
-        if classification and frame[score].isna().any():
-            raise ValueError(
-                "Classifier ranking requires positive-class probabilities: only binary classifiers "
-                "with probabilities can rank."
-            )
-        if cutoff is not None:
-            frame = frame[frame[score] >= float(cutoff) if higher_is_better else frame[score] <= float(cutoff)]
-        frame = frame.sort_values([score, "key"], ascending=[not higher_is_better, True])
-        if top_n is not None:
-            frame = frame.head(max(0, int(top_n)))
-        kept = list(frame[["key", "value", "confidence", "positive_probability", "ad_similarity"]]
-                    .itertuples(index=False, name=None))
-        store = ShardStore(self.runtime.workspace.project_db)
-        excluded = 0
-        if exclude_rest:
-            kept_keys = {int(key) for key, *_ in kept}
-            rest = [int(key) for key in all_keys if int(key) not in kept_keys]
-            how = (f"top {int(top_n)} " if top_n is not None else "") + (
-                f"{'>=' if higher_is_better else '<='} {float(cutoff):g}" if cutoff is not None else "")
-            if store.exclude(rest, reason=f"qsar: outside the cut of model #{model_id} ({how.strip()})") is not None:
-                excluded = len(rest)
-        promoted = promote(self.runtime, (int(key) for key, *_ in kept))
-        ids = [promoted[key] for key, *_ in kept if key in promoted]
-        to_upsert = [
-            {
-                "molecule_id": promoted[key],
-                "model_id": model_id,
-                "value": float(value),
-                "confidence": None if confidence != confidence else float(confidence),  # NaN = none
-                "positive_probability": None if probability != probability else float(probability),
-                "ad_similarity": None if domain != domain else float(domain),
-            }
-            for key, value, confidence, probability, domain in kept
-            if key in promoted
-        ]
-        if to_upsert:
-            QSARPredictionStore(self.runtime.workspace.project_db).upsert(to_upsert)
-        return {"scored": scored, "kept": len(ids), "excluded": excluded, "molecule_ids": ids}
 
     def list_predictions(
         self,

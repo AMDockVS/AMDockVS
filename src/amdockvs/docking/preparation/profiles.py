@@ -1,6 +1,6 @@
 """Preparation profiles shared by one or more docking programs.
 
-A profile owns the engine-specific ligand, receptor and shard transformations. The
+A profile owns the engine-specific ligand and receptor transformations. The
 Molsuite jobs only select a profile and persist its result.
 """
 from __future__ import annotations
@@ -13,7 +13,6 @@ from typing import Any, Callable
 class PreparationProfile:
     key: str
     prepare_entities: Callable[..., dict[str, Any]]
-    prepare_shard: Callable[..., dict[str, Any]] | None = None
 
 
 def _prepare_autodock_entities(**kwargs) -> dict[str, Any]:
@@ -22,17 +21,10 @@ def _prepare_autodock_entities(**kwargs) -> dict[str, Any]:
     return prepare_entities_rows(**kwargs)
 
 
-def _prepare_autodock_shard(*args, **kwargs) -> dict[str, Any]:
-    from amdockvs.docking.preparation.shards import prepare_ligand_shard
-
-    return prepare_ligand_shard(*args, **kwargs)
-
-
 _PROFILES: dict[str, PreparationProfile] = {
     "ad4": PreparationProfile(
         key="ad4",
         prepare_entities=_prepare_autodock_entities,
-        prepare_shard=_prepare_autodock_shard,
     ),
 }
 

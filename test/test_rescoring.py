@@ -39,9 +39,8 @@ def test_rescoring_with_the_docking_replaces_the_score_and_reranks(tmp_path, mon
     assert not list(tmp_path.glob("*_rescore_*.sdf"))  # the single-pose files are cleaned up
 
 
-@pytest.mark.parametrize("storage", ["payload", "fragment"])
 @pytest.mark.parametrize("failed", [None, "docking", "rescoring"])
-def test_reranking_keeps_each_score_with_its_original_pose(tmp_path, monkeypatch, storage, failed):
+def test_reranking_keeps_each_score_with_its_original_pose(tmp_path, monkeypatch, failed):
     poses = tmp_path / "pair.sdf"
     poses.write_text(_sdf("pose_A") + _sdf("pose_B"), encoding="utf-8")
 
@@ -60,17 +59,11 @@ def test_reranking_keeps_each_score_with_its_original_pose(tmp_path, monkeypatch
     rows = rescoring.rescore_rows(rows, function="vinardo", pairs=[{"receptor_id": 1, "ligand_id": 2}])
     rows.sort(key=lambda row: row["pose_rank"])
 
-    if storage == "payload":
-        from amdockvs.docking.tasks import _poses_as_payloads
+    from amdockvs.docking.tasks import _poses_as_payloads
 
-        stored = _poses_as_payloads(rows)
-        texts = [row["pose_payload_id"].data.decode() for row in stored]
-        assert not poses.exists()
-    else:
-        from amdockvs.docking.results.dataset import result_row
-
-        stored = [result_row(row, smiles="") for row in rows]
-        texts = [row["pose_text"] for row in stored]
+    stored = _poses_as_payloads(rows)
+    texts = [row["pose_payload_id"].data.decode() for row in stored]
+    assert not poses.exists()
 
     assert [row["score"] for row in stored] == [-9.0, None if failed else -5.0]
     assert texts == [_sdf("pose_B"), _sdf("pose_A")]

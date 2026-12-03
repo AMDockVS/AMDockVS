@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import tomllib
@@ -190,14 +191,6 @@ class PreparationConfiguration(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # ponytail: 128 measured on one 16-thread Ryzen (Enamine 3k/10k, 1000 left cores idle); calibrate across CPUs.
-    ligands_per_task: int = Field(
-        128,
-        ge=1,
-        le=100_000,
-        title="Ligands per task",
-        description="Ligand rows carried in one preparation (or other row-processing) task.",
-    )
     receptors_per_task: int = Field(
         32,
         ge=1,
@@ -207,7 +200,7 @@ class PreparationConfiguration(BaseModel):
     )
 
     def for_kind(self, kind: str) -> int:
-        return self.receptors_per_task if str(kind).strip().lower() == "receptor" else self.ligands_per_task
+        return self.receptors_per_task
 
 
 class ImportConfiguration(BaseModel):
@@ -474,7 +467,8 @@ _LEGACY_KEYS = {
     "docking.cpu_per_task": "docking.vina.cpu_per_task",
     "batch_sizes.docking": None,
     "docking.batch_size": None,  # now per program: docking.<engine>.batch_size
-    "batch_sizes.ligand": "preparation.ligands_per_task",
+    "batch_sizes.ligand": None,  # automatic: `auto_chunk_size`
+    "preparation.ligands_per_task": None,
     "batch_sizes.receptor": "preparation.receptors_per_task",
     "batch_sizes.import_max_inflight": "imports.max_inflight",
     "batch_sizes.output_flush_every": None,
@@ -525,7 +519,10 @@ DEFAULT_BINDING_SITE_BOX_SIZE = _PACKAGED_DEFAULT.docking.box_size
 DEFAULT_P2RANK_PROFILE = _PACKAGED_DEFAULT.binding_sites.p2rank.profile
 DEFAULT_P2RANK_BATCH_SIZE = _PACKAGED_DEFAULT.binding_sites.p2rank.batch_size
 DEFAULT_TEMPERATURE_K = _PACKAGED_DEFAULT.docking.temperature
-DEFAULT_LIGAND_BATCH_SIZE = _PACKAGED_DEFAULT.preparation.ligands_per_task
+# Ligands per task: automatic from the scope size, never a setting. 256 caps it; 128 is the
+# page size where the count is not known (import parsing, QSAR, diversity).
+LIGAND_CHUNK_CAP = 256
+DEFAULT_LIGAND_BATCH_SIZE = 128
 DEFAULT_DOCKING_BATCH_SIZE = _PACKAGED_DEFAULT.docking.vina.batch_size
 # Chunks batched into one sink write. Flushing every chunk made the writer the bottleneck
 # and starved the worker pool; job specs are built at import time, so this is a constant.
@@ -537,9 +534,20 @@ DEFAULT_MOLECULES_PER_CPU = _PACKAGED_DEFAULT.diversity.molecules_per_cpu
 DEFAULT_DIVERSITY_SAMPLE_LIMIT = _PACKAGED_DEFAULT.diversity.sample_limit
 
 
-def batch_size_for(kind: str, runtime=None) -> int:
-    """Chunk size for this molecule kind, settings first, packaged default otherwise."""
-    return app_config(runtime).preparation.for_kind(kind)
+def auto_chunk_size(count: int | None, cpus: int | None = None) -> int:
+    """Ligands per task: ~4 tasks per CPU over the scope, capped; ms_flow's autobatch groups them."""
+    # ponytail: this host's CPUs; use the executor's size when remote prep runs need it.
+    cpus = max(1, int(cpus or os.cpu_count() or 1))
+    if not count:
+        return LIGAND_CHUNK_CAP
+    return max(1, min(LIGAND_CHUNK_CAP, -(-int(count) // (cpus * 4))))
+
+
+def batch_size_for(kind: str, runtime=None, count: int | None = None) -> int:
+    """Chunk size for this molecule kind: receptors from settings, ligands automatic."""
+    if str(kind).strip().lower() == "receptor":
+        return app_config(runtime).preparation.for_kind(kind)
+    return auto_chunk_size(count)
 
 
 def create_amdock_configuration() -> PydanticConfiguration:
@@ -618,6 +626,7 @@ __all__ = [
     "ThemeConfiguration",
     "VinaSettings",
     "app_config",
+    "auto_chunk_size",
     "batch_size_for",
     "create_amdock_configuration",
     "create_contact_map_configuration",

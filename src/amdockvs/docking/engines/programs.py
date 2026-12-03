@@ -114,7 +114,6 @@ class DockingProgramSpec:
     requires_ligand_3d: bool = True
     requires_ligand_preparation: bool = True
     requires_receptor_preparation: bool = True
-    supports_shards: bool = False
     config_model: type[BaseModel] = DockingEngineConfig
     protocol_identity_keys: tuple[str, ...] = ("scoring_function", "exhaustiveness")
     gpu_scoring_functions: tuple[str, ...] = ()
@@ -222,7 +221,6 @@ class AutoDockLikeProgram(DockingProgramSpec):
             requires_binding_site=True,
             requires_ligand_preparation=True,
             requires_receptor_preparation=True,
-            supports_shards=True,
             config_model=config_model,
             protocol_identity_keys=protocol_identity_keys,
             gpu_scoring_functions=gpu_scoring_functions,

@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 from itertools import batched
-from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 from pydantic import BaseModel, Field
 
 from amdockvs.core.jobs import job
-from amdockvs.chemistry.tasks import ligand_chemistry_task, receptor_chemistry_task, receptor_prediction_task, shard_chemistry_task
+from amdockvs.chemistry.tasks import ligand_chemistry_task, receptor_chemistry_task, receptor_prediction_task
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
-from amdockvs.molecules.storage import ShardStore, shard_scope_spec
-from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.chemistry.repository import (
     iter_ligand_rows,
     iter_receptor_rows,
@@ -23,7 +20,6 @@ from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.chemistry.pipeline import describe_chemistry, normalize_steps
 from amdockvs.chemistry.structures import with_structures
 from amdockvs.chemistry.tools.esmfold import FAST_MODEL
-from amdockvs.io.shards import shard_generation_writer, shard_number
 from amdockvs.models import MoleculeModel, MoleculeRecord
 from amdockvs.project.strata_query import strata_pages
 from amdockvs.project.strata_sinks import strata_graph_handler
@@ -309,68 +305,6 @@ def receptor_prediction_job(params: dict, config: dict | None = None) -> Iterato
             }
 
 
-class ShardChemistryJobParams(BaseModel):
-    """The same step list as the row pipeline, run over shards instead of rows."""
-
-    operation: str | list[Any]
-    params: dict[str, Any] = Field(default_factory=dict)
-    # The generation this run writes into, opened by the API before submitting. It is not the
-    # active one until the job completes, which is what keeps a half-done rewrite invisible.
-    generation_id: int = 0
-    output_dir: str = ""
-
-
-def count_shard_chemistry_chunks(params: dict, config: dict | None = None) -> int:
-    """One chunk per shard of the active generation: the same rows the feed walks."""
-    project_db = dict(config or {}).get("project_db")
-    if project_db is None:
-        raise ValueError("shard_chemistry_job requires project_db in config.")
-    return ShardStore(project_db).count(shard_scope_spec(), whole=True)
-
-
-@job(
-    task=shard_chemistry_task,
-    name="amdock_shard_chemistry_job",
-    steps=lambda params: ["read the shard", *describe_chemistry(params), "write the shard of the new generation"],
-    count_chunks=count_shard_chemistry_chunks,
-    params_model=ShardChemistryJobParams,
-    executor="compute",
-    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    # Not a table sink: the rows go to a generation that is not the library yet, and the
-    # switch happens once at the end. See io/shards.ShardGenerationWriter.
-    result_handler_factory=shard_generation_writer,
-    store_results=False,
-)
-def shard_chemistry_job(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
-    """One shard per chunk: one file in, one file out, one CPU."""
-    parsed = ShardChemistryJobParams(**params)
-    config_map = dict(config or {})
-    project_db = config_map.get("project_db")
-    if project_db is None:
-        raise ValueError("shard_chemistry_job requires project_db in config.")
-    steps = normalize_steps(parsed.operation)
-    if any(name == "conformers" for name, _params in steps):
-        raise ValueError(
-            "Sharded conformer ensembles are not supported by the one-record-per-molecule format."
-        )
-    resolved_steps = [(name, {**dict(parsed.params or {}), **step_params}) for name, step_params in steps]
-    if not parsed.generation_id or not parsed.output_dir:
-        raise ValueError("shard_chemistry_job requires a generation to write into.")
-    # One directory per generation, so forgetting a generation is deleting a directory.
-    output_dir = worker_output_dir(parsed.output_dir)
-    # whole: a rewrite keeps every record (ids survive it), so the exclusions still apply after.
-    for row in ShardStore(project_db).iter_rows(shard_scope_spec(), whole=True):
-        shard_path = Path(str(row.get("path") or ""))
-        yield {
-            "shard_path": worker_file(shard_path),
-            "shard": shard_number(row),
-            "output_dir": output_dir,
-            "import_batch_id": row.get("scope"),
-            "shard_index": int(row.get("shard_index") or 0),
-            "steps": resolved_steps,
-        }
-
-
 __all__ = [
     "LigandChemistryJobParams",
     "ReceptorChemistryJobParams",
@@ -383,7 +317,4 @@ __all__ = [
     "ligand_chemistry_task",
     "receptor_chemistry_job",
     "receptor_chemistry_task",
-    "ShardChemistryJobParams",
-    "shard_chemistry_job",
-    "shard_chemistry_task",
 ]

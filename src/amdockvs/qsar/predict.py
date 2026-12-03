@@ -1,16 +1,14 @@
-"""Scoring molecules with a model: rows in the database, or the library's shards as a job."""
+"""Scoring molecules with a model: a job over a molecule scope."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
-from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, SHARDS_PRIORITY
+from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
 from amdockvs.project.strata_store import QSARPredictionStore
-from amdockvs.qsar.jobs import PredictRowsJobParams, ShardPredictJobParams, predict_rows_job, predict_shards_job
+from amdockvs.qsar.jobs import PredictRowsJobParams, predict_rows_job
 
 
 class PredictMixin:
@@ -24,7 +22,7 @@ class PredictMixin:
         batch_size: int = 1000,
     ) -> str:
         """Score the ligands of ``molecule_set`` with a model as a job, a batch per task; the
-        features come from each structure, as for the shards. Scoring again replaces a
+        features come from each structure. Scoring again replaces a
         molecule's prediction. Returns the job id."""
         self.runtime._require_active_project()
         model_id = self._model_id(model)
@@ -65,26 +63,3 @@ class PredictMixin:
         )
         return {"model_id": model_id, "predicted": int(scored), "skipped_missing_descriptor": len(ids) - int(scored)}
 
-    def predict_shards(
-        self,
-        *,
-        model: QSARModelRef | int,
-        executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
-        depends_on: list[str] | None = None,
-    ) -> str:
-        """Score the library into the model's collection using the source shard's record keys."""
-        self.runtime._require_active_project()
-        model_id = self._model_id(model)
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = session.get(QSARModelRecord, model_id)
-            if record is None:
-                raise ValueError(f"Unknown QSAR model id: {model_id}")
-        run = uuid4().hex
-        params = ShardPredictJobParams(
-            model_path=str(self._model_file(record)),
-            output_dir=str(self._project_root() / "tmp" / "qsar" / run), model_id=model_id, run=run,
-        )
-        return self.runtime.submit_job(
-            predict_shards_job, params=params.model_dump(mode="python"), executor_name=executor_name,
-            depends_on=depends_on, priority=SHARDS_PRIORITY,
-        )

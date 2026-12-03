@@ -123,42 +123,6 @@ def _predict(items, model_path, parse=None):
 
 
 @task(
-    name="amdock_qsar_predict_shard",
-    description="Score one library shard with a QSAR model.",
-    executor="compute",
-    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-)
-def predict_shard_task(payload: dict) -> dict:
-    """One shard's predictions as an IPC part (key, value, confidence), keyed by
-    `io.shards.shard_key`: the library is scored without a row of it in the database. A record
-    that does not parse, or whose features cannot be computed, is left unscored."""
-    from pathlib import Path
-
-    import pyarrow as pa
-    from ms_flow.core.data.catalog import file_row
-    from ms_flow.core.data.shard import write_table
-
-    from amdockvs.chemistry.shards import read_shard
-    from amdockvs.io.shards import shard_key
-
-    ids, mols = read_shard(payload["shard_path"], payload.get("shard"), payload.get("record_ids"))
-    keys, columns = _predict(
-        ((shard_key(payload.get("import_batch_id"), identifier), mol) for identifier, mol in zip(ids, mols)),
-        payload["model_path"],
-    )
-    shard_id = int(payload["shard_id"])
-    out = Path(str(payload["output_dir"])) / f"{shard_id}.arrows"
-    part = payload["part"]
-    schema = prediction_schema()
-    table = pa.table([pa.array(keys, type=pa.int64()), *(
-        pa.nulls(len(keys), type=field.type) if (values := columns[field.name]) is None
-        else pa.array(values, type=field.type) for field in list(schema)[1:]
-    )], schema=schema)
-    write_table(out, table, origin=shard_id, part=part)
-    return file_row(out, role=payload["role"], generation_id=payload["generation_id"], part=part)
-
-
-@task(
     name="amdock_qsar_train_model",
     description="Fit, validate and save one QSAR model.",
     executor="compute",
@@ -197,7 +161,7 @@ def train_model_task(payload: dict) -> dict:
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def predict_rows_task(payload: dict) -> dict:
-    """Features computed from each molecule's structure, the same way the shards are scored; a
+    """Features computed from each molecule's structure; a
     molecule that does not parse, or whose features cannot be computed, is left unscored."""
     from amdockvs.chemistry.structures import mol_from_bytes
 

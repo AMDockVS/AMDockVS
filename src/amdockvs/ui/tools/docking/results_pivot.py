@@ -16,17 +16,7 @@ import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QPainter, QPalette, QPen
-from PySide6.QtWidgets import (
-    QComboBox,
-    QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QMessageBox,
-    QPushButton,
-    QStackedWidget,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QStackedWidget, QVBoxLayout, QWidget
 
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.widgets import cap_combo_to_labels
@@ -142,14 +132,6 @@ class ResultsPivotWidget(QWidget):
         controls.addWidget(self.pivot_combo, 2)
         self.reason_label = QLabel("", self)
         controls.addWidget(self.reason_label, 1)
-        self.recover_button = QPushButton("Recover Top N", self)
-        self.recover_button.setToolTip(
-            "Select the best available hits from completed result shards of an interrupted "
-            "ranked campaign. Docking is not run again."
-        )
-        self.recover_button.clicked.connect(self._load_recoverable_runs)
-        self._recovering = self._docking = False  # a recovery underway; a docking still running
-        controls.addWidget(self.recover_button)
         self.activity = QWidget(self)
         activity_layout = QHBoxLayout(self.activity)
         activity_layout.setContentsMargins(0, 0, 0, 0)
@@ -171,89 +153,6 @@ class ResultsPivotWidget(QWidget):
         self._freshness_timer.setSingleShot(True)
         self._freshness_timer.timeout.connect(self._render_freshness)
         QTimer.singleShot(0, self._bind_monitor)
-
-    def _sync_recover(self) -> None:
-        """Recovering a Top-N is for a run that was cut short: not while one docks, nor twice at once."""
-        self.recover_button.setEnabled(not (self._recovering or self._docking))
-        self.recover_button.setToolTip(
-            "Available once the docking stops: it picks the Top-N of what a run that was cut short docked."
-            if self._docking else
-            "Select the best available hits from completed result shards of an interrupted "
-            "ranked campaign. Docking is not run again.")
-
-    def _load_recoverable_runs(self) -> None:
-        self._recovering = True
-        self._sync_recover()
-        run_async(
-            self.runtime.docking.recoverable_ranked_runs,
-            self._choose_recoverable_run,
-            on_error=self._recovery_error,
-        )
-
-    def _choose_recoverable_run(self, candidates: list[dict]) -> None:
-        self._recovering = False
-        self._sync_recover()
-        if not candidates:
-            QMessageBox.information(
-                self,
-                "Recover Top N",
-                "No interrupted ranked campaign has completed result shards waiting to be recovered.",
-            )
-            return
-        labels = [
-            f"{row['protocol_label']} · {row['status']} · {row['scored']:,} scored · {row['run_id'][:8]}"
-            for row in candidates
-        ]
-        label, accepted = QInputDialog.getItem(
-            self,
-            "Recover Top N",
-            "Campaign:",
-            labels,
-            0,
-            False,
-        )
-        if not accepted:
-            return
-        candidate = candidates[labels.index(label)]
-        default_n = max(1, int(candidate.get("top_n") or min(100, int(candidate["scored"]))))
-        top_n, accepted = QInputDialog.getInt(
-            self,
-            "Recover Top N",
-            "Number of best available hits:",
-            default_n,
-            1,
-            10_000,
-        )
-        if not accepted:
-            return
-        self._recovering = True
-        self._sync_recover()
-        run_async(
-            lambda: self.runtime.docking.recover_ranked_hits(
-                run_id=str(candidate["run_id"]),
-                protocol_hash=str(candidate["protocol_hash"]),
-                top_n=int(top_n),
-                threshold=float(candidate.get("threshold", 0.0)),
-            ),
-            self._recovery_finished,
-            on_error=self._recovery_error,
-        )
-
-    def _recovery_finished(self, result: dict) -> None:
-        self._recovering = False
-        self._sync_recover()
-        QMessageBox.information(
-            self,
-            "Recover Top N",
-            f"Recovered {int(result.get('selected') or 0):,} hit(s) from "
-            f"{int(result.get('shards') or 0):,} completed result shard(s).",
-        )
-        self.refresh()
-
-    def _recovery_error(self, error: Exception) -> None:
-        self._recovering = False
-        self._sync_recover()
-        QMessageBox.critical(self, "Recover Top N", str(error))
 
     # --- pivots ---------------------------------------------------------------
     def _build_page(self, key: str) -> QWidget:
@@ -371,19 +270,6 @@ class ResultsPivotWidget(QWidget):
 
     def _on_monitor_snapshot(self, snapshot) -> None:
         self._monitor_snapshot = snapshot
-        page = self._pages.get(_HITS)
-        setter = getattr(page, "set_active_shard_jobs", None)
-        if callable(setter):
-            setter(
-                getattr(job, "job_id", "")
-                for job in list(getattr(snapshot, "jobs", ()) or ())
-                if self._job_kind(job) == _HITS
-                and "dock_shard" in str(job.name or "").lower()
-                and not job.is_terminal
-            )
-        self._docking = any(self._job_kind(job) == _HITS and not job.is_terminal
-                            for job in list(getattr(snapshot, "jobs", ()) or ()))
-        self._sync_recover()
         self._update_activity()
 
     @staticmethod
@@ -391,10 +277,8 @@ class ResultsPivotWidget(QWidget):
         task_type = str(job.name or "").lower()
         if "redocking" in task_type:
             return _REDOCKING
-        # `amdock_dock_shard_slice` is a docking job too — and it is the one that shows nothing
-        # in the table while it runs, so it is the one that most needs the progress line.
         # `amdock_dock_rows_campaign` too: a run moved to a cluster's queue.
-        if "docking" in task_type or "dock_shard" in task_type or "dock_rows" in task_type:
+        if "docking" in task_type or "dock_rows" in task_type:
             return _HITS
         return ""
 
@@ -424,8 +308,7 @@ class ResultsPivotWidget(QWidget):
         done = sum(max(0, int(getattr(job, "chunks_done", 0) or 0)) for job in jobs)
         total = sum(max(0, int(getattr(job, "chunks_total", 0) or 0)) for job in jobs)
         failed = sum(max(0, int(getattr(job, "chunks_failed", 0) or 0)) for job in jobs)
-        sharded = any("dock_shard" in str(job.name or "").lower() for job in jobs)
-        unit = "shard tasks" if sharded else "tasks"
+        unit = "tasks"
         progress = f"{done:,} / {total:,} {unit}" if total else f"{done:,} {unit}"
         if failed:
             progress += f" · {failed:,} failed"

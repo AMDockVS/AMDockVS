@@ -29,7 +29,7 @@ from amdockvs.core.payloads import molecule_payload_id
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.failures import recover_with, show_failures
 from amdockvs.ui.common.job_follower import JobFollower
-from amdockvs.ui.common.widgets import LigandSources, add_run_on, gate_workflow_save, set_widget_value
+from amdockvs.ui.common.widgets import add_run_on, gate_workflow_save, set_widget_value
 from amdockvs.project.submitted import project_root, restoring, submitted_jobs
 from amdockvs.core.vocab import MoleculeType
 from ms_components.ms_table import FilterOperator, FilterSpec
@@ -129,7 +129,6 @@ class MoleculeBuildWidget(QWidget):
         self.runtime = runtime
         self._opened_views: set[str] = set()  # tabs opened by this tool; closed when it hides
         self._ready = False
-        self._library_sharded = False
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         outer = QVBoxLayout(self)
@@ -143,16 +142,8 @@ class MoleculeBuildWidget(QWidget):
         self.tabs.addTab(self.small_molecules_tab, "Small molecules")
         self.tabs.addTab(self.proteins_tab, "Proteins")
 
-        self.batch_size_ligands = _spinbox(minimum=1, maximum=4096, value=128)
         self.batch_size_receptors = _spinbox(minimum=1, maximum=256, value=8)
         small = self.small_molecules_tab
-        # Only a sharded project has two places small molecules live; elsewhere the section stays hidden.
-        self.ligand_source_section = small.add_section("Ligands from")
-        self.ligand_sources = LigandSources(self.ligand_source_section.body)
-        self.ligand_sources.changed.connect(self._on_ligand_target_changed)
-        self.ligand_sources.show_requested.connect(self._show_ligand_source)
-        self.ligand_source_section.add_row(self.ligand_sources)
-        self.ligand_source_section.setVisible(False)
 
         self.ligand_protonation_section = small.add_section("Protonation", checkable=True)
         self.ligand_protonation_method = QComboBox(small)
@@ -268,11 +259,10 @@ class MoleculeBuildWidget(QWidget):
         # One seed for every stochastic stage, so a whole build reproduces from a single number.
         self.ligand_random_seed = _spinbox(minimum=0, maximum=2**31 - 1, value=0xF00D)
         small.advanced.add_row("Random seed", self.ligand_random_seed)
-        small.advanced.add_row("Batch size", self.batch_size_ligands)
         self.ligand_destination = add_run_on(small.advanced, self.runtime)
 
         # Protonation -> 3D -> minimization -> conformers as one pass: each molecule is read and
-        # written once, and a sharded library gets one new generation instead of a copy per step.
+        # written once.
         build_bar = small.action_bar
         build_bar.add_action(self._workflow_button(small, self._save_build_ligands))
         self.run_build_ligands_button = build_bar.add_action(QPushButton("Run", small))
@@ -395,7 +385,7 @@ class MoleculeBuildWidget(QWidget):
         self.refresh()
 
     # --- the project's last run (project/submitted.py) -------------------------------------------
-    _LIGAND_JOBS = ("amdock_ligand_chemistry_job", "amdock_shard_chemistry_job")
+    _LIGAND_JOBS = ("amdock_ligand_chemistry_job",)
     _PROTEIN_JOB = "amdock_receptor_chemistry_job"
     _PREDICTION_JOB = "amdock_receptor_prediction_job"
 
@@ -407,9 +397,7 @@ class MoleculeBuildWidget(QWidget):
         restoring("Build (proteins)", lambda: self._restore_protein_runs(jobs))
 
     def _restore_ligand_run(self, jobs: list[dict]) -> None:
-        """The steps both stores take from the latest ligand run, and what only the table takes --
-        the conformer ensemble, the batch size -- from the latest run over the table: a Run over
-        table and shards submits the shards' job last, and that job carries neither."""
+        """The steps, the conformer ensemble and the batch size of the latest ligand run."""
         jobs = [job for job in jobs
                 if job["name"] in self._LIGAND_JOBS and isinstance(job["params"].get("operation"), list)]
         if not jobs:
@@ -442,7 +430,6 @@ class MoleculeBuildWidget(QWidget):
             set_widget_value(self.ligand_prune_rms, conformers.get("prune_rms_thresh"))
             if "generate_3d" not in latest:  # the seed is shared; 3D's, when it ran, is the latest
                 set_widget_value(self.ligand_random_seed, conformers.get("random_seed"))
-            set_widget_value(self.batch_size_ligands, table[-1]["params"].get("batch_size"))
 
     def _restore_protein_runs(self, jobs: list[dict]) -> None:
         receptors = [job for job in jobs if job["name"] == self._PROTEIN_JOB]
@@ -646,11 +633,9 @@ class MoleculeBuildWidget(QWidget):
         steps = self._build_steps()
         method = self._active_protonation_method()
         blocked = self.ligand_protonation_section.isChecked() and not self._protonation_tool_ready.get(method, False)
-        sources = self._ligand_sources()
-        self.run_build_ligands_button.setEnabled(bool(steps) and bool(sources) and not blocked)
+        self.run_build_ligands_button.setEnabled(bool(steps) and not blocked)
         self.run_build_ligands_button.setToolTip(
             f"{method} is not available in this environment." if blocked
-            else "Tick the table, the shards or both." if not sources
             else "" if steps else "Tick at least one step."
         )
 
@@ -662,39 +647,10 @@ class MoleculeBuildWidget(QWidget):
         self.run_proteins_button.setEnabled(ticked)
         self.run_proteins_button.setToolTip("" if ticked else "Tick at least one step.")
 
-    # --- where small molecules live: rows everywhere, shards too in a sharded project ---
-    def _ligand_sources(self) -> set[str]:
-        """`{"rows", "shards"}` or a part of it; rows alone outside a sharded project."""
-        return self.ligand_sources.sources() if self._library_sharded else {"rows"}
-
     def _ligand_view_id(self) -> str:
         return MOLECULES_VIEW_ID
 
-    def _show_ligand_source(self, _source: str) -> None:
-        opener = getattr(self.window(), "open_or_focus_view", None)
-        if callable(opener):
-            opener(self._ligand_view_id())
-
     def _sync_ligand_target(self) -> None:
-        try:
-            self._library_sharded, ligand_rows = self.runtime.molecules.library_shape()
-        except Exception:  # noqa: BLE001 - no project open yet
-            self._library_sharded, ligand_rows = False, 0
-        # Rows are only a choice when there are some: a sharded project may hold none yet.
-        self.ligand_sources.blockSignals(True)
-        self.ligand_sources.set_rows_available(bool(ligand_rows))
-        self.ligand_sources.blockSignals(False)
-        self.ligand_source_section.setVisible(self._library_sharded)
-        rows = "rows" in self._ligand_sources()
-        # A shard is already the unit of work (one per task), so a batch size means nothing there.
-        self.small_molecules_tab.advanced.form.setRowVisible(self.batch_size_ligands, rows)
-        # One shard record stores one structure: ensembles only exist for rows.
-        self.ligand_conformers_section.setEnabled(rows)
-        self.ligand_conformers_section.setToolTip(
-            "Conformer ensembles need rows: tick the table." if not rows
-            else "The shards get no ensembles: only the table's rows do." if self._library_sharded
-            and "shards" in self._ligand_sources() else ""
-        )
         self._sync_build_button()
         self._refresh_build_summary()
 
@@ -703,7 +659,6 @@ class MoleculeBuildWidget(QWidget):
         bar = self.small_molecules_tab.action_bar
         if bar.is_running:
             return
-        sources, sharded = self._ligand_sources(), self._library_sharded
         molecules = self.runtime.molecules
         try:
             scope = self._scope(MoleculeType.SMALL_MOLECULE)  # reads the table: GUI thread
@@ -711,20 +666,7 @@ class MoleculeBuildWidget(QWidget):
             bar.set_summary("")
             return
 
-        def count() -> dict[str, str]:
-            texts = {"rows": f"{format_count(molecules.count(scope))} molecules"}
-            if sharded:
-                counts = molecules.shard_counts()
-                texts["shards"] = f"{format_count(counts['records'])} molecules in {format_count(counts['shards'])} shards"
-            return texts
-
-        def show(texts: dict[str, str]) -> None:
-            if "shards" in texts:
-                self.ligand_sources.set_counts(texts["rows"], texts["shards"])
-            if not bar.is_running:
-                bar.set_summary(" + ".join(texts[source] for source in ("rows", "shards") if source in sources))
-
-        run_async(count, show, on_error=lambda _exc: bar.set_summary(""), compact=True)
+        self._summarize(bar, lambda: f"{format_count(molecules.count(scope))} molecules")
 
     def _refresh_protein_summary(self) -> None:
         bar = self.proteins_tab.action_bar
@@ -747,11 +689,6 @@ class MoleculeBuildWidget(QWidget):
                 bar.set_summary(value)
 
         run_async(text, show, on_error=lambda _exc: show(""), compact=True)
-
-    def _on_ligand_target_changed(self, *_args) -> None:
-        self._sync_ligand_target()
-        if self.isVisible():
-            self._open_catalog_view()
 
     def _active_protonation_method(self) -> str:
         return str(self.ligand_protonation_method.currentData() or "dimorphite")
@@ -906,9 +843,8 @@ class MoleculeBuildWidget(QWidget):
 
     # Each op exposes its CURRENT config as a dict (kind == chemistry API method name), so Run and
     # Save-to-workflow share one source of truth and stay in sync.
-    def _build_steps(self, shards: bool = False) -> list[tuple[str, dict]]:
-        """The ticked sections, always in the order protonate -> 3D -> conformers -> minimize.
-        `shards`: the steps for the shard library, which takes no conformer ensembles."""
+    def _build_steps(self) -> list[tuple[str, dict]]:
+        """The ticked sections, always in the order protonate -> 3D -> conformers -> minimize."""
         steps: list[tuple[str, dict]] = []
         seed = int(self.ligand_random_seed.value())
         if self.ligand_protonation_section.isChecked():
@@ -930,8 +866,7 @@ class MoleculeBuildWidget(QWidget):
                 filter_metals=False,
                 filter_simple_ions=False,
             )))
-        # run_shard_pipeline refuses ensembles, and the section is disabled for shards anyway.
-        if self.ligand_conformers_section.isChecked() and not shards and "rows" in self._ligand_sources():
+        if self.ligand_conformers_section.isChecked():
             steps.append(("conformers", dict(
                 num_conformers=int(self.ligand_num_conformers.value()),
                 random_seed=seed,
@@ -948,15 +883,9 @@ class MoleculeBuildWidget(QWidget):
             )))
         return steps
 
-    def _cfg_build_ligands(self) -> list[dict]:
-        """One pipeline per ticked store, the table's first. ligands=None is how
-        run_ligand_pipeline picks the shards; a row scope always means rows."""
-        common = dict(batch_size=int(self.batch_size_ligands.value()), executor_name=self.ligand_destination.executor_name())
-        sources = self._ligand_sources()
-        runs = [dict(steps=self._build_steps(), ligands=self._scope(MoleculeType.SMALL_MOLECULE), **common)] if "rows" in sources else []
-        if "shards" in sources:
-            runs.append(dict(steps=self._build_steps(shards=True), ligands=None, **common))
-        return runs
+    def _cfg_build_ligands(self) -> dict:
+        return dict(steps=self._build_steps(), ligands=self._scope(MoleculeType.SMALL_MOLECULE),
+                    executor_name=self.ligand_destination.executor_name())
 
     def _cfg_protonate_receptors(self) -> dict:
         return dict(
@@ -1048,20 +977,14 @@ class MoleculeBuildWidget(QWidget):
     def _run_build_ligands(self) -> None:
         # Failures are the molecules this run excluded: the ones excluded after, but not before.
         excluded_before = self.runtime.molecules.excluded_ids()
-        stages = []
         try:
-            # Side by side: the shards' job runs at a lower priority and takes the workers left.
-            for cfg in self._cfg_build_ligands():
-                shards = cfg["ligands"] is None
-                stages.append(("Building shards" if shards else "Building",
-                               self.runtime.chemistry.run_ligand_pipeline(**cfg), "shards" if shards else "batches"))
-        except Exception as exc:  # noqa: BLE001 - shown to the user; what went is followed
+            job_id = self.runtime.chemistry.run_ligand_pipeline(**self._cfg_build_ligands())
+        except Exception as exc:  # noqa: BLE001 - shown to the user
             QMessageBox.critical(self, "Build Small Molecules", str(exc))
-            if not stages:
-                return
+            return
         self._ligand_run_started = excluded_before
         # No "submitted" popup: the action bar carries the run, the shell toast announces it.
-        self.ligand_jobs.follow(stages)
+        self.ligand_jobs.follow([("Building", job_id, "batches")])
 
     def _report_ligand_failures(self, _status: str) -> None:
         since = self._ligand_run_started
@@ -1077,10 +1000,10 @@ class MoleculeBuildWidget(QWidget):
     def _save_build_ligands(self) -> None:
         from amdockvs.ui.tools.workflow_panel import save_to_workflow
 
-        runs = self._cfg_build_ligands()
+        cfg = self._cfg_build_ligands()
         save_to_workflow(
             self.window(), kind="run_ligand_pipeline", name="Build small molecules", category="chemistry",
-            submit=lambda rt, runs=runs: [rt.chemistry.run_ligand_pipeline(**cfg) for cfg in runs],
+            submit=lambda rt, cfg=cfg: rt.chemistry.run_ligand_pipeline(**cfg),
         )
 
     # --- proteins: the ticked ops, chained ------------------------------------------------

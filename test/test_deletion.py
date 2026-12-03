@@ -242,3 +242,37 @@ def test_a_failed_cascade_leaves_the_project_unchanged(tmp_path, monkeypatch):
         assert delete_molecules(db, [2, 3]) == 2   # and the same call still works afterwards
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_a_new_build_retires_the_previous_build_versions(tmp_path):
+    """Original + latest Build stay; an earlier Build's versions go, and their payloads with Repair,
+    unless a docking result still holds them."""
+    from amdockvs.project.storage import repair_if_idle
+
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in
+               ("original", "fixed", "protonated", "conf1", "conf2", "docked")}
+        strata_add(
+            store,
+            MoleculeRecord(id=1, name="rec", is_receptor=True, stored_payload_id=ids["original"],
+                           current_payload_id=ids["conf1"]),
+            MoleculeModel(molecule_id=1, payload_id=ids["original"], source="imported"),
+            MoleculeModel(molecule_id=1, payload_id=ids["fixed"], source="fixed"),
+            MoleculeModel(molecule_id=1, payload_id=ids["protonated"], source="protonated"),
+            MoleculeModel(molecule_id=1, payload_id=ids["docked"], source="minimized"),
+            MoleculeModel(molecule_id=1, payload_id=ids["conf1"], source="etkdg"),
+            MoleculeModel(molecule_id=1, payload_id=ids["conf2"], source="etkdg"),
+            DockingRun(id=1, engine="vina"),
+            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=1, docking_run_id=1,
+                                receptor_payload_id=ids["docked"]),
+        )
+        assert MoleculeModelStore(store).prune_superseded() == 3
+        kept = {r["payload_id"] for r in MoleculeModelStore(store).list(molecule_id=1)}
+        assert kept == {ids["original"], ids["conf1"], ids["conf2"]}
+        assert MoleculeModelStore(store).prune_superseded() == 0
+        repair_if_idle(store, busy=False)
+        alive = set(store.payloads.kinds(ids.values()))
+        assert alive == {ids["original"], ids["conf1"], ids["conf2"], ids["docked"]}
+    finally:
+        ProjectStore.clear_cached_stores()

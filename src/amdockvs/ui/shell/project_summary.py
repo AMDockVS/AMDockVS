@@ -217,126 +217,6 @@ def _queues_section(dlg: QDialog, runtime) -> QVBoxLayout:
     return layout
 
 
-def _confirm_delete_generation(dlg: QDialog, row: dict) -> bool:
-    from PySide6.QtWidgets import QMessageBox
-
-    return QMessageBox.warning(
-        dlg, "Delete generation",
-        f"Delete generation #{row['id']} ({row['step']}) and its files? A cut made before the library "
-        "was repacked can then no longer be undone: its ligands are only in this generation.",
-        QMessageBox.Ok | QMessageBox.Cancel) == QMessageBox.Ok
-
-
-def _generations_section(dlg: QDialog, runtime) -> QVBoxLayout:
-    """The library's generations (a repack writes a new one and keeps the old): Go back makes a kept
-    one the library again, deleting nothing; Delete removes one that is not the library, asked
-    first. Read and changed off the GUI thread."""
-    layout = QVBoxLayout()
-    layout.addWidget(QLabel("Library generations"))
-    rows_layout = QVBoxLayout()
-    layout.addLayout(rows_layout)
-    result = _muted_label()
-    layout.addWidget(result)
-    result.hide()
-    open_ = [True]
-    dlg.finished.connect(lambda _code: open_.__setitem__(0, False))
-    loader = runtime.loader
-
-    def said(text: str) -> None:
-        if open_[0]:
-            result.setText(f"{datetime.now():%H:%M:%S}  {text}")
-            result.show()
-
-    def act(work, text: str) -> None:
-        run_async(work, lambda _r: (said(text), reload()), on_error=lambda exc: said(f"Failed: {exc}"))
-
-    def show(rows: list[dict]) -> None:
-        if not open_[0]:
-            return
-        while rows_layout.count():
-            item = rows_layout.takeAt(0)
-            for i in reversed(range(item.layout().count() if item.layout() else 0)):
-                gone = item.layout().itemAt(i).widget()
-                gone.setParent(None)
-                gone.deleteLater()
-        for row in rows:
-            line = QHBoxLayout()
-            state = "active" if row["active"] else ("kept" if row["kept"] else "")
-            line.addWidget(_muted_label(f"#{row['id']} {row['step']}: {row['shards']:,} shards, "
-                                        f"{row['records']:,} ligands{' · ' + state if state else ''}"), 1)
-            if not row["active"]:
-                if row["kept"]:
-                    back = QPushButton("Go back")
-                    back.setToolTip("Make this the library again. Deletes nothing.")
-                    back.clicked.connect(lambda _=False, r=row: act(lambda: loader.go_back_generation(r["id"]),
-                                                                    f"Generation #{r['id']} is the library again."))
-                    line.addWidget(back)
-                gone = QPushButton("Delete…")
-                gone.clicked.connect(lambda _=False, r=row: _confirm_delete_generation(dlg, r) and act(
-                    lambda: loader.delete_generation(r["id"]), f"Generation #{r['id']} deleted."))
-                line.addWidget(gone)
-            rows_layout.addLayout(line)
-
-    def reload() -> None:
-        run_async(loader.library_generations, show, on_error=lambda exc: said(f"Failed: {exc}"))
-
-    reload()
-    return layout
-
-
-def _library_section(dlg: QDialog, runtime) -> QVBoxLayout:
-    """A sharded project's library: the row counts above read zero for it, since its ligands
-    live in shard files. Read off the shard inventory, off the GUI thread."""
-    from amdockvs.molecules.library_stats import format_bytes
-
-    layout = QVBoxLayout()
-    layout.addWidget(QLabel("Screening library (shards)"))
-    grid = QGridLayout()
-    grid.setSpacing(8)
-    boxes = {}
-    for col, label in enumerate(("Ligands", "Shards", "Docked", "Hits")):
-        box = _count_box(label, None)
-        boxes[label] = box.findChild(QLabel, "summaryCountValue")
-        boxes[label].setText("…")
-        grid.addWidget(box, 0, col)
-    layout.addLayout(grid)
-    text = _muted_label("Reading…")
-    layout.addWidget(text)
-    open_ = [True]
-    dlg.finished.connect(lambda _code: open_.__setitem__(0, False))
-
-    def show(stats) -> None:
-        if not open_[0]:
-            return
-        for label, value in (("Ligands", stats.ligands), ("Shards", stats.shards),
-                             ("Docked", stats.ligands_docked), ("Hits", stats.hits)):
-            boxes[label].setText(f"{value:,}")
-        lines = []
-        if stats.last_step:
-            lines.append(f"Last step: {stats.last_step}")
-        if stats.previous_step:
-            lines.append(f"Kept for a redo: {stats.previous_step}")
-        for family, (n_shards, n_ligands, n_failed) in sorted(stats.prepared.items()):
-            failed = f", {n_failed:,} failed" if n_failed else ""
-            lines.append(f"Prepared ({family}): {n_shards:,}/{stats.shards:,} shards · {n_ligands:,} ligands{failed}")
-        if stats.campaigns:
-            lines.append(f"Docked: {stats.campaigns:,} campaign(s) · {stats.receptors_docked:,} receptor(s)"
-                         " · counts are ligand-receptor pairs")
-        tail = [f"{format_bytes(stats.disk_bytes)} on disk"] if stats.disk_bytes else []
-        if stats.failed_shards:
-            tail.append(f"{stats.failed_shards:,} failed shard(s): their ligands are missing")
-        if tail:
-            lines.append(" · ".join(tail))
-        text.setText("\n".join(lines) or "No library yet.")
-
-    def fail(exc) -> None:
-        if open_[0]:
-            text.setText(f"Library error: {exc}")
-
-    run_async(runtime.molecules.library_stats, show, on_error=fail)
-    return layout
-
-
 def show_project_summary(window) -> None:
     runtime = window.runtime
     if getattr(runtime, "active_context", None) is None:
@@ -389,12 +269,10 @@ def show_project_summary(window) -> None:
     root.addWidget(line)
 
     mols = runtime.molecules
-    sharded = bool(_safe_count(runtime.has_shards))
     counts = [
         ("Molecules", _safe_count(mols.count)),
         ("Receptors", _safe_count(lambda: mols.count(mols.select(role="receptor")))),
-        # In a sharded project these are the curated ones (cocrystals, activity sets), not the library.
-        ("Ligand rows" if sharded else "Ligands", _safe_count(lambda: mols.count(mols.select(role="ligand")))),
+        ("Ligands", _safe_count(lambda: mols.count(mols.select(role="ligand")))),
         ("Complexes", _safe_count(runtime.complexes.count)),
     ]
     grid = QGridLayout()
@@ -402,12 +280,6 @@ def show_project_summary(window) -> None:
     for col, (label, value) in enumerate(counts):
         grid.addWidget(_count_box(label, value), 0, col)
     root.addLayout(grid)
-    if sharded:
-        root.addSpacing(6)
-        root.addLayout(_library_section(dlg, runtime))
-        if (_safe_count(lambda: len(runtime.loader.library_generations())) or 0) > 1:
-            root.addSpacing(6)
-            root.addLayout(_generations_section(dlg, runtime))
     if _safe_count(lambda: len(runtime.queue_copies())):
         root.addSpacing(6)
         root.addLayout(_queues_section(dlg, runtime))

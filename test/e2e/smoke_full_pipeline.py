@@ -317,14 +317,14 @@ def htpvs_project(rt, tmp):
 
     @stage("htpvs: shard import")
     def _shard_import():
-        from amdockvs.molecules.storage import ShardStore, shard_scope_spec
+        from amdockvs.molecules.storage import ShardStore, has_shards, shard_scope_spec
         jobs = rt.loader.shard_ligands([lib], shard_size=6, executor_name=EXECUTOR)
         final = rt.wait_for_jobs(jobs, timeout_s=600, poll_s=0.3)
         assert all(row.status == "completed" for row in final.values()), final
         store = ShardStore(rt.workspace.project_db)
         whole = shard_scope_spec()
         assert store.record_count(whole) == len(SMILES), store.record_count(whole)
-        return f"{store.count(whole)} shards / {store.record_count(whole)} records, sharded={rt.has_shards()}"
+        return f"{store.count(whole)} shards / {store.record_count(whole)} records, sharded={has_shards(rt.workspace.project_db)}"
 
     @stage("htpvs: chemistry over shards (generation switch)")
     def _shard_chem():

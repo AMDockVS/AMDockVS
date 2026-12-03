@@ -103,6 +103,9 @@ class MoleculeRecord(SQLModel, MolecularDescriptors):
     stored_payload_id: int | None = Field(default=None)
     current_payload_id: int | None = Field(default=None)
     properties_payload_id: int | None = Field(default=None)
+    # The imported structure when it is held inline (a library import): no payload behind it.
+    format: str = Field(default="")
+    record: bytes | None = Field(default=None, repr=False)
 
     # Basic chemical properties
     n_atoms: int = Field(default=0)

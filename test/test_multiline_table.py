@@ -97,19 +97,13 @@ def test_a_row_import_keeps_the_name_and_the_activity(runtime, tmp_path):
 
 
 def test_a_shard_import_keeps_the_name(runtime, tmp_path):
-    from ms_flow.core.data import catalog
-    from ms_flow.core.data.shard import Shard
-
     from amdockvs.io.shards import mol_from_record
 
     path = tmp_path / "multiline.csv"
     path.write_text(MULTILINE, encoding="utf-8")
     _completed(runtime, runtime.loader.shard_ligands([str(path)], executor_name="thread"))
-    shard_paths = [row["path"] for row in catalog.files(runtime.workspace.project_db)]
-    names = []
-    for shard_path in shard_paths:
-        with Shard.open(shard_path) as shard:
-            names += [mol_from_record(record.load(), "smiles").GetProp("_Name") for record in shard]
+    records = [runtime.molecules.structure(molecule)[0] for molecule in runtime.molecules.stream()]
+    names = [mol_from_record(bytes(record).decode(), "smiles").GetProp("_Name") for record in records]
     assert names == ["ethanol,\nquoted", "amine"]
 
 

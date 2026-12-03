@@ -20,36 +20,6 @@ def runtime(tmp_path):
     rt.close_project()
 
 
-def _add_shard(runtime, tmp_path):
-    from ms_flow.core.database.project_models import CatalogFile
-
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(
-            CatalogFile(
-                path=str(tmp_path / "shard_00000.smi"),
-                n_shards=1,
-                n_records=10,
-                n_active=10,
-            )
-        )
-        session.commit()
-
-
-def test_mode_follows_the_data(runtime, tmp_path):
-    assert not runtime.has_shards()
-    _add_shard(runtime, tmp_path)
-    assert runtime.has_shards()
-
-
-def test_mode_is_not_stored_anywhere(runtime, tmp_path):
-    """It survives a reopen because there is nothing to persist — the shards are the state."""
-    summary_id = runtime.get_active_project().id
-    _add_shard(runtime, tmp_path)
-    runtime.close_project()
-    runtime.open_project(summary_id)
-    assert runtime.has_shards()
-
-
 def test_shard_table_is_the_only_source_of_truth():
     from ms_flow.core.data.catalog import TABLE
 

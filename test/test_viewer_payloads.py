@@ -153,7 +153,8 @@ def test_overlapping_catalog_reads_load_the_structure_once():
 def test_missing_coordinates_only_warn_when_a_structure_was_expected(caplog, has_3d):
     from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
 
-    viewer = MolecularViewerController(SimpleNamespace(pymol_dock=SimpleNamespace(cmd=_Cmd())))
+    no_record = SimpleNamespace(molecules=SimpleNamespace(structure=lambda molecule: (None, "")))
+    viewer = MolecularViewerController(SimpleNamespace(pymol_dock=SimpleNamespace(cmd=_Cmd()), runtime=no_record))
     viewer.show_molecule(SimpleNamespace(id=7, has_3d=has_3d), "current")
     warnings = [record for record in caplog.records if record.levelname == "WARNING"]
     assert bool(warnings) is has_3d
