@@ -19,6 +19,7 @@ from amdockvs.core.constants import (
 )
 from amdockvs.docking.repository import (
     count_entity_rows,
+    top_ligands_spec,
     entity_ids,
     get_molecule_rows_by_ids,
     list_complex_rows,
@@ -84,7 +85,7 @@ from amdockvs.molecules.api import ensure_molecule_set_ref
 from amdockvs.models import MoleculeRecord
 from amdockvs.models.docking import box_error, defined_box_sql
 from amdockvs.project.sets import ComplexSetRef, MoleculeSetRef, prepared_molecules_spec
-from amdockvs.project.strata_query import StrataScope, strata_count
+from amdockvs.project.strata_query import StrataScope, strata_count, strata_ids
 from amdockvs.project.strata_store import (
     BindingSiteStore,
     DockingResultStore,
@@ -1439,6 +1440,35 @@ class DockingAPI:
             receptor_id=receptor_id,
             exclude_run_kind=exclude_run_kind,
         )
+
+    def select_top_ligands(
+        self,
+        *,
+        receptor_id: int,
+        top_n: int,
+        engine: str = "",
+        protocol_hash: str = "",
+        max_score: float | None = None,
+        name: str = "",
+    ):
+        """The receptor's `top_n` best-scored ligands, saved as a molecule set.
+
+        Ranked over the results already written, so a run that was interrupted — or one whose
+        scores came back from a host before its poses did — is recovered the same way. The set
+        is what an off-target run docks next, and the list of poses worth bringing back instead
+        of every result. An empty `engine` ranks over every program of `protocol_hash`.
+        """
+        ids = strata_ids(self._project_db(), top_ligands_spec(
+            receptor_id=int(receptor_id),
+            engine=str(engine or ""),
+            top_n=int(top_n),
+            protocol_hash=protocol_hash or None,
+            max_score=max_score,
+        ), key="ligand_molecule_id")
+        if not ids:
+            raise ValueError("That receptor has no scored results to rank.")
+        return self.runtime.molecules.create_set(
+            ids, name=name or f"top{len(ids)}_receptor{int(receptor_id)}", kind="snapshot")
 
     def compute_interactions(
             self,

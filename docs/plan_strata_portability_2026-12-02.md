@@ -40,8 +40,21 @@ small, self-contained and ticked here when it lands.
       again; older results keep counting).
       Left loose on purpose: `count_docked_pairs` (the preview number) still asks only about
       `input_key`, so it can over-count by stale ligands.
-- [ ] **B. Recover Top-N.** The base of the off-target funnel and of bringing back only the
+- [x] **B. Recover Top-N.** The base of the off-target funnel and of bringing back only the
       relevant results instead of all of them.
+      Built as: `docking.select_top_ligands(receptor_id=, top_n=, protocol_hash=, max_score=)`
+      ranks the results already stored (`top_ligands_spec`, the same SQL the off-target funnel
+      docks through) and saves them as a molecule set, so an interrupted run — or one whose
+      scores arrived from a host before its poses — is recovered without redocking anything.
+      `_runs_spec` now takes an empty engine as "every program", since the Results view knows
+      only the protocol hash. UI: receptor context menu "Select top ligands…" in
+      `ui/catalog/results.py`. Test: `test_top_ligands_selection.py` (one row per ligand ranked
+      by its best pose, threshold + ceiling, pose_rank > 1 never ranks).
+      Not here: fetching only that set's poses from a host — that is step F's side of it.
+- [ ] **A2. A structural change discards the docking.** Mario's simpler rule instead of
+      comparing payloads: energy minimisation does not change the structure, protonation and
+      the like do, so a molecule modified by one of those loses its docking results outright.
+      Also removes the `count_docked_pairs` looseness left by A.
 - [ ] **C. Off-target on a queue (HPC).**
 - [ ] **D. Repack.** Needed on its own and needed by the HPC copy.
 - [ ] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).

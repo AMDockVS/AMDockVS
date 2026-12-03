@@ -293,7 +293,10 @@ def docked_ligands_spec(
 
 
 def _runs_spec(engine: str, run_kind: str | None, protocol_hash: str | None) -> QuerySpec:
-    runs: dict[str, Any] = {"engine": str(engine).strip().lower()}
+    # An empty engine means every program: the Results view knows only the protocol hash.
+    runs: dict[str, Any] = {}
+    if str(engine or "").strip():
+        runs["engine"] = str(engine).strip().lower()
     if str(run_kind or "").strip():
         runs["run_kind"] = str(run_kind).strip()
     if str(protocol_hash or "").strip():

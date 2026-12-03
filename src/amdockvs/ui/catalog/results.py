@@ -212,6 +212,7 @@ class DockingResultsWidget(QWidget):
         receptor_config.context_menu_actions = {
             "Show receptor details": lambda objs: self._show_record(objs, "receptor", "id"),
             "Show in Receptors": lambda objs: self._show_record(objs, "receptor", "id", reveal=True),
+            "Select top ligands…": self._select_top_ligands,
         }
         self.receptor_table = project_table(runtime, receptor_config, receptor_box)
         self.receptor_table.setMinimumHeight(150)
@@ -934,6 +935,31 @@ class DockingResultsWidget(QWidget):
                                                  pose_rank=None)
         except Exception as exc:
             QMessageBox.critical(self, "Rescore poses", str(exc))
+
+    def _select_top_ligands(self, objects) -> None:
+        """The receptor's best-scored ligands, saved as a molecule set: the scope an off-target
+        run docks next, and what is worth bringing back from a host instead of every pose. Ranked
+        over the results already stored, so an interrupted run is recovered the same way."""
+        from PySide6.QtWidgets import QInputDialog
+
+        receptor_id = next((int(obj.id) for obj in objects or () if getattr(obj, "id", None)), 0)
+        if not receptor_id:
+            QMessageBox.information(self, "Top ligands", "Select a receptor first.")
+            return
+        top_n, chosen = QInputDialog.getInt(
+            self, "Top ligands", "How many of the best-scored ligands:", 100, 1, 10_000_000, 10)
+        if not chosen:
+            return
+        protocol_hash = str(self.protocol_combo.currentData() or "")
+        run_async(
+            lambda: self.runtime.docking.select_top_ligands(
+                receptor_id=receptor_id, top_n=int(top_n), protocol_hash=protocol_hash),
+            lambda ref: QMessageBox.information(
+                self, "Top ligands",
+                f"The best {top_n} ligand(s) are now molecule set #{ref.id}; it is listed in Ligands."),
+            on_error=lambda exc: QMessageBox.critical(self, "Top ligands", str(exc)),
+            owner=self,
+        )
 
     def _delete(self, objects, kind: str) -> None:
         from amdockvs.ui.catalog.deletion import delete_objects
