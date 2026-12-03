@@ -16,7 +16,7 @@ from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.tasks import dock_pairs, dock_together, dock_with_interactions
 
 from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, DEFAULT_LIGAND_BATCH_SIZE
-from amdockvs.core.payloads import payload_store
+from amdockvs.core.payloads import molecule_payload_id, payload_store
 from amdockvs.core.worker_io import worker_output_dir
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
@@ -116,9 +116,22 @@ def _redocking_key(receptor_row, **box) -> str:
     return docking_input_key(receptor_row, *_complex_box(receptor_row, **box))
 
 
-def _already_redocked(skip: set, receptor_row, ligand_id: int, key: str) -> bool:
+def _already_redocked(skip: set, receptor_row, ligand_row: Mapping[str, Any], key: str) -> bool:
+    """The pair has a result docked against these inputs *and* this ligand structure. A result
+    from before `ligand_payload_id` existed (0) still counts, like `legacy_input_key`."""
     receptor_id = int(receptor_row.get("id") or 0)
-    return any((receptor_id, int(ligand_id), each) in skip for each in matching_input_keys(receptor_row, key))
+    ligand_id = int(ligand_row.get("id") or 0)
+    ligand_payload = int(
+        ligand_row.get("input_payload_id")
+        or ligand_row.get("prepared_payload_id")
+        or molecule_payload_id(ligand_row)
+        or 0
+    )
+    return any(
+        (receptor_id, ligand_id, each, payload) in skip
+        for each in matching_input_keys(receptor_row, key)
+        for payload in {ligand_payload, 0}
+    )
 
 
 def count_pending_docking_pairs(
@@ -197,6 +210,7 @@ def count_pending_docking_pairs(
                 run_kind="screening",
                 protocol_hash=protocol_hash or None,
                 input_keys=target_keys,
+                prep_family=preparation_engine or "",
             )
         })
         for (receptor_id, _site_id), target_keys in keys.items()
@@ -252,7 +266,8 @@ def count_pending_redocking_pairs(
     for row in candidates:
         receptor_row = molecules[int(row["receptor_molecule_id"])]
         key = _redocking_key(receptor_row, **box)
-        pending += not _already_redocked(skipped_pairs, receptor_row, int(row["ligand_molecule_id"]), key)
+        pending += not _already_redocked(
+            skipped_pairs, receptor_row, molecules[int(row["ligand_molecule_id"])], key)
     return pending
 
 
@@ -437,7 +452,8 @@ def iter_docking_batches(
                 filters=normalized_ligand_filters, extra_filters={**selection, "id__in_subquery":
                     docked_ligands_spec(receptor_id=receptor_id, engine=engine, run_kind="screening",
                                         protocol_hash=protocol_hash or None, except_run=run,
-                                        input_keys=input_keys.get((receptor_id, site_id), []))},
+                                        input_keys=input_keys.get((receptor_id, site_id), []),
+                                        prep_family=prep_engine)},
             ) if protocol_hash else 0
 
         plan_targets(
@@ -468,6 +484,7 @@ def iter_docking_batches(
                 run_kind="screening",
                 protocol_hash=protocol_hash or None,
                 input_keys=input_keys.get((receptor_id, site_id), []),
+                prep_family=prep_engine,
             )
         return with_input_bytes(project_db, iter_entity_rows(
             project_db,
@@ -593,7 +610,7 @@ def iter_redocking_batches(
         effective_center, effective_size, effective_spacing = _complex_box(
             receptor_row, box_center=box_center, box_size=box_size, spacing=spacing, preparation_engine=prep_engine)
         input_key = docking_input_key(receptor_row, effective_center, effective_size, effective_spacing)
-        if _already_redocked(skip_pairs, receptor_row, int(ligand_row.get("id") or 0), input_key):
+        if _already_redocked(skip_pairs, receptor_row, ligand_row, input_key):
             continue  # already docked for this engine, against these inputs — lightweight skip
         # The frozen snapshot captured at pair creation, not the molecules' live structures.
         reference_ligand_path, reference_receptor_path = (

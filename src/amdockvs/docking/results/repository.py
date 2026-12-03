@@ -78,9 +78,10 @@ def existing_result_pairs(
     engine: str,
     run_kind: str | None = None,
     protocol_hash: str | None = None,
-) -> set[tuple[int, int, str]]:
-    """`(receptor, ligand, input_key)` of the results there are: the key says what each was
-    docked against, for the caller to compare with what it would dock now."""
+) -> set[tuple[int, int, str, int]]:
+    """`(receptor, ligand, input_key, ligand_payload_id)` of the results there are: the key says
+    what each was docked against, the payload which ligand structure was docked, for the caller
+    to compare with what it would dock now (0 when the result predates the column)."""
     with project_db.get_session() as session:
         run_ids = [
             int(r)
@@ -92,7 +93,8 @@ def existing_result_pairs(
         return set()
     rows = DockingResultStore(project_db).list(docking_run_ids=run_ids)
     return {
-        (int(r["receptor_molecule_id"]), int(r["ligand_molecule_id"]), str(r.get("input_key") or ""))
+        (int(r["receptor_molecule_id"]), int(r["ligand_molecule_id"]), str(r.get("input_key") or ""),
+         int(r.get("ligand_payload_id") or 0))
         for r in rows
     }
 

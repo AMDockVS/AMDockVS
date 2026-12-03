@@ -27,6 +27,7 @@ from amdockvs.project.strata_store import (
     DOCKING_RESULT_SCHEMA,
     BindingSiteStore,
     DockingResultStore,
+    LigandPrepStore,
     ReceptorPrepStore,
 )
 
@@ -260,4 +261,36 @@ def test_a_sites_own_spacing_is_what_both_the_run_and_the_preview_key_by(tmp_pat
     receptor = _results(store)[0].receptor_molecule_id
     assert api.count_docked_pairs(engine="vina", receptor_ids=[receptor], program="vina") == N_LIGANDS
     assert _counted(store) == 0  # nothing left pending
+    store.dispose()
+
+
+def _prepare_ligands_again(store, text="REMARK ligand, rebuilt\n"):
+    """A Build regenerates the prepared ligand: a new payload, so what was docked is not it."""
+    new_pid = seed_payload(store, text, "pdbqt")
+    preps = LigandPrepStore(store).list()
+    LigandPrepStore(store).upsert([{**prep, "payload_id": new_pid} for prep in preps])
+    return new_pid
+
+
+def test_a_rebuilt_ligand_docks_again(tmp_path, monkeypatch):
+    """`input_key` is the receptor's side of the question; `ligand_payload_id` is the ligand's."""
+    _fake_engine(monkeypatch)
+    store = _project(tmp_path)
+    assert _dock(store, tmp_path, "r1") == N_LIGANDS
+    old_pid = _results(store)[0].ligand_payload_id
+    assert old_pid  # what was docked is recorded
+    assert _dock(store, tmp_path, "r2") == 0
+    new_pid = _prepare_ligands_again(store)
+    assert _dock(store, tmp_path, "r3") == N_LIGANDS
+    assert {row.ligand_payload_id for row in _results(store)} == {new_pid} != {old_pid}
+    store.dispose()
+
+
+def test_results_from_before_the_ligand_payload_was_stored_still_count(tmp_path, monkeypatch):
+    _fake_engine(monkeypatch)
+    store = _project(tmp_path)
+    _dock(store, tmp_path, "r1")
+    rows = DockingResultStore(store).list()
+    DockingResultStore(store).upsert([{**row, "ligand_payload_id": None} for row in rows])
+    assert _dock(store, tmp_path, "r2") == 0
     store.dispose()

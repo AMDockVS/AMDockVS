@@ -1,0 +1,58 @@
+# What is left of the port to Strata (2026-12-02)
+
+Decisions taken with Mario on 2026-12-02, in the order they will be built. Every step is
+small, self-contained and ticked here when it lands.
+
+## Decisions
+
+- **HPC**: copy whole containers to the host. Not the most efficient, but sending only the
+  fragment a task needs is far more complex, and `repack` is exactly the tool that makes the
+  copied set small. With the containers there, the runner distributes **ids**, not molecule
+  bytes, and the worker reads them from the original files.
+- **Control vs data in SQLite**: a table that is reference or metadata stays in SQLite. A
+  table that holds data goes to containers.
+- **Proteins**: no separate profile (the old H5). Receptors go into shards in containers like
+  everything else.
+- **#197 (`feat/ipc-containers`)**: superseded by this line of work; close it.
+- **Molecule sets as index files**: Mario's proposal — a set is one row in SQLite plus an
+  index file of ids; clustering writes a two-column file (centroid id, member id); selecting
+  only some molecules pushes the rest to the exclusions. This is already the design in the
+  tree (`MoleculeSetStore` sidecars, the clustering Strata collection,
+  `DiversityAPI.exclude_non_representatives`), so nothing is rewritten: containers stay
+  append-only and selection is a cut, not a copy.
+- Docking by (receptor, binding site, ligand) is **already in this branch** (the closed PR
+  #180 came in with the `feat/ipc-containers` merge, commit 4623e3d).
+
+## Steps
+
+- [x] **A. The docking result stores the ligand version.** `input_key` only covers the
+      receptor's input and the box, so a rebuilt (Build) ligand is still skipped by
+      `skip_existing`. Store `ligand_payload_id` on the result and compare it with what the
+      ligand would dock now.
+      Built as: `ligand_payload_id` on `DOCKING_RESULT_SCHEMA` / `DockingResult` (and in
+      `PAYLOAD_COLUMNS` + the payload references, so the docked structure survives a Repair);
+      the pair carries it (`build_docking_pair`, `build_failed_docking_pair`) and
+      `dock_pairs` stamps it on each row. The guard: `docked_ligands_spec` is now raw SQL
+      joining `amd_molecules` (and `amd_ligand_preps` for `prep_family`) and only counts a
+      result whose `ligand_payload_id` is what would be docked now; redocking's
+      `existing_result_pairs` keys by it too. NULL/0 still counts as docked, like
+      `legacy_input_key`. Tests: `test_skip_existing_inputs.py` (a rebuilt ligand docks
+      again; older results keep counting).
+      Left loose on purpose: `count_docked_pairs` (the preview number) still asks only about
+      `input_key`, so it can over-count by stale ligands.
+- [ ] **B. Recover Top-N.** The base of the off-target funnel and of bringing back only the
+      relevant results instead of all of them.
+- [ ] **C. Off-target on a queue (HPC).**
+- [ ] **D. Repack.** Needed on its own and needed by the HPC copy.
+- [ ] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).
+- [ ] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred
+      2.1/2.2 of `plan_one_granular_mode_2026-12-02.md` (feeds carrying bytes).
+- [ ] **G. Control tables review.** Keep reference/metadata in SQLite, move data out.
+- [ ] **H. Relations left out of the declared set** (docking results by site or complex,
+      `complexes.activity_id`, molecule sets, P2Rank folders) + wire the orphan check into
+      the UI storage check.
+- [ ] **I. Generations** — only if we still want them; undecided.
+
+## Log
+
+(appended as steps land)

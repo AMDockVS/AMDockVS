@@ -395,6 +395,7 @@ DOCKING_RESULT_SCHEMA = pa.schema([
     pa.field("sei", pa.float64()),
     pa.field("pose_payload_id", pa.int64()),
     pa.field("receptor_payload_id", pa.int64()),
+    pa.field("ligand_payload_id", pa.int64()),
     pa.field("input_key", pa.string()),
     pa.field("error", pa.string()),
     pa.field("extra_json", pa.string()),
@@ -2053,6 +2054,7 @@ class DockingResultStore:
                 "sei": _opt_float(r.get("sei")),
                 "pose_payload_id": _opt_int(r.get("pose_payload_id")),
                 "receptor_payload_id": _opt_int(r.get("receptor_payload_id")),
+                "ligand_payload_id": _opt_int(r.get("ligand_payload_id")),
                 "input_key": str(r.get("input_key") or ""),
                 "error": None if r.get("error") is None else str(r["error"]),
                 "extra_json": None if extra_val is None else _json_dump(extra_val, "null"),
@@ -2113,6 +2115,7 @@ class DockingResultStore:
             sei=_opt_float(row.get("sei")),
             pose_payload_id=_opt_int(row.get("pose_payload_id")),
             receptor_payload_id=_opt_int(row.get("receptor_payload_id")),
+            ligand_payload_id=_opt_int(row.get("ligand_payload_id")),
             input_key=str(row.get("input_key") or ""),
             error=row.get("error"),
             extra=_json_load(row.get("extra_json"), None),
@@ -2510,7 +2513,7 @@ PAYLOAD_COLUMNS = {
     "descriptor_blocks": ("payload_id",),
     "ligand_preps": ("payload_id",),
     "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
-    "docking_results": ("pose_payload_id",),
+    "docking_results": ("pose_payload_id", "ligand_payload_id"),
     "complexes": ("reference_receptor_payload_id", "reference_ligand_payload_id"),
 }
 
@@ -2551,7 +2554,7 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
             if row.get(k) is not None:
                 refs.add(int(row[k]))
     for row in DockingResultStore(store).list():
-        for k in ("pose_payload_id", "receptor_payload_id"):
+        for k in ("pose_payload_id", "receptor_payload_id", "ligand_payload_id"):
             if row.get(k) is not None:
                 refs.add(int(row[k]))
     for row in InteractionStore(store).list():
