@@ -182,3 +182,41 @@ def test_the_fast_fragment_and_hydrogen_checks_answer_as_before():
     assert {s: single_ligand_component(Chem.MolFromSmiles(s)) for s in cases} == cases
     assert not mol_has_explicit_hs(Chem.MolFromSmiles("CCO"))
     assert mol_has_explicit_hs(Chem.AddHs(Chem.MolFromSmiles("CCO")))
+
+
+def _docking_result(store, ligand_id: int) -> int:
+    """One screening result for the ligand, as a finished run leaves it."""
+    from amdockvs.docking.results.repository import docking_run_id
+    from amdockvs.models.docking import DockingResult
+    from amdockvs.project.strata_store import DockingResultStore
+
+    run = docking_run_id(store, run_id="r1", engine="vina", run_kind="screening",
+                         protocol={"hash": "ph1", "label": "Vina"})
+    DockingResultStore(store).upsert([DockingResult.build_row(
+        docking_run_id=run, receptor_molecule_id=999, ligand_molecule_id=ligand_id,
+        pose_rank=1, score=-8.0)])
+    return len(DockingResultStore(store).list())
+
+
+def test_a_structural_change_discards_the_ligands_docking_results(tmp_path):
+    """Protonating a ligand makes it another molecule: a pose of the old one is not a result of
+    the new one, so it goes and the pair is docked again. Moving the atoms it already has (a new
+    conformer, a minimisation) keeps them."""
+    pytest.importorskip("rdkit")
+    from ms_flow.core.database import ProjectStore
+
+    from amdockvs.project.strata_store import DockingResultStore
+
+    store, ligand_id, _prepared = _prepared_ligand(tmp_path)
+    try:
+        assert _docking_result(store, ligand_id) == 1
+        handed = [int(row["id"]) for b in _ligand_batches(store, operation="minimize") for row in b["rows"]]
+        assert handed == [ligand_id]  # it was in the batch, and kept its result anyway
+        assert len(DockingResultStore(store).list()) == 1
+
+        handed = [int(row["id"]) for b in _ligand_batches(store, operation=[["protonate", {"ph": 7.4}]])
+                  for row in b["rows"]]
+        assert handed == [ligand_id]
+        assert DockingResultStore(store).list() == []
+    finally:
+        ProjectStore.clear_cached_stores()

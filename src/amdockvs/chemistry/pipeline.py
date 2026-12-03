@@ -119,6 +119,12 @@ LIGAND_STEPS: dict[str, Step] = {
     "minimize": _lift(minimize_ligand_molecule),
 }
 
+#: The steps that change the molecule itself — its atoms, bonds or protonation state. The others
+#: only move the atoms it already has (an embedding, a conformer, a minimisation), so a pose
+#: docked before them is still a pose of this molecule. A structural step makes it another
+#: molecule, and whatever was docked belongs to the one that is gone.
+STRUCTURAL_LIGAND_STEPS = frozenset({"standardize", "protonate"})
+
 
 def run_pipeline(mols: Iterable[Slot], steps: Sequence[tuple[str, dict]],
                  progress: Progress | None = None) -> list[Slot]:
@@ -192,5 +198,5 @@ def describe_chemistry(params) -> list[str]:
     return [describe_step(name, {**shared, **step}) for name, step in normalize_steps(given.get("operation"))]
 
 
-__all__ = ["LIGAND_STEPS", "describe_chemistry", "describe_step", "kwargs_for", "normalize_steps",
+__all__ = ["LIGAND_STEPS", "STRUCTURAL_LIGAND_STEPS", "describe_chemistry", "describe_step", "kwargs_for", "normalize_steps",
            "run_pipeline"]

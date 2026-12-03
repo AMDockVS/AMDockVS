@@ -17,7 +17,7 @@ from amdockvs.chemistry.repository import (
     sequences_by_molecule_ids,
 )
 from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
-from amdockvs.chemistry.pipeline import describe_chemistry, normalize_steps
+from amdockvs.chemistry.pipeline import STRUCTURAL_LIGAND_STEPS, describe_chemistry, normalize_steps
 from amdockvs.chemistry.structures import with_structures
 from amdockvs.chemistry.tools.esmfold import FAST_MODEL
 from amdockvs.models import MoleculeModel, MoleculeRecord
@@ -124,7 +124,8 @@ def invalidate_ligand_preparations(project_db, rows: Iterable[Mapping[str, Any]]
     ensemble whose first member becomes current. So a batch is invalidated whole, not the rows
     that actually changed -- which ligands a chunk rewrote is known in the workers, not here.
     Invalidating a ligand the run then fails on costs one preparation; keeping a stale one costs
-    a docking of the wrong structure. Earlier conformers, descriptors and results all stay.
+    a docking of the wrong structure. Earlier conformers and descriptors stay; the docking
+    results stay too, unless the run changes the structure itself (`discard_structural_dockings`).
 
     It runs here, on the way out, and not when the job ends, because the scope is a query over
     the very fields the run rewrites: `is_minimized=False` holds a ligand before it is minimized
@@ -139,6 +140,23 @@ def invalidate_ligand_preparations(project_db, rows: Iterable[Mapping[str, Any]]
     )
 
 
+def discard_structural_dockings(project_db, params: LigandChemistryJobParams, rows) -> int:
+    """Drop the docking results of a batch the run is about to rewrite structurally.
+
+    Only for `STRUCTURAL_LIGAND_STEPS`: protonating or standardising a ligand makes it another
+    molecule, and a pose of the old one is not a result of the new one. A minimisation or
+    another conformer moves the same molecule's atoms and keeps its results. Like the
+    preparations, the batch is discarded whole and on the way out — which ligands a chunk
+    actually rewrote is known in the workers, not here.
+    """
+    from amdockvs.project.deletion import discard_docking_results
+
+    if not any(name in STRUCTURAL_LIGAND_STEPS for name, _ in normalize_steps(params.operation)):
+        return 0
+    return discard_docking_results(
+        project_db, [int(row.get("id") or 0) for row in rows if int(row.get("id") or 0) > 0])
+
+
 def _iter_ligand_chemistry_batches(
     *,
     project_db,
@@ -146,6 +164,7 @@ def _iter_ligand_chemistry_batches(
 ) -> Iterator[dict[str, Any]]:
     for batch in _ligand_chemistry_batches(project_db=project_db, params=params):
         invalidate_ligand_preparations(project_db, batch["rows"])
+        discard_structural_dockings(project_db, params, batch["rows"])
         yield batch
 
 

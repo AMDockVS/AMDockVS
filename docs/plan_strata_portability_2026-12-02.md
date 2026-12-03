@@ -51,10 +51,20 @@ small, self-contained and ticked here when it lands.
       `ui/catalog/results.py`. Test: `test_top_ligands_selection.py` (one row per ligand ranked
       by its best pose, threshold + ceiling, pose_rank > 1 never ranks).
       Not here: fetching only that set's poses from a host — that is step F's side of it.
-- [ ] **A2. A structural change discards the docking.** Mario's simpler rule instead of
+- [x] **A2. A structural change discards the docking.** Mario's simpler rule instead of
       comparing payloads: energy minimisation does not change the structure, protonation and
       the like do, so a molecule modified by one of those loses its docking results outright.
       Also removes the `count_docked_pairs` looseness left by A.
+      Built as: `STRUCTURAL_LIGAND_STEPS = {standardize, protonate}` in `chemistry/pipeline.py`,
+      `project.deletion.discard_docking_results` and `chemistry.jobs.discard_structural_dockings`,
+      called where `invalidate_ligand_preparations` already is — on the way out of the feed, the
+      batch whole. A's comparison in `docked_ligands_spec` / `_already_redocked` /
+      `existing_result_pairs` is reverted (the stored `ligand_payload_id` stays: it is what a
+      pose points back to), so every "already docked" question is again one question.
+      Already covered elsewhere: hand edits and `select_fragment` call `clear_derived` (results
+      included); a receptor's structural change moves its prep payload, which `input_key`
+      already carries. Tests: `test_chemistry_state.py` (protonate discards, minimize keeps),
+      `test_skip_existing_inputs.py` (the result records the structure it docked).
 - [ ] **C. Off-target on a queue (HPC).**
 - [ ] **D. Repack.** Needed on its own and needed by the HPC copy.
 - [ ] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).

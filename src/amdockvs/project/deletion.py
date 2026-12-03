@@ -254,6 +254,22 @@ def clear_ligand_preparations(project_db, molecule_ids: Iterable[int]) -> int:
     return len(existing)
 
 
+def discard_docking_results(project_db, molecule_ids: Iterable[int]) -> int:
+    """Drop the docking results of ligands whose structure is about to be rewritten.
+
+    A pose is a pose *of a structure*. Standardising or protonating a ligand gives it another
+    one, so its results describe a molecule the project no longer has: they go, and the pair is
+    simply undocked again. Moving the atoms it already has (an embedding, a conformer, a
+    minimisation) is not that, and keeps them — the radical-but-simple rule we chose instead of
+    comparing payloads, which could not tell the two kinds of change apart.
+    """
+    ids = sorted(_ids(molecule_ids))
+    if not ids:
+        return 0
+    return delete_results_where(
+        project_db, f"main.ligand_molecule_id IN ({','.join(str(i) for i in ids)})")
+
+
 def _unshared_reference_ligands(project_db, receptor_ids: set[int]) -> list[int]:
     """Cocrystal references owned only by the receptors being deleted."""
     complexes = ComplexStore(project_db).list()

@@ -18,7 +18,6 @@ from amdockvs.core.constants import (
     TABLE_COMPLEXES,
     TABLE_DOCKING_RESULTS,
     TABLE_DOCKING_RUNS,
-    TABLE_LIGAND_PREPS,
     TABLE_MOLECULES,
 )
 from amdockvs.core.payloads import molecule_payload_id, payload_store
@@ -250,46 +249,21 @@ def docked_ligands_spec(
     protocol_hash: str | None = None,
     except_run: int | None = None,
     input_keys: Iterable[str] | None = None,
-    prep_family: str = "",
 ) -> QuerySpec:
     """Ligands already docked against this receptor — the "already computed" guard.
 
     `except_run` leaves one run's own results out: what the OTHERS had docked before it.
     `input_keys` counts only results docked against these inputs (`docking_input_key`): a
-    result for another box or an older preparation of the receptor is not "already docked".
-    The ligand's side of the same question is its stored `ligand_payload_id`: a Build gives
-    the molecule a new structure, and what was docked before it is no longer this ligand.
-    `prep_family` is the preparation engine whose prepared ligand would be docked now
-    (without it, only the molecule's own structure counts). A result from before the column
-    existed (NULL or 0) still counts as docked, like `legacy_input_key`.
-    """
-    runs_sql, runs_params = _runs_spec(engine, run_kind, protocol_hash).compile()
-    family = str(prep_family or "").strip().lower()
-    params: list[Any] = [family] if family else []
-    join = (
-        f" LEFT JOIN {TABLE_LIGAND_PREPS} p ON p.molecule_id = m.id AND p.family = ?"
-        if family else ""
-    )
-    docked_now = "COALESCE({}m.current_payload_id, m.stored_payload_id)".format(
-        "p.payload_id, " if family else "")
-    where = ["r.receptor_molecule_id = ?", f"r.docking_run_id IN ({runs_sql})",
-             f"(r.ligand_payload_id IS NULL OR r.ligand_payload_id = 0"
-             f" OR r.ligand_payload_id = {docked_now})"]
-    params.extend([int(receptor_id), *runs_params])
+    result for another box or an older preparation of the receptor is not "already docked"."""
+    filters: dict[str, Any] = {
+        "receptor_molecule_id": int(receptor_id),
+        "docking_run_id__in_subquery": _runs_spec(engine, run_kind, protocol_hash),
+    }
     if input_keys is not None:
-        keys = [str(key) for key in input_keys]
-        where.append(f"r.input_key IN ({','.join('?' * len(keys)) or 'NULL'})")
-        params.extend(keys)
+        filters["input_key__in"] = [str(key) for key in input_keys]
     if except_run:
-        where.append("r.docking_run_id <> ?")
-        params.append(int(except_run))
-    return QuerySpec(
-        query=f"SELECT r.ligand_molecule_id FROM {TABLE_DOCKING_RESULTS} r"
-              f" JOIN {TABLE_MOLECULES} m ON m.id = r.ligand_molecule_id{join}"
-              f" WHERE {' AND '.join(where)}",
-        params=tuple(params),
-        fields=("ligand_molecule_id",),
-    )
+        filters["docking_run_id__ne"] = int(except_run)
+    return QuerySpec(table=TABLE_DOCKING_RESULTS, fields=("ligand_molecule_id",), filters=filters)
 
 
 def _runs_spec(engine: str, run_kind: str | None, protocol_hash: str | None) -> QuerySpec:
