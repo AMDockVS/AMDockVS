@@ -339,9 +339,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             # A panel read already in the project's database has to come out of it before the
             # runtime closes that database under it; waiting is bounded, so a read that never
             # returns delays the exit rather than preventing it.
+            from amdockvs.ui.catalog.common import shutdown_depiction_pool
             from amdockvs.ui.common.async_query import drain_async_reads
 
-            if not drain_async_reads(10_000):
+            if drain_async_reads(10_000):
+                # execv replaces Python before its process-pool finalizers can run.
+                shutdown_depiction_pool()
+            else:
                 print("Closing with a background read still running.", file=sys.stderr)
             runtime.shutdown()
             if owns_app:
