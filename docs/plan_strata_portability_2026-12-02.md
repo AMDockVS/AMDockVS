@@ -174,7 +174,16 @@ small, self-contained and ticked here when it lands.
       `check_storage` on open nor in `compact_if_idle`: the check reads every child column and
       every molecule id. Test: `test_deletion.py`
       (`test_rows_left_pointing_to_a_deleted_site_are_found_and_repaired`).
-- [ ] **I. Generations** — only if we still want them; undecided.
+- [x] **I. Generations** — only if we still want them; undecided.
+      Not built (2026-12-04): what the shard line's generations (`ShardGenerationWriter`,
+      `activate_generation`) did is already done per molecule. A chemistry rewrite keeps the
+      import (`stored_payload_id`) and the latest Build (`MoleculeModelStore.prune_superseded`
+      retires only the Builds in between); a rewritten ligand's preparations are invalidated and
+      a structural step discards its dockings (A2); a payload a docking result holds survives
+      Repair, so nothing docked is lost; a container rewrite is a collection version (D's
+      repack). What generations would add is switching a whole library back to an earlier
+      rewrite in one step. Reopen this if that is ever wanted; a Build that went wrong is
+      undone today by building again from the import.
 
 ## Log
 
