@@ -1,0 +1,110 @@
+"""Calculate and reuse the filter properties of one molecule batch."""
+from __future__ import annotations
+
+import json
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from amdockvs.chemistry.descriptors import calculate_filter_properties
+from amdockvs.chemistry.filtering import SmallMoleculeFilterField as F, SmallMoleculeFilterValues, ro5_violations
+from amdockvs.chemistry.structures import mol_from_bytes, with_structures
+from amdockvs.core.payloads import molecule_payload_id
+from amdockvs.io.formats import read_smiles_text
+
+
+def calculate_missing(project, batch, results, fields, rules, check, *, deferred_pains=None):
+    missing = {
+        mid: {field for field, available in zip(fields, known) if not available}
+        for mid, verdict, *known in results if verdict == -1
+    }
+    if not missing:
+        return {}, {}
+    columns = ["id", "record", "format", "current_payload_id", "stored_payload_id",
+               *(field for field in fields if field != F.PAINS_MATCHES)]
+    rows = batch.select(columns).filter(pc.is_in(batch["id"], value_set=pa.array(list(missing)))).to_pylist()
+    calculated = {}
+    records = {}
+    source = (row for row in rows if row["record"] or molecule_payload_id(row))
+    for i, row in enumerate(with_structures(project, source)):
+        if i % 128 == 0:
+            check()
+        raw, kind = row["structure"], row["structure_kind"]
+        if not raw:
+            continue
+        try:
+            if kind in {"smi", "smiles"}:
+                mol = read_smiles_text(raw.decode(errors="replace"))
+            else:
+                mol = mol_from_bytes(raw, kind)
+        except (ValueError, RuntimeError):
+            continue
+        if mol is None:
+            continue
+        mid = row["id"]
+        values = _calculate_until_failure(mol, row, missing[mid], rules, deferred_pains)
+        if "pains_matches" in values:
+            values["pains_matches_json"] = json.dumps(values.pop("pains_matches"))
+        if values:
+            calculated[mid] = values
+            records[mid] = (molecule_payload_id(row), values)
+    return calculated, records
+
+
+def _calculate_until_failure(mol, row, missing, rules, deferred_pains=None):
+    values = {}
+    for rule, required in rules:
+        unavailable = missing.intersection(required)
+        if not unavailable:
+            continue  # Rules with all inputs already present passed in the initial SQL evaluation.
+        if deferred_pains is not None and rule.field == F.PAINS_MATCHES:
+            deferred_pains[row["id"]] = (molecule_payload_id(row), mol.ToBinary())
+            break  # PAINS is last by cost.
+        if needed := unavailable.difference(values):
+            try:
+                new_values = calculate_filter_properties(mol, needed)
+            except (ValueError, RuntimeError):
+                continue
+            values.update(new_values)
+            row.update(new_values)
+        if not unavailable.issubset(values) or (rule.field == F.N_ATOMS and values[F.N_ATOMS] <= 0):
+            continue
+        tested = SmallMoleculeFilterValues(
+            pains_matches=tuple(values[F.PAINS_MATCHES]) if rule.field == F.PAINS_MATCHES else None,
+            ro5_violations=ro5_violations(row) if rule.field == F.RO5_VIOLATIONS else None,
+            descriptors=row,
+            n_atoms=row.get(F.N_ATOMS) or 0,
+        )
+        if not tested.passes_rule(rule):
+            break
+    return values
+
+
+def merge_values(batch, calculated):
+    """Keep current properties and fill only missing values for a matching structure."""
+    if not calculated:
+        return batch, ()
+    ids = batch["id"].to_pylist()
+    changed = set()
+    for name in {name for values in calculated.values() for name in values}:
+        field = batch.schema.field(name)
+        known = batch[name].to_pylist()
+        fillers = []
+        for mid, value in zip(ids, known):
+            missing = value is None
+            if name == "n_atoms":
+                missing = value is None or value <= 0
+            elif name == "pains_matches_json":
+                missing = value is None or not value.lstrip().startswith("[")
+            replacement = calculated.get(mid, {}).get(name) if missing else None
+            if replacement is not None:
+                changed.add(mid)
+            fillers.append(replacement)
+        updates = pa.array(fillers, type=field.type)
+        batch = batch.set_column(batch.schema.get_field_index(name), field, pc.coalesce(updates, batch[name]))
+    if changed and "ro5_violations" in batch.column_names:
+        from amdockvs.project.strata_store import ro5_violations_column
+
+        batch = batch.set_column(batch.schema.get_field_index("ro5_violations"),
+                                 "ro5_violations", ro5_violations_column(batch))
+    return batch, changed

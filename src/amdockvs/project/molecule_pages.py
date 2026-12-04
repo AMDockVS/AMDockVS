@@ -9,9 +9,12 @@ import json
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
-from ms_flow.strata import active_role_overrides, is_entity_id, unpack_entity_id
+from ms_flow.strata import active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
 
-from amdockvs.project.strata_store import MOLECULE_COLLECTIONS, ROLE_LIGAND, ROLE_RECEPTOR, StrataMoleculeStore
+from amdockvs.project.molecule_scan import page_state, visibility_state_matches
+from amdockvs.project.strata_store import (
+    MOLECULE_COLLECTIONS, MOLECULE_STATE_SCHEMA, ROLE_LIGAND, ROLE_RECEPTOR, StrataMoleculeStore,
+)
 
 
 PAGE_FILTER_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "excluded"))
@@ -26,7 +29,7 @@ class MoleculePageIndex:
 
     def __init__(self, store, filters):
         self.store, self.filters = store, filters
-        self.overlays = (*store._state_map(), active_role_overrides(store.db))
+        self.roles = active_role_overrides(store.db)
         self.shard_counts: dict[tuple[int, int], int] = {}
 
     @classmethod
@@ -46,14 +49,14 @@ class MoleculePageIndex:
                 if row["location"] or row["status"] not in catalog.READABLE:
                     return None
                 info, entries = container.read_index(row["path"])
-                for entry in entries:
+                for entry in entries[:row["n_rows"]]:
                     if entry["retired"]:
                         continue
                     summary = json.loads(entry["meta"] or "{}")
                     if "facets" not in summary:
                         return None
                     shards.append((summary["first_id"], summary["last_id"], row["id"], row["path"], info,
-                                   entry, instance._count(summary["facets"])))
+                                   entry, instance._count(summary["facets"]), summary["facets"]))
         shards.sort(key=lambda item: item[0])
         if any(a[1] >= b[0] for a, b in zip(shards, shards[1:])):
             return None
@@ -64,31 +67,89 @@ class MoleculePageIndex:
         return instance
 
     def _apply_changes(self, shards):
-        # Recount only shards where a delta can change membership in the requested view.
-        state, deleted, roles = self.overlays
-        changes = set(deleted.to_pylist()) if deleted is not None else set()
-        if state is not None and {"usage_class", "excluded"} & self.filters.keys():
-            changes.update(state["id"].to_pylist())
+        fields = sorted({"usage_class", "excluded"} & self.filters.keys())
+        indexes = {"usage_class": 1, "excluded": 2}
+        first_facet = next((facet for shard in shards for facet in shard[-1]), None)
+        baseline = {field: first_facet[indexes[field]] for field in fields} if first_facet is not None else {}
+        uniform = all(facet[indexes[field]] == value
+                      for shard in shards for facet in shard[-1] for field, value in baseline.items())
+        if uniform and visibility_state_matches(self.store, baseline):
+            state = deleted = None
+        else:
+            state, deleted = page_state(self.store, fields, sort_ids=True)
+        state_ids = state["id"].to_numpy() if state is not None and fields else ()
+        gone_ids = deleted.to_numpy() if deleted is not None else ()
+        logical_roles = {}
         role_changes = defaultdict(set)
         if {"is_ligand", "is_receptor"} & self.filters.keys():
-            for identifier in roles:
+            for identifier, mask in self.roles.items():
                 if is_entity_id(identifier):  # sidecars written before sequential-id keys
                     cid, shard, _ = unpack_entity_id(identifier)
                     role_changes[cid].add(shard)
                 else:
-                    changes.add(identifier)
-        changes = sorted(changes)
+                    logical_roles[identifier] = mask
+        role_ids = sorted(logical_roles)
         visible = []
-        for first, last, cid, path, info, entry, count in shards:
-            at = bisect_left(changes, first)
-            if (at < len(changes) and changes[at] <= last) or entry["shard"] in role_changes.get(cid, ()):
-                count = sum(table.num_rows for table in self._filtered(
-                    [(cid, path, info, [entry])], columns=tuple(self.filters),
-                ))
+        for first, last, cid, path, info, entry, count, facets in shards:
+            lo, hi = bisect_left(state_ids, first), bisect_right(state_ids, last)
+            gone_lo = bisect_left(gone_ids, first)
+            role_lo = bisect_left(role_ids, first)
+            has_deletion = gone_lo < len(gone_ids) and gone_ids[gone_lo] <= last
+            has_role = (
+                (role_lo < len(role_ids) and role_ids[role_lo] <= last)
+                or entry["shard"] in role_changes.get(cid, ())
+            )
+            local = state.slice(lo, hi - lo) if lo < hi else None
+            if has_deletion or has_role or self._changes_visibility(local, facets):
+                gone = deleted.slice(gone_lo, bisect_right(gone_ids, last) - gone_lo) if has_deletion else None
+                dense = not entry["n_dropped"] and last - first + 1 == entry["n_records"]
+                if len(facets) == 1 and not has_role and dense:
+                    count = self._count_uniform(count, facets[0][0], local, gone)
+                else:
+                    roles = {mid: logical_roles[mid] for mid in role_ids[role_lo:bisect_right(role_ids, last)]}
+                    if entry["shard"] in role_changes.get(cid, ()):
+                        start = pack_entity_id(cid, entry["shard"], 0)
+                        for identifier in range(start, start + entry["n_records"] + entry["n_dropped"]):
+                            if identifier in self.roles:
+                                roles[identifier] = self.roles[identifier]
+                    count = sum(table.num_rows for table in self._filtered(
+                        [(cid, path, info, [entry])], columns=tuple(self.filters),
+                        overlays=(local, gone, roles),
+                    ))
                 self.shard_counts[(cid, entry["shard"])] = count
             if count:
                 visible.append((first, last, cid, path, info, entry, count))
         return visible
+
+    def _changes_visibility(self, state, facets):
+        if state is None:
+            return False
+        if len(facets) != 1:
+            return True
+        _, usage, excluded, _ = facets[0]
+        return any(
+            pc.any(pc.fill_null(pc.not_equal(state[name], value), True)).as_py()
+            for name, value in (("usage_class", usage), ("excluded", excluded))
+            if name in state.column_names
+        )
+
+    def _count_uniform(self, base_count, role, state, deleted):
+        # Every ID in this interval belongs to this shard. State rows replace its common facet.
+        edited = state.num_rows if state is not None else 0
+        if base_count:
+            base_count -= edited + (len(deleted) if deleted is not None else 0)
+        if not edited:
+            return base_count
+        for name, flag in (("is_ligand", ROLE_LIGAND), ("is_receptor", ROLE_RECEPTOR)):
+            if name in self.filters and bool(role & flag) != self.filters[name]:
+                return base_count
+        mask = None
+        for name in ("usage_class", "excluded"):
+            if name in self.filters:
+                matches = pc.equal(state[name], self.filters[name])
+                mask = matches if mask is None else pc.and_(mask, matches)
+        added = edited if mask is None else (pc.sum(mask).as_py() or 0)
+        return base_count + added
 
     def _count(self, facets) -> int:
         return sum(count for mask, usage, excluded, count in facets if all(
@@ -100,9 +161,13 @@ class MoleculePageIndex:
             ) if (expected := self.filters.get(field)) is not None
         ))
 
-    def _filtered(self, sources, columns=None):
+    def _filtered(self, sources, columns=None, overlays=None):
+        if overlays is None:
+            def overlays(ids, _entities):
+                return (*page_state(self.store, MOLECULE_STATE_SCHEMA.names, ids=ids.to_pylist()), self.roles)
+
         for table in self.store._molecule_batches(sources=sources, include_excluded=True,
-                                                  columns=columns, overlays=self.overlays):
+                                                  columns=columns, overlays=overlays, derive_ro5=columns is None):
             mask = None
             for field, value in self.filters.items():
                 matches = pc.equal(table[field], value)

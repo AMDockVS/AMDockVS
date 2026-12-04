@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 from typing import Collection
 
 from amdockvs.chemistry.structures import mol_from_bytes
@@ -31,29 +32,51 @@ def inchikey(mol) -> str:
 DEFERRED_DESCRIPTOR_FIELDS = ("logp", "hba", "rotatable_bonds")
 
 
-def calculate_basic_descriptors(mol, *, full: bool | Collection[str] = True) -> dict[str, float | int | None]:
-    """The thirteen `BASIC_DESCRIPTOR_FIELDS`. `full` says which `DEFERRED_DESCRIPTOR_FIELDS` to
-    compute: True all, False none, or their names; the rest are None."""
+@cache
+def _basic_descriptor_calculators():
     from rdkit import Chem
     from rdkit.Chem import Descriptors
 
-    deferred = DEFERRED_DESCRIPTOR_FIELDS if full is True else (full or ())
-
     return {
-        "mw": float(Descriptors.MolWt(mol)),
-        "logp": float(Descriptors.MolLogP(mol)) if "logp" in deferred else None,
-        "hbd": int(Descriptors.NumHDonors(mol)),
-        "hba": int(Descriptors.NumHAcceptors(mol)) if "hba" in deferred else None,
-        "tpsa": float(Descriptors.TPSA(mol)),
-        "rotatable_bonds": int(Descriptors.NumRotatableBonds(mol)) if "rotatable_bonds" in deferred else None,
-        "fragment_count": int(len(Chem.GetMolFrags(mol, asMols=False, sanitizeFrags=False))),
-        "ring_count": int(Descriptors.RingCount(mol)),
-        "aromatic_ring_count": int(Descriptors.NumAromaticRings(mol)),
-        "hetero_atom_count": int(Descriptors.NumHeteroatoms(mol)),
-        "heavy_atom_count": int(mol.GetNumHeavyAtoms()),
-        "formal_charge": int(Chem.GetFormalCharge(mol)),
-        "fraction_csp3": float(Descriptors.FractionCSP3(mol)),
+        "mw": Descriptors.MolWt,
+        "logp": Descriptors.MolLogP,
+        "hbd": Descriptors.NumHDonors,
+        "hba": Descriptors.NumHAcceptors,
+        "tpsa": Descriptors.TPSA,
+        "rotatable_bonds": Descriptors.NumRotatableBonds,
+        "fragment_count": lambda mol: len(Chem.GetMolFrags(mol, asMols=False, sanitizeFrags=False)),
+        "ring_count": Descriptors.RingCount,
+        "aromatic_ring_count": Descriptors.NumAromaticRings,
+        "hetero_atom_count": Descriptors.NumHeteroatoms,
+        "heavy_atom_count": Chem.Mol.GetNumHeavyAtoms,
+        "formal_charge": Chem.GetFormalCharge,
+        "fraction_csp3": Descriptors.FractionCSP3,
     }
+
+
+def calculate_basic_descriptors(mol, *, full: bool | Collection[str] = True) -> dict[str, float | int | None]:
+    """The thirteen `BASIC_DESCRIPTOR_FIELDS`. `full` says which `DEFERRED_DESCRIPTOR_FIELDS` to
+    compute: True all, False none, or their names; the rest are None."""
+    deferred = DEFERRED_DESCRIPTOR_FIELDS if full is True else (full or ())
+    return {
+        name: calculate(mol) if name not in DEFERRED_DESCRIPTOR_FIELDS or name in deferred else None
+        for name, calculate in _basic_descriptor_calculators().items()
+    }
+
+
+def calculate_filter_properties(mol, fields: Collection[str]) -> dict:
+    """Calculate a filter's missing values from an already parsed structure."""
+    values = {}
+    if "n_atoms" in fields:
+        values["n_atoms"] = int(mol.GetNumAtoms())
+    if basic := set(fields).intersection(BASIC_DESCRIPTOR_FIELDS):
+        calculators = _basic_descriptor_calculators()
+        values.update((name, calculators[name](mol)) for name in basic)
+    if "pains_matches" in fields:
+        from amdockvs.chemistry.filtering import molecule_pains_matches
+
+        values["pains_matches"] = list(molecule_pains_matches(mol))
+    return values
 
 
 _RDKIT2D_CALC = None
@@ -118,9 +141,10 @@ def calculate_descriptor_rows(items: list[dict], *, fingerprint: dict | None = N
     results: list[dict] = []
     for item in items:
         molecule_id = int(item.get("molecule_id") or 0)
+        missing = item.get("missing_properties")
         row = {
             "molecule_id": molecule_id,
-            **EMPTY_DESCRIPTORS,
+            **(EMPTY_DESCRIPTORS if missing is None else {}),
             "status": "completed",
             "error": "",
             "metadata_json": "{}",
@@ -131,7 +155,10 @@ def calculate_descriptor_rows(items: list[dict], *, fingerprint: dict | None = N
             mol = mol_from_bytes(item["structure"], item.get("structure_kind"))
             if mol is None:
                 raise ValueError(f"Could not parse the structure ({item.get('structure_kind') or 'no format'}).")
-            row.update(calculate_basic_descriptors(mol))
+            if missing is None:
+                row.update(calculate_basic_descriptors(mol))
+            else:
+                row.update(calculate_filter_properties(mol, missing))
             if fingerprint is not None:
                 from amdockvs.chemistry.fingerprints import morgan_fingerprint
                 from amdockvs.models.descriptors import FingerprintType

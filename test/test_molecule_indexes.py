@@ -191,7 +191,17 @@ def test_catalog_pages_read_only_the_requested_shards_and_apply_overlays(tmp_pat
         page, more = builder.fetch_window_after(builder.cursor_of(page[-1]))
         assert more and [row["id"] for row in page] == list(range(2021, 2041))
 
+        store.update([{"id": 1025, "n_atoms": 4}, {"id": 1026, "logp": 1.5}])
+        calls.clear()
+        assert builder.count() == 3072
+        assert calls == []  # descriptor-only state leaves the visibility facets valid
+        page, _ = builder.fetch_window_at(51)
+        assert page[4]["__raw__"].n_atoms == 4
+
         store.update([{"id": 1025, "excluded": True}])
+        calls.clear()
+        assert builder.count() == 3071
+        assert calls == []  # the dense shard can count its updated facet by ID
         store.delete([1026])
         store.set_roles({1027: ROLE_RECEPTOR})
         calls.clear()

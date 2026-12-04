@@ -40,10 +40,12 @@ STATUS = {"waiting": "pending", "completed_with_errors": "failed", "interrupted"
 # The `config` of a chunker, by the store the engine hands the job of its project: filled where
 # the engine runs (`jobs_setup`), in its process when it has one.
 configs: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()
+workspaces = weakref.WeakKeyDictionary()
 
 
 def jobs_setup(workspace) -> None:
     """`Workspace.jobs_setup`: says in `configs` what the jobs of the active project are given of it."""
+    workspaces[workspace.project_db] = weakref.ref(workspace)
     configs[workspace.project_db] = {
         "project_db": workspace.project_db,
         "project_store": workspace.advanced.project_store,
@@ -102,18 +104,22 @@ class _Counted:
     """A job's chunks that know how many are left: ms_flow reads `remaining()` at the first chunk
     and every `_RECOUNT` seconds after, which gives the job its total while it runs.
 
-    Counted once, when the engine first asks: that is after the jobs this one waits for have
-    ended, so a library they build or replace is the one counted, not the one at submit time.
+    The source can update its plan while it feeds. Otherwise the count is read once, after
+    the jobs this one waits for have ended.
     ms_flow makes the total exact once the feed ends, so a count that misses is only shown, never
     waited on.
     """
 
-    def __init__(self, definition: "JobDefinition", params: Any, project: Any):
+    def __init__(self, definition: "JobDefinition", params: Any, project: Any, executor=None):
         self._definition, self._params, self._project = definition, params, project
+        self._executor = executor
+        self._source = None
         self._count: Optional[int] = None
         self._given = 0
 
     def remaining(self) -> int:
+        if count := getattr(self._source, "remaining", None):
+            return count()
         if self._count is None:
             try:
                 self._count = self._definition.count_chunks(self._params, config=configs[self._project]) or 0
@@ -122,7 +128,9 @@ class _Counted:
         return max(0, self._count - self._given)
 
     def __iter__(self) -> Iterator[dict]:
-        for chunk in self._definition.build_chunks(self._params, config=configs[self._project]):
+        config = {**configs[self._project], "executor_name": self._executor}
+        self._source = self._definition.build_chunks(self._params, config=config)
+        for chunk in self._source:
             self._given += 1
             yield chunk
 
@@ -201,14 +209,14 @@ class JobDefinition:
         run.__task__ = {"cpu": max(1, int(self.cpu_required or 1)), "gpu": 0, "mem_mb": 0, "retries": 0,
                         "batch": None, "label": self.task_label, "steps": self.steps}
 
-        def source(params, project) -> Iterable[dict]:
-            yield from self.build_chunks(params, config=configs[project])
+        def source(params, project, *, executor=None) -> Iterable[dict]:
+            yield from self.build_chunks(params, config={**configs[project], "executor_name": executor})
 
         if self.chunk_counter is not None:
             # Lazy as well: nothing is read until the engine starts feeding, after the jobs this
             # one waits for. The source also says what it has left, which gives the job a total.
-            def source(params, project) -> Iterable[dict]:  # noqa: F811
-                return _Counted(self, params, project)
+            def source(params, project, *, executor=None) -> Iterable[dict]:  # noqa: F811
+                return _Counted(self, params, project, executor)
 
         output = self.output_spec
         if self.result_handler_factory is not None:

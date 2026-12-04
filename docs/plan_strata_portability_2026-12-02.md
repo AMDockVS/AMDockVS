@@ -95,7 +95,21 @@ small, self-contained and ticked here when it lands.
       (`compact_if_idle`): add it there with a threshold if deletions pile up unnoticed.
       Test: `test_molecule_repack.py` (threshold, rows dropped, reads and pager unchanged,
       old container gone from disk).
-- [ ] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).
+- [x] **E. Filter / library cuts UI** (see and undo the exclusions a cut wrote).
+      Built as: a cut is its exclusion reason — no new table. Each filter Apply now writes
+      its own (`_cut_reason`: `ui.moltools.filter:<action> <timestamp> (<rules>)`, so
+      Recover's prefix match still works); diversity, QSAR, preparation failures and manual
+      exclusions already wrote theirs. `filtering.cut_counts` (`MoleculeAPI.cuts()`) counts
+      excluded molecules by reason (two columns read, Ro5 not derived).
+      Undoing it re-includes exactly those molecules, whether or not they pass the current
+      rules (Recover is the rules-based one), as a job (`undo_molecule_cut_job`,
+      `MoleculeAPI.submit_undo_cut`): the chunker lists the ids (`filtering.cut_ids`), the
+      light task `molecules.cut_tasks.reinclude_molecules` turns each chunk into state rows and
+      a Strata sink upserts them, so a cut of millions shows in Jobs and can be
+      cancelled. UI: a **Cuts** group in the Filter tool (reason, count, Re-include), loaded
+      off the GUI thread on refresh and after every Apply. Tests: `test_molecule_cuts.py`,
+      `test_slim_library_row.py` (the widget shows the Apply as one cut and undoes it
+      through the job).
 - [ ] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred
       2.1/2.2 of `plan_one_granular_mode_2026-12-02.md` (feeds carrying bytes).
 - [ ] **G. Control tables review.** Keep reference/metadata in SQLite, move data out.

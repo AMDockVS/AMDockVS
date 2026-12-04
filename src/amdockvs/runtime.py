@@ -48,6 +48,23 @@ KNOWN_JOB_STATUSES = ("pending", "running", "completed", "failed", "canceled")
 TERMINAL_JOB_STATUSES = {"completed", "failed", "canceled"}
 NON_TERMINAL_JOB_STATUSES = tuple(s for s in KNOWN_JOB_STATUSES if s not in TERMINAL_JOB_STATUSES)
 
+_LEGACY_FILTER_DESCRIPTOR_JOBS = {
+    "amdockvs.qsar.jobs:calculate_molecule_descriptors_job.engine",
+    "amdockvs.qsar.jobs:calculate_molecule_alerts_job.engine",
+}
+
+
+def _is_legacy_filter_job(origin) -> bool:
+    name = origin.get("job")
+    params = origin.get("params") or {}
+    if name == "amdockvs.molecules.filter_jobs:preview_molecule_filter_job.engine":
+        # A partial SQLite preview cannot accept IPC shards.
+        return params.get("containers") is None or not params.get("ipc_results")
+    return (
+        name in _LEGACY_FILTER_DESCRIPTOR_JOBS
+        and bool(params.get("filter_properties"))
+    )
+
 # Pipeline dependency graph by job category. A newly submitted job auto-waits for every
 # active (non-terminal) job of its prerequisite categories, so a whole pipeline can be queued
 # up-front (import -> 3D -> prepare -> docking) and chains itself unattended. Coarse on purpose:
@@ -451,12 +468,12 @@ class AMDockVSRuntime(AppRuntime):
             **extra,
         )
 
-    def track_job_items(self, job_id: str, count, *, unit: str) -> None:
+    def track_job_items(self, job_id: str, count, *, unit: str, estimate_from_items: bool = False) -> None:
         """Say what a job's chunks hold, for the monitor: `count() -> (done, total)` in `unit`.
 
         Kept for this session only; a job of an earlier one shows its chunks alone.
         """
-        self._job_items[str(job_id)] = (count, str(unit))
+        self._job_items[str(job_id)] = (count, str(unit), estimate_from_items)
 
     def track_chunk_items(self, job_id: str, total: int, per_chunk: int, *, unit: str) -> None:
         """`track_job_items` for a job whose chunks hold `per_chunk` items each, the last one
@@ -486,9 +503,10 @@ class AMDockVSRuntime(AppRuntime):
         tracked = self._job_items.get(str(job_id))
         if tracked is None:
             return None
-        count, unit = tracked
+        count, unit, estimate_from_items = tracked
         done, total = count()
-        return {"done": int(done), "total": int(total or 0), "unit": unit}
+        return {"done": int(done), "total": int(total or 0), "unit": unit,
+                **({"estimate_from_items": True} if estimate_from_items else {})}
 
     @property
     def workflow(self):
@@ -624,8 +642,25 @@ class AMDockVSRuntime(AppRuntime):
         from ms_flow.engine.flow import named
 
         origin = self.workspace.origin(str(job_id))
+        if _is_legacy_filter_job(origin):
+            raise ValueError("This job uses the previous filter workflow. Open Filter and request a preview.")
         # a campaign (`ms_flow.campaign`) is a function, not a job declaration: None for it
         return getattr(named(origin["job"]), "definition", None), origin["options"]
+
+    def interrupted_jobs_to_resume(self):
+        """Jobs to offer at startup. Legacy filter calculations remain in the journal."""
+        workspace = self.workspace
+        resumable = []
+        for snapshot in workspace.jobs():
+            if snapshot.status != "interrupted":
+                continue
+            try:
+                origin = workspace.origin(snapshot.key)
+            except ValueError:
+                continue
+            if not _is_legacy_filter_job(origin):
+                resumable.append(snapshot)
+        return resumable
 
     def job_destinations(self, job_id: str) -> list[tuple[str, str]]:
         """`run_destinations` for a job on record: where it may be continued now. Nowhere for one
@@ -782,6 +817,8 @@ class AMDockVSRuntime(AppRuntime):
         # this machine but its payload and the files marked in it; one flag when the lists go.
         if job is not None and "hpc" not in job.supported_executors:
             rows = [row for row in rows if row["hosts"] == ["local"]]
+        if job is not None and job.name == "amdock_preview_molecule_filter_job":
+            rows = [row for row in rows if row["kind"] in {"loky", "ray"}]
         return [(row["name"], row["name"]) for row in sorted(rows, key=lambda row: not row["default"])]
 
     def _asks(self, executor_name: str) -> dict:

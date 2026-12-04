@@ -25,6 +25,7 @@ from amdockvs.core.constants import vina_recipe
 from amdockvs.core.paths import tools_home
 from amdockvs.docking.engines.qvina import qvina_recipe
 from amdockvs.docking.engines.unidock import unidock_recipe
+from amdockvs.chemistry.nvmolkit import recipe as nvmolkit_recipe
 from amdockvs.integrations.envs import (
     managed_prefix,
     protonation_install_steps,
@@ -281,6 +282,7 @@ MANAGED_TOOLS: tuple[ManagedTool, ...] = (
     _recipe_tool("autogrid", autogrid_recipe, "Docking preparation"),
     _recipe_tool("gnina", gnina_recipe, "Docking engines"),
     _recipe_tool("unidock", unidock_recipe, "Docking engines"),
+    _recipe_tool("nvmolkit", nvmolkit_recipe, "Molecule filters"),
     # only the windows of this machine use it
     _recipe_tool("ketcher", lambda runtime: tool_spec("ketcher").recipe(str(tools_home(runtime))), "Editors", False),
 )

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -11,11 +13,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -27,12 +32,20 @@ from amdockvs.chemistry.filtering import (
 )
 from amdockvs.models.molecules import MoleculeType, MoleculeUsageClass
 from amdockvs.ui.common.async_query import run_async
-from amdockvs.ui.view_ids import FILTER_ID, LIGANDS_VIEW_ID, MOLECULES_VIEW_ID
+from amdockvs.ui.view_ids import FILTER_ID, LIGANDS_VIEW_ID
 
 
 # Exclusions written by this tool carry this reason prefix so Recover can tell "excluded by the
 # filter" from exclusions owned by other tools (manual, diversity, ...) and never touch those.
 FILTER_REASON_PREFIX = "ui.moltools.filter"
+
+
+def _cut_reason(action: str, criteria: SmallMoleculeFilterCriteria) -> str:
+    """The reason an Apply writes: its own, so the Cuts list can tell two filter runs apart."""
+    from datetime import datetime
+
+    rules = ", ".join(f"{rule.field} {_operator_label(rule.operator)} {rule.value}" for rule in criteria.rules)
+    return f"{FILTER_REASON_PREFIX}:{action} {datetime.now():%Y-%m-%d %H:%M:%S} ({rules or 'no rules'})"
 
 
 def _operator_label(operator: str) -> str:
@@ -48,6 +61,8 @@ def _operator_label(operator: str) -> str:
 
 
 class SmallMoleculeFilterRuleRow(QWidget):
+    changed = Signal()
+
     def __init__(self, *, on_remove, parent=None):
         super().__init__(parent)
         self._on_remove = on_remove
@@ -77,6 +92,10 @@ class SmallMoleculeFilterRuleRow(QWidget):
         layout.addWidget(self.remove_button, 1)
 
         self._sync_from_field()
+        self.field_combo.currentIndexChanged.connect(self.changed)
+        self.operator_combo.currentIndexChanged.connect(self.changed)
+        self.int_value.valueChanged.connect(self.changed)
+        self.double_value.valueChanged.connect(self.changed)
 
     def _sync_from_field(self) -> None:
         field_name = str(self.field_combo.currentData() or "")
@@ -111,6 +130,8 @@ class SmallMoleculeFilterRuleRow(QWidget):
 
 
 class SmallMoleculeFilterRulesWidget(QWidget):
+    changed = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
@@ -129,11 +150,14 @@ class SmallMoleculeFilterRulesWidget(QWidget):
 
     def add_rule(self) -> None:
         row = SmallMoleculeFilterRuleRow(on_remove=lambda: self._remove_row(row), parent=self)
+        row.changed.connect(self.changed)
         self._rows_layout.addWidget(row)
+        self.changed.emit()
 
     def _remove_row(self, row: SmallMoleculeFilterRuleRow) -> None:
         self._rows_layout.removeWidget(row)
         row.deleteLater()
+        self.changed.emit()
 
     def criteria(self) -> SmallMoleculeFilterCriteria:
         rules: list[SmallMoleculeFilterRule] = []
@@ -159,13 +183,9 @@ class MoleculeTypePlaceholderWidget(QWidget):
 
 
 class MoleculeFilterWidget(QWidget):
-    # This tool's scope key on the Molecules table it borrows (BoundTableWidget.push_scope).
-    _SCOPE_KEY = "filter"
-
     def __init__(self, *, runtime, parent=None):
         super().__init__(parent)
         self.runtime = runtime
-        self._ready = False
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         outer = QVBoxLayout(self)
@@ -269,75 +289,60 @@ class MoleculeFilterWidget(QWidget):
         self._body_layout.addWidget(self.filter_box)
 
         actions = QHBoxLayout()
-        # One scan, not two: Apply runs the evaluation off-thread, shows the counts, and asks to
-        # confirm before mutating. Cancelling is the old "Preview" — you see the result, nothing changes.
-        self.apply_filter_button = QPushButton("Apply Filter", self)
-        self.apply_filter_button.clicked.connect(self._apply_filter)
+        self.preview_button = QPushButton("Preview Filter", self)
+        self.preview_button.clicked.connect(self._request_preview)
+        self.apply_filter_button = QPushButton("Apply Preview", self)
+        self.apply_filter_button.setEnabled(False)
+        self.apply_filter_button.clicked.connect(self._apply_preview)
+        actions.addWidget(self.preview_button)
         actions.addWidget(self.apply_filter_button)
         actions.addStretch(1)
         self._body_layout.addLayout(actions)
 
+        self.persist_descriptors = QCheckBox("Persist descriptors", self)
+        self.persist_descriptors.setChecked(True)
+        self.persist_descriptors.setToolTip("Save properties calculated during the preview to the molecule records.")
+        self._body_layout.addWidget(self.persist_descriptors)
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.hide()
+        self._body_layout.addWidget(self.progress_bar)
+        self._progress_timer = QTimer(self, interval=250)
+        self._progress_timer.timeout.connect(self._update_progress)
+        self._progress_preview = None
+        self._displayed_preview = None
         self.summary_label = QLabel("Ready.", self)
         self.summary_label.setWordWrap(True)
         self._body_layout.addWidget(self.summary_label)
 
+        # Every exclusion grouped by its reason: each filter Apply, diversity pick or failed
+        # preparation is one cut, undone as a whole.
+        self.cuts_box = QGroupBox("Cuts", self)
+        cuts_layout = QVBoxLayout(self.cuts_box)
+        self.cuts_tree = QTreeWidget(self.cuts_box)
+        self.cuts_tree.setHeaderLabels(["Excluded because", "Molecules"])
+        self.cuts_tree.setRootIsDecorated(False)
+        self.cuts_tree.setMinimumHeight(120)
+        self.cuts_tree.itemSelectionChanged.connect(
+            lambda: self.undo_cut_button.setEnabled(bool(self.cuts_tree.selectedItems())))
+        cuts_layout.addWidget(self.cuts_tree)
+        cut_actions = QHBoxLayout()
+        self.undo_cut_button = QPushButton("Re-include", self.cuts_box)
+        self.undo_cut_button.setToolTip("Re-include every molecule of the selected cut.")
+        self.undo_cut_button.setEnabled(False)
+        self.undo_cut_button.clicked.connect(self._undo_cut)
+        cut_actions.addWidget(self.undo_cut_button)
+        cut_actions.addStretch(1)
+        cuts_layout.addLayout(cut_actions)
+        self._body_layout.addWidget(self.cuts_box)
+
         self._body_layout.addStretch(1)
-
-        # Every control that changes what Apply would touch re-pushes the scope, so the table
-        # shows the rows the run will scan — not a similar-looking selection of them.
-        for combo in (
-            self.molecule_type_combo,
-            self.action_combo,
-            self.target_scope_combo,
-            self.set_combo,
-            self.usage_scope_combo,
-        ):
-            combo.currentIndexChanged.connect(self._sync_molecules_scope)
-        self._ready = True
+        for combo in (self.action_combo, self.molecule_type_combo, self.target_scope_combo,
+                      self.set_combo, self.usage_scope_combo):
+            combo.currentIndexChanged.connect(self._clear_displayed_preview)
+        self.set_name_edit.textChanged.connect(self._clear_displayed_preview)
+        self.persist_descriptors.toggled.connect(self._clear_displayed_preview)
+        self.small_molecule_rules_widget.changed.connect(self._clear_displayed_preview)
         self.refresh()
-
-    # --- the Molecules table this tool works on -------------------------------
-    def _catalog_molecules_widget(self):
-        central = getattr(self.window(), "central_widget", None)
-        if central is None:
-            return None
-        try:
-            return central.open_view(MOLECULES_VIEW_ID)
-        except Exception:  # noqa: BLE001 - a missing/failed view must not break the tool
-            return None
-
-    def _sync_molecules_scope(self) -> None:
-        """Show the scope on Molecules, not on Ligands/Receptors: the filters are by molecular
-        type, and entering by role drops every molecule whose type has no role."""
-        widget = self._catalog_molecules_widget()
-        if widget is None:
-            return
-        try:
-            # The same public scope Apply will run — one source, so preview cannot drift.
-            clause = self.runtime.molecules.scope_clause(self._capture_scope())
-        except Exception:  # noqa: BLE001 - an incomplete scope (e.g. no set picked) shows nothing
-            clause = None
-        widget.push_scope(
-            self._SCOPE_KEY,
-            clause=clause,
-            empty_message="Nothing in this scope to filter",
-            show_action=False,
-        )
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not self._ready:
-            return
-        opener = getattr(self.window(), "open_or_focus_view", None)
-        if callable(opener):
-            opener(MOLECULES_VIEW_ID)
-        self._sync_molecules_scope()
-
-    def hideEvent(self, event):
-        super().hideEvent(event)
-        widget = self._catalog_molecules_widget() if self._ready else None
-        if widget is not None:
-            widget.pop_scope(self._SCOPE_KEY)
 
     def _list_molecule_sets(self):
         return self.runtime.molecules.list_sets()
@@ -398,7 +403,7 @@ class MoleculeFilterWidget(QWidget):
         is_tag = self._selected_action() == "tag"
         self.set_name_edit.setVisible(is_tag)
         self.set_name_row_label.setVisible(is_tag)
-        self.apply_filter_button.setText("Tag to Set" if is_tag else "Apply Filter")
+        self.preview_button.setText("Preview Tag to Set" if is_tag else "Preview Filter")
 
     def _action_excluded_value(self) -> bool:
         # Enrich/Tag scan active molecules; Recover scans the ones the filter excluded.
@@ -453,9 +458,11 @@ class MoleculeFilterWidget(QWidget):
             # Recover only re-includes exclusions this filter owns — never manual/diversity ones.
             "exclusion_reason_prefix": FILTER_REASON_PREFIX if action == "recover" else "",
             "set_name": set_name,
+            "source_label": self._source_label(),
         }
 
-    def _update_summary(self, action: str, counts: dict[str, int]) -> None:
+    def _update_summary(self, action: str, counts: dict[str, int], source_label: str) -> None:
+        scanned = counts["scanned"]
         matched, nonmatched, skipped = counts["matched"], counts["nonmatched"], counts["skipped"]
         if action == "recover":
             outcome = f"Will re-activate {matched} that now pass; {nonmatched} stay excluded."
@@ -463,16 +470,13 @@ class MoleculeFilterWidget(QWidget):
             outcome = f"Will tag {matched} match(es) into a set."
         else:
             outcome = f"Will exclude {nonmatched} that fail; {matched} pass and stay active."
-        text = (
-            f"Scope: {self._source_label()}. "
-            f"Scanned {counts['scanned']} molecule(s). Matched {matched}. {outcome}"
-        )
+        text = f"Scope: {source_label}. Scanned {scanned:,} molecule(s)."
+        if counts["evaluable"]:
+            text += f" Matched {matched}. {outcome}"
         if skipped:
-            # Skipped = not evaluable (no descriptors, or PAINS never computed). Surface it, don't
-            # bury it as "no match".
-            text += f"\n⚠ {skipped} molecule(s) lack a computed property this filter needs and were skipped."
-        if counts["evaluable"] == 0 and counts["scanned"]:
-            text += "\n⚠ Nothing was evaluable in this scope - no valid result."
+            text += f"\nSkipped {skipped:,} molecule(s) with properties that could not be evaluated."
+        if counts.get("computed"):
+            text += f"\nCalculated properties for {counts['computed']:,} molecule(s). Saved {counts['persisted']:,}."
         self.summary_label.setText(text)
 
     def _open_ligands(self) -> None:
@@ -480,112 +484,179 @@ class MoleculeFilterWidget(QWidget):
         if hasattr(main_window, "open_or_focus_view"):
             main_window.open_or_focus_view(LIGANDS_VIEW_ID)
 
+    def _clear_displayed_preview(self) -> None:
+        self._displayed_preview = None
+        self.apply_filter_button.setEnabled(False)
+        self.summary_label.setText("Ready.")
+
+    def _set_running(self, running: bool) -> None:
+        for widget in (self.preview_button, self.scope_box, self.filter_box, self.persist_descriptors, self.cuts_box):
+            widget.setEnabled(not running)
+        self.apply_filter_button.setEnabled(not running and self._displayed_preview is not None)
+
     def _on_evaluation_error(self, exc: Exception) -> None:
-        self.apply_filter_button.setEnabled(True)
+        self.summary_label.setText("Filter operation failed.")
         QMessageBox.critical(self, "Molecule Filter", str(exc))
 
-    def _apply_filter(self) -> None:
-        # Count with COUNT(*) off the GUI thread, show the numbers, confirm, then mutate with a single
-        # UPDATE ... WHERE — nothing is materialized in Python, so it scales to millions of rows.
+    def _update_progress(self) -> None:
+        if self._progress_preview is None:
+            return
+        state = self._progress_preview.progress()
+        total = state["total"]
+        self.progress_bar.setRange(0, 100 if total else 0)
+        if total:
+            self.progress_bar.setValue(int(state["percent"]))
+            self.progress_bar.setFormat(f"{state['stage']} · {state['done']:,}/{total:,} molecules · %p%")
+        else:
+            self.progress_bar.setFormat(state["stage"])
+
+    def _request_preview(self) -> None:
         try:
             plan = self._filter_plan()
+            preview, job_id = self.runtime.molecules.submit_filter_preview(
+                plan["scope"], plan["criteria"], exclusion_reason_prefix=plan["exclusion_reason_prefix"],
+                persist_descriptors=self.persist_descriptors.isChecked(),
+            )
         except Exception as exc:
-            QMessageBox.critical(self, "Molecule Filter", str(exc))
+            self._on_evaluation_error(exc)
             return
-        self.apply_filter_button.setEnabled(False)
-        run_async(
-            lambda: self.runtime.molecules.evaluate_filter(
-                plan["scope"],
-                plan["criteria"],
-                exclusion_reason_prefix=plan["exclusion_reason_prefix"],
-            ),
-            lambda counts: self._on_counts(plan, counts),
-            on_error=self._on_evaluation_error,
-            busy=self.summary_label,
-            compact=True,
-        )
+        self._clear_displayed_preview()
+        if job_id is None:
+            self._show_preview(plan, preview, preview.summary())
+            return
+        self._set_running(True)
+        self.summary_label.setText("Building filter preview.")
+        self._progress_preview = preview
+        self.progress_bar.show()
+        self._update_progress()
+        self._progress_timer.start()
+        self._wait_for_filter_job(job_id, preview.summary, lambda counts: self._show_preview(plan, preview, counts))
 
-    def _on_counts(self, plan: dict[str, Any], counts: dict[str, int]) -> None:
-        self.apply_filter_button.setEnabled(True)
-        self._update_summary(plan["action"], counts)
-        if counts["skipped"] and self._offer_missing(plan, counts["skipped"]):
+    def _wait_for_filter_job(self, job_id, read_result, on_result) -> None:
+        def work():
+            status = self.runtime.wait_for_job(job_id)
+            if status.status == "canceled":
+                return None
+            if status.status != "completed":
+                raise RuntimeError(status.error or "The filter job failed. See Jobs for details.")
+            return read_result()
+
+        def restore():
+            self._progress_timer.stop()
+            self._progress_preview = None
+            self.progress_bar.hide()
+            self._set_running(False)
+
+        def done(result):
+            restore()
+            if result is None:
+                self.summary_label.setText("Filter job cancelled.")
+            else:
+                on_result(result)
+
+        def failed(exc):
+            restore()
+            self._on_evaluation_error(exc)
+
+        run_async(work, done, on_error=failed, owner=self)
+
+    def _show_preview(self, plan, preview, counts) -> None:
+        self._update_summary(plan["action"], counts, plan["source_label"])
+        affected = counts["nonmatched"] if plan["action"] == "enrich" else counts["matched"]
+        self._displayed_preview = (plan, preview, counts) if affected else None
+        self.apply_filter_button.setEnabled(bool(affected))
+
+    def _apply_preview(self) -> None:
+        if self._displayed_preview is None:
             return
-        if counts["evaluable"] == 0:
-            QMessageBox.information(self, "Apply Molecule Filter", "No evaluable molecules were found in the selected scope.")
-            return
-        confirm = QMessageBox.question(
-            self,
-            "Apply Molecule Filter",
-            f"{self.summary_label.text()}\n\nApply this?",
-            QMessageBox.Yes | QMessageBox.Cancel,
-            QMessageBox.Yes,
-        )
-        if confirm != QMessageBox.Yes:  # Cancel = preview: counts shown, nothing mutated
-            return
+        plan, preview, counts = self._displayed_preview
         action = plan["action"]
-        self.apply_filter_button.setEnabled(False)
-        work = lambda: self.runtime.molecules.apply_filter(
-            plan["scope"],
-            plan["criteria"],
-            action=action,
-            reason=f"{FILTER_REASON_PREFIX}:{action}",
-            exclusion_reason_prefix=plan["exclusion_reason_prefix"],
-            set_name=plan["set_name"],
+        question = {
+            "enrich": f"Exclude the {counts['nonmatched']:,} molecules that failed?",
+            "recover": f"Re-include the {counts['matched']:,} molecules that passed?",
+            "tag": f"Save the {counts['matched']:,} passing molecules to the set?",
+        }[action]
+        confirm = QMessageBox.question(
+            self, "Apply Molecule Filter", question, QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
         )
-        run_async(
-            work,
-            lambda result: self._on_applied(plan, counts, result),
-            on_error=self._on_evaluation_error,
-            busy=self.summary_label,
-            compact=True,
-        )
-
-    def _offer_missing(self, plan: dict[str, Any], skipped: int) -> bool:
-        """A library import leaves PAINS, logP, HBA and rotatable bonds uncomputed. True when the
-        job(s) that compute what the criteria need were started."""
-        criteria = plan["criteria"]
-        full, pains = bool(criteria.deferred_fields()), criteria.needs_pains()
-        if not (full or pains):
-            return False
-        what = " and ".join(n for n, need in (("logP/HBA/rotatable bonds", full), ("PAINS", pains)) if need)
-        answer = QMessageBox.question(
-            self,
-            "Apply Molecule Filter",
-            f"{skipped} molecule(s) in this scope may have no {what} computed yet.\n\n"
-            "Compute it now? Apply the filter again when the job ends.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
-        )
-        if answer != QMessageBox.Yes:
-            return False
-        if full:
-            self.runtime.qsar.compute_descriptors(molecule_set=plan["scope"], only_missing=True)
-        if pains:
-            self.runtime.qsar.compute_descriptors(molecule_set=plan["scope"], only_missing=True, alerts=True)
-        return True
+        if confirm != QMessageBox.Yes:
+            return
+        try:
+            job_id = self.runtime.molecules.submit_filter_application(
+                preview, action=action, reason=_cut_reason(action, plan["criteria"]), set_name=plan["set_name"],
+            )
+        except Exception as exc:
+            self._on_evaluation_error(exc)
+            return
+        self._set_running(True)
+        self.summary_label.setText("Applying the approved filter preview.")
+        self._wait_for_filter_job(job_id, preview.applied, lambda result: self._on_applied(plan, counts, result))
 
     def _on_applied(self, plan: dict[str, Any], counts: dict[str, int], result) -> None:
-        self.apply_filter_button.setEnabled(True)
+        self._clear_displayed_preview()
         action = plan["action"]
         if action == "tag":
             tagged, set_id = result
-            message = f"Tagged {tagged} match(es) into set '{plan['set_name']}' (#{set_id})."
+            message = f"Tagged {tagged:,} match(es) into set '{plan['set_name']}' (#{set_id})."
         else:
             activated, excluded = result
             message = (
-                f"Re-activated {activated} molecule(s)." if action == "recover"
-                else f"Excluded {excluded} molecule(s) that failed the filter."
-            ) + f"\nSkipped {counts['skipped']} without the computed properties it needs."
-        QMessageBox.information(self, "Apply Molecule Filter", message)
+                f"Re-activated {activated:,} molecule(s)." if action == "recover"
+                else f"Excluded {excluded:,} molecule(s) that failed the filter."
+            )
+            if counts["skipped"]:
+                message += f" Skipped {counts['skipped']:,}."
+        self.summary_label.setText(message)
         self.refresh()
 
+    def _load_cuts(self) -> None:
+        if getattr(getattr(self.runtime, "workspace", None), "active_context", None) is None:
+            return
+
+        def show(cuts):
+            self.cuts_tree.clear()
+            for reason, count in cuts:
+                item = QTreeWidgetItem([reason or "(no reason)", f"{count:,}"])
+                item.setData(0, Qt.UserRole, reason)
+                self.cuts_tree.addTopLevelItem(item)
+            self.cuts_tree.resizeColumnToContents(1)
+            self.undo_cut_button.setEnabled(False)
+
+        run_async(self.runtime.molecules.cuts, show, on_error=self._on_evaluation_error, owner=self)
+
+    def _undo_cut(self) -> None:
+        items = self.cuts_tree.selectedItems()
+        if not items:
+            return
+        reason, count = items[0].data(0, Qt.UserRole), items[0].text(1)
+        confirm = QMessageBox.question(
+            self, "Re-include Cut", f"Re-include the {count} molecule(s) excluded because:\n{reason or '(no reason)'}",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        try:
+            job_id = self.runtime.molecules.submit_undo_cut(reason)
+        except Exception as exc:
+            self._on_evaluation_error(exc)
+            return
+        self._set_running(True)
+        self.summary_label.setText(f"Re-including {count} molecule(s).")
+
+        def done(_):
+            self.summary_label.setText(f"Re-included {count} molecule(s).")
+            self._load_cuts()
+
+        self._wait_for_filter_job(job_id, lambda: count, done)
+
     def refresh(self) -> None:
-        self.runtime.molecules.sync_set_membership()
+        if not self.preview_button.isEnabled():
+            return
+        self._load_cuts()
         self._populate_scope_combo()
         self._sync_scope_controls()
         self._sync_action_controls()
         self._sync_filter_stack()
-        self.summary_label.setText("Ready.")
 
 def register_filter_workspace(window) -> None:
     window.register_main_view(

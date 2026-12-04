@@ -152,6 +152,22 @@ class SmallMoleculeFilterCriteria:
         """The `DEFERRED_DESCRIPTOR_FIELDS` the rules read; Ro5 counts logP and HBA."""
         return deferred_fields_for(rule.field for rule in self.rules)
 
+    def required_properties(self) -> tuple[str, ...]:
+        fields = {
+            rule.field for rule in self.rules
+            if rule.operator in SMALL_MOLECULE_FIELD_SPECS.get(rule.field, {}).get("operators", ())
+            and (rule.value is not None or rule.operator in (
+                SmallMoleculeFilterOperator.IS_EMPTY, SmallMoleculeFilterOperator.HAS_ANY,
+            ))
+        }
+        if SmallMoleculeFilterField.RO5_VIOLATIONS in fields:
+            fields.remove(SmallMoleculeFilterField.RO5_VIOLATIONS)
+            fields.update((
+                SmallMoleculeFilterField.MW, SmallMoleculeFilterField.LOGP,
+                SmallMoleculeFilterField.HBD, SmallMoleculeFilterField.HBA,
+            ))
+        return tuple(sorted(fields))
+
     def cheap(self) -> "SmallMoleculeFilterCriteria":
         """The rules the cheap descriptors judge: what to reject on before paying for the rest."""
         return SmallMoleculeFilterCriteria(rules=tuple(
@@ -188,6 +204,9 @@ class SmallMoleculeFilterValues:
 
     def passes(self, criteria: SmallMoleculeFilterCriteria) -> bool:
         return passes_small_molecule_filter(self, criteria)
+
+    def passes_rule(self, rule: SmallMoleculeFilterRule) -> bool:
+        return _passes_small_molecule_rule(self, rule)
 
 
 @lru_cache(maxsize=1)

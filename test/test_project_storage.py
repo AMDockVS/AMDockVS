@@ -89,6 +89,21 @@ def test_a_replaced_structure_is_released_once_the_jobs_end(tmp_path):
         ProjectStore.clear_cached_stores()
 
 
+def test_storage_check_skips_reference_scan_for_a_library_without_payloads(tmp_path, monkeypatch):
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(store)
+        StrataMoleculeStore(store).append([{"name": "inline", "record": b"CCO", "format": "smiles"}])
+        monkeypatch.setattr(
+            StrataMoleculeStore, "iter_molecules", lambda *_a, **_kw: pytest.fail("inline library scanned"),
+        )
+        assert check_storage(store)[0] == "info"
+    finally:
+        store.dispose()
+
+
 def test_the_check_reports_by_how_bad_it_is(tmp_path):
     store, _mols = _project(tmp_path)
     try:

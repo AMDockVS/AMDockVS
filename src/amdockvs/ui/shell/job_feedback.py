@@ -44,6 +44,8 @@ class JobFeedbackController:
         self._unread_notifications = 0
         self._unread_level = INFO
         self.jobs_active = False
+        self._catalog_jobs_active = False
+        self._filter_job_ids: set[str] = set()
         self.jobs_status = (0, 0.0)
         # View ids whose rows were already loaded during the current job run. Rows load ONCE
         # per view per run, as early as possible; after that only the record counters keep
@@ -151,24 +153,36 @@ class JobFeedbackController:
 
     # -- job state -----------------------------------------------------------------
 
+    @staticmethod
+    def _is_filter_job(state) -> bool:
+        return getattr(state, "name", "") in {
+            "amdock_preview_molecule_filter_job", "amdock_apply_molecule_filter_job",
+        } or getattr(state, "title", "") == "Calculate filter properties"
+
     def on_project_snapshot_updated(self, snapshot) -> None:
         if snapshot is None or not getattr(snapshot, "has_project", False):
             self.jobs_status = (0, 0.0)
+            self.jobs_active = self._catalog_jobs_active = False
+            self.view_refresh_timer.stop()
             self.update_jobs_statusbar(snapshot)
             return
-        was_active = self.jobs_active
+        was_active = self._catalog_jobs_active
         self.jobs_active = bool(int(getattr(snapshot, "jobs_active", 0) or 0) > 0)
-        if self.jobs_active and not was_active:
+        active_jobs = [job for job in getattr(snapshot, "jobs", []) if not job.is_terminal]
+        self._catalog_jobs_active = self.jobs_active and (
+            not active_jobs or any(not self._is_filter_job(job) for job in active_jobs)
+        )
+        if self._catalog_jobs_active and not was_active:
             # New run: fill the viewport as soon as there are rows, then counters-only.
             self.rows_loaded_views.clear()
             self._run_started_at = time.monotonic()
             self.view_refresh_timer.start(self.FIRST_FILL_TICK_MS)
-        if not self.jobs_active and was_active:
+        if not self._catalog_jobs_active and was_active:
             self.view_refresh_timer.stop()
             self._refresh_counts_only()  # final total once the run is over
-            self._compact_storage()
+            if not self.jobs_active:
+                self._compact_storage()
         # Global progress = mean progress over the non-terminal (active) jobs.
-        active_jobs = [job for job in getattr(snapshot, "jobs", []) if not job.is_terminal]
         progress = (
             sum(float(job.progress or 0.0) for job in active_jobs) / len(active_jobs)
             if active_jobs
@@ -247,6 +261,7 @@ class JobFeedbackController:
         if not project_id or project_id == self._monitor_project_id:
             return
         self._monitor_project_id = project_id
+        self._filter_job_ids.clear()
         self._check_storage()
         self._shown_failure_jobs.clear()
         self._pending_failure_jobs.clear()
@@ -331,6 +346,8 @@ class JobFeedbackController:
         box.exec()
 
     def on_job_upserted(self, job_id: str, state) -> None:
+        if self._is_filter_job(state):
+            self._filter_job_ids.add(job_id)
         if not state.is_terminal:
             self._running_jobs.add(job_id)
 
@@ -339,11 +356,12 @@ class JobFeedbackController:
             self.post_notification("Job interrupted", "Its process ended. Double-click to resume it.", WARNING,
                                    open=self.w._offer_resume)
         self._running_jobs.discard(job_id)
-        self.w.views.refresh_open_views_once()
-        # A shard import brings the Shards button; the toolbar reads that off the data.
-        self.w.views.sync_catalog_availability()
-        self.w.diagram_dock.reload()  # a diagram job may have just cached the selected pose's model
-        self._report_import_summary()
+        if job_id not in self._filter_job_ids:
+            self.w.views.refresh_open_views_once()
+            self.w.views.sync_catalog_availability()
+            self.w.diagram_dock.reload()  # a diagram job may have just cached the selected pose's model
+            self._report_import_summary()
+        self._filter_job_ids.discard(job_id)
         normalized_job_id = str(job_id or "").strip()
         if (
                 str(status or "").strip().lower() not in ("failed", "completed_with_errors")
@@ -395,7 +413,7 @@ class JobFeedbackController:
             return False
 
     def refresh_current_view_in_background(self) -> None:
-        if not self.jobs_active:
+        if not self._catalog_jobs_active:
             return
         # PyMOL and these table reads share the GUI thread. A COUNT landing in the middle
         # of a drag is visible as a skipped frame, so defer it until the button is released.

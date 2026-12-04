@@ -28,6 +28,8 @@ from amdockvs.core.constants import (
     TABLE_MOLECULES,
 )
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
+from amdockvs.molecules.filtering import property_available, query_molecule_batches, scope_conditions
+from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.models import (
     DescriptorBlockRecord,
     FingerprintRecord,
@@ -56,6 +58,8 @@ class DescriptorJobParams(BaseModel):
     rdkit2d: bool = Field(default=False)
     # The molecules a training needs, when they are fewer than the scope.
     molecule_ids: list[int] | None = None
+    filter_properties: tuple[str, ...] = ()
+    exclusion_reason_prefix: str = ""
 
 
 DESCRIPTOR_GRAPH_OUTPUT = strata_graph_handler(
@@ -63,7 +67,7 @@ DESCRIPTOR_GRAPH_OUTPUT = strata_graph_handler(
         {
             "name": "molecules",
             "model": MoleculeRecord,
-            "columns": ["id", *BASIC_DESCRIPTOR_FIELDS],
+            "columns": ["id", "n_atoms", *BASIC_DESCRIPTOR_FIELDS],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
             "validate_model": False,
@@ -88,6 +92,20 @@ DESCRIPTOR_GRAPH_OUTPUT = strata_graph_handler(
 )
 
 
+def _filter_scope_spec(params: DescriptorJobParams) -> QuerySpec:
+    scope = MoleculeScope(filters=params.molecule_filters, source_set_id=params.molecule_set_id)
+    conditions = scope_conditions(scope, exclusion_reason_prefix=params.exclusion_reason_prefix)
+    properties = {field: property_available(field).sql for field in params.filter_properties}
+    known = " AND ".join(properties.values())
+    where = " AND ".join([*(condition.sql for condition in conditions), f"NOT ({known})"])
+    columns = ", ".join(f"({sql}) AS has_{field}" for field, sql in properties.items())
+    return QuerySpec(
+        query=f"SELECT id, stored_payload_id, current_payload_id, record, format, {columns} "
+              f"FROM {TABLE_MOLECULES} AS main WHERE {where}",
+        params=tuple(value for condition in conditions for value in condition.params),
+    )
+
+
 def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     """The scope of a descriptor job, fully declared: it is the tool's only WHERE.
 
@@ -96,6 +114,8 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     this same spec (`strata_count` / `strata_pages`), which is what keeps `total_chunks` and the feed
     from disagreeing.
     """
+    if params.filter_properties:
+        return _filter_scope_spec(params)
     filters = dict(params.molecule_filters or {})
     limit = filters.pop("_limit", None)
 
@@ -154,12 +174,30 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
 def _iter_descriptor_batches(project_db, params: DescriptorJobParams) -> Iterator[dict[str, Any]]:
     batch_size = max(1, int(params.batch_size))
     fp_spec = {"radius": int(params.fp_radius), "nbits": int(params.fp_nbits)} if params.compute_fingerprints else None
-    rows = with_structures(project_db, strata_pages(project_db, scope_spec(params), page_size=batch_size))
+    spec = scope_spec(params)
+    if params.filter_properties:
+        scope = MoleculeScope(filters=params.molecule_filters, source_set_id=params.molecule_set_id)
+        sql, bind = spec.compile()
+        columns = ("id", "stored_payload_id", "current_payload_id", "record", "format",
+                   *(f"has_{field}" for field in params.filter_properties))
+        batches = query_molecule_batches(project_db, scope, sql, bind, extra_columns=("record",))
+        source = (dict(zip(columns, row)) for _batch, rows in batches for row in rows)
+    else:
+        source = strata_pages(project_db, spec, page_size=batch_size)
+    rows = with_structures(project_db, source)
     for batch in batched(rows, batch_size):
-        items = [
-            {"molecule_id": int(row["id"]), "structure": row["structure"], "structure_kind": row["structure_kind"]}
-            for row in batch
-        ]
+        items = []
+        for row in batch:
+            item = {
+                "molecule_id": int(row["id"]),
+                "structure": row["structure"],
+                "structure_kind": row["structure_kind"],
+            }
+            if params.filter_properties:
+                item["missing_properties"] = [
+                    field for field in params.filter_properties if not row[f"has_{field}"]
+                ]
+            items.append(item)
         yield {"items": items, "fp": fp_spec, "rdkit2d": bool(params.rdkit2d)}
 
 

@@ -13,6 +13,7 @@ molecule set headers).
 from __future__ import annotations
 
 import json
+import os
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -518,6 +519,16 @@ def _molecule_record_from_dict(row: Mapping[str, Any]) -> MoleculeRecord:
     )
 
 
+def ro5_violations_column(data):
+    violations = [
+        pc.cast(pc.fill_null(pc.greater(data[name], cutoff), False), pa.int32())
+        for name, cutoff in (("mw", 500), ("logp", 5), ("hbd", 5), ("hba", 10))
+    ]
+    total = pc.add(pc.add(*violations[:2]), pc.add(*violations[2:]))
+    known = pc.and_(pc.is_valid(data["logp"]), pc.is_valid(data["hba"]))
+    return pc.if_else(known, total, pa.scalar(None, pa.int32()))
+
+
 class StrataMoleculeStore:
     """Unified molecule store partitioned into typed Strata collections by molecular class/size.
 
@@ -682,7 +693,7 @@ class StrataMoleculeStore:
                         total += int(entry["n_records"]) + int(entry["n_dropped"])
             dead = sum(pc.sum(pc.is_in(batch["id"], value_set=deleted)).as_py() or 0
                        for batch in self._molecule_batches(
-                           molecule_types=[mtype], include_excluded=True, columns=("id",),
+                           molecule_types=[mtype], include_excluded=True, columns=("id",), derive_ro5=False,
                            overlays=(None, None, {})))
             if not dead or dead <= min_dead * total:
                 continue
@@ -710,7 +721,7 @@ class StrataMoleculeStore:
             with self.db.publish():
                 # Each row as it reads now (state and role merged in), deleted ones left out.
                 for batch in self._molecule_batches(
-                        include_excluded=True, columns=names,
+                        include_excluded=True, columns=names, derive_ro5=False,
                         sources=((cid, path, info, [entry]) for _first, cid, path, info, entry in shards)):
                     rows.extend(batch.sort_by("id").select(names).to_pylist())
                     if len(rows) >= part_rows:
@@ -915,31 +926,41 @@ class StrataMoleculeStore:
         ids: set[int] | None = None,
         sources=None,
         overlays=None,
+        shard_selected=None,
+        batch_shards: int = 128,
+        derive_ro5: bool = True,
     ) -> Iterator[pa.Table]:
+        include_ro5 = derive_ro5 or columns is None or "ro5_violations" in columns
         fields = MOLECULE_TABLE_SCHEMA if columns is None else pa.schema([
             MOLECULE_SCHEMA.field("record") if name == "record" else MOLECULE_TABLE_SCHEMA.field(name)
             for name in dict.fromkeys((*columns, "id", "entity_id", "role_mask",
-                                       "is_ligand", "is_receptor", "is_reference", "ro5_violations"))
+                                       "is_ligand", "is_receptor", "is_reference",
+                                       *(("ro5_violations",) if include_ro5 else ())))
         ])
         read_cols = [name for name in fields.names if name in MOLECULE_SCHEMA.names]
         if not include_excluded and "excluded" not in read_cols:
             read_cols.append("excluded")
-        for name in ("mw", "logp", "hbd", "hba"):
-            if name not in read_cols:
-                read_cols.append(name)
+        if include_ro5:
+            read_cols.extend(name for name in ("mw", "logp", "hbd", "hba") if name not in read_cols)
 
         if overlays is None:
             # Entity ids hide their project ids until read: those lookups need the whole state.
             known = ids if ids and not any(is_entity_id(i) for i in ids) else None
             overlays = (*self._state_map(known), active_role_overrides(self.db))
-        state, deleted, overrides = overlays
-        # Overrides are keyed by sequential id; sidecars written before that hold entity ids.
-        by_id = {k: v for k, v in overrides.items() if not is_entity_id(k)}
-        by_entity = {k: v for k, v in overrides.items() if is_entity_id(k)}
-        override_ids = pa.array(list(by_id), type=pa.int64()) if by_id else None
-        override_masks = pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None
-        legacy_ids = pa.array(list(by_entity), type=pa.uint64()) if by_entity else None
-        legacy_masks = pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None
+        def prepare_overlay(state, deleted, overrides):
+            # Overrides are keyed by sequential id; older sidecars hold entity ids.
+            by_id = {k: v for k, v in overrides.items() if not is_entity_id(k)}
+            by_entity = {k: v for k, v in overrides.items() if is_entity_id(k)}
+            return (
+                state, deleted,
+                pa.array(list(by_id), type=pa.int64()) if by_id else None,
+                pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None,
+                pa.array(list(by_entity), type=pa.uint64()) if by_entity else None,
+                pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None,
+            )
+
+        if not callable(overlays):
+            state, deleted, override_ids, override_masks, legacy_ids, legacy_masks = prepare_overlay(*overlays)
         logical = sorted(i for i in ids if not is_entity_id(i)) if ids else []
         wanted_ids = pa.array(logical, type=pa.int64()) if ids else None
         wanted_entities = pa.array([i for i in ids if is_entity_id(i)], type=pa.uint64()) if ids else None
@@ -976,7 +997,7 @@ class StrataMoleculeStore:
                                 if at == len(logical) or logical[at] > int(bounds["last_id"]):
                                     continue
                         info, entries = container.read_index(crow["path"])
-                        yield cid, crow["path"], info, entries
+                        yield cid, crow["path"], info, entries[:crow["n_rows"]]
             sources = all_sources()
 
         for cid, path, info, entries in sources:
@@ -985,9 +1006,10 @@ class StrataMoleculeStore:
             entries = [
                 entry for entry in entries if not entry["retired"]
                 and (not ids or int(entry["shard"]) in physical.get(cid, ()) or covers_id(entry))
+                and (shard_selected is None or shard_selected(entry))
             ]
-            for start in range(0, len(entries), 128):
-                group = entries[start:start + 128]
+            for start in range(0, len(entries), batch_shards):
+                group = entries[start:start + batch_shards]
                 base = container.read_table(path, info, group, projection)
                 n = base.num_rows
                 data = {
@@ -1004,6 +1026,10 @@ class StrataMoleculeStore:
                 data["entity_id"] = entity_ids
                 missing_id = pc.equal(pc.fill_null(data["id"], 0), 0)
                 data["id"] = pc.if_else(missing_id, pc.cast(entity_ids, pa.int64()), data["id"])
+                if callable(overlays):
+                    state, deleted, override_ids, override_masks, legacy_ids, legacy_masks = prepare_overlay(
+                        *overlays(data["id"], entity_ids)
+                    )
                 keep = None
                 if ids:
                     matches = pc.or_(pc.is_in(data["id"], value_set=wanted_ids),
@@ -1035,13 +1061,8 @@ class StrataMoleculeStore:
                 if role_mask_any is not None:
                     selected = pc.not_equal(pc.bit_wise_and(roles, int(role_mask_any)), 0)
                     keep = selected if keep is None else pc.and_(keep, selected)
-                violations = [
-                    pc.cast(pc.fill_null(pc.greater(data[name], cutoff), False), pa.int32())
-                    for name, cutoff in (("mw", 500), ("logp", 5), ("hbd", 5), ("hba", 10))
-                ]
-                total = pc.add(pc.add(*violations[:2]), pc.add(*violations[2:]))
-                valid = pc.and_(pc.is_valid(data["logp"]), pc.is_valid(data["hba"]))
-                data["ro5_violations"] = pc.if_else(valid, total, pa.scalar(None, pa.int32()))
+                if include_ro5:
+                    data["ro5_violations"] = ro5_violations_column(data)
                 table = pa.Table.from_arrays([data[field.name] for field in fields], schema=fields)
                 yield table if keep is None else table.filter(keep)
 
@@ -2481,17 +2502,46 @@ class MoleculeSetStore:
         purpose: str = SetPurpose.CUSTOM,
         description: str = "",
     ) -> int:
-        from amdockvs.models import MoleculeSet
-
         members = self._ids(entity_ids)
         with self.db.publish():
-            with self.db.get_session() as session:
-                row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
-                session.add(row)
-                session.commit()
-                session.refresh(row)
-                set_id = int(row.id)
+            set_id = self._create_header(name, purpose, description)
             write_entity_set(self.db, self._set_key(set_id), members)
+        return set_id
+
+    def _create_header(self, name, purpose, description="") -> int:
+        from amdockvs.models import MoleculeSet
+
+        with self.db.get_session() as session:
+            row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            return int(row.id)
+
+    def create_from_sorted_ids(self, name: str, ids: Iterable[int], *, count: int) -> int:
+        """Publish a new filter set from an ordered, unique stream of logical IDs."""
+        from itertools import batched
+
+        from ms_flow.artifacts import ArtifactRegistry
+        from ms_flow.core.data.overlays import ACTIVE, ENTITY_SET_KIND, OVERLAYS_DIR
+
+        with self.db.publish():
+            set_id = self._create_header(name, "filter")
+            rel = OVERLAYS_DIR / "sets" / f"set_{set_id}-{uuid4().hex[:12]}.arrow"
+            path = Path(self.db.db_path).parent / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db.publication.created.append(path)
+            schema = pa.schema([("entity_id", pa.uint64())])
+            with path.open("wb") as sink:
+                with pa.ipc.new_file(sink, schema) as writer:
+                    for batch in batched(ids, 8192):
+                        writer.write_batch(pa.record_batch([pa.array(batch, type=pa.uint64())], schema=schema))
+                sink.flush()
+                os.fsync(sink.fileno())
+            ArtifactRegistry(self.db).register(
+                entity_kind=ENTITY_SET_KIND, artifact_kind=self._set_key(set_id), path=rel.as_posix(),
+                format="arrow", status=ACTIVE, metadata={"n_members": count},
+            )
         return set_id
 
     def replace(self, set_id: int, entity_ids: Iterable[int]) -> int:
@@ -2605,6 +2655,9 @@ PAYLOAD_COLUMNS = {
 def referenced_strata_payload_ids(payload_store) -> set[int]:
     """Collect every live ``ms_payloads.id`` referenced by Strata domain stores."""
     store = payload_store.project
+    with store.engine.connect() as conn:
+        if conn.exec_driver_sql("SELECT 1 FROM ms_payloads LIMIT 1").first() is None:
+            return set()
     refs: set[int] = set()
     for row in StrataMoleculeStore(store).iter_molecules(
         include_excluded=True,

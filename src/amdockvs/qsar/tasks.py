@@ -188,7 +188,9 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
         if str(row.get("status") or "") != "completed":
             continue
         molecule_id = int(row.get("molecule_id") or 0)
-        molecules.append({"id": molecule_id, **{col: row.get(col) for col in BASIC_DESCRIPTOR_FIELDS}})
+        molecules.append({"id": molecule_id, **{
+            col: row[col] for col in ("n_atoms", *BASIC_DESCRIPTOR_FIELDS) if col in row
+        }})
         if row.get("fp_binary"):
             fingerprints.append({
                 "molecule_id": molecule_id,

@@ -1,0 +1,19 @@
+[tool]
+name = "nvmolkit"
+label = "nvMolKit · PAINS on GPU"
+purpose = "Optional GPU acceleration for PAINS in the molecule filter."
+footprint = "Isolated Python environment with RDKit 2026.03.1 and CUDA PyTorch"
+version = "0.8.0"
+prefix = "{tools_home}/filters/{name}/{version}"
+
+[locate]
+paths = ["{python}"]
+check = ["{exe}", "-I", "-c", "import torch, nvmolkit, pyarrow; from rdkit import rdBase; assert rdBase.rdkitVersion == '2026.03.1'"]
+
+[env]
+channels = ["conda-forge"]
+conda = ["python=3.12", "pip"]
+
+[[install]]
+name = "Install the pinned GPU runtime"
+argv = ["{python}", "-m", "pip", "install", "--progress-bar", "off", "--extra-index-url", "https://download.pytorch.org/whl/cu128", "--extra-index-url", "https://nvidia-bionemo.github.io/nvMolKit/wheels/rdkit2026.3.1/simple/", "torch==2.9.1+cu128", "rdkit==2026.3.1", "nvmolkit=={version}+rdkit2026.3.1", "pyarrow"]

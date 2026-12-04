@@ -7,8 +7,8 @@ icon: amdockvs/filter
 **Filter** applies property rules to small-molecule records in the project.
 Use it to exclude molecules that fail your criteria, recover molecules
 previously excluded by this filter, or save matching molecules as a set.
-Open the tool from the left rail; the central Molecules table follows the
-source configured in the panel.
+Open the tool from the left rail. The **Source** panel defines which molecules
+the filter evaluates.
 
 ![](images/AMDockVS_filter.png)
 
@@ -65,16 +65,41 @@ to your compound collection.
 
 ## 4. Review counts and apply
 
-Select **Apply Filter**, or **Tag to Set** for the tagging action. AMDockVS
-evaluates the source and reports the counts before asking whether to apply
-the changes. Canceling that confirmation leaves the counts visible without
-changing the molecules.
+Select **Preview Filter**, or **Preview Tag to Set** for the tagging action.
+The progress bar and **Jobs** show how many molecules have been checked.
+The same job calculates the properties required by the rules and appends
+each batch of results as a Strata IPC shard in the project's cache. The preview
+checks cheaper rules first and skips the remaining calculations once a molecule fails.
+The counts appear in the Filter panel. Requesting the same preview again
+opens the saved result.
 
-Molecules missing properties required by the rules are reported as skipped.
-If a PAINS rule requires results that have not been calculated, the tool can
-offer to calculate PAINS matches before you try the filter again.
+For PAINS acceleration, install **nvMolKit** in **Settings → External tools**.
+For a Ray cluster, select the tool under **Settings → Hosts** for each GPU host,
+then use that Ray executor for previews. AMDockVS sends PAINS work to hosts that
+pass its CUDA and nvMolKit probe. RDKit evaluates batches on CPU when no eligible
+GPU is available or an nvMolKit calculation fails.
+
+**Persist descriptors** is checked by default. It saves calculated values
+such as atom counts and PAINS matches to the molecule records. Clear it to
+keep the calculated values in the preview. The summary reports any
+molecules the job could not evaluate.
+
+Select **Apply Preview** to confirm the changes. Canceling the confirmation
+keeps the preview available for later.
 
 After applying, review the summary and open the Ligands catalog to inspect
 the resulting scope or saved set. You can use a saved set as input to
 [Diversity](diversity.md) or select its members for
 [Docking Studio](docking_studio.md).
+
+## 5. Review and undo cuts
+
+The **Cuts** list groups every excluded molecule by the reason it was
+excluded. Each filter **Apply** writes its own reason, with the date and the
+rules it used, so two filter runs appear as two cuts. Exclusions written by
+other tools appear too: [Diversity](diversity.md) picks, failed preparations,
+and manual exclusions.
+
+Select a cut and choose **Re-include** to bring all of its molecules back,
+whether or not they pass the current rules. **Recover** differs: it
+re-includes only the filter-excluded molecules that pass the rules you set.

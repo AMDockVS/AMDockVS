@@ -675,8 +675,7 @@ class AMDockVSMainWindow(QMainWindow):
     def _offer_resume(self) -> None:
         """The jobs left unfinished (by the last session, or by an engine's process that ended):
         asked whether to continue them where they were."""
-        workspace = self.runtime.workspace
-        run_async(lambda: [snap for snap in workspace.jobs() if snap.status == "interrupted"], self._ask_resume)
+        run_async(self.runtime.interrupted_jobs_to_resume, self._ask_resume, owner=self)
 
     def _ask_resume(self, left: list) -> None:
         if not left:

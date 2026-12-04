@@ -32,6 +32,9 @@ _LABELS = {
     "amdock_calculate_molecule_descriptor_alerts_job": "Structural alerts",
     "amdock_qsar_train_job": "QSAR training",
     "amdock_qsar_predict_rows_job": "QSAR prediction",
+    "amdock_preview_molecule_filter_job": "Preview molecule filter",
+    "amdock_apply_molecule_filter_job": "Apply molecule filter",
+    "amdock_undo_molecule_cut_job": "Re-include a cut",
 }
 _DOCKING = {"amdock_docking_job", "amdock_dock_shards_job", "amdock_redocking_job"}
 _CHEMISTRY = {"amdock_ligand_chemistry_job", "amdock_receptor_chemistry_job", "amdock_shard_chemistry_job"}
@@ -78,6 +81,8 @@ def job_title(name: str, params: Any = None) -> str:
         params = params.model_dump()
     if not isinstance(params, Mapping):
         return label
+    if params.get("filter_properties"):
+        return "Calculate filter properties"
     detail: list[str] = []
     if name in _DOCKING and params.get("engine"):
         detail.append(_program(str(params["engine"])))

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping
 
 from sqlmodel import select
 from ms_flow.query import QuerySpec
 from ms_flow.selection import Selection
 
-from amdockvs.core.constants import TABLE_BINDING_SITES, TABLE_LIGAND_ACTIVITIES, TABLE_MOLECULES
+from amdockvs.chemistry.filtering import SmallMoleculeFilterField
+from amdockvs.core.constants import (
+    DEFAULT_LOCAL_CPU_EXECUTOR, TABLE_BINDING_SITES, TABLE_LIGAND_ACTIVITIES, TABLE_MOLECULES,
+)
 from amdockvs.core.normalize import merge_filter_mappings, normalize_ids, normalize_set_name
 from amdockvs.core.payloads import molecule_payload_id
 from amdockvs.core.vocab import ModelSource
@@ -22,7 +25,7 @@ from amdockvs.models import (
 from amdockvs.models.docking import defined_box_filters
 from amdockvs.models.molecules import sanitize_molecule_extra_data
 from amdockvs.molecules.fragments import fragment_entries_from_metadata
-from amdockvs.molecules.scopes import MoleculeScope, as_molecule_scope, is_molecule_scope
+from amdockvs.molecules.scopes import MoleculeScope, as_molecule_scope, is_molecule_scope, scope_payload
 from amdockvs.project.sets import (
     MoleculeSetRef,
     create_molecule_snapshot_set,
@@ -110,6 +113,8 @@ def _molecule_spec(scope: MoleculeScope | Selection[Any]) -> QuerySpec:
 @dataclass
 class MoleculeAPI:
     runtime: Any
+    _preview_jobs: dict = field(default_factory=dict, init=False)
+    _filter_apply_jobs: dict = field(default_factory=dict, init=False)
 
     @dataclass(frozen=True)
     class Details:
@@ -151,6 +156,20 @@ class MoleculeAPI:
         ]
         rows.sort(key=lambda item: item[0])
         return rows[: int(limit)]
+
+    def cuts(self) -> list[tuple[str, int]]:
+        """Excluded molecules by reason, largest first (`filtering.cut_counts`)."""
+        from amdockvs.molecules.filtering import cut_counts
+
+        self.runtime._require_active_project()
+        return cut_counts(self.runtime.workspace.project_db)
+
+    def submit_undo_cut(self, reason: str):
+        """A job re-including every molecule excluded with exactly ``reason``; its id."""
+        from amdockvs.molecules.filter_jobs import undo_molecule_cut_job
+
+        self.runtime._require_active_project()
+        return self.runtime.submit_job(undo_molecule_cut_job, params={"reason": str(reason)})
 
     def details(self, molecule_id: int) -> Details | None:
         """Load the complete Details-panel projection for a molecule."""
@@ -248,12 +267,14 @@ class MoleculeAPI:
         self.runtime._require_active_project()
         sync_all_molecule_in_set_flags(self.runtime.workspace.project_db)
 
-    def scope_clause(self, scope: MoleculeScope | Selection[Any]):
+    def scope_clause(
+        self, scope: MoleculeScope | Selection[Any], *, exclusion_reason_prefix: str = "",
+    ) -> StrataScope | None:
         """Opaque SmartTable adapter returning a ``StrataScope`` for a molecule scope."""
         self.runtime._require_active_project()
         from amdockvs.molecules import filtering as filter_sql
 
-        conditions = filter_sql.scope_conditions(self.runtime.workspace.project_db, as_molecule_scope(scope))
+        conditions = filter_sql.scope_conditions(as_molecule_scope(scope), exclusion_reason_prefix=exclusion_reason_prefix)
         if not conditions:
             return None
         out = conditions[0]
@@ -268,14 +289,131 @@ class MoleculeAPI:
         *,
         exclusion_reason_prefix: str = "",
     ) -> dict[str, int]:
-        self.runtime._require_active_project()
-        from amdockvs.molecules import filtering as filter_sql
+        preview, job_id = self.submit_filter_preview(
+            scope, criteria, exclusion_reason_prefix=exclusion_reason_prefix, compute_missing=False, reuse=False,
+        )
+        try:
+            self._wait_for_filter_job(job_id)
+            return preview.summary()
+        finally:
+            preview.discard()
 
-        conditions = filter_sql.scope_conditions(self.runtime.workspace.project_db, as_molecule_scope(scope))
-        prefix = str(exclusion_reason_prefix or "").strip()
-        if prefix:
-            conditions.append(StrataScope("main.exclusion_reason LIKE ?", (f"{prefix}%",)))
-        return filter_sql.counts(self.runtime.workspace.project_db, conditions, criteria)
+    def submit_filter_preview(
+        self, scope, criteria, *, exclusion_reason_prefix="", persist_descriptors=True, compute_missing=True, reuse=True,
+    ):
+        """Return the saved preview and a job ID only if it still needs evaluation."""
+        from amdockvs.molecules.filter_jobs import (
+            FilterPreview, preview_containers, preview_molecule_filter_job, preview_part_count,
+        )
+
+        self.runtime._require_active_project()
+        preview = FilterPreview(
+            self.runtime.workspace.project_db, scope=scope_payload(scope), criteria=criteria.to_mapping(),
+            exclusion_reason_prefix=exclusion_reason_prefix, cached=reuse,
+            persist_descriptors=persist_descriptors, compute_missing=compute_missing,
+        )
+        if preview.ready():
+            preview.bind()
+            return preview, None
+        if running := self._running_filter_job(self._preview_jobs, preview.directory):
+            preview.bind()
+            return preview, running
+        files = preview_containers(self.runtime.workspace.project_db)
+        total = preview_part_count(files)
+        destinations = self.runtime.run_destinations(preview_molecule_filter_job)
+        if destinations:
+            executor = destinations[0][0]
+        else:
+            if total > 1:
+                raise RuntimeError("Start a local executor in Executors to preview this filter in parallel.")
+            executor = "thread"
+        preview.begin()
+        try:
+            job_id = self.runtime.submit_job(
+                preview_molecule_filter_job, params={**preview.params, "containers": files},
+                total_chunks=total,
+                executor_name=executor, grow_window=False,
+            )
+        except BaseException:
+            preview.discard()
+            raise
+        if reuse:
+            self._preview_jobs[preview.directory] = job_id
+        self.runtime.track_job_items(job_id, preview.measured_items, unit="molecules", estimate_from_items=True)
+        return preview, job_id
+
+    def _running_filter_job(self, jobs, directory):
+        if job_id := jobs.get(directory):
+            status = self.runtime.get_job_status(job_id)
+            if status is not None and status.status not in {"completed", "failed", "canceled"}:
+                return job_id
+            jobs.pop(directory, None)
+        return None
+
+    def submit_filter_application(self, preview, *, action, reason="", set_name=""):
+        from amdockvs.molecules.filter_jobs import apply_molecule_filter_job
+
+        self.runtime._require_active_project()
+        if preview.project_path != self.runtime.workspace.project_db.db_path:
+            raise ValueError("This preview belongs to another project.")
+        action = str(action or "").strip().lower()
+        if action not in {"enrich", "recover", "tag"}:
+            raise ValueError(f"Unsupported molecule-filter action: {action!r}")
+        if not preview.ready():
+            raise ValueError("The filter preview has already been applied or is incomplete.")
+        if self._running_filter_job(self._filter_apply_jobs, preview.directory):
+            raise ValueError("This filter preview is already being applied.")
+        (preview.directory / "cancelled").unlink(missing_ok=True)
+        job_id = self.runtime.submit_job(apply_molecule_filter_job, params={
+            **preview.params, "action": action, "reason": str(reason or ""),
+            "set_name": normalize_set_name(set_name, fallback="molecule_set"),
+        }, total_chunks=1)
+        self._filter_apply_jobs[preview.directory] = job_id
+        return job_id
+
+    def _wait_for_filter_job(self, job_id):
+        status = self.runtime.wait_for_job(job_id)
+        if status.status != "completed":
+            raise RuntimeError(status.error or f"The filter job {status.status}.")
+
+    def compute_filter_properties(
+        self,
+        scope: MoleculeScope | Selection[Any],
+        criteria,
+        *,
+        exclusion_reason_prefix: str = "",
+        executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
+    ) -> list[str]:
+        """Submit jobs for the properties missing in the filter's scope."""
+        from amdockvs.qsar.jobs import (
+            DescriptorJobParams,
+            calculate_molecule_alerts_job,
+            calculate_molecule_descriptors_job,
+        )
+
+        scope = as_molecule_scope(scope)
+        if scope is None:
+            raise ValueError("A molecule scope is required.")
+        properties = criteria.required_properties()
+        pains = SmallMoleculeFilterField.PAINS_MATCHES
+        basic = tuple(field for field in properties if field != pains)
+        jobs = []
+        for job, fields in (
+            (calculate_molecule_descriptors_job, basic),
+            (calculate_molecule_alerts_job, (pains,) if pains in properties else ()),
+        ):
+            if fields:
+                params = DescriptorJobParams(
+                    molecule_set_id=scope.source_set_id,
+                    molecule_filters=scope.filters,
+                    filter_properties=fields,
+                    exclusion_reason_prefix=exclusion_reason_prefix,
+                )
+                jobs.append(self.runtime.submit_job(
+                    job, params=params.model_dump(), executor_name=executor_name,
+                    max_inflight_tasks=4, grow_window=False,
+                ))
+        return jobs
 
     def apply_filter(
         self,
@@ -287,33 +425,16 @@ class MoleculeAPI:
         exclusion_reason_prefix: str = "",
         set_name: str = "",
     ) -> tuple[int, int | None]:
-        self.runtime._require_active_project()
-        from amdockvs.molecules import filtering as filter_sql
-
-        normalized_action = str(action or "").strip().lower()
-        if normalized_action not in {"enrich", "recover", "tag"}:
-            raise ValueError(f"Unsupported molecule-filter action: {action!r}")
-        conditions = filter_sql.scope_conditions(self.runtime.workspace.project_db, as_molecule_scope(scope))
-        prefix = str(exclusion_reason_prefix or "").strip()
-        if prefix:
-            conditions.append(StrataScope("main.exclusion_reason LIKE ?", (f"{prefix}%",)))
-        if normalized_action == "tag":
-            ids = filter_sql.matched_ids(self.runtime.workspace.project_db, conditions, criteria)
-            ref = self.create_set(
-                ids,
-                name=set_name,
-                kind="filter",
-                metadata={"source": str(reason or "")},
-            )
-            return len(ids), int(ref.id)
-        return filter_sql.apply_state(
-            self.runtime.workspace.project_db,
-            conditions,
-            criteria,
-            activate_matches=normalized_action == "recover",
-            exclude_nonmatches=normalized_action == "enrich",
-            reason=str(reason or ""),
+        preview, job_id = self.submit_filter_preview(
+            scope, criteria, exclusion_reason_prefix=exclusion_reason_prefix, compute_missing=False, reuse=False,
         )
+        try:
+            self._wait_for_filter_job(job_id)
+            job_id = self.submit_filter_application(preview, action=action, reason=reason, set_name=set_name)
+            self._wait_for_filter_job(job_id)
+            return preview.applied()
+        finally:
+            preview.discard()
 
     def delete(self, molecule_ids: Iterable[int | str]) -> int:
         self.runtime._require_active_project()
@@ -485,6 +606,12 @@ class MoleculeAPI:
 
         self.runtime._require_active_project()
         return has_receptor_rows(self.runtime.workspace.project_db)
+
+    def catalog_count(self) -> int:
+        from amdockvs.molecules.storage import catalog_molecule_count
+
+        self.runtime._require_active_project()
+        return catalog_molecule_count(self.runtime.workspace.project_db)
 
     def has_ligands(self) -> bool:
         from amdockvs.molecules.storage import has_ligand_rows

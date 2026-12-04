@@ -230,12 +230,15 @@ def mol_from_mol2_block(block: str, *, sanitize: bool = True, remove_hs: bool = 
 
 
 def _read_smi(path: Path, *, sanitize: bool, remove_hs: bool, index: int, resname: str):
+    return read_smiles_text(path.read_text(errors="replace"), sanitize=sanitize, index=index)
+
+
+def read_smiles_text(text: str, *, sanitize: bool = True, index: int = 0):
     from rdkit import Chem
 
-    for position, line in enumerate(path.read_text(errors="replace").splitlines()):
-        token = line.split()[0] if line.split() else ""
-        if token and position >= max(0, int(index)):
-            return Chem.MolFromSmiles(token, sanitize=sanitize)
+    for line in text.splitlines()[max(0, int(index)):]:
+        if tokens := line.split(maxsplit=1):
+            return Chem.MolFromSmiles(tokens[0], sanitize=sanitize)
     return None
 
 

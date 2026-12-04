@@ -30,9 +30,10 @@ class _CurrentPageStack(QStackedWidget):
         return page.minimumSizeHint() if page is not None else super().minimumSizeHint()
 
 
-# The central views a tool brings up on show or on a step (Filter/Build: Molecules, Diversity:
+# The central views a tool brings up on show or on a step (Build: Molecules, Diversity:
 # Ligands, Pockets: Receptors, Docking Studio's run step: Docking Results).
 STEP_VIEWS = (MOLECULES_VIEW_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID, COMPLEXES_VIEW_ID)
+_MAX_WARM_UP_MOLECULES = 100_000
 
 
 class ToolCoordinator:
@@ -72,6 +73,8 @@ class ToolCoordinator:
         window = self.w
         if getattr(window, "tools_dock", None) is None or not window._has_active_project():
             return  # tools are bound to the open project; built when one opens
+        if window.runtime.molecules.catalog_count() > _MAX_WARM_UP_MOLECULES:
+            return  # hidden tools and results may query the full library while constructing their tables
         size = QSize(window._third_width(), max(window.height(), 600))
         # grab() on a hidden widget lays out its top-level window as if the hidden ancestors were
         # shown (Qt's prepareToRender): every page grabbed in the closed tools dock lays the window

@@ -1,6 +1,7 @@
 """The molecule table over the Strata molecule collections."""
 from __future__ import annotations
 
+from copy import copy
 from datetime import datetime
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox
@@ -15,6 +16,7 @@ from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.io.batches import batch_field
 from amdockvs.models import MoleculeRecord
 from amdockvs.project.molecule_pages import MoleculePageIndex, PAGE_FILTER_FIELDS
+from amdockvs.project.molecule_scan import molecule_state_record_count
 from amdockvs.project.strata_query import StrataQueryBuilder
 from amdockvs.ui.catalog.common import (
     BoundTableWidget, PREVIEW_2D_COLUMN_FIELD, StrataSmartTableView,
@@ -168,6 +170,8 @@ class _CatalogQuery(StrataQueryBuilder):
 
 
 class StrataMoleculeTable(StrataSmartTableView):
+    _ASYNC_STATE_ROWS = 100_000
+
     def _make_builder(self, db, config):
         if config.model_class is MoleculeRecord:
             return _CatalogQuery(db, config)
@@ -181,7 +185,47 @@ class StrataMoleculeTable(StrataSmartTableView):
         super()._new_generation()
         self._reset_native_snapshot()
 
+    def refresh(self, reset_page=True):
+        builder = self._builder
+        if (
+            not isinstance(builder, _CatalogQuery)
+            or not self._is_infinite_mode()
+            or not builder._db_open()
+            or molecule_state_record_count(builder._db) <= self._ASYNC_STATE_ROWS
+        ):
+            return super().refresh(reset_page)
+
+        # Keep Qt responsive while the first page's index accounts for a large state overlay.
+        self._virtual_selected_rows.clear()
+        self._virtual_current_row = self._virtual_anchor_row = None
+        builder.set_page(1)
+        self._new_generation()
+        reader = copy(builder)
+        reader._external = {key: list(filters) for key, filters in builder._external.items()}
+        reader._external_clauses = dict(builder._external_clauses)
+        self._infinite_pages = {}
+        self._infinite_page_cursors = {0: None}
+        self._infinite_frontier_page = self._infinite_loaded_end = self._infinite_total_hint = 0
+        self._infinite_has_more = self._infinite_total_exact = False
+        self._model.load_data([], 0, 1, window_start=0, total_is_exact=False)
+        self._table.verticalScrollBar().setValue(0)
+
+        def read():
+            page = reader.fetch_window_after(None)
+            return page, reader.count() if page[1] else len(page[0])
+
+        def show(result):
+            page, total = result
+            builder._native_snapshot = reader._native_snapshot
+            self._infinite_total_hint = total
+            self._infinite_total_exact = True
+            self._store_infinite_page(0, page)
+
+        self._jump(read, show)
+
     def ensure_viewport_filled(self, force=False):
+        if self._loading_more:
+            return False
         self._reset_native_snapshot()
         return super().ensure_viewport_filled(force=force)
 
@@ -192,6 +236,8 @@ class StrataMoleculeTable(StrataSmartTableView):
         self.refresh()
 
     def refresh_counts(self) -> bool:
+        if self._loading_more:
+            return True
         self._reset_native_snapshot()
         return super().refresh_counts()
 

@@ -72,6 +72,17 @@ def test_dialog_on_submit_and_single_row_load_per_job_run(tmp_path, monkeypatch)
         assert not window.jobs.view_refresh_timer.isActive()
         assert calls["counts"] == 4
 
+        filter_job = SimpleNamespace(
+            name="amdock_preview_molecule_filter_job", is_terminal=False, progress=0.0,
+        )
+        window.jobs.on_project_snapshot_updated(SimpleNamespace(has_project=True, jobs_active=1, jobs=[filter_job]))
+        assert not window.jobs.view_refresh_timer.isActive()
+        monkeypatch.setattr(window.views, "refresh_open_views_once", lambda: pytest.fail("filter refreshed the catalog"))
+        window.jobs.on_job_upserted("filter", filter_job)
+        window.jobs.on_job_finished("filter", "completed")
+        window.jobs.on_project_snapshot_updated(SimpleNamespace(has_project=True, jobs_active=0, jobs=[]))
+        assert calls == {"rows": 1, "counts": 4}
+
         # A new run starts from scratch, so the view loads rows once again.
         window.jobs.on_project_snapshot_updated(SimpleNamespace(has_project=True, jobs_active=2, jobs=[]))
         assert window.jobs.rows_loaded_views == set()
@@ -136,6 +147,78 @@ def test_opening_a_project_checks_its_storage_off_the_gui_thread_and_reports_to_
         assert seen and seen[0] is not threading.main_thread()
         assert window.jobs.notifications[-1].title == "Project storage has leftovers"
         assert runtime.compact_storage_if_due() is None  # a new project has nothing dead
+    finally:
+        if window is not None:
+            window.close()
+        runtime.shutdown()
+
+
+def test_large_project_opens_tools_on_demand(tmp_path, monkeypatch):
+    from amdockvs.project.strata_store import StrataMoleculeStore
+    from amdockvs.ui.view_ids import FILTER_ID, LIGANDS_VIEW_ID
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
+    app = QApplication.instance() or QApplication([])
+    runtime = AMDockVSRuntime()
+    window = None
+    try:
+        runtime.create_project(name="large", folder=tmp_path / "project")
+        StrataMoleculeStore(runtime.workspace.project_db).append([{"name": "ethanol", "n_atoms": 3}])
+        assert runtime.molecules.catalog_count() == 1
+        monkeypatch.setattr(runtime.molecules, "catalog_count", lambda: 33_630_149)
+        window = AMDockVSMainWindow(runtime=runtime)
+        window.show()
+        monkeypatch.setattr(window.tools, "_warm_up_pages", lambda *_: pytest.fail("hidden tools were prebuilt"))
+
+        window._warm_up_tools()
+        assert window.central_widget.open_view(LIGANDS_VIEW_ID) is not None
+        assert not window.tools.widgets
+        window.tools.open_tool(FILTER_ID)
+        app.processEvents()
+        assert list(window.tools.widgets) == [FILTER_ID]
+    finally:
+        if window is not None:
+            window.close()
+        runtime.shutdown()
+
+
+def test_ligand_catalog_builds_a_large_state_index_off_the_gui_thread(tmp_path, monkeypatch):
+    from threading import current_thread
+    from time import monotonic, sleep
+
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.strata_store import StrataMoleculeStore
+    from amdockvs.ui.catalog.strata_molecules import StrataMoleculeTable
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
+    monkeypatch.setattr(StrataMoleculeTable, "_ASYNC_STATE_ROWS", 0)
+    app = QApplication.instance() or QApplication([])
+    runtime = AMDockVSRuntime()
+    window = None
+    try:
+        runtime.create_project(name="catalog-state", folder=tmp_path / "project")
+        store = StrataMoleculeStore(runtime.workspace.project_db)
+        mid, = store.append([{"name": "ethanol"}])
+        store.update([{"id": mid, "n_atoms": 3}])
+        opened = []
+        build = MoleculePageIndex.open
+
+        def track(*args):
+            opened.append(current_thread())
+            return build(*args)
+
+        monkeypatch.setattr(MoleculePageIndex, "open", staticmethod(track))
+        window = AMDockVSMainWindow(runtime=runtime)
+        window.show()
+        view = window.central_widget.open_view(LIGANDS_VIEW_ID)
+        deadline = monotonic() + 5
+        while not view.table._model.loaded_count and monotonic() < deadline:
+            app.processEvents()
+            sleep(0.01)
+        assert opened and all(thread is not current_thread() for thread in opened)
+        assert view.table._model.get_raw_object(0).n_atoms == 3
     finally:
         if window is not None:
             window.close()

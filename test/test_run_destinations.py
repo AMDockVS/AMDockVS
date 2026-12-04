@@ -204,6 +204,44 @@ def test_a_job_on_record_is_continued_and_one_that_runs_is_moved(tmp_path, monke
         runtime.shutdown()
 
 
+def test_startup_offers_regular_descriptor_jobs_and_skips_legacy_filter_jobs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from amdockvs.molecules.filter_jobs import preview_molecule_filter_job
+    from amdockvs.qsar.jobs import calculate_molecule_alerts_job, calculate_molecule_descriptors_job
+
+    def origin(job, **params):
+        engine = job.engine
+        return {"job": f"{engine.__module__}:{engine.__qualname__}", "params": params,
+                "options": {"executor": "local"}}
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="resume", folder=tmp_path / "project")
+        origins = {
+            "legacy-basic": origin(calculate_molecule_descriptors_job, filter_properties=["n_atoms"]),
+            "legacy-alerts": origin(calculate_molecule_alerts_job, filter_properties=["pains_matches"]),
+            "legacy-preview": origin(preview_molecule_filter_job),
+            "sqlite-preview": origin(preview_molecule_filter_job, containers=[], short_circuit=True),
+            "regular": origin(calculate_molecule_descriptors_job, rdkit2d=True),
+            "parallel-preview": origin(preview_molecule_filter_job, containers=[], ipc_results=True),
+        }
+        snapshots = [SimpleNamespace(key=key, status="interrupted") for key in origins]
+        monkeypatch.setattr(runtime.workspace, "jobs", lambda: snapshots)
+        monkeypatch.setattr(runtime.workspace, "origin", origins.__getitem__)
+
+        assert [job.key for job in runtime.interrupted_jobs_to_resume()] == ["regular", "parallel-preview"]
+        assert runtime.job_destinations("regular") == [("local", "local")]
+        for key in ("legacy-basic", "legacy-alerts", "legacy-preview", "sqlite-preview"):
+            assert runtime.job_destinations(key) == []
+            with pytest.raises(ValueError, match="previous filter workflow"):
+                runtime.resume_job(key)
+        assert all(job.status == "interrupted" for job in snapshots)
+    finally:
+        runtime.shutdown()
+
+
 def test_a_docking_run_moved_to_a_queue_goes_there_as_a_campaign(monkeypatch):
     """Not as a task per chunk, which the queue cannot name (its task is a chain); and what keeps
     it from the queue is said before it is stopped here."""
