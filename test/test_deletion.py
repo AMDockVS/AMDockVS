@@ -9,6 +9,7 @@ from amdockvs.core.payloads import PAYLOAD_CACHE
 from amdockvs.project.deletion import clear_derived, delete_complexes, delete_molecules
 from amdockvs.project.strata_store import (
     ActivityStore,
+    BindingSiteStore,
     ComplexStore,
     DockingResultStore,
     FingerprintStore,
@@ -276,3 +277,29 @@ def test_a_new_build_retires_the_previous_build_versions(tmp_path):
         assert alive == {ids["original"], ids["conf1"], ids["conf2"], ids["docked"]}
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_rows_left_pointing_to_a_deleted_site_are_found_and_repaired(tmp_path):
+    """A pose docked in a site, or for a complex, goes with it; a complex keeps its pair when its
+    activity goes. A row a deletion missed (written by older code) is what Check counts and
+    Repair removes, as the parent's deletion would have."""
+    from amdockvs.project.deletion import repair_row_orphans, row_orphans
+    from amdockvs.project.storage import storage_stats
+
+    db = _seed(tmp_path)
+    try:
+        aid = ActivityStore(db).insert([{"molecule_id": 2, "activity_type": "IC50", "value": 1.0}])[0]
+        ComplexStore(db).upsert([{**ComplexStore(db).list()[0], "activity_id": aid}])
+        site = BindingSiteStore(db).upsert([{"molecule_id": 1, "name": "gone"}])[0]
+        DockingResultStore(db).upsert([DockingResultRecord.build_row(
+            receptor_molecule_id=1, ligand_molecule_id=2, docking_run_id=1, pose_rank=3, binding_site_id=site)])
+        BindingSiteStore(db).delete([site])  # its results left behind, as before the relation
+        assert row_orphans(db) == {("docking_results", "binding_site_id"): [site]}
+        assert storage_stats(db.payloads, project=db).rows == 1
+        assert repair_row_orphans(db) == 1 and row_orphans(db) == {}
+        assert sorted(r["pose_rank"] for r in DockingResultStore(db).list()) == [1, 2]
+
+        ActivityStore(db).delete([aid])
+        assert ComplexStore(db).list()[0]["activity_id"] is None and row_orphans(db) == {}
+    finally:
+        db.dispose()

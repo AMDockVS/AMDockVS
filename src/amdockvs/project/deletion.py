@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pyarrow as pa
-from ms_flow.strata import cascade_delete
+from ms_flow.strata import cascade_delete, orphans, relations
 
 from amdockvs.core.payloads import PAYLOAD_CACHE, payload_store
 from amdockvs.project.transactions import after_commit, transactional
@@ -356,6 +356,28 @@ def delete_docking_results(project_db, result_ids: Iterable[int]) -> int:
     return delete_results_by_ids(project_db, result_ids)
 
 
+def row_orphans(project_db) -> dict[tuple[str, str], list]:
+    """Values of a declared relation's child column (`RELATIONS`) that no live parent row holds,
+    by `(collection, column)`: rows a deletion left dangling. Reads every child column once."""
+    live = {MOLECULES: (row["id"] for row in StrataMoleculeStore(project_db).iter_molecules(
+        include_excluded=True, columns=("id",)))}
+    # 0 is "none" in an id column written before it was nullable, never an id.
+    found = {key: [value for value in values if value != 0] for key, values in orphans(project_db, live).items()}
+    return {key: values for key, values in found.items() if values}
+
+
+@transactional
+def repair_row_orphans(project_db, found: dict[tuple[str, str], list] | None = None) -> int:
+    """What `row_orphans` found, done as its parent's deletion would have: each relation's rows
+    deleted or nulled, with what hangs from them, their payloads released. How many values."""
+    found = row_orphans(project_db) if found is None else found
+    declared = {(rel.child, rel.column): rel for rel in relations(project_db)}
+    for key, values in found.items():
+        rel = declared[key]
+        release(project_db, _released(cascade_delete(project_db, rel.parent, {rel.parent_column: values})))
+    return sum(len(values) for values in found.values())
+
+
 __all__ = [
     "clear_derived",
     "clear_ligand_preparations",
@@ -366,4 +388,6 @@ __all__ = [
     "delete_results_by_ids",
     "delete_results_where",
     "release",
+    "repair_row_orphans",
+    "row_orphans",
 ]

@@ -157,9 +157,23 @@ small, self-contained and ticked here when it lands.
       millions in a big project — a reference index by definition, and ms_flow's (it keeps its
       three storage modes); revisit in ms_flow if its size or insert rate ever shows up in a
       profile. Test: `test_clusters_view.py`.
-- [ ] **H. Relations left out of the declared set** (docking results by site or complex,
+- [x] **H. Relations left out of the declared set** (docking results by site or complex,
       `complexes.activity_id`, molecule sets, P2Rank folders) + wire the orphan check into
       the UI storage check.
+      Built as: `RELATIONS` gains `docking_results.binding_site_id` → `binding_sites` and
+      `docking_results.complex_id` → `complexes` (cascade: a pose goes with its site or
+      complex; `delete_complexes` keeps dropping the pair's other results too) and
+      `complexes.activity_id` → `ligand_activities` (set null: `ActivityStore.delete` now runs
+      the cascade). Molecule sets (sidecars, `MoleculeSetStore.remove_from_all`) and P2Rank
+      folders (files, `_drop_unreferenced_predictions`) stay explicit code: no collections to
+      declare. Orphan rows: `deletion.row_orphans` (`ms_flow.strata.orphans` with the live
+      molecule ids; 0 is "none", never an id) and `repair_row_orphans` (each relation's
+      parent deletion done after the fact, payloads released). `storage_stats(project=)`
+      counts them (`StorageStats.rows`, in `leftovers` and the summary), the panel's Check and
+      Repair pass the runtime, and `repair_if_idle` repairs them. Not in the automatic
+      `check_storage` on open nor in `compact_if_idle`: the check reads every child column and
+      every molecule id. Test: `test_deletion.py`
+      (`test_rows_left_pointing_to_a_deleted_site_are_found_and_repaired`).
 - [ ] **I. Generations** — only if we still want them; undecided.
 
 ## Log

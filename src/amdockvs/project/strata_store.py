@@ -33,6 +33,7 @@ from ms_flow.core.database import resolve_project_store
 from ms_flow.strata_layout import for_project
 from ms_flow.strata import (
     SET_NULL,
+    cascade_delete,
     DeltaCollection,
     Relation,
     active_role_overrides,
@@ -1698,6 +1699,8 @@ class ActivityStore:
             for row in self.list():
                 if (int(row["molecule_id"]), str(row["activity_type"])) in want:
                     del_ids.append((int(row["id"]),))
+        if del_ids:  # complexes that named them lose the pointer (RELATIONS)
+            cascade_delete(self.db, "ligand_activities", {"id": [key for (key,) in del_ids]})
         return self.delta.delete(del_ids) if del_ids else 0
 
     def delete_for_molecules(
@@ -2631,7 +2634,14 @@ RELATIONS = (
     Relation("interaction_results", "pose_payload_id", "docking_results", "pose_payload_id"),
     Relation("receptor_preps", "binding_site_id", "binding_sites"),
     Relation("complexes", "binding_site_id", "binding_sites", "id", SET_NULL),
+    # A pose docked in a site, or for a complex, goes with it (`delete_complexes` also drops the
+    # pair's other results); a complex keeps its pair when its measured activity goes.
+    Relation("docking_results", "binding_site_id", "binding_sites"),
+    Relation("docking_results", "complex_id", "complexes"),
+    Relation("complexes", "activity_id", "ligand_activities", "id", SET_NULL),
 )
+# Kept out of the relations, being no collections: molecule set members (sidecars, cleared by
+# `MoleculeSetStore.remove_from_all`) and P2Rank folders (files, `deletion._drop_unreferenced_predictions`).
 
 # Computed from a molecule's structure: what `clear_derived` drops.
 DERIVED_COLLECTIONS = frozenset((

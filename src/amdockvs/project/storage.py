@@ -104,10 +104,17 @@ class StorageStats:
     size: int = 0  # bytes on disk, every volume
     dead_bytes: int = 0  # bytes in sealed volumes that no stored structure covers
     report: Report = field(default_factory=Report)
+    rows: int = 0  # values in a declared relation no live parent holds (`deletion.row_orphans`)
 
     @property
     def healthy(self) -> bool:
         return self.report.ok
+
+    @property
+    def leftovers(self) -> int:
+        """What Repair clears: payloads and files nothing points to, rows pointing to nothing."""
+        report = self.report
+        return len(report.unreferenced) + len(report.empty) + len(report.orphans) + len(report.strata_orphans) + self.rows
 
     def summary(self) -> str:
         """The panel's text: size, dead bytes and what the check found."""
@@ -118,7 +125,7 @@ class StorageStats:
         text += f", {_megabytes(self.size)} on disk, {_megabytes(self.dead_bytes)} reclaimable"
         if not report.ok:
             return f"{text}\nUNHEALTHY: {len(report.broken)} unreadable structure(s), {len(report.missing_dicts)} missing dictionaries"
-        leftovers = len(report.unreferenced) + len(report.empty) + len(report.orphans) + len(report.strata_orphans)
+        leftovers = self.leftovers
         return text + (f"\nHealthy; {leftovers} leftover item(s) a repair would clear" if leftovers else "\nHealthy")
 
 
@@ -126,10 +133,19 @@ def _megabytes(size: int) -> str:
     return f"{size / 1_000_000:.1f} MB"
 
 
-def storage_stats(store: PayloadStore, full: bool = False) -> StorageStats:
+def storage_stats(store: PayloadStore, full: bool = False, project=None) -> StorageStats:
     """Size and dead bytes of the project's volumes, and the check report behind them (`full`
-    reads every structure, not only the volume listing)."""
+    reads every structure, not only the volume listing). With `project` (a runtime or a project
+    store), the rows a deletion
+    left pointing to nothing too (`deletion.row_orphans`: every relation's child column read)."""
     report = store.check(full=full)
+    rows = 0
+    if project is not None:
+        from ms_flow.core.database import resolve_project_store
+
+        from amdockvs.project.deletion import row_orphans
+
+        rows = sum(len(values) for values in row_orphans(resolve_project_store(project)).values())
     from ms_flow.strata_payloads import files as strata_files
 
     with store.engine.connect() as conn:
@@ -157,7 +173,7 @@ def storage_stats(store: PayloadStore, full: bool = False) -> StorageStats:
             continue
         dead += int(report.dead.get(row.id, 0.0) * row.size)
     return StorageStats(volumes=len(volumes) + len(arrows), legacy_volumes=len(volumes),
-                        size=size, dead_bytes=dead, report=report)
+                        size=size, dead_bytes=dead, report=report, rows=rows)
 
 
 def compact_storage(store: PayloadStore) -> dict:
@@ -184,12 +200,16 @@ def check_storage(project_db) -> tuple[str, str, str]:
 
 
 def repair_if_idle(project_db, *, busy: bool) -> Report:
-    """Clear what `check` calls leftovers (unreferenced structures, empty volumes, orphan files); the
-    new check. Never while a job runs: a structure it just wrote has no row pointing to it yet."""
+    """Clear what `check` calls leftovers (unreferenced structures, empty volumes, orphan files) and
+    the rows a deletion left pointing to nothing (`deletion.repair_row_orphans`); the new check.
+    Never while a job runs: a structure it just wrote has no row pointing to it yet."""
+    from amdockvs.project.deletion import repair_row_orphans
+
     store = payload_store(project_db)
     if busy or not molecule_indexes_ready(project_db):
         raise RuntimeError("Jobs are running; repair once they end.")
     MoleculeModelStore(project_db).prune_superseded()
+    repair_row_orphans(project_db)
     return store.repair()
 
 

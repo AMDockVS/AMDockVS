@@ -66,7 +66,8 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
     layout.addWidget(text)
     row = QHBoxLayout()
     check, repair, compact = QPushButton("Check"), QPushButton("Repair"), QPushButton("Compact")
-    repair.setToolTip("Delete structures no row points to any more, empty volumes and orphan files. Not while jobs run.")
+    repair.setToolTip("Delete structures no row points to any more, empty volumes, orphan files and rows that point to "
+                      "something deleted. Not while jobs run.")
     transport = QPushButton("Clear queue files")
     transport.setToolTip("Delete the plans of the dockings sent to a cluster's queue. A canceled or failed docking there can "
                          "no longer be resumed; dock it again and what is docked is skipped. Not while jobs run.")
@@ -104,23 +105,19 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
             text.setText("Storage could not be read.")
             done(f"Failed: {exc}")
 
-    def leftovers(stats) -> int:
-        report = stats.report
-        return len(report.unreferenced) + len(report.empty) + len(report.orphans)
-
     def checked() -> tuple:
-        stats = storage_stats(store, full=True)
+        stats = storage_stats(store, full=True, project=runtime)
         if not stats.healthy:
             return stats, "Check: problems found, see above."
-        found = leftovers(stats)
+        found = stats.leftovers
         return stats, (f"Check: every structure read; {found:,} leftover item(s), Repair clears them."
                        if found else "Check: every structure read, nothing to repair.")
 
     def repaired() -> tuple:
-        before = leftovers(storage_stats(store))
+        before = storage_stats(store, project=runtime).leftovers
         runtime.repair_storage()
-        stats = storage_stats(store)
-        cleared = before - leftovers(stats)
+        stats = storage_stats(store, project=runtime)
+        cleared = before - stats.leftovers
         return stats, f"Repair: cleared {cleared:,} leftover item(s)." if cleared else "Repair: nothing to clear."
 
     def compacted() -> tuple:
