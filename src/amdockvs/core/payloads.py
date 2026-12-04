@@ -49,6 +49,61 @@ def payload_store(project: Any):
     return resolve_project_store(project).payloads
 
 
+def far_from_disk(config: Mapping[str, Any]) -> bool:
+    """Whether a job's executor runs where this machine's disk is not seen (`shared` False: a
+    cluster's queue, Ray over other hosts). Its rows then say where each payload is
+    (`with_places`) instead of carrying the bytes, and ms_flow sends the containers whole, once to
+    each host."""
+    from amdockvs.core.jobs import workspaces
+
+    try:
+        lookup = workspaces.get(config.get("project_db"))
+        executor = lookup().engine.executor(config.get("executor_name") or "local")
+    except (AttributeError, KeyError, TypeError, ValueError):  # no workspace here, or the executor is gone
+        return False
+    return getattr(executor, "shared", True) is False
+
+
+def placed(reference) -> list:
+    """A `PayloadStore.references` entry as it travels: its container a `File`, which ms_flow sends
+    to a host that does not see this disk; `read_placed` reads it there."""
+    from ms_flow.engine import File
+
+    path, *place = reference
+    return [File(str(path)), *place]
+
+
+def with_places(project: Any, rows, id_key: str, key: str, *, kinds: bool = False, window: int = 512):
+    """`rows` with `key` saying where the payload `row[id_key]` is (`placed`), not holding its
+    bytes; with `kinds`, its format in `<key>_kind`. A row with no payload id passes as it is."""
+    from itertools import batched
+
+    store = payload_store(project)
+    for batch in batched(rows, window):
+        ids = [int(row[id_key]) for row in batch if row.get(id_key)]
+        found = store.references(ids) if ids else {}
+        formats = store.kinds(ids) if kinds and ids else {}
+        for row in batch:
+            if row.get(id_key):
+                row = {**row, key: placed(found[int(row[id_key])])}
+                if kinds:
+                    row[f"{key}_kind"] = formats.get(int(row[id_key]), "")
+            yield row
+
+
+def read_placed(items, key: str) -> list:
+    """`items` (dicts) with each `key` that is a place (`placed`) read into its bytes, from the
+    container files alone: a worker's side of `with_places`."""
+    items = list(items)
+    places = {at: tuple(item[key]) for at, item in enumerate(items) if isinstance(item.get(key), (list, tuple))}
+    if not places:
+        return items
+    from ms_flow.strata_payloads import read_references
+
+    found = read_references(places)
+    return [{**item, key: found[at]} if at in found else item for at, item in enumerate(items)]
+
+
 PAYLOAD_CACHE = Path("cache") / "payloads"
 
 
@@ -70,5 +125,5 @@ def read_structure(project: Any, payload_id: int) -> tuple[str, str]:
     return store.get(payload_id).decode(), store.kinds([payload_id]).get(payload_id, "")
 
 
-__all__ = ["PAYLOAD_CACHE", "inline_structure", "molecule_payload_id", "payload_file", "payload_store", "read_structure",
-           "series_for", "structure_payload"]
+__all__ = ["PAYLOAD_CACHE", "far_from_disk", "inline_structure", "molecule_payload_id", "payload_file", "payload_store",
+           "placed", "read_placed", "read_structure", "series_for", "structure_payload", "with_places"]

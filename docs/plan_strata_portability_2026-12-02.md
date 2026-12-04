@@ -110,7 +110,7 @@ small, self-contained and ticked here when it lands.
       off the GUI thread on refresh and after every Apply. Tests: `test_molecule_cuts.py`,
       `test_slim_library_row.py` (the widget shows the Apply as one cut and undoes it
       through the job).
-- [ ] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred
+- [x] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred
       2.1/2.2 of `plan_one_granular_mode_2026-12-02.md` (feeds carrying bytes).
       - [x] **F1. Docking on a cluster's queue.** Built as: ms_flow
         `PayloadStore.references(ids)` → `{id: (container path, n_shards, shard, row,
@@ -125,8 +125,23 @@ small, self-contained and ticked here when it lands.
         sha is computed on every submit. Tests: ms_flow `test_strata_payloads.py`
         (`test_references_read_from_a_copy_of_the_containers_with_no_catalog`), AMDockVS
         `test_dock_rows_campaign.py`.
-      - [ ] **F2. Chemistry/preparation jobs on HPC/Ray executors** still carry bytes in their
-        feeds; same move if they ever run there at scale.
+      - [x] **F2. Every job on an executor that does not see this disk.** Built as:
+        `core.payloads.far_from_disk(config)` (the job's executor has `shared` False: a queue,
+        Ray over other hosts) turns the feeds of docking (`DockingPairsInput.ligand_refs`),
+        chemistry (`_chemistry_batches`), QSAR descriptors/alerts/prediction
+        (`_iter_descriptor_batches`) and docking preparation (`_with_structures`) from bytes into
+        places (`with_places` / `with_structures(places=True)`: `[File(container), n_shards,
+        shard, row, offset, length]`); each task reads them on entry (`read_placed`, which
+        `dock_pairs` does for the queue's `dock_rows` too). A local executor still gets bytes:
+        `read_references` reads whole shards, so places would only cost there. ms_flow: Ray
+        already lands a `File` once per node; a queue's jobs now place the project's files in
+        `projects/<uid>/` once (`locations.place`, recorded in `ms_locations`, checked by size
+        per job) instead of tarring them into every job; `Flow.submit` gives the executor its
+        project. Needs the executor name in the chunk's config (`executor_name`, from
+        `Flow.submit`'s `executor=` to the source); without it a feed carries bytes as before.
+        Tests: ms_flow `test_remote.py`
+        (`test_a_project_file_goes_to_its_folder_there_once_for_every_job`), AMDockVS
+        `test_dock_rows_campaign.py` (`test_structures_sent_as_places_read_the_same_bytes_as_inline_ones`).
 - [ ] **G. Control tables review.** Keep reference/metadata in SQLite, move data out.
 - [ ] **H. Relations left out of the declared set** (docking results by site or complex,
       `complexes.activity_id`, molecule sets, P2Rank folders) + wire the orphan check into

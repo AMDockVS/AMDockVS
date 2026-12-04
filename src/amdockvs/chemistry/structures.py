@@ -11,7 +11,7 @@ from itertools import batched
 from typing import Any, Iterable
 
 from amdockvs.core.constants import SERIES_MOLECULES
-from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store, structure_payload
+from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store, structure_payload, with_places
 
 
 def mol_from_bytes(data: bytes | str | None, kind: str | None, **options: Any):
@@ -46,11 +46,13 @@ def molecule_mol(project: Any, row: Any, **options: Any):
     return mol_from_bytes(*molecule_structure(project, row), **options)
 
 
-def with_structures(project: Any, rows: Iterable[dict], *, original: bool = False):
+def with_structures(project: Any, rows: Iterable[dict], *, original: bool = False, places: bool = False):
     """A job's rows carrying the bytes they work on: `structure` and its format, `structure_kind`.
 
     The current structure, or with `original` the imported one. Rows are read a window at a time in
-    disk order (`ms_flow.payloads.with_payloads`), so a task never sees a path.
+    disk order (`ms_flow.payloads.with_payloads`), so a task never sees a path. With `places` (an
+    executor that does not see this disk, `core.payloads.far_from_disk`) `structure` says where the
+    bytes are instead, and the task reads them there (`core.payloads.read_placed`).
     """
     from ms_flow.payloads import with_payloads
 
@@ -59,6 +61,8 @@ def with_structures(project: Any, rows: Iterable[dict], *, original: bool = Fals
             imported = row.get("stored_payload_id") or row.get("current_payload_id")
             yield {**row, "structure_payload_id": imported if original else molecule_payload_id(row)}
 
+    if places:
+        return _Inline(project, with_places(project, choose(rows), "structure_payload_id", "structure", kinds=True))
     return _Inline(project, with_payloads(project, choose(rows), {"structure_payload_id": "structure"}, kinds=True))
 
 

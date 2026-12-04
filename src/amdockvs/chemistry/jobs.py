@@ -19,6 +19,7 @@ from amdockvs.chemistry.repository import (
 from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.chemistry.pipeline import STRUCTURAL_LIGAND_STEPS, describe_chemistry, normalize_steps
 from amdockvs.chemistry.structures import with_structures
+from amdockvs.core.payloads import far_from_disk
 from amdockvs.chemistry.tools.esmfold import FAST_MODEL
 from amdockvs.models import MoleculeModel, MoleculeRecord
 from amdockvs.project.strata_query import strata_pages
@@ -96,12 +97,13 @@ def _chemistry_batches(
     params,
     rows: Iterator[dict[str, Any]],
     gpu: bool = False,
+    places: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """One batch of rows = one chunk. `batched` comes from itertools: no hand-rolled accumulator
     and no duplicated final-flush block, which is where the two copies of this came from. Each row
     brings the bytes of the structure it works on, so the task opens no project file."""
     original = str(params.params.get("structure_source") or "current") == "original"
-    for batch in batched(with_structures(project_db, rows, original=original), max(1, int(params.batch_size))):
+    for batch in batched(with_structures(project_db, rows, original=original, places=places), max(1, int(params.batch_size))):
         batch_rows = list(batch)
         yield {
             "operation": params.operation,
@@ -161,8 +163,9 @@ def _iter_ligand_chemistry_batches(
     *,
     project_db,
     params: LigandChemistryJobParams,
+    places: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    for batch in _ligand_chemistry_batches(project_db=project_db, params=params):
+    for batch in _ligand_chemistry_batches(project_db=project_db, params=params, places=places):
         invalidate_ligand_preparations(project_db, batch["rows"])
         discard_structural_dockings(project_db, params, batch["rows"])
         yield batch
@@ -172,6 +175,7 @@ def _ligand_chemistry_batches(
     *,
     project_db,
     params: LigandChemistryJobParams,
+    places: bool = False,
 ) -> Iterator[dict[str, Any]]:
     return _chemistry_batches(
         project_db=project_db,
@@ -184,6 +188,7 @@ def _ligand_chemistry_batches(
         ),
         gpu=any(name == "protonate" for name, _ in normalize_steps(params.operation))
         and bool(params.params.get("gpu")),
+        places=places,
     )
 
 
@@ -191,6 +196,7 @@ def _iter_receptor_chemistry_batches(
     *,
     project_db,
     params: ReceptorChemistryJobParams,
+    places: bool = False,
 ) -> Iterator[dict[str, Any]]:
     return _chemistry_batches(
         project_db=project_db,
@@ -201,6 +207,7 @@ def _iter_receptor_chemistry_batches(
             filters=params.receptor_filters,
             batch_size=params.batch_size,
         ),
+        places=places,
     )
 
 
@@ -221,7 +228,7 @@ def ligand_chemistry_job(params: dict, config: dict | None = None) -> Iterator[d
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("ligand_chemistry_job requires project_db in config.")
-    yield from _iter_ligand_chemistry_batches(project_db=project_db, params=parsed)
+    yield from _iter_ligand_chemistry_batches(project_db=project_db, params=parsed, places=far_from_disk(config_map))
 
 
 @job(
@@ -244,6 +251,7 @@ def receptor_chemistry_job(params: dict, config: dict | None = None) -> Iterator
     yield from _iter_receptor_chemistry_batches(
         project_db=project_db,
         params=parsed,
+        places=far_from_disk(config_map),
     )
 
 

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from ms_flow.campaign import Stage, campaign
-from ms_flow.engine import File
 from ms_flow.runner import plain, unplain
 
 from amdockvs.core.jobs import configs
@@ -26,14 +25,11 @@ from amdockvs.screening.campaign import reopen_run
 
 
 def _elements(chunks: Iterable[dict], cpu: int) -> Iterator[dict]:
-    """The chunks of `docking_job` as the elements of `dock_rows`: each ligand's container a `File`
-    (what travels), and what the pairs of a chunk share (its receptor, its box) said once."""
+    """The chunks of `docking_job` as the elements of `dock_rows`: what the pairs of a chunk share
+    (its receptor, its box) said once. Each ligand's place names its container as a `File`, what
+    travels (`core.payloads.placed`)."""
     for chunk in chunks:
         pairs = [dict(pair) for pair in chunk["pairs"]]
-        for pair in pairs:
-            if pair.get("ligand") is not None:
-                path, *place = pair["ligand"]
-                pair["ligand"] = [File(str(path)), *place]
         common = {key: value for key, value in pairs[0].items()
                   if key != "ligand" and all(key in pair and pair[key] == value for pair in pairs[1:])}
         yield {**chunk, "_cpu_required": cpu, "common": common,

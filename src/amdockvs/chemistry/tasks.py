@@ -13,7 +13,7 @@ from amdockvs.chemistry.service import transform_ligand_rows, transform_receptor
 from amdockvs.chemistry.tools.esmfold import predict_structure, sequence_from_structure
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS, SERIES_AUX, SERIES_RECEPTORS
 from amdockvs.core.jobs import task
-from amdockvs.core.payloads import structure_payload
+from amdockvs.core.payloads import read_placed, structure_payload
 from amdockvs.core.rows import molecule_model_row
 from amdockvs.core.vocab import ModelSource
 
@@ -63,7 +63,7 @@ def _chemistry_graph_payload(
 def ligand_chemistry_task(payload: dict, progress_cb=None):
     result = transform_ligand_rows(
         operations=payload.get("operation") or "",
-        rows=list(payload.get("rows") or []),
+        rows=read_placed(payload.get("rows") or (), "structure"),
         params=dict(payload.get("params") or {}),
         progress_cb=progress_cb,
     )
@@ -86,7 +86,7 @@ def ligand_chemistry_task(payload: dict, progress_cb=None):
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def receptor_chemistry_task(payload: dict, progress_cb=None):
-    rows = list(payload.get("rows") or [])
+    rows = read_placed(payload.get("rows") or (), "structure")
     updates = transform_receptor_rows(
         operation=str(payload.get("operation") or ""),
         rows=rows,

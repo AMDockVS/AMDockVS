@@ -13,6 +13,7 @@ from ms_flow.engine import chain, report, task
 from ms_flow.payloads import PayloadGroup, PayloadPart, scratch_file
 
 from amdockvs.core.constants import SERIES_POSES
+from amdockvs.core.payloads import read_placed
 from amdockvs.core.paths import get_default_project_root
 from amdockvs.core.rows import interaction_rows
 from amdockvs.docking.results.tasks import detect_interactions
@@ -53,7 +54,8 @@ def dock_pairs(payload: dict, progress_cb=None):
     rigid = Path(str(payload.get("output_dir") or ".")) / "_rigid"  # meeko.dockable_ligand's copies
     with ExitStack() as scratch:
         pairs = []
-        for pair in payload.get("pairs") or ():
+        # A ligand that is a place is read from its container, sent whole where this runs.
+        for pair in read_placed(payload.get("pairs") or (), "ligand"):
             pair = dict(pair)
             ligand = pair.pop("ligand", None)
             if ligand is not None:
@@ -147,12 +149,7 @@ def dock_together(payloads: list[dict], run) -> list:
 
 def dock_rows(element: dict) -> dict:
     """A chunk of `docking_job` on a cluster's queue (`amdockvs.docking.campaign.dock_rows_campaign`):
-    what its pairs share said once (`common`), and each ligand read where its pair says it is, in
-    the payload containers sent here whole (`ms_flow.strata_payloads.read_references`)."""
-    from ms_flow.strata_payloads import read_references
-
-    pairs = [{**element["common"], **pair} for pair in element["pairs"]]
-    ligands = read_references({pair["ligand_payload_id"]: pair["ligand"] for pair in pairs if "invalid_reason" not in pair})
+    what its pairs share said once (`common`), each ligand where its pair says it is, in the payload
+    containers sent here whole (read by `dock_pairs`)."""
     chunk = {key: value for key, value in element.items() if key != "common"}
-    return dock_with_interactions({**chunk, "pairs": [
-        pair if "invalid_reason" in pair else {**pair, "ligand": ligands[pair["ligand_payload_id"]]} for pair in pairs]})
+    return dock_with_interactions({**chunk, "pairs": [{**element["common"], **pair} for pair in element["pairs"]]})

@@ -11,11 +11,13 @@ from ms_flow.runner import unplain
 
 
 def _chunks(receptor: File, out: Dir, refs: dict[int, tuple] | None = None) -> list[dict]:
+    from amdockvs.core.payloads import placed
+
     refs = refs or {}
 
     def pair(ligand_id, receptor_id):
         return {"ligand_id": ligand_id, "receptor_id": receptor_id, "ligand_payload_id": ligand_id,
-                "ligand": refs.get(ligand_id, ("/nowhere/c.arrows", 1, 0, 0, 0, 0)),
+                "ligand": placed(refs.get(ligand_id, ("/nowhere/c.arrows", 1, 0, 0, 0, 0))),
                 "receptor_path": receptor, "box_center": [1.0, 2.0, 3.0], "num_modes": 9,
                 "ligand_descriptors": {"mw": float(ligand_id)}}
     failed = {"ligand_id": 4, "receptor_id": 20, "invalid_reason": "no grid"}
@@ -30,6 +32,7 @@ def test_rows_travel_as_references_and_read_the_same_bytes_there(tmp_path, monke
 
     import amdockvs.docking.campaign as campaign
     import amdockvs.docking.tasks as tasks
+    from amdockvs.core.payloads import read_placed
     from amdockvs.project.storage import configure_strata_storage
     from payload_seed import seed_payload
 
@@ -63,7 +66,8 @@ def test_rows_travel_as_references_and_read_the_same_bytes_there(tmp_path, monke
     monkeypatch.setattr(tasks, "dock_with_interactions", lambda chunk: seen.append(chunk) or {})
     for element in elements:
         tasks.dock_rows(element)
-    ligands = [pair.get("ligand") for chunk in seen for pair in chunk["pairs"]]
+    # `dock_pairs` reads each place from the container files alone, wherever they landed.
+    ligands = [pair.get("ligand") for chunk in seen for pair in read_placed(chunk["pairs"], "ligand")]
     assert ligands == [texts[n].encode() for n in (1, 2, 3, 1, 2)] + [None]
     assert [chunk["docking_run_id"] for chunk in seen] == [7, 7, 7]
 
@@ -140,3 +144,26 @@ def test_an_offtarget_run_reaches_a_queue_once_its_reference_is_docked(tmp_path)
         pose_rank=1, score=-9.0)])
     api._check_queue(params)  # the Top-N resolves now, so the pairs can be packed
     store.dispose()
+
+
+def test_structures_sent_as_places_read_the_same_bytes_as_inline_ones(tmp_path):
+    """A chemistry/QSAR/preparation feed for a host that does not see this disk names each
+    structure's place (`with_structures(places=True)`); the task reads the same bytes there."""
+    from ms_flow.core.database.project import ProjectStore
+
+    from amdockvs.chemistry.structures import with_structures
+    from amdockvs.core.payloads import read_placed
+    from amdockvs.project.storage import configure_strata_storage
+    from payload_seed import seed_payload
+
+    store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(store)
+        rows = [{"id": n, "current_payload_id": seed_payload(store, f"MOL {n}\n", "sdf")} for n in (1, 2)]
+        inline = list(with_structures(store, [dict(row) for row in rows]))
+        placed = list(with_structures(store, [dict(row) for row in rows], places=True))
+    finally:
+        ProjectStore.clear_cached_stores()
+    assert all(isinstance(row["structure"][0], File) for row in placed)
+    assert [row["structure_kind"] for row in placed] == ["sdf", "sdf"]
+    assert [row["structure"] for row in read_placed(placed, "structure")] == [row["structure"] for row in inline]

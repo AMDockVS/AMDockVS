@@ -11,7 +11,7 @@ from typing import Any
 from amdockvs.chemistry.descriptors import calculate_alert_rows, calculate_descriptor_rows
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.core.jobs import task
-from amdockvs.core.payloads import structure_payload
+from amdockvs.core.payloads import read_placed, structure_payload
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS, PredictionValues
 from amdockvs.io.rows import identity_representations
 
@@ -38,7 +38,7 @@ def prediction_schema():
 def calculate_descriptor_batch(payload: dict):
     # The worker gets each molecule's bytes in its item and COMPUTES; it returns rows for the
     # engine-side sink to persist. It does not open a DB connection.
-    rows = calculate_descriptor_rows(list(payload.get("items") or []), fingerprint=payload.get("fp"),
+    rows = calculate_descriptor_rows(read_placed(payload.get("items") or (), "structure"), fingerprint=payload.get("fp"),
                                      rdkit2d=bool(payload.get("rdkit2d")))
     return _descriptor_graph_payload(rows)
 
@@ -53,7 +53,7 @@ _ALERT_COLUMNS = ("pains_matches",)
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_alerts_batch(payload: dict):
-    rows = calculate_alert_rows(list(payload.get("items") or []))
+    rows = calculate_alert_rows(read_placed(payload.get("items") or (), "structure"))
     return {
         "molecules": [{"id": row["id"], "pains_matches": row["pains_matches"]} for row in rows],
         "molecule_representations": [r for row in rows for r in identity_representations(row, molecule_id=row["id"])],
@@ -166,7 +166,7 @@ def predict_rows_task(payload: dict) -> dict:
     from amdockvs.chemistry.structures import mol_from_bytes
 
     ids, columns = _predict(
-        ((int(item["molecule_id"]), item) for item in payload.get("items") or ()),
+        ((int(item["molecule_id"]), item) for item in read_placed(payload.get("items") or (), "structure")),
         payload["model_path"], lambda item: mol_from_bytes(item["structure"], item.get("structure_kind")),
     )
     model_id = int(payload["model_id"])

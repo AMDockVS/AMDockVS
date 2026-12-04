@@ -20,7 +20,7 @@ from amdockvs.core.constants import (
     TABLE_DOCKING_RUNS,
     TABLE_MOLECULES,
 )
-from amdockvs.core.payloads import molecule_payload_id, payload_store
+from amdockvs.core.payloads import molecule_payload_id, payload_store, with_places
 from amdockvs.docking.preparation.state import docking_input_payload_id
 from amdockvs.binding_sites.repository import active_site, set_active
 from amdockvs.models import BindingSite, MoleculeRecord
@@ -87,18 +87,12 @@ def with_input_bytes(project_db, rows: Iterable[Mapping[str, Any]]):
     return with_payloads(project_db, keyed, {"input_payload_id": "ligand"})
 
 
-def with_input_references(project_db, rows: Iterable[Mapping[str, Any]], window: int = 512):
-    """`with_input_bytes`, but `ligand` says where the bytes are (`PayloadStore.references`: the
-    container file and the place in it) instead of holding them: for a cluster's queue, where the
-    containers travel whole and a worker reads its ligands there (`docking.tasks.dock_rows`)."""
-    from itertools import batched
-
-    store = payload_store(project_db)
+def with_input_references(project_db, rows: Iterable[Mapping[str, Any]]):
+    """`with_input_bytes`, but `ligand` says where the bytes are (`core.payloads.with_places`): for
+    an executor that does not see this disk, where the containers travel whole and a worker reads
+    its ligands there (`docking.tasks.dock_pairs`)."""
     keyed = ({**row, "input_payload_id": row.get("prepared_payload_id") or molecule_payload_id(row)} for row in rows)
-    for batch in batched(keyed, window):
-        refs = store.references([row["input_payload_id"] for row in batch if row["input_payload_id"]])
-        for row in batch:
-            yield {**row, "ligand": refs.get(int(row["input_payload_id"] or 0))}
+    return with_places(project_db, keyed, "input_payload_id", "ligand")
 
 
 def project_db_path(project_db) -> Path:

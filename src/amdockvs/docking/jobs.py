@@ -16,7 +16,7 @@ from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.tasks import dock_pairs, dock_together, dock_with_interactions
 
 from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, DEFAULT_LIGAND_BATCH_SIZE
-from amdockvs.core.payloads import payload_store
+from amdockvs.core.payloads import far_from_disk, payload_store
 from amdockvs.core.worker_io import worker_output_dir
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
@@ -363,7 +363,8 @@ def iter_docking_batches(
     keep: Callable[[Mapping[str, Any]], bool] | None = None,
     ligand_refs: bool = False,
 ) -> Iterator[dict]:
-    """`ligand_refs`: each pair's `ligand` is where its bytes are, not the bytes (a cluster's queue)."""
+    """`ligand_refs`: each pair's `ligand` is where its bytes are, not the bytes (an executor that
+    does not see this disk: `core.payloads.far_from_disk`)."""
     prep_engine = str(preparation_engine or get_docking_program(engine).preparation_engine)
     normalized_ligand_filters = dict(ligand_filters or {})
     normalized_receptor_filters = dict(receptor_filters or {})
@@ -761,7 +762,7 @@ class DockingPairsInput(InputSource):
             selected_top_n=params_map.get("selected_top_n"),
             selected_max_score=params_map.get("selected_max_score"),
             keep=(lambda pair: all(test(pair) for test in self.predicates)) if self.predicates else None,
-            ligand_refs=bool(config_map.get("ligand_refs")),
+            ligand_refs=bool(config_map.get("ligand_refs")) or far_from_disk(config_map),
         )
 
 

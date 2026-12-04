@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from amdockvs.core.payloads import read_placed
 from amdockvs.core.rows import prep_row
 from amdockvs.docking.preparation.profiles import get_preparation_profile
 
@@ -56,7 +57,7 @@ def prepare_entities(payload: dict, progress_cb=None):
     summary = profile.prepare_entities(
         entity_kind=entity_kind,
         engine=str(payload.get("engine") or "ad4"),
-        rows=list(payload.get("rows") or []),
+        rows=read_placed(payload.get("rows") or (), "structure"),
         keep_waters=bool(payload.get("keep_waters")),
         keep_cofactors=bool(payload.get("keep_cofactors")),
         ion_charges=bool(payload.get("ion_charges")),

@@ -11,7 +11,7 @@ from amdockvs.docking.preparation.tasks import prepare_entities
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY, batch_size_for
 from amdockvs.chemistry.structures import inline_records
-from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store
+from amdockvs.core.payloads import far_from_disk, inline_structure, molecule_payload_id, payload_store, placed
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.docking.repository import (
     iter_entity_rows,
@@ -148,13 +148,15 @@ def _expand_receptor_sites(project_db, rows: list[dict[str, Any]], *, family: st
     return expanded
 
 
-def _with_structures(project_db, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Each row with the bytes it is prepared from (`structure`, `structure_kind`), read in disk order."""
+def _with_structures(project_db, rows: list[dict[str, Any]], places: bool = False) -> list[dict[str, Any]]:
+    """Each row with the bytes it is prepared from (`structure`, `structure_kind`), read in disk
+    order; with `places`, where they are instead (`core.payloads.far_from_disk`)."""
     for row in rows:
         row["structure_payload_id"] = molecule_payload_id(row)
     ids = {row["structure_payload_id"] for row in rows} - {None}
     store = payload_store(project_db)
-    found, kinds = (store.get_many(ids), store.kinds(ids)) if ids else ({}, {})
+    read = (lambda ids: {pid: placed(ref) for pid, ref in store.references(ids).items()}) if places else store.get_many
+    found, kinds = (read(ids), store.kinds(ids)) if ids else ({}, {})
     inline = inline_records(project_db, [row["id"] for row in rows
                                          if row["structure_payload_id"] is None and not row.get("record")])
     for row in rows:
@@ -172,6 +174,7 @@ def _iter_preparation_batches(
     project_db,
     entity_kind: str,
     params: PreparationJobParams,
+    places: bool = False,
 ) -> Iterator[dict[str, Any]]:
     set_id = params.ligand_set_id if entity_kind == "ligand" else params.receptor_set_id
     filters = params.ligand_filters if entity_kind == "ligand" else params.receptor_filters
@@ -190,7 +193,7 @@ def _iter_preparation_batches(
         return {
             "entity_kind": entity_kind,
             "engine": params.engine,
-            "rows": _with_structures(project_db, rows),
+            "rows": _with_structures(project_db, rows, places),
             "keep_waters": bool(params.keep_waters),
             "keep_cofactors": bool(params.keep_cofactors),
             "ion_charges": bool(params.ion_charges),
@@ -226,6 +229,7 @@ def _build_preparation_chunks(
         project_db=project_db,
         entity_kind=entity_kind,
         params=parsed,
+        places=far_from_disk(config_map),
     )
 
 

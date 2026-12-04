@@ -20,6 +20,7 @@ from amdockvs.qsar.tasks import (
 )
 
 from amdockvs.chemistry.structures import with_structures
+from amdockvs.core.payloads import far_from_disk
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
@@ -171,7 +172,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     )
 
 
-def _iter_descriptor_batches(project_db, params: DescriptorJobParams) -> Iterator[dict[str, Any]]:
+def _iter_descriptor_batches(project_db, params: DescriptorJobParams, places: bool = False) -> Iterator[dict[str, Any]]:
     batch_size = max(1, int(params.batch_size))
     fp_spec = {"radius": int(params.fp_radius), "nbits": int(params.fp_nbits)} if params.compute_fingerprints else None
     spec = scope_spec(params)
@@ -184,7 +185,7 @@ def _iter_descriptor_batches(project_db, params: DescriptorJobParams) -> Iterato
         source = (dict(zip(columns, row)) for _batch, rows in batches for row in rows)
     else:
         source = strata_pages(project_db, spec, page_size=batch_size)
-    rows = with_structures(project_db, source)
+    rows = with_structures(project_db, source, places=places)
     for batch in batched(rows, batch_size):
         items = []
         for row in batch:
@@ -215,7 +216,7 @@ def calculate_molecule_descriptors_job(params: dict, config: dict | None = None)
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("calculate_molecule_descriptors_job requires project_db in config.")
-    yield from _iter_descriptor_batches(project_db, parsed)
+    yield from _iter_descriptor_batches(project_db, parsed, places=far_from_disk(config_map))
 
 
 ALERTS_GRAPH_OUTPUT = strata_graph_handler(
@@ -256,7 +257,7 @@ def calculate_molecule_alerts_job(params: dict, config: dict | None = None) -> I
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("calculate_molecule_alerts_job requires project_db in config.")
-    yield from _iter_descriptor_batches(project_db, parsed)
+    yield from _iter_descriptor_batches(project_db, parsed, places=far_from_disk(config_map))
 
 
 class TrainJobParams(BaseModel):
@@ -378,5 +379,5 @@ def predict_rows_job(params: dict, config: dict | None = None) -> Iterator[dict]
     if project_db is None:
         raise ValueError("predict_rows_job requires project_db in config.")
     model_path = worker_file(parsed.model_path)
-    for batch in _iter_descriptor_batches(project_db, parsed):
+    for batch in _iter_descriptor_batches(project_db, parsed, places=far_from_disk(config_map)):
         yield {"items": batch["items"], "model_id": parsed.model_id, "model_path": model_path}
