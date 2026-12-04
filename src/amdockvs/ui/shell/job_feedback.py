@@ -25,6 +25,9 @@ from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.view_ids import MOLECULES_VIEW_ID
 from amdockvs.ui.resources.icons import icon as load_icon
 
+# ms_flow's error for a job whose prerequisite did not complete (`Engine._on_dependency_end`).
+# ponytail: matched on its text; a structured "failed because of" field in the job detail if it changes.
+_AFTER_ENDED = re.compile(r"which this one comes after, ended as")
 
 class JobFeedbackController:
     # While a job is inserting rows: poll this often for the first fill, and stop waiting for
@@ -56,6 +59,7 @@ class JobFeedbackController:
         self._persisted_seen_failure_jobs: set[str] = set()
         self._running_jobs: set[str] = set()  # seen unfinished in this session: see `on_job_finished`
         self._pending_failure_jobs: list[str] = []
+        self._failure_box_open = False
         self._monitor_project_id: str = ""
         self.view_refresh_timer = QTimer(window)
         self.view_refresh_timer.setSingleShot(True)
@@ -324,20 +328,28 @@ class JobFeedbackController:
         return summary, "" if summary == error else error
 
     def _flush_failure_summary(self) -> None:
+        if self._failure_box_open:  # one box at a time: what failed meanwhile follows when it closes
+            return
         pending = [job_id for job_id in self._pending_failure_jobs if job_id not in self._shown_failure_jobs]
         self._pending_failure_jobs.clear()
         if not pending:
             return
+        failures = [(job_id, *self._job_failure(job_id)) for job_id in pending]
+        # A job after one that failed (a preparation's next step) or was cancelled fails too, a
+        # poll later: it is that job's failure again, not one of its own.
+        own = [failure for failure in failures if not _AFTER_ENDED.search(failure[1])]
+        skipped = len(failures) - len(own)
         lines: list[str] = []
         details: list[str] = []
-        for index, job_id in enumerate(pending[:5], start=1):
-            summary, full = self._job_failure(job_id)
+        for index, (_job_id, summary, full) in enumerate(own[:5], start=1):
             lines.append(f"{index}. {summary}")
             if full:
                 details.append(f"{index}. {full}")
-        hidden_count = max(0, len(pending) - 5)
+        hidden_count = max(0, len(own) - 5)
         if hidden_count:
             lines.append(f"... and {hidden_count} more failed job(s). Open Jobs for details.")
+        if skipped:
+            lines.append(f"{skipped} job(s) waiting for these did not run.")
         message = "\n\n".join(lines) if lines else "One or more jobs failed. Open Jobs for details."
         for job_id in pending:
             self._shown_failure_jobs.add(job_id)
@@ -350,10 +362,18 @@ class JobFeedbackController:
         # Modal on purpose: "your 8h run failed" cannot wait in a list the user may never open.
         self.post_notification("Jobs failed", message.replace("\n\n", " · "), ERROR, details="\n\n".join(details),
                                open=self.w.open_jobs_monitor)
+        if not own:  # only jobs that never ran: the failure they waited on was already told
+            return
         box = QMessageBox(QMessageBox.Icon.Warning, "Jobs Failed", message, QMessageBox.StandardButton.Ok, self.w)
         if details:  # whole, behind "Show Details": a traceback cut short tells nobody anything
             box.setDetailedText("\n\n".join(details))
-        box.exec()
+        self._failure_box_open = True
+        try:
+            box.exec()
+        finally:
+            self._failure_box_open = False
+        if self._pending_failure_jobs:
+            self.failure_summary_timer.start()
 
     def on_job_upserted(self, job_id: str, state) -> None:
         if self._is_filter_job(state):

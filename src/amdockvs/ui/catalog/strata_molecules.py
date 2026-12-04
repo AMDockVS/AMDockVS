@@ -83,10 +83,9 @@ def create_molecule_set(runtime, objects, role):
     def failed(error):
         QMessageBox.critical(None, title, str(error))
 
-    try:
-        created(create())
-    except Exception as error:
-        failed(error)
+    from amdockvs.ui.common.async_query import run_async
+
+    run_async(create, created, failed)  # members written to a sidecar and the in_set flags synced: not on the GUI thread
 
 
 class _CatalogQuery(StrataQueryBuilder):

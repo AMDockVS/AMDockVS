@@ -248,3 +248,48 @@ def test_an_unhandled_gui_exception_lands_in_the_log_with_its_traceback():
     (title, text, level), kwargs = posted[0]
     assert title == "Unexpected error: ValueError" and text == "bad cell" and level == ERROR
     assert "raise ValueError" in kwargs["details"]
+
+
+def test_a_failure_is_told_once_and_the_jobs_after_it_add_a_line(monkeypatch):
+    """A preparation step that fails fails the steps after it a poll later: one modal, not two;
+    and a failure while the box is open waits for it to close instead of stacking a second one."""
+    from amdockvs.ui.shell import job_feedback as module
+
+    shown: list[str] = []
+    feedback = module.JobFeedbackController.__new__(module.JobFeedbackController)
+    feedback._failure_box_open = False
+    feedback._pending_failure_jobs, feedback._shown_failure_jobs = [], set()
+    feedback._persisted_seen_failure_jobs, feedback._monitor_project_id = set(), ""
+    feedback.post_notification = lambda *a, **k: None
+    feedback.w = SimpleNamespace(open_jobs_monitor=lambda: None)
+    feedback.failure_summary_timer = SimpleNamespace(start=lambda: feedback._flush_failure_summary())
+    errors = {"prep": "RDKit could not embed 2 ligands",
+              "dock": "job prep, which this one comes after, ended as failed",
+              "other": "Vina crashed"}
+    feedback._job_failure = lambda job_id: (errors[job_id], "")
+
+    class Box:
+        def __init__(self, _icon, _title, text, *_args):
+            self.text = text
+
+        def setDetailedText(self, _text):
+            pass
+
+        def exec(self):
+            shown.append(self.text)
+            if len(shown) == 1:  # "other" fails while the first box is still open
+                feedback._pending_failure_jobs.append("other")
+                feedback._flush_failure_summary()
+
+    monkeypatch.setattr(module, "QMessageBox", type("QMessageBox", (Box,), {
+        "Icon": SimpleNamespace(Warning=0), "StandardButton": SimpleNamespace(Ok=0)}))
+
+    feedback._pending_failure_jobs[:] = ["prep", "dock"]
+    feedback._flush_failure_summary()
+    assert shown == ["1. RDKit could not embed 2 ligands\n\n1 job(s) waiting for these did not run.",
+                     "1. Vina crashed"]
+
+    feedback._pending_failure_jobs[:] = ["dock2"]  # the dependent alone, a poll later: no modal
+    errors["dock2"] = errors["dock"]
+    feedback._flush_failure_summary()
+    assert len(shown) == 2
