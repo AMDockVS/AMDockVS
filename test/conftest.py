@@ -111,6 +111,18 @@ def _shut_down_runtimes():
     _made.clear()
 
 
+@pytest.fixture(autouse=True)
+def _default_views_open_at_once(monkeypatch):
+    """The window reads what a project holds off the GUI thread before opening its tabs; tests
+    look at the tabs right after building it, so here the read is inline."""
+    import sys
+
+    module = sys.modules.get("amdockvs.ui.main_window")  # a test that builds a window imported it
+    if module is not None:
+        monkeypatch.setattr(module.AMDockVSMainWindow, "_open_default_views",
+                            lambda self: self._open_views_for(self._project_contents()))
+
+
 @pytest.fixture
 def inline_engine(monkeypatch):
     """The engine in this process, not in ms_flow's child: for a test that patches or records

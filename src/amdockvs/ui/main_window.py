@@ -275,10 +275,14 @@ class AMDockVSMainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
 
     def _open_default_views(self) -> None:
-        """Open the available catalogs and prefer results, then the library."""
+        """Open the available catalogs and prefer results, then the library. What the project
+        holds is read off the GUI thread: on a large project those reads are what opening waited on."""
+        run_async(self._project_contents, self._open_views_for, owner=self,
+                  on_error=lambda _exc: self._open_views_for(({RECEPTOR_VIEW_ID: True, LIGANDS_VIEW_ID: True}, False)))
+
+    def _project_contents(self) -> tuple[dict[str, bool], bool]:
         # Activity opens on its own measurements, not on the models: the data a model is trained
         # against is there before any model exists, and is what you go back to between models.
-        # open_view() only returns the tab if it already exists; opening is open_or_focus_view().
         has_data = {  # in tab-bar order
             RECEPTOR_VIEW_ID: self.runtime.molecules.has_receptors(),
             LIGANDS_VIEW_ID: True,  # the library is the ligand store, present or empty
@@ -286,7 +290,11 @@ class AMDockVSMainWindow(QMainWindow):
             QSAR_ANALYSIS_VIEW_ID: bool(self.runtime.qsar.list_models()),
             COMPLEXES_VIEW_ID: self.runtime.docking.has_results(),
         }
-        stocked = self.runtime.molecules.has_ligands()
+        return has_data, self.runtime.molecules.has_ligands()
+
+    def _open_views_for(self, contents: tuple[dict[str, bool], bool]) -> None:
+        # open_view() only returns the tab if it already exists; opening is open_or_focus_view().
+        has_data, stocked = contents
         if not stocked and not any(p for view_id, p in has_data.items() if view_id != LIGANDS_VIEW_ID):
             # An empty project still opens the receptor catalog: its Import button is where it starts.
             has_data[RECEPTOR_VIEW_ID] = True

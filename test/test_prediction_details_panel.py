@@ -73,6 +73,7 @@ def prediction_scene(tmp_path, monkeypatch):
                     payload = seed_payload(store, PDB, "pdb")
                     strata_update_molecule(store, sequence_id, current_payload_id=payload, has_3d=True)
                     strata_add(store, MoleculeModel(molecule_id=sequence_id, payload_id=payload, source="esmfold"))
+                window.job_submitted.emit("Prediction", "prediction")  # what runtime.submit_job tells the window
                 window.monitor_bridge.job_finished.emit("prediction", status)
                 return payload
 

@@ -73,6 +73,8 @@ def catalog_scene(request, tmp_path, monkeypatch):
             feedback._report_import_summary = lambda: None
             feedback._running_jobs = set()
             feedback._filter_job_ids = set()
+            feedback._views_stale = False
+            feedback.finished_timer = SimpleNamespace(start=lambda: feedback._after_jobs_finished())
             window.show()
             app.processEvents()
             view.table.view.selectRow(1)
@@ -90,6 +92,7 @@ def catalog_scene(request, tmp_path, monkeypatch):
                     current_payload_id=payload,
                     has_3d=True,
                 )
+                feedback._running_jobs.add("prediction")  # seen running in this session
                 feedback.on_job_finished("prediction", "completed")
                 return payload
 

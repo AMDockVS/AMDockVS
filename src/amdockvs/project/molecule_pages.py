@@ -31,6 +31,7 @@ class MoleculePageIndex:
         self.store, self.filters = store, filters
         self.roles = active_role_overrides(store.db)
         self.shard_counts: dict[tuple[int, int], int] = {}
+        self._keeps: dict[tuple, bool] = {}
 
     @classmethod
     def open(cls, project, filters):
@@ -152,14 +153,27 @@ class MoleculePageIndex:
         return base_count + added
 
     def _count(self, facets) -> int:
-        return sum(count for mask, usage, excluded, count in facets if all(
+        # Called once per shard (hundreds of thousands on a big library) from a reader thread that
+        # shares the GIL with the GUI: the few distinct facets are judged once each.
+        keep, total = self._keeps, 0
+        for mask, usage, excluded, count in facets:
+            key = (mask, usage, excluded)
+            matches = keep.get(key)
+            if matches is None:
+                matches = keep[key] = self._matches(*key)
+            if matches:
+                total += count
+        return total
+
+    def _matches(self, mask, usage, excluded) -> bool:
+        return all(
             value == expected for field, value in (
                 ("is_ligand", bool(mask & ROLE_LIGAND)),
                 ("is_receptor", bool(mask & ROLE_RECEPTOR)),
                 ("usage_class", usage),
                 ("excluded", excluded),
             ) if (expected := self.filters.get(field)) is not None
-        ))
+        )
 
     def _filtered(self, sources, columns=None, overlays=None):
         if overlays is None:

@@ -65,10 +65,18 @@ class JobFeedbackController:
         self.failure_summary_timer.setSingleShot(True)
         self.failure_summary_timer.setInterval(300)
         self.failure_summary_timer.timeout.connect(self._flush_failure_summary)
+        # Jobs that end in one poll (every finished job of the project's history on its first
+        # snapshot, a chain's steps) refresh the views once, not once each.
+        self._views_stale = False
+        self.finished_timer = QTimer(window)
+        self.finished_timer.setSingleShot(True)
+        self.finished_timer.setInterval(0)
+        self.finished_timer.timeout.connect(self._after_jobs_finished)
 
     def stop_timers(self) -> None:
         self.view_refresh_timer.stop()
         self.failure_summary_timer.stop()
+        self.finished_timer.stop()
 
     # -- notifications -------------------------------------------------------------
 
@@ -199,6 +207,8 @@ class JobFeedbackController:
         )
         # Show its progress bar now instead of waiting for the monitor's idle poll.
         self.w.monitor_bridge.request_refresh()
+        if _job_id:  # one that ends before the next poll sees it running still refreshes the views
+            self._running_jobs.add(str(_job_id))
 
     def _jobs_surfaces_open(self) -> bool:
         # The status-bar indicator steps aside only while the Jobs window is on screen, so
@@ -355,13 +365,13 @@ class JobFeedbackController:
         if status == "interrupted" and job_id in self._running_jobs:  # not one an earlier session left
             self.post_notification("Job interrupted", "Its process ended. Double-click to resume it.", WARNING,
                                    open=self.w._offer_resume)
+        # One that ended before this session (the first snapshot lists them all) changed nothing
+        # the views did not already read when they opened.
+        if job_id in self._running_jobs and job_id not in self._filter_job_ids:
+            self._views_stale = True
         self._running_jobs.discard(job_id)
-        if job_id not in self._filter_job_ids:
-            self.w.views.refresh_open_views_once()
-            self.w.views.sync_catalog_availability()
-            self.w.diagram_dock.reload()  # a diagram job may have just cached the selected pose's model
-            self._report_import_summary()
         self._filter_job_ids.discard(job_id)
+        self.finished_timer.start()
         normalized_job_id = str(job_id or "").strip()
         if (
                 str(status or "").strip().lower() not in ("failed", "completed_with_errors")
@@ -375,6 +385,14 @@ class JobFeedbackController:
             self._pending_failure_jobs.append(normalized_job_id)
         if not self.failure_summary_timer.isActive():
             self.failure_summary_timer.start()
+
+    def _after_jobs_finished(self) -> None:
+        if self._views_stale:
+            self._views_stale = False
+            self.w.views.refresh_open_views_once()
+            self.w.views.sync_catalog_availability()
+            self.w.diagram_dock.reload()  # a diagram job may have just cached the selected pose's model
+        self._report_import_summary()
 
     def _report_import_summary(self) -> None:
         """Surface per-molecule import accounting the workers drop as filesystem tallies (loky
