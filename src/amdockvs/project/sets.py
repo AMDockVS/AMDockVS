@@ -62,8 +62,8 @@ def _sync_molecule_in_set_flags(project_db, molecule_ids: Iterable[int | str]) -
     affected_ids = _normalize_ids(molecule_ids)
     if not affected_ids:
         return
-    all_members = MoleculeSetStore(project_db).all_member_ids()
-    patches = [{"id": mid, "in_set": (mid in all_members)} for mid in affected_ids]
+    members = MoleculeSetStore(project_db).members_among(affected_ids)
+    patches = [{"id": mid, "in_set": (mid in members)} for mid in affected_ids]
     StrataMoleculeStore(project_db).update(patches)
 
 
@@ -129,6 +129,15 @@ def create_snapshot_set(
 ) -> SetRef:
     ref = create_set(project_db, entity_kind=entity_kind, name=name, kind=kind, is_snapshot=True, metadata=metadata)
     return replace_set_items(project_db, ref, entity_kind=entity_kind, entity_ids=entity_ids)
+
+
+def delete_molecule_set(project_db, set_ref: SetRef | MoleculeSetRef | int) -> None:
+    """The set's header and members gone; its molecules stay, `in_set` only where no other set holds them."""
+    set_id = int(set_ref.id if hasattr(set_ref, "id") else set_ref)
+    store = MoleculeSetStore(project_db)
+    members = store.members(set_id)
+    store.delete(set_id)
+    _sync_molecule_in_set_flags(project_db, members)
 
 
 def list_set_ids(project_db, set_ref: SetRef | MoleculeSetRef | ComplexSetRef | int) -> list[int]:
@@ -224,6 +233,7 @@ __all__ = [
     "create_complex_snapshot_set",
     "create_molecule_set",
     "create_molecule_snapshot_set",
+    "delete_molecule_set",
     "get_complex_set",
     "get_molecule_set",
     "list_complex_set_ids",

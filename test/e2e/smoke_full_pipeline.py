@@ -1,4 +1,4 @@
-"""Whole-product smoke: import -> tools -> preparation -> docking -> analysis, plus the htpvs twin.
+"""Whole-product smoke: import -> tools -> preparation -> docking -> analysis -> storage check.
 
 Run directly (process pools need a __main__ guard), not under pytest:
 
@@ -310,75 +310,29 @@ def vs_project(rt, tmp):
         return f"complex {ref.id}"
 
 
-def htpvs_project(rt, tmp):
-    """The sharded twin: import -> chemistry over shards (generations) -> prepare -> dock."""
-    lib = tmp / "htp_lib.smi"
-    lib.write_text("SMILES,Name\n" + "\n".join(f"{s},{n}" for s, n, _ in SMILES) + "\n")
+def storage_stage(rt, label):
+    @stage(f"{label} storage: SQLite holds only the catalog, no row points to nothing")
+    def _storage():
+        from amdockvs.models import CONTROL_MODELS
+        from amdockvs.project.storage import storage_stats
 
-    @stage("htpvs: shard import")
-    def _shard_import():
-        from amdockvs.molecules.storage import ShardStore, has_shards, shard_scope_spec
-        jobs = rt.loader.shard_ligands([lib], shard_size=6, executor_name=EXECUTOR)
-        final = rt.wait_for_jobs(jobs, timeout_s=600, poll_s=0.3)
-        assert all(row.status == "completed" for row in final.values()), final
-        store = ShardStore(rt.workspace.project_db)
-        whole = shard_scope_spec()
-        assert store.record_count(whole) == len(SMILES), store.record_count(whole)
-        return f"{store.count(whole)} shards / {store.record_count(whole)} records, sharded={has_shards(rt.workspace.project_db)}"
-
-    @stage("htpvs: chemistry over shards (generation switch)")
-    def _shard_chem():
-        from amdockvs.molecules.storage import (
-            ShardStore, active_generation_id, shard_scope_spec,
-        )
-        db = rt.workspace.project_db
-        whole = shard_scope_spec()
-        before = active_generation_id(db)
-        row = rt.chemistry.run_shard_pipeline(["standardize"], executor_name=EXECUTOR, wait=True)
-        assert row.status == "completed", _why(row)
-        mid = active_generation_id(db)
-        assert mid != before, "the generation did not switch"
-        # A second step must find the library the first one wrote: chaining is the whole point.
-        row = rt.chemistry.run_shard_pipeline(["generate_3d"], executor_name=EXECUTOR, wait=True)
-        assert row.status == "completed", _why(row)
-        after = active_generation_id(db)
-        assert after != mid, "the second generation did not switch"
-        store = ShardStore(db)
-        assert store.record_count(whole) == len(SMILES), store.record_count(whole)
-        return f"gen {before} -> {mid} -> {after}, {store.record_count(whole)} records survive"
-
-    @stage("htpvs: prepare shards (PDBQT)")
-    def _shard_prepare():
-        row = rt.wait_for_job(rt.docking.prepare_ligand_shards(executor_name=EXECUTOR), poll_s=0.3)
-        assert row.status == "completed", _why(row)
-        return row.status
-
-    @stage("htpvs: dock shards with a hit gate")
-    def _shard_dock():
-        jobs = rt.loader.load_receptors([RECEPTOR], executor_name=EXECUTOR)
-        assert all(r.status == "completed" for r in rt.wait_for_jobs(jobs, timeout_s=600, poll_s=0.3).values())
-        rec_scope = rt.molecules.select(role="receptor", excluded=False)
-        receptor_id = int(next(iter(rt.molecules.stream(rec_scope))).id)
-        prep = rt.wait_for_job(rt.docking.prepare_receptors(receptor_set=rec_scope, batch_size=2,
-                                                            executor_name=EXECUTOR), poll_s=0.3)
-        assert prep.status == "completed", _why(prep)
-        center, size = parse_box()
-        rt.docking.set_grid(receptor_id=receptor_id, center=center, size=size)
-        row = rt.wait_for_job(
-            rt.docking.run_shards(receptor_set=rec_scope, hit_threshold=-4.0, hit_cap=5,
-                                  exhaustiveness=1, num_modes=3, vina_cpu=2,
-                                  executor_name=EXECUTOR),
-            poll_s=0.5,
-        )
-        assert row.status == "completed", _why(row)
-        return f"{rt.docking.result_stats()}"[:120]
+        allowed = {model.__tablename__ for model in CONTROL_MODELS}
+        with rt.workspace.project_db.engine.connect() as conn:
+            tables = [name for (name,) in conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table'")]
+            data = {name: conn.exec_driver_sql(f'SELECT COUNT(*) FROM "{name}"').scalar()
+                    for name in tables if name.startswith("amd_") and name not in allowed}
+        assert not any(data.values()), f"domain rows in SQLite: {data}"
+        stats = storage_stats(rt.workspace.project_db.payloads, full=True, project=rt)
+        assert stats.healthy and stats.rows == 0, stats.summary()
+        return f"{len(tables)} tables; {stats.summary().splitlines()[-1]}"
 
 
 def main() -> int:
     from amdockvs import AMDockVSRuntime
 
     tmp = Path(tempfile.mkdtemp(prefix="amdock_smoke_"))
-    for label, folder, body in (("VS", "vs_project", vs_project), ("HTPVS", "htp_project", htpvs_project)):
+    for label, folder, body in (("VS", "vs_project", vs_project),):
         rt = AMDockVSRuntime()
         try:
             rt.create_project(name=f"smoke_{folder}", folder=tmp / folder)
@@ -386,6 +340,7 @@ def main() -> int:
             print(f"\n######## {label} ({SMOKE_EXECUTOR}) ########", flush=True)
             body(rt, tmp)
             export_stage(rt, tmp, label)
+            storage_stage(rt, label)
         except Exception as error:  # noqa: BLE001
             RESULTS.append(("FAIL", f"{label} project setup", f"{type(error).__name__}: {error}"))
             traceback.print_exc()

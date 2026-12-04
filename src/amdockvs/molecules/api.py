@@ -29,6 +29,7 @@ from amdockvs.molecules.scopes import MoleculeScope, as_molecule_scope, is_molec
 from amdockvs.project.sets import (
     MoleculeSetRef,
     create_molecule_snapshot_set,
+    delete_molecule_set,
     get_molecule_set,
     molecule_set_spec,
     prepared_molecules_spec,
@@ -262,6 +263,10 @@ class MoleculeAPI:
         if record is None:
             raise ValueError(f"Molecule set {set_id} does not exist.")
         return MoleculeSetRef(id=set_id, kind="snapshot")
+
+    def delete_set(self, source: MoleculeSetRef | SetRecord | int) -> None:
+        """Delete a molecule set; its molecules stay."""
+        delete_molecule_set(self.runtime.workspace.project_db, self.resolve_set(source))
 
     def sync_set_membership(self) -> None:
         self.runtime._require_active_project()

@@ -2563,6 +2563,22 @@ class MoleculeSetStore:
             out.update(int(x) for x in read_entity_set(self.db, self._set_key(sid)).tolist())
         return out
 
+    def members_among(self, entity_ids: Iterable[int]) -> set[int]:
+        """Which of `entity_ids` some set holds: each sidecar searched, none turned into Python ints."""
+        wanted = np.asarray(sorted({int(x) for x in entity_ids}), dtype=np.uint64)
+        found = np.zeros(len(wanted), dtype=bool)
+        for sid in self._set_ids():
+            if found.all():
+                break
+            found |= np.isin(wanted, read_entity_set(self.db, self._set_key(sid)), assume_unique=True)
+        return {int(x) for x in wanted[found]}
+
+    def _set_ids(self) -> list[int]:
+        from amdockvs.models import MoleculeSet
+
+        with self.db.get_session() as session:
+            return [int(r) for r in session.exec(select(MoleculeSet.id)).all() if r is not None]
+
     def add(self, set_id: int, entity_ids: Iterable[int]) -> int:
         return add_to_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
 
