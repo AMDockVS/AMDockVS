@@ -76,7 +76,6 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         layout = [(ids[0], 0, True), (ids[1], 0, False), (ids[2], 1, True), (ids[3], 1, False)]
         run_id = runtime.diversity.save_clustering_result(
             points=[(float(i), 0.0, mid, cid, rep) for i, (mid, cid, rep) in enumerate(layout)],
-            cluster_stats=[{"cluster_id": 0, "size": 2, "tightness": 0.0}, {"cluster_id": 1, "size": 2, "tightness": 0.0}],
             evr=[0.5, 0.2], method="bitbirch", threshold=0.35, scope_label="All ligands",
         )
 

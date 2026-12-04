@@ -62,4 +62,6 @@ class ClusteringRun(SQLModel, table=True):
     snapshot_path: str = Field(default="")   # Arrow IPC snapshot / Strata path
     output_collection_id: int | None = Field(default=None, foreign_key=f"{TABLE_COLLECTIONS}.id", index=True)
     evr: list = Field(default_factory=list, sa_type=JSON)           # [pc1_var, pc2_var] for axis labels
-    cluster_stats: list = Field(default_factory=list, sa_type=JSON)  # [{cluster_id, size, tightness}]
+    # ponytail: no longer written (sizes come from the run's Strata rows); kept so a project made
+    # before inserts into its NOT NULL column.
+    cluster_stats: list = Field(default_factory=list, sa_type=JSON)

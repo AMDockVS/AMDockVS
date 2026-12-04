@@ -142,7 +142,21 @@ small, self-contained and ticked here when it lands.
         Tests: ms_flow `test_remote.py`
         (`test_a_project_file_goes_to_its_folder_there_once_for_every_job`), AMDockVS
         `test_dock_rows_campaign.py` (`test_structures_sent_as_places_read_the_same_bytes_as_inline_ones`).
-- [ ] **G. Control tables review.** Keep reference/metadata in SQLite, move data out.
+- [x] **G. Control tables review.** Keep reference/metadata in SQLite, move data out.
+      Built as: a new project's SQLite holds the six `CONTROL_MODELS` (`amd_codes`,
+      `amd_import_batches`, `amd_docking_runs`, `amd_qsar_models`, `amd_clustering_runs`,
+      `amd_molecule_sets`: one row per vocabulary entry, batch, run, model or set) and ms_flow's
+      own catalog (`ms_collections`/`_versions`, `ms_containers`, `ms_payloads`, `ms_relations`,
+      `ms_locations`, `ms_artifacts`, `ms_project_meta`); every other model is a Strata
+      collection. Their JSON columns are small (a protocol, a model's scalar metrics, an import's
+      `extra`, two variance ratios) except `amd_clustering_runs.cluster_stats`, one entry per
+      cluster (100k+ for a BitBIRCH of a large library): no longer written,
+      `load_clustering_result` derives the sizes from the run's Strata rows (the per-cluster
+      tightness was always 0.0 there). The column stays so older projects insert into it.
+      Left as it is: `ms_payloads` has one pointer row per payload (structures, preps, poses),
+      millions in a big project — a reference index by definition, and ms_flow's (it keeps its
+      three storage modes); revisit in ms_flow if its size or insert rate ever shows up in a
+      profile. Test: `test_clusters_view.py`.
 - [ ] **H. Relations left out of the declared set** (docking results by site or complex,
       `complexes.activity_id`, molecule sets, P2Rank folders) + wire the orphan check into
       the UI storage check.

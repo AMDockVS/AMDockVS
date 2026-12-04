@@ -454,21 +454,16 @@ class DiversityAPI:
             n_molecules = int(len(frame))
             n_clusters = int(frame["cluster_id"].nunique()) if n_molecules else 0
             n_reps = int(frame["is_centroid"].sum()) if n_molecules else 0
-            cluster_stats = [
-                {"cluster_id": int(cid), "size": int(size), "tightness": 0.0}
-                for cid, size in frame.groupby("cluster_id").size().items()
-            ]
             # Empty when the sidecar predates it: "not recorded", never a made-up 0.0%.
             evr = [float(value) for value in frame.attrs.get("evr") or []]
         else:  # sidecar missing (e.g. write failed) → counts-only summary, no graph
             n_molecules = n_clusters = n_reps = 0
-            cluster_stats = []
             evr = []
         row = ClusteringRun(
             run_id=cluster_run_id, method=str(method), threshold=float(threshold),
             scope_label=str(scope_label), fp_radius=int(fp_radius), fp_nbits=int(fp_nbits),
             n_molecules=n_molecules, n_clusters=n_clusters, n_reps=n_reps,
-            snapshot_path="", evr=evr, cluster_stats=cluster_stats,
+            snapshot_path="", evr=evr,
         )
         with self.runtime.workspace.project_db.get_session() as session:
             session.add(row)
@@ -659,7 +654,6 @@ class DiversityAPI:
         self,
         *,
         points: Iterable[tuple],
-        cluster_stats: list[dict[str, Any]],
         evr: Iterable[float],
         method: str,
         threshold: float,
@@ -688,9 +682,9 @@ class DiversityAPI:
             run_id=run_id, method=str(method), threshold=float(threshold), scope_label=str(scope_label),
             fp_radius=int(fp_radius), fp_nbits=int(fp_nbits),
             n_molecules=int(n_molecules if n_molecules is not None else len(frame)),
-            n_clusters=int(n_clusters if n_clusters is not None else len(cluster_stats or [])),
+            n_clusters=int(n_clusters if n_clusters is not None else frame["cluster_id"].nunique()),
             n_reps=int(n_reps if n_reps is not None else (frame["is_centroid"].sum() if len(frame) else 0)),
-            evr=list(evr or [0.0, 0.0]), cluster_stats=list(cluster_stats or []),
+            evr=list(evr or [0.0, 0.0]),
         )
         with self.runtime.workspace.project_db.get_session() as session:
             session.add(row)
@@ -728,7 +722,10 @@ class DiversityAPI:
             # Runs registered before the variance was kept stored exactly [0.0, 0.0]; no real
             # projection explains nothing on both axes, so that reads as "not recorded".
             "n_reps": row.n_reps, "evr": list(row.evr) if any(row.evr or []) else [],
-            "cluster_stats": list(row.cluster_stats or []), "points": frame.to_dict("records"),
+            # Sizes from the run's own rows: one per cluster is data, not a catalog row's.
+            "cluster_stats": [{"cluster_id": int(cid), "size": int(size)}
+                              for cid, size in frame.groupby("cluster_id").size().items()],
+            "points": frame.to_dict("records"),
         }
 
     def delete_clustering_result(self, run_id: str) -> None:
