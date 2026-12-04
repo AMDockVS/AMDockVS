@@ -68,7 +68,7 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
     check, repair, compact = QPushButton("Check"), QPushButton("Repair"), QPushButton("Compact")
     repair.setToolTip("Delete structures no row points to any more, empty volumes and orphan files. Not while jobs run.")
     transport = QPushButton("Clear queue files")
-    transport.setToolTip("Delete the ligands packed for a cluster's queue. A canceled or failed docking there can "
+    transport.setToolTip("Delete the plans of the dockings sent to a cluster's queue. A canceled or failed docking there can "
                          "no longer be resumed; dock it again and what is docked is skipped. Not while jobs run.")
     buttons = (check, repair, compact, transport)
     for button in buttons:  # equal shares of the full width: both edges line up with the rows above

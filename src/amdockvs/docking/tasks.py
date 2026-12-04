@@ -9,7 +9,6 @@ from __future__ import annotations
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
-from ms_flow.core.data.shard import PartWriter, PayloadKind, Serializer, Shard
 from ms_flow.engine import chain, report, task
 from ms_flow.payloads import PayloadGroup, PayloadPart, scratch_file
 
@@ -146,46 +145,14 @@ def dock_together(payloads: list[dict], run) -> list:
     return parts
 
 
-@task()
-def pack_transport(payload: dict, progress_cb=None) -> dict:
-    """One transport shard of a run over rows (`amdockvs.docking.campaign.PackRowsJobSpec`): its
-    ligands, in the order planned, written under `folder` and named by the sha256 of the file, so
-    the same ligands make the same file. {"index", "path", "sha"}; nothing for an empty chunk."""
-    import hashlib
-    from uuid import uuid4
-
-    from ms_flow.core.data import container
-
-    from amdockvs.io.shards import SHARD_SUFFIX
-
-    records = payload.get("records") or []
-    if not records:
-        return {}
-    folder = Path(payload["folder"])
-    folder.mkdir(parents=True, exist_ok=True)
-    with PartWriter(folder / f".packing-{uuid4().hex}{SHARD_SUFFIX}", kind=PayloadKind.GENERIC_BYTES,
-                    serializer=Serializer.RAW) as writer:
-        for ligand_id, data in records:
-            writer.add(int(ligand_id), bytes(data))
-    digest = hashlib.sha256()
-    with open(writer.path, "rb") as file:
-        for block in iter(lambda: file.read(1 << 20), b""):
-            digest.update(block)
-    sha = digest.hexdigest()
-    path = folder / f"{sha[:16]}{SHARD_SUFFIX}"  # a name; the manifest's `digests` keep the whole sha
-    container.move(writer.path, path)  # its index goes with it
-    return {"index": int(payload["index"]), "path": str(path), "sha": sha}
-
-
 def dock_rows(element: dict) -> dict:
     """A chunk of `docking_job` on a cluster's queue (`amdockvs.docking.campaign.dock_rows_campaign`):
-    what its pairs share said once (`common`), and their ligands read from the transport shard
-    they travelled in (`ligands`: one or more, as a chunk may begin in one and end in another)."""
-    ligands = {}
-    for path in element["ligands"]:
-        with Shard.open(path) as shard:
-            ligands.update((record.id, bytes(record.view())) for record in shard)
+    what its pairs share said once (`common`), and each ligand read where its pair says it is, in
+    the payload containers sent here whole (`ms_flow.strata_payloads.read_references`)."""
+    from ms_flow.strata_payloads import read_references
+
     pairs = [{**element["common"], **pair} for pair in element["pairs"]]
-    chunk = {key: value for key, value in element.items() if key not in ("ligands", "common")}
+    ligands = read_references({pair["ligand_payload_id"]: pair["ligand"] for pair in pairs if "invalid_reason" not in pair})
+    chunk = {key: value for key, value in element.items() if key != "common"}
     return dock_with_interactions({**chunk, "pairs": [
-        pair if "invalid_reason" in pair else {**pair, "ligand": ligands[pair["ligand_id"]]} for pair in pairs]})
+        pair if "invalid_reason" in pair else {**pair, "ligand": ligands[pair["ligand_payload_id"]]} for pair in pairs]})

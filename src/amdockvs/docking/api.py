@@ -53,6 +53,7 @@ from amdockvs.docking.jobs import (
     count_pending_redocking_pairs,
     screening_input_keys,
     DockingJobParams,
+    DockingJobSpec,
     RedockingJobParams,
     docking_job,
     redocking_job,
@@ -67,8 +68,7 @@ from amdockvs.docking.rescore_jobs import RescoreJobParams, rescore_job
 from amdockvs.docking.rerun import (
     check_protocol_conflict, clear_previous_docking, resolved_protocol, stored_protocol_hash)
 from amdockvs.docking.campaign import (
-    dock_rows_campaign, drop_transport, pack_params, pack_rows_job,
-    packed_manifest, transport_folder,
+    dock_rows_campaign, pack_rows, transport_folder,
 )
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
@@ -1157,15 +1157,12 @@ class DockingAPI:
         if reset_results:
             clear_previous_docking(project_db, program=program_spec)
         values = params.model_dump(mode="python")
-        # Packed by workers; the campaign is submitted once its manifest exists.
-        packing = pack_params(values, transport_folder(project_db), cpu=cpu)
-        job_id = self.runtime.submit_job(pack_rows_job, params=packing, executor_name=DEFAULT_LOCAL_CPU_EXECUTOR)
-        status = self.runtime.wait_for_job(job_id, poll_s=0.1)
-        if not str(status.status).lower().endswith("completed"):
-            raise RuntimeError(f"Packing the run for the queue ended {status.status}: {status.error or ''}")
-        manifest = packed_manifest(packing)
+        # Planned here, no bytes read: each ligand is where it is, and its container travels whole.
+        config = {"project_db": project_db, "ligand_refs": True,
+                  "project_resources": self.runtime.workspace.get_project_resource_map()}
+        manifest = pack_rows(DockingJobSpec.build_chunks(values, config), transport_folder(project_db), cpu=cpu)
         if not json.loads(manifest.read_text(encoding="utf-8"))["elements"]:
-            drop_transport(manifest)
+            manifest.unlink(missing_ok=True)
             raise RuntimeError("Nothing to dock: every pair in scope already has a result.")
         return self.runtime.submit_campaign(dock_rows_campaign, params={**values, "elements": str(manifest)},
                                             executor_name=executor_name)

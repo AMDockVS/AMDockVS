@@ -112,6 +112,21 @@ small, self-contained and ticked here when it lands.
       through the job).
 - [ ] **F. HPC: containers travel, the runner distributes ids.** Replaces the deferred
       2.1/2.2 of `plan_one_granular_mode_2026-12-02.md` (feeds carrying bytes).
+      - [x] **F1. Docking on a cluster's queue.** Built as: ms_flow
+        `PayloadStore.references(ids)` → `{id: (container path, n_shards, shard, row,
+        offset, length)}` and `strata_payloads.read_references(refs)` that reads them from the
+        container files alone (no catalog, no project.db: a copy on the host is enough).
+        `_run_rows_on_queue` plans the chunks in process with `ligand_refs=True`
+        (`repository.with_input_references`: no bytes read); `campaign.pack_rows` turns each
+        ligand's container into a `File`, so ms_flow `carry()` sends it whole and once
+        (`ms_locations`) and the host reads its ligands by place (`tasks.dock_rows`). Gone:
+        transport shards, the pack job, `pack_transport`, digests (ms_flow hashes what it
+        sends). Costs: a shipped container is sealed; one that grew is sent again whole; its
+        sha is computed on every submit. Tests: ms_flow `test_strata_payloads.py`
+        (`test_references_read_from_a_copy_of_the_containers_with_no_catalog`), AMDockVS
+        `test_dock_rows_campaign.py`.
+      - [ ] **F2. Chemistry/preparation jobs on HPC/Ray executors** still carry bytes in their
+        feeds; same move if they ever run there at scale.
 - [ ] **G. Control tables review.** Keep reference/metadata in SQLite, move data out.
 - [ ] **H. Relations left out of the declared set** (docking results by site or complex,
       `complexes.activity_id`, molecule sets, P2Rank folders) + wire the orphan check into

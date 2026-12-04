@@ -47,6 +47,7 @@ from amdockvs.docking.repository import (
     list_entity_rows,
     resolve_docking_output_dir,
     with_input_bytes,
+    with_input_references,
     with_input_files,
 )
 from amdockvs.docking.results.repository import (
@@ -360,7 +361,9 @@ def iter_docking_batches(
     selected_top_n: int | None = None,
     selected_max_score: float | None = None,
     keep: Callable[[Mapping[str, Any]], bool] | None = None,
+    ligand_refs: bool = False,
 ) -> Iterator[dict]:
+    """`ligand_refs`: each pair's `ligand` is where its bytes are, not the bytes (a cluster's queue)."""
     prep_engine = str(preparation_engine or get_docking_program(engine).preparation_engine)
     normalized_ligand_filters = dict(ligand_filters or {})
     normalized_receptor_filters = dict(receptor_filters or {})
@@ -469,7 +472,7 @@ def iter_docking_batches(
                 protocol_hash=protocol_hash or None,
                 input_keys=input_keys.get((receptor_id, site_id), []),
             )
-        return with_input_bytes(project_db, iter_entity_rows(
+        return (with_input_references if ligand_refs else with_input_bytes)(project_db, iter_entity_rows(
             project_db,
             entity_kind="ligand",
             engine=prep_engine,
@@ -758,6 +761,7 @@ class DockingPairsInput(InputSource):
             selected_top_n=params_map.get("selected_top_n"),
             selected_max_score=params_map.get("selected_max_score"),
             keep=(lambda pair: all(test(pair) for test in self.predicates)) if self.predicates else None,
+            ligand_refs=bool(config_map.get("ligand_refs")),
         )
 
 

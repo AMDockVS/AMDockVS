@@ -87,6 +87,20 @@ def with_input_bytes(project_db, rows: Iterable[Mapping[str, Any]]):
     return with_payloads(project_db, keyed, {"input_payload_id": "ligand"})
 
 
+def with_input_references(project_db, rows: Iterable[Mapping[str, Any]], window: int = 512):
+    """`with_input_bytes`, but `ligand` says where the bytes are (`PayloadStore.references`: the
+    container file and the place in it) instead of holding them: for a cluster's queue, where the
+    containers travel whole and a worker reads its ligands there (`docking.tasks.dock_rows`)."""
+    from itertools import batched
+
+    store = payload_store(project_db)
+    keyed = ({**row, "input_payload_id": row.get("prepared_payload_id") or molecule_payload_id(row)} for row in rows)
+    for batch in batched(keyed, window):
+        refs = store.references([row["input_payload_id"] for row in batch if row["input_payload_id"]])
+        for row in batch:
+            yield {**row, "ligand": refs.get(int(row["input_payload_id"] or 0))}
+
+
 def project_db_path(project_db) -> Path:
     db_path = getattr(project_db, "db_path", None)
     if db_path is None:
