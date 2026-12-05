@@ -205,12 +205,15 @@ def _molecule_columns(sql: str) -> list[str] | None:
 
 def _load_strata_arrow_table(project_db, table_name: str, sql: str = "") -> tuple[pa.Table, str | None]:
     """Return ``(arrow_table, optional_view_select_sql)`` for a Strata dataset. ``sql``: the query
-    it is loaded for; given, ``amd_molecules`` loads only the columns it names."""
+    it is loaded for; given, ``amd_molecules`` loads only the columns it names, and a query that
+    scans it once gets a stream of batches (a reader) instead of the whole table in memory."""
     if table_name == "amd_molecules":
-        tbl = StrataMoleculeStore(project_db).table(include_excluded=True,
-                                                     columns=_molecule_columns(sql) if sql else None)
+        store, columns = StrataMoleculeStore(project_db), _molecule_columns(sql) if sql else None
+        once = len(re.findall(r"\bamd_molecules\b", sql, re.I)) == 1
+        tbl = (store.reader(columns=columns) if once
+               else store.table(include_excluded=True, columns=columns))
         extra = "".join(f", {expr} AS {alias}" for alias, (src, expr) in _MOLECULE_ALIASES.items()
-                        if src in tbl.column_names)
+                        if src in tbl.schema.names)
         return tbl, f"SELECT *{extra} FROM __raw_amd_molecules"
     if table_name == "amd_molecule_models":
         return MoleculeModelStore(project_db).table(), None
@@ -439,6 +442,9 @@ def strata_count(
     spec = _as_spec(
         table, filters=filters, limit=limit, offset=offset, query=query, params=params,
     )
+    if spec.table and spec.limit is None and not spec.offset:
+        # A count loads only the columns its filters name: `*` would load every column (records too).
+        spec = replace(spec, fields=("id",) if spec.table == "amd_molecules" else spec.fields, order=())
     sql, bind = spec.compile()
     count_sql = f"SELECT COUNT(*) FROM ({sql}) AS _strata_cnt"
     return int(strata_query_scalar(project_db, count_sql, bind, default=0) or 0)

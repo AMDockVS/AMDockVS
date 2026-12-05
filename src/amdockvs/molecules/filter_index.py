@@ -47,6 +47,17 @@ def _current_payloads(batch):
                                                batch.select(["current_payload_id", "stored_payload_id"]).to_pylist())))
 
 
+def calculated_values(rows, batch):
+    """``{id: computed values}`` of outcome ``rows`` whose structure is still the one in ``batch``."""
+    rows = rows.filter(pc.is_valid(rows["properties"]))
+    if not rows.num_rows:
+        return {}
+    current = _current_payloads(batch)
+    return {mid: {name: value for name, value in values.items() if value is not None}
+            for mid, payload, values in zip(*(rows[name].to_pylist() for name in ("id", "payload", "properties")))
+            if mid in current and current[mid] == payload}
+
+
 class _IPCPreview(ShardLookup):
     def ids(self, ids, verdict):
         rows = self.lookup(ids)
@@ -54,14 +65,7 @@ class _IPCPreview(ShardLookup):
         return rows["id"].filter(keep)
 
     def calculated(self, batch):
-        rows = self.lookup(batch["id"])
-        rows = rows.filter(pc.is_valid(rows["properties"]))
-        if not rows.num_rows:
-            return {}
-        current = _current_payloads(batch)
-        return {mid: {name: value for name, value in values.items() if value is not None}
-                for mid, payload, values in zip(*(rows[name].to_pylist() for name in ("id", "payload", "properties")))
-                if current[mid] == payload}
+        return calculated_values(self.lookup(batch["id"]), batch)
 
 
 class _LegacyPreview:

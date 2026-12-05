@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from ms_flow.core.data import catalog, container
 from ms_flow.core.database.project import ProjectStore
 from ms_flow.strata_layout import resolve_path, store_path
@@ -24,12 +25,12 @@ from amdockvs.chemistry import nvmolkit
 from amdockvs.core.jobs import job, task, workspaces
 from amdockvs.models import MoleculeRecord
 from amdockvs.molecules.cut_tasks import reinclude_molecules
-from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, OUTCOMES, PREPARED_SCHEMA, open_preview_index
+from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, OUTCOMES, PREPARED_SCHEMA
 from amdockvs.molecules.filtering import (
-    apply_preview, build_preview_part, persist_preview_properties, prepare_preview_scan, cut_ids,
+    apply_preview, build_preview_part, persist_outcome_properties, prepare_preview_scan, cut_ids,
 )
 from amdockvs.molecules.scopes import MoleculeScope
-from amdockvs.project.ipc_scan import encode_shard
+from amdockvs.project.ipc_scan import decode_shard, encode_shard
 from amdockvs.project.molecule_schema import MOLECULE_COLLECTIONS
 from amdockvs.project.strata_sinks import strata_graph_handler
 
@@ -39,7 +40,9 @@ ROWS_PER_PART = 4096
 GPU_PARTS = 24
 PREPARE_WINDOW = 48
 GPU_INPUT_BYTES = 24 << 20
-PART_TOTALS = ("visited", "scanned", "matched", "nonmatched", "computed")
+PART_TOTALS = ("visited", "scanned", "matched", "nonmatched", "computed", "persisted")
+# Parts held until their descriptors are saved, in one publication, before they are committed.
+PERSIST_ROWS = 65536
 
 
 class FilterJobParams(BaseModel):
@@ -302,6 +305,8 @@ class _PreviewWriter:
         self.counts = dict.fromkeys(PART_TOTALS, 0)
         self.prepared = None
         self.prepared_ids = set()
+        self.persist = self.params.compute_missing and self.params.persist_descriptors
+        self.held = {}
 
     def _check(self):
         _check_current(self.directory, self.params)
@@ -320,7 +325,7 @@ class _PreviewWriter:
         self.done.add(attrs["base_id"])
         meta = json.loads(attrs["meta"])
         for name in PART_TOTALS:
-            self.counts[name] += meta[name]
+            self.counts[name] += meta.get(name, 0)
 
     def write(self, results):
         self._check()
@@ -333,7 +338,32 @@ class _PreviewWriter:
                 complete.extend(result["finished"])
             else:
                 complete.append(result)
-        pending = {attrs["base_id"]: (attrs, data) for attrs, data in complete if attrs["base_id"] not in self.done}
+        self.held.update((attrs["base_id"], (attrs, data)) for attrs, data in complete
+                         if attrs["base_id"] not in self.done)
+        if self.held and (not self.persist or sum(a["n_records"] for a, _ in self.held.values()) >= PERSIST_ROWS):
+            self._commit()
+        now = monotonic()
+        if now - self.last_progress >= 0.25:
+            visited = self.counts["visited"]
+            stage = "Evaluating" if complete else "Preparing PAINS"
+            _progress(self.directory, stage, visited, self.total, visited, self.total,
+                      100 * min(visited, self.total) / max(1, self.total))
+            self.last_progress = now
+
+    def _commit(self):
+        """Save the held parts' descriptors (when asked), then commit the parts: a part committed
+        has its descriptors saved, and saving again only fills what is still missing."""
+        pending, self.held = self.held, {}
+        if self.persist:
+            tables = {part: decode_shard(OUTCOME_SCHEMA, data) for part, (attrs, data) in pending.items()
+                      if json.loads(attrs["meta"])["computed"]}
+            saved = (persist_outcome_properties(self.project, pa.concat_tables(tables.values()))
+                     if tables else pa.array([], type=pa.int64()))
+            for part, (attrs, data) in pending.items():
+                meta = json.loads(attrs["meta"])
+                meta["persisted"] = (pc.sum(pc.is_in(tables[part]["id"], value_set=saved)).as_py() or 0
+                                     if part in tables else 0)
+                attrs["meta"] = json.dumps(meta, separators=(",", ":"))
         if pending:
             self.appender.commit(pending.values())
             for attrs, _ in pending.values():
@@ -346,14 +376,6 @@ class _PreviewWriter:
                         self.prepared = None
                     staged.unlink(missing_ok=True)
                     container.index_path(staged).unlink(missing_ok=True)
-        now = monotonic()
-        if now - self.last_progress >= 0.25:
-            visited = self.counts["visited"]
-            upper = 95 if self.params.compute_missing and self.params.persist_descriptors else 100
-            stage = "Evaluating" if complete else "Preparing PAINS"
-            _progress(self.directory, stage, visited, self.total, visited, self.total,
-                      upper * min(visited, self.total) / max(1, self.total))
-            self.last_progress = now
 
     def _stage(self, part):
         number = part[0]["base_id"]
@@ -394,26 +416,16 @@ class _PreviewWriter:
     def _finish_index(self, prepared):
         self.work.mkdir(exist_ok=True)
         self._open()
+        self._commit()
         if len(self.done) != self.expected:
             raise RuntimeError(f"Filter preview has {len(self.done)} of {self.expected} completed parts.")
         counts = self.counts.copy()
         visited = counts.pop("visited")
         counts["evaluable"] = counts["matched"] + counts["nonmatched"]
         counts["skipped"] = counts["scanned"] - counts["evaluable"]
-        if self.params.compute_missing:
-            counts["persisted"] = 0
-            if self.params.persist_descriptors and (computed := counts["computed"]):
-                def progress(done):
-                    now = monotonic()
-                    if done == 0 or now - self.last_progress >= 0.25:
-                        _progress(self.directory, "Saving descriptors", done, computed, visited,
-                                  self.total, 95 + 4 * min(done, computed) / computed)
-                        self.last_progress = now
-
-                with open_preview_index(self.index) as index:
-                    counts["persisted"] = persist_preview_properties(self.project, index, self._check, progress)
-        else:
+        if not self.params.compute_missing:
             counts.pop("computed")
+            counts.pop("persisted")
         _write_json(prepared, {"visited": visited, "counts": counts})
 
 

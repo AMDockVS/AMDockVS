@@ -325,31 +325,30 @@ def build_preview_part(
     return counts, pa.concat_tables(tables) if tables else schema.empty_table()
 
 
-def persist_preview_properties(project_db, index, check, progress):
+def persist_outcome_properties(project_db, outcomes):
+    """Save the descriptors in ``outcomes`` (preview rows) to the live state, filling only its
+    missing values, in one publication. Returns the ids saved."""
     import pyarrow as pa
     import pyarrow.compute as pc
 
+    from amdockvs.molecules.filter_index import calculated_values
     from amdockvs.molecules.filter_properties import merge_values
     from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, StrataMoleculeStore
 
+    outcomes = outcomes.filter(pc.is_valid(outcomes["properties"]))
+    saved = []
+    if not outcomes.num_rows:
+        return pa.array(saved, type=pa.int64())
     store = StrataMoleculeStore(project_db)
-    visited = saved = 0
-    progress(0)
     with store.db.publish():
-        for batch, _ in query_molecule_batches(
-            store.db, MoleculeScope(), "SELECT main.id FROM amd_molecules AS main", (),
-            extra_columns=MOLECULE_STATE_SCHEMA.names, selected=(index, None), check=check,
-        ):
-            batch, changed = merge_values(batch, index.calculated(batch))
+        for batch in store._molecule_batches(ids=set(outcomes["id"].to_pylist()), include_excluded=True,
+                                             columns=MOLECULE_STATE_SCHEMA.names, derive_ro5=False):
+            batch, changed = merge_values(batch, calculated_values(outcomes, batch))
             if changed:
                 ids = pa.array(sorted(changed), type=pa.int64())
-                saved += store.state.upsert(
-                    batch.filter(pc.is_in(batch["id"], value_set=ids)).select(MOLECULE_STATE_SCHEMA.names),
-                )
-            visited += batch.num_rows
-            progress(visited)
-        check()
-    return saved
+                store.state.upsert(batch.filter(pc.is_in(batch["id"], value_set=ids)).select(MOLECULE_STATE_SCHEMA.names))
+                saved.append(ids)
+    return pa.concat_arrays(saved) if saved else pa.array([], type=pa.int64())
 
 
 def apply_preview(

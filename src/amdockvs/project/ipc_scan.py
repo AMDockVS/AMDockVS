@@ -24,6 +24,14 @@ def encode_shard(table, *, base_id=0, meta=None):
     })
 
 
+_END_OF_STREAM = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+
+
+def decode_shard(schema, data):
+    """The table of an `encode_shard` result: its messages, after ``schema``'s, read as a stream."""
+    return pa.ipc.open_stream(schema.serialize().to_pybytes() + bytes(data) + _END_OF_STREAM).read_all()
+
+
 class ShardLookup:
     """Use exact ID ranges in the Strata index and cache just the last few shards."""
 

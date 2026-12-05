@@ -20,6 +20,7 @@ from pathlib import Path
 import math
 from bisect import bisect_left
 from collections import Counter
+from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
@@ -239,6 +240,9 @@ MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("pains_matches_json", pa.string()),
     pa.field("extra_data_json", pa.string()),
 ])
+
+# Above this (an upper bound), whole-library reads look the state up on disk instead of loading it.
+STATE_IN_MEMORY_ROWS = 500_000
 
 MOLECULE_TABLE_SCHEMA = pa.schema([
     pa.field("id", pa.int64()),
@@ -787,6 +791,15 @@ class StrataMoleculeStore:
                     out_ids[orig_idx] = mid
         return out_ids
 
+    def _state_rows(self) -> int:
+        """Upper bound of ``molecule_state`` rows (shards × shard size), from the catalog only."""
+        ver = catalog.active_version_id(self.db, self.state.name)
+        if ver is None:
+            return 0
+        shards = sum(int(row["n_rows"] or 0) for row in catalog.files(
+            self.db, catalog.shard_spec(role=self.state.name, generation_id=ver)))
+        return shards * self.state.records_per_shard
+
     def _state_map(self, ids=None) -> tuple[pa.Table | None, pa.Array | None]:
         """``(latest live state rows, deleted ids)`` of ``molecule_state``, in Arrow (None: none).
 
@@ -947,6 +960,18 @@ class StrataMoleculeStore:
         if overlays is None:
             # Entity ids hide their project ids until read: those lookups need the whole state.
             known = ids if ids and not any(is_entity_id(i) for i in ids) else None
+            if known is None and self._state_rows() > STATE_IN_MEMORY_ROWS:
+                # A large state goes through a sorted on-disk overlay, looked up per batch, never
+                # whole into RAM (a 26M-row state is several GB per read).
+                from amdockvs.project.molecule_scan import molecule_scan
+
+                with molecule_scan(self.db, read_cols, roles=True) as (_store, scan):
+                    yield from self._molecule_batches(
+                        role_mask_any=role_mask_any, molecule_types=molecule_types,
+                        include_excluded=include_excluded, columns=columns, ids=ids, sources=sources,
+                        overlays=scan, shard_selected=shard_selected, batch_shards=batch_shards,
+                        derive_ro5=derive_ro5)
+                return
             overlays = (*self._state_map(known), active_role_overrides(self.db))
         def prepare_overlay(state, deleted, overrides):
             # Overrides are keyed by sequential id; older sidecars hold entity ids.
@@ -1149,7 +1174,8 @@ class StrataMoleculeStore:
         """Read live molecules into Arrow without converting every cell to Python. ``columns``:
         only these (plus the id and role columns); None: all."""
         batches = list(self._molecule_batches(role_mask_any=role_mask_any, molecule_types=molecule_types,
-                                              include_excluded=include_excluded, columns=columns))
+                                              include_excluded=include_excluded, columns=columns,
+                                              derive_ro5=columns is None or "ro5_violations" in columns))
         if batches:
             return pa.concat_tables(batches)
         if columns is None:
@@ -1157,6 +1183,16 @@ class StrataMoleculeStore:
         names = dict.fromkeys((*columns, "id", "entity_id", "role_mask", "is_ligand", "is_receptor",
                                "is_reference", "ro5_violations"))
         return pa.schema([MOLECULE_TABLE_SCHEMA.field(n) for n in names]).empty_table()
+
+    def reader(self, *, columns: Sequence[str] | None = None) -> pa.RecordBatchReader:
+        """`table` (every molecule, excluded too) as a one-pass stream: one batch in memory at a time."""
+        batches = (batch for table in self._molecule_batches(
+            include_excluded=True, columns=columns, derive_ro5=columns is None or "ro5_violations" in columns,
+        ) for batch in table.to_batches())
+        first = next(batches, None)
+        if first is None:
+            return self.table(columns=columns).to_reader()
+        return pa.RecordBatchReader.from_batches(first.schema, chain([first], batches))
 
     def count(
         self,
