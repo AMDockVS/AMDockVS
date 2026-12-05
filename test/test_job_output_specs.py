@@ -15,6 +15,7 @@ from amdockvs.core.jobs import JobDefinition
 # Why each one has no sink or result_handler_factory. If one gains one, this test fails and its line must be deleted.
 WITHOUT_SINK = {
     "amdock_diagram_job": "writes no rows: it leaves PNG/SVG on disk.",
+    "amdock_apply_molecule_filter_job": "writes no rows: cuts, state and filter sets go to Strata in its own publication.",
 }
 
 

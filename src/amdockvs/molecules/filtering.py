@@ -378,15 +378,12 @@ def apply_preview(
     check=lambda: None,
 ):
     """Use the approved IDs, rechecking those candidates against live state in one publication."""
-    from tempfile import TemporaryDirectory
-    from pathlib import Path
-
     import pyarrow as pa
     import pyarrow.compute as pc
+    from ms_flow.strata import IdSet
 
     from amdockvs.molecules.filter_index import open_preview_index
     from amdockvs.molecules.filter_properties import merge_values
-    from amdockvs.project.ipc_scan import sort_batches
     from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, MoleculeSetStore, StrataMoleculeStore
 
     approved = 0 if action == "enrich" else 1
@@ -405,27 +402,14 @@ def apply_preview(
                 if len(ids):
                     yield batch.filter(pc.is_in(batch["id"], value_set=ids)).select(MOLECULE_STATE_SCHEMA.names)
 
-        if action == "tag":
-            schema = pa.schema([("id", pa.int64())])
-            with TemporaryDirectory(prefix="members-", dir=path.parent) as scratch:
-                members = Path(scratch) / "ids.arrow"
-                count = 0
-                with pa.ipc.new_file(str(members), schema) as writer:
-                    for table in changes():
-                        count += table.num_rows
-                        writer.write_table(table.select(["id"]), max_chunksize=8192)
-
-                def ids():
-                    with pa.memory_map(str(members), "r") as source:
-                        reader = pa.ipc.open_file(source)
-                        batches = (reader.get_batch(i) for i in range(reader.num_record_batches))
-                        for batch in sort_batches(batches, schema, "id", Path(scratch) / "sort"):
-                            check()
-                            yield from batch["id"].to_pylist()
-
-                set_id = MoleculeSetStore(store.db).create_from_sorted_ids(set_name, ids(), count=count)
+        if action == "tag":  # a set is a bitset: OR each batch in, 1 bit per id
+            members = IdSet()
+            for table in changes():
+                members = members | IdSet.from_ids(table["id"].to_numpy())
                 check()
-                return count, set_id
+            set_id = MoleculeSetStore(store.db).create_filter_set(set_name, members)
+            check()
+            return len(members), set_id
 
         ids = [table["id"].to_numpy() for table in changes()]
         ids = np.concatenate(ids) if ids else np.zeros(0, np.int64)

@@ -1,0 +1,189 @@
+"""What the filter workers run. Light at import: no Qt, no SQL (see test_light_workers)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pyarrow as pa
+from ms_flow.core.data import container
+from ms_flow.strata_layout import resolve_path
+from pydantic import BaseModel
+
+from amdockvs.chemistry import nvmolkit
+from amdockvs.chemistry.filtering import (SmallMoleculeFilterCriteria, SmallMoleculeFilterOperator as OP,
+                                           molecule_pains_matches)
+from amdockvs.core.jobs import task
+from amdockvs.molecules.scopes import MoleculeScope
+from amdockvs.project.ipc_scan import encode_shard
+
+
+class FilterJobParams(BaseModel):
+    directory: str
+    generation: str
+    scope: dict[str, Any]
+    criteria: dict[str, Any]
+    exclusion_reason_prefix: str = ""
+    compute_missing: bool = True
+    persist_descriptors: bool = True
+    action: str = ""
+    reason: str = ""
+    set_name: str = ""
+    containers: list[tuple[int, str, int, int]] | None = None
+    ipc_results: bool = True
+
+
+def _root(project_db_path):
+    return Path(project_db_path).parent / "cache" / "filter-previews"
+
+
+def _work_dir(project_db_path, name):
+    if Path(name).name != name or not name.startswith("molecule-filter-"):
+        raise ValueError("Invalid filter preview directory.")
+    return _root(project_db_path) / name
+
+
+def _saved_index(directory):
+    from amdockvs.molecules.filter_index import OUTCOMES
+
+    marker = directory / "generation"
+    path = _outcomes(directory, marker.read_text()) if marker.is_file() else directory / OUTCOMES
+    legacy = directory / "outcomes.db"
+    return legacy if not path.exists() and legacy.exists() else path
+
+
+def _outcomes(directory, generation):
+    return directory / f"outcomes-{UUID(hex=generation).hex}.arrows"
+
+
+def _write_json(path, value):
+    partial = path.with_suffix(".partial.json")
+    partial.write_text(json.dumps(value))
+    partial.replace(path)
+
+
+def _check_current(directory, params):
+    marker = directory / "generation"
+    if not marker.is_file() or marker.read_text() != params.generation or (directory / "cancelled").exists():
+        raise RuntimeError("The filter job was cancelled or superseded.")
+
+
+def _work(directory, params):
+    return directory / f"work-{UUID(hex=params.generation).hex}"
+
+
+def _scope_and_criteria(params):
+    return MoleculeScope(**params.scope), SmallMoleculeFilterCriteria.from_mapping(params.criteria)
+
+
+@task(executor="compute")
+def preview_filter_part(payload, progress_cb):
+    if "relay" in payload:
+        return payload["relay"]
+    if "pains_parts" in payload:
+        return _finish_pains(payload, progress_cb)
+    from ms_flow.core.database.project import ProjectStore
+
+    from amdockvs.molecules.filtering import build_preview_part
+
+    project = ProjectStore.open_cached(payload["project_db_path"])
+    params = FilterJobParams.model_validate(payload["params"])
+    directory = _work_dir(project.db_path, params.directory)
+    work = _work(directory, params)
+    scope, criteria = _scope_and_criteria(params)
+    cid, raw_path, start, stop = payload["span"]
+    file_path = resolve_path(project, raw_path)
+    number = payload["part"]
+
+    def check():
+        _check_current(directory, params)
+
+    check()
+    info, index = container.read_index_table(file_path)
+    if stop > index.num_rows:
+        raise RuntimeError("A molecule container changed during the filter preview.")
+    entries = index.slice(start, stop - start).to_pylist()
+    visited = sum(entry["n_records"] for entry in entries if not entry["retired"])
+    counts, table = build_preview_part(
+        project, scope, criteria, exclusion_reason_prefix=params.exclusion_reason_prefix,
+        compute_missing=params.compute_missing, sources=[(cid, file_path, info, entries)],
+        snapshot=work / "scan", total=visited, check=check, progress=progress_cb,
+        defer_pains=payload.get("defer_pains", False),
+    )
+    if "graph" in table.column_names:
+        if table["graph"].null_count < table.num_rows:
+            return {"prepared": encode_shard(table, base_id=number, meta={"visited": visited, **counts})}
+        table = table.drop_columns(["graph"])
+    return encode_shard(table, base_id=number, meta={"visited": visited, **counts})
+
+
+def _finish_pains(payload, progress):
+    from amdockvs.molecules.filter_index import OUTCOME_SCHEMA
+
+    parts = [(attrs, container.unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
+    graphs = [graph for _, table in parts for graph in table["graph"].to_pylist() if graph is not None]
+    alerts = nvmolkit.pains_alerts(graphs) if payload["use_gpu"] else None
+    backend = "nvMolKit" if alerts is not None else "RDKit"
+    if alerts is None:
+        from rdkit import Chem
+
+        alerts = (molecule_pains_matches(Chem.Mol(graph)) for graph in graphs)
+
+    matches = iter(alerts)
+    operators = payload["pains_ops"]
+    out = []
+    for attrs, table in parts:
+        counts = json.loads(attrs["meta"])
+        rows = table.to_pylist()
+        for row in rows:
+            graph = row.pop("graph")
+            if graph is None:
+                continue
+            hits = next(matches)
+            if row["properties"] is None:
+                counts["computed"] += 1
+                row["properties"] = {}
+            row["properties"]["pains_matches_json"] = json.dumps(list(hits))
+            verdict = row["verdict"]
+            if verdict == -2:
+                row["verdict"] = -1
+                continue
+            passed = all(bool(hits) == (operation == OP.HAS_ANY) for operation in operators)
+            row["verdict"] = verdict if passed else 0
+            counts["matched"] += row["verdict"] == 1
+            counts["nonmatched"] += row["verdict"] == 0
+        counts["pains_backend"] = backend
+        out.append(encode_shard(pa.Table.from_pylist(rows, schema=OUTCOME_SCHEMA), base_id=attrs["base_id"], meta=counts))
+        progress(100.0 * len(out) / len(parts))
+    return {"finished": out}
+
+
+@task(executor="thread")
+def run_filter_application(payload):
+    from ms_flow.core.database.project import ProjectStore
+
+    from amdockvs.molecules.filtering import apply_preview
+
+    path = Path(payload["project_db_path"])
+    params = FilterJobParams.model_validate(payload)
+    directory = _work_dir(path, params.directory)
+    scope, criteria = _scope_and_criteria(params)
+
+    def check():
+        _check_current(directory, params)
+
+    check()
+    store = ProjectStore.open_at(path, storage_mode="strata")
+    try:
+        index = _saved_index(directory)
+        if (directory / "applied.json").exists():
+            return
+        result = apply_preview(store, index, scope, criteria, check=check,
+                               exclusion_reason_prefix=params.exclusion_reason_prefix,
+                               action=params.action, reason=params.reason, set_name=params.set_name)
+        _write_json(directory / "applied.json", result)
+        index.unlink()
+        container.index_path(index).unlink(missing_ok=True)
+    finally:
+        store.dispose()

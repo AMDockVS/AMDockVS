@@ -2624,11 +2624,8 @@ class MoleculeSetStore:
             session.refresh(row)
             return int(row.id)
 
-    def create_from_sorted_ids(self, name: str, ids: Iterable[int], *, count: int) -> int:
-        """Publish a new filter set from an ordered, unique stream of logical IDs."""
-        from ms_flow.strata import IdSet
-
-        members = IdSet.from_ids(np.fromiter(ids, dtype=np.int64, count=int(count)))
+    def create_filter_set(self, name: str, members) -> int:
+        """Publish a new filter set whose members are the ``IdSet`` ``members``."""
         with self.db.publish():
             set_id = self._create_header(name, "filter")
             write_entity_set(self.db, self._set_key(set_id), members)

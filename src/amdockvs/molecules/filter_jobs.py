@@ -9,28 +9,26 @@ from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-from typing import Any
 from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pyarrow.compute as pc
 from ms_flow.core.data import catalog, container
-from ms_flow.core.database.project import ProjectStore
-from ms_flow.strata_layout import resolve_path, store_path
+from ms_flow.strata_layout import store_path
 from pydantic import BaseModel
 
-from amdockvs.chemistry.filtering import (SmallMoleculeFilterCriteria, SmallMoleculeFilterField as F,
-                                           SmallMoleculeFilterOperator as OP, molecule_pains_matches)
+from amdockvs.chemistry.filtering import SmallMoleculeFilterField as F, SmallMoleculeFilterOperator as OP
 from amdockvs.chemistry import nvmolkit
-from amdockvs.core.jobs import job, task, workspaces
+from amdockvs.core.jobs import job, workspaces
 from amdockvs.models import MoleculeRecord
 from amdockvs.molecules.cut_tasks import reinclude_molecules
-from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, OUTCOMES, PREPARED_SCHEMA
-from amdockvs.molecules.filtering import (
-    apply_preview, build_preview_part, persist_outcome_properties, prepare_preview_scan,
+from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, PREPARED_SCHEMA
+from amdockvs.molecules.filter_tasks import (
+    FilterJobParams, _check_current, _outcomes, _root, _saved_index, _scope_and_criteria, _work,
+    _work_dir, _write_json, preview_filter_part, run_filter_application,
 )
-from amdockvs.molecules.scopes import MoleculeScope
-from amdockvs.project.ipc_scan import decode_shard, encode_shard
+from amdockvs.molecules.filtering import persist_outcome_properties, prepare_preview_scan
+from amdockvs.project.ipc_scan import decode_shard
 from amdockvs.project.molecule_schema import MOLECULE_COLLECTIONS
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_sinks import strata_graph_handler
@@ -44,25 +42,6 @@ GPU_INPUT_BYTES = 24 << 20
 PART_TOTALS = ("visited", "scanned", "matched", "nonmatched", "computed", "persisted")
 # Parts held until their descriptors are saved, in one publication, before they are committed.
 PERSIST_ROWS = 65536
-
-
-class FilterJobParams(BaseModel):
-    directory: str
-    generation: str
-    scope: dict[str, Any]
-    criteria: dict[str, Any]
-    exclusion_reason_prefix: str = ""
-    compute_missing: bool = True
-    persist_descriptors: bool = True
-    action: str = ""
-    reason: str = ""
-    set_name: str = ""
-    containers: list[tuple[int, str, int, int]] | None = None
-    ipc_results: bool = True
-
-
-def _root(project_db_path):
-    return Path(project_db_path).parent / "cache" / "filter-previews"
 
 
 class FilterPreview:
@@ -141,29 +120,6 @@ class FilterPreview:
             shutil.rmtree(self.directory)
 
 
-def _work_dir(project_db_path, name):
-    if Path(name).name != name or not name.startswith("molecule-filter-"):
-        raise ValueError("Invalid filter preview directory.")
-    return _root(project_db_path) / name
-
-
-def _saved_index(directory):
-    marker = directory / "generation"
-    path = _outcomes(directory, marker.read_text()) if marker.is_file() else directory / OUTCOMES
-    legacy = directory / "outcomes.db"
-    return legacy if not path.exists() and legacy.exists() else path
-
-
-def _outcomes(directory, generation):
-    return directory / f"outcomes-{UUID(hex=generation).hex}.arrows"
-
-
-def _write_json(path, value):
-    partial = path.with_suffix(".partial.json")
-    partial.write_text(json.dumps(value))
-    partial.replace(path)
-
-
 def preview_containers(project_db):
     """Collect only container metadata on submission. Workers read their own shards."""
     files = []
@@ -188,22 +144,8 @@ def _part_span(n_shards, n_records):
     return max(1, min(SHARDS_PER_PART, ROWS_PER_PART // typical_shard_size))
 
 
-def _check_current(directory, params):
-    marker = directory / "generation"
-    if not marker.is_file() or marker.read_text() != params.generation or (directory / "cancelled").exists():
-        raise RuntimeError("The filter job was cancelled or superseded.")
-
-
-def _work(directory, params):
-    return directory / f"work-{UUID(hex=params.generation).hex}"
-
-
 def _prepared_path(work, part):
     return work / f"prepared-{part // PREPARE_WINDOW:06d}.arrows"
-
-
-def _scope_and_criteria(params):
-    return MoleculeScope(**params.scope), SmallMoleculeFilterCriteria.from_mapping(params.criteria)
 
 
 def _progress(directory, stage, done, total, visited, library_total, percent):
@@ -211,82 +153,6 @@ def _progress(directory, stage, done, total, visited, library_total, percent):
         "done": done, "total": total, "stage": stage, "percent": percent,
         "visited": visited, "library_total": library_total,
     })
-
-
-@task(executor="compute")
-def preview_filter_part(payload, progress_cb):
-    if "relay" in payload:
-        return payload["relay"]
-    if "pains_parts" in payload:
-        return _finish_pains(payload, progress_cb)
-    project = ProjectStore.open_cached(payload["project_db_path"])
-    params = FilterJobParams.model_validate(payload["params"])
-    directory = _work_dir(project.db_path, params.directory)
-    work = _work(directory, params)
-    scope, criteria = _scope_and_criteria(params)
-    cid, raw_path, start, stop = payload["span"]
-    file_path = resolve_path(project, raw_path)
-    number = payload["part"]
-
-    def check():
-        _check_current(directory, params)
-
-    check()
-    info, index = container.read_index_table(file_path)
-    if stop > index.num_rows:
-        raise RuntimeError("A molecule container changed during the filter preview.")
-    entries = index.slice(start, stop - start).to_pylist()
-    visited = sum(entry["n_records"] for entry in entries if not entry["retired"])
-    counts, table = build_preview_part(
-        project, scope, criteria, exclusion_reason_prefix=params.exclusion_reason_prefix,
-        compute_missing=params.compute_missing, sources=[(cid, file_path, info, entries)],
-        snapshot=work / "scan", total=visited, check=check, progress=progress_cb,
-        defer_pains=payload.get("defer_pains", False),
-    )
-    if "graph" in table.column_names:
-        if table["graph"].null_count < table.num_rows:
-            return {"prepared": encode_shard(table, base_id=number, meta={"visited": visited, **counts})}
-        table = table.drop_columns(["graph"])
-    return encode_shard(table, base_id=number, meta={"visited": visited, **counts})
-
-
-def _finish_pains(payload, progress):
-    parts = [(attrs, container.unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
-    graphs = [graph for _, table in parts for graph in table["graph"].to_pylist() if graph is not None]
-    alerts = nvmolkit.pains_alerts(graphs) if payload["use_gpu"] else None
-    backend = "nvMolKit" if alerts is not None else "RDKit"
-    if alerts is None:
-        from rdkit import Chem
-
-        alerts = (molecule_pains_matches(Chem.Mol(graph)) for graph in graphs)
-
-    matches = iter(alerts)
-    operators = payload["pains_ops"]
-    out = []
-    for attrs, table in parts:
-        counts = json.loads(attrs["meta"])
-        rows = table.to_pylist()
-        for row in rows:
-            graph = row.pop("graph")
-            if graph is None:
-                continue
-            hits = next(matches)
-            if row["properties"] is None:
-                counts["computed"] += 1
-                row["properties"] = {}
-            row["properties"]["pains_matches_json"] = json.dumps(list(hits))
-            verdict = row["verdict"]
-            if verdict == -2:
-                row["verdict"] = -1
-                continue
-            passed = all(bool(hits) == (operation == OP.HAS_ANY) for operation in operators)
-            row["verdict"] = verdict if passed else 0
-            counts["matched"] += row["verdict"] == 1
-            counts["nonmatched"] += row["verdict"] == 0
-        counts["pains_backend"] = backend
-        out.append(encode_shard(pa.Table.from_pylist(rows, schema=OUTCOME_SCHEMA), base_id=attrs["base_id"], meta=counts))
-        progress(100.0 * len(out) / len(parts))
-    return {"finished": out}
 
 
 class _PreviewWriter:
@@ -643,32 +509,6 @@ def _build_preview(raw_params, config, plan):
      result_handler_factory=_PreviewWriter, finalize=_cancel_filter_job)
 def preview_molecule_filter_job(raw_params, config):
     return _PreviewSource(raw_params, config)
-
-
-@task(executor="thread")
-def run_filter_application(payload):
-    path = Path(payload["project_db_path"])
-    params = FilterJobParams.model_validate(payload)
-    directory = _work_dir(path, params.directory)
-    scope, criteria = _scope_and_criteria(params)
-
-    def check():
-        _check_current(directory, params)
-
-    check()
-    store = ProjectStore.open_at(path, storage_mode="strata")
-    try:
-        index = _saved_index(directory)
-        if (directory / "applied.json").exists():
-            return
-        result = apply_preview(store, index, scope, criteria, check=check,
-                               exclusion_reason_prefix=params.exclusion_reason_prefix,
-                               action=params.action, reason=params.reason, set_name=params.set_name)
-        _write_json(directory / "applied.json", result)
-        index.unlink()
-        container.index_path(index).unlink(missing_ok=True)
-    finally:
-        store.dispose()
 
 
 @job(task=run_filter_application, name="amdock_apply_molecule_filter_job", params_model=FilterJobParams,

@@ -182,7 +182,7 @@ def test_filter_reads_legacy_compressed_sidecars_in_bounded_batches(tmp_path, mo
     import pyarrow as pa
 
     from ms_flow.core.data.overlays import ENTITY_SET_KIND, ROLE_OVERRIDE_KIND
-    from ms_flow.strata import set_role_overrides, write_entity_set
+    from ms_flow.strata import IdSet, set_role_overrides, write_entity_set
 
     from amdockvs.project.molecule_scan import molecule_scan, sidecar_batches
     from amdockvs.project.strata_store import MoleculeSetStore
@@ -195,7 +195,7 @@ def test_filter_reads_legacy_compressed_sidecars_in_bounded_batches(tmp_path, mo
         ids = range(1, 20_001)
         write_entity_set(db, "set:999", ids)
         set_role_overrides(db, {mid: mid % 4 for mid in ids})
-        set_id = MoleculeSetStore(db).create_from_sorted_ids("new", iter(ids), count=len(ids))
+        set_id = MoleculeSetStore(db).create_filter_set("new", IdSet.from_ids(ids))
         for kind, key, field in (
             (ENTITY_SET_KIND, "set:999", "entity_id"),
             (ENTITY_SET_KIND, f"set:{set_id}", "entity_id"),
@@ -330,7 +330,7 @@ def test_gpu_pains_failure_finishes_the_same_part_on_cpu(monkeypatch):
     from ms_flow.core.data import container
 
     from amdockvs.molecules.filter_index import PREPARED_SCHEMA
-    from amdockvs.molecules.filter_jobs import _finish_pains, nvmolkit
+    from amdockvs.molecules.filter_tasks import _finish_pains, nvmolkit
 
     table = pa.Table.from_pylist([
         {"id": 1, "verdict": 1, "graph": Chem.MolFromSmiles("CCO").ToBinary()},

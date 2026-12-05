@@ -11,11 +11,18 @@ DENIED = re.compile(
     r"|\bShardWriter\b|\b(add_file|update_file|finish_file)\("
 )
 
+# Files allowed to match, and why. Each one is argued here; a new match fails the test.
+NOT_STORAGE = {
+    "chemistry/nvmolkit.py": "Arrow IPC over the stdin pipe of the nvMolKit process, in memory, never on disk.",
+    "chemistry/tools/nvmolkit_runner.py": "the other end of that pipe: reads stdin, answers on stdout.",
+}
+
 
 def test_the_app_writes_no_storage_format_of_its_own():
     root = Path(amdockvs.__file__).parent
     found = [f"{path.relative_to(root)}:{n}: {line.strip()}"
              for path in sorted(root.rglob("*.py"))
+             if path.relative_to(root).as_posix() not in NOT_STORAGE
              for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
              if DENIED.search(line)]
     assert found == []

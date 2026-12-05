@@ -3,6 +3,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from ms_flow.core.database.project import ProjectStore
+from ms_flow.strata import IdSet
 from strata_seed import strata_add
 
 from amdockvs.chemistry.filtering import SmallMoleculeFilterCriteria, SmallMoleculeFilterRule
@@ -45,7 +46,7 @@ def test_cuts_and_sets_are_bitsets_the_reads_derive(tmp_path):
         strata_add(db, *(MoleculeRecord(id=i, name=f"m{i}", is_ligand=True) for i in range(1, 11)))
         molecule_marks.exclude(db, [2, 3, 4], "old")
         StrataMoleculeStore(db).update([{"id": 4, "excluded": True, "exclusion_reason": "new"}])
-        MoleculeSetStore(db).create_from_sorted_ids("s", iter([5, 6]), count=2)
+        MoleculeSetStore(db).create_filter_set("s", IdSet.from_ids([5, 6]))
 
         rows = {r["id"]: r for r in StrataMoleculeStore(db).iter_molecules(
             include_excluded=True, columns=("id", "excluded", "exclusion_reason", "in_set"))}
@@ -80,7 +81,7 @@ def test_scope_counts_from_bitsets_match_sql(tmp_path):
                                         has_3d=i % 3 == 0, mw=100.0 * i) for i in range(1, 41)))
         molecule_marks.exclude(db, range(5, 12), "cut")
         StrataMoleculeStore(db).update([{"id": 20, "usage_class": "cofactor"}])
-        set_id = MoleculeSetStore(db).create_from_sorted_ids("s", iter(range(8, 30)), count=22)
+        set_id = MoleculeSetStore(db).create_filter_set("s", IdSet.from_ids(range(8, 30)))
         scopes = [
             MoleculeScope(),
             MoleculeScope(filters={"is_ligand": True, "excluded": False}),
