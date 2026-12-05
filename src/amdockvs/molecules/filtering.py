@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+import numpy as np
+
 from amdockvs.chemistry.descriptors import DEFERRED_DESCRIPTOR_FIELDS
 from amdockvs.chemistry.filtering import (
     SmallMoleculeFilterCriteria,
@@ -16,6 +18,7 @@ from amdockvs.chemistry.filtering import (
 )
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models.molecules import MoleculeRecord
+from amdockvs.project import molecule_marks
 from amdockvs.project.strata_query import StrataScope
 from amdockvs.molecules.scopes import MoleculeScope
 
@@ -192,7 +195,6 @@ def _scan_projection(scope, sql, extra_columns=()):
     options = {
         "roles": bool({"role_mask", "is_ligand", "is_receptor", "is_reference"}.intersection(columns)),
         "set_id": scope.source_set_id,
-        "all_members": any(key.partition("__")[0] == "in_set" for key in scope.filters),
     }
     return columns, options
 
@@ -238,7 +240,6 @@ def query_molecule_batches(
             return index.overlaps(bounds["first_id"], bounds["last_id"])
 
     scope_fields = {key.partition("__")[0] for key in scope.filters}
-    uses_membership = scan_options["all_members"]
     with molecule_scan(project_db, columns, snapshot=snapshot, check=check, **scan_options) as (store, overlays):
         with closing(duckdb.connect(config={"threads": 1, "memory_limit": "64MB"})) as con:
             for batch in store._molecule_batches(columns=columns, include_excluded=True, overlays=overlays,
@@ -250,10 +251,6 @@ def query_molecule_batches(
                     batch = batch.filter(pc.is_in(batch["id"], value_set=candidates))
                     if not batch.num_rows:
                         continue
-                if uses_membership:
-                    member_ids = overlays.members("all_members", batch["id"])
-                    batch = batch.set_column(batch.schema.get_field_index("in_set"), "in_set",
-                                             pc.is_in(batch["id"], value_set=member_ids))
                 if scope.source_set_id is not None:
                     member_ids = overlays.members("members", batch["id"])
                     con.register("amd_molecule_set_members", pa.table({
@@ -392,12 +389,6 @@ def apply_preview(
                     for table in changes():
                         count += table.num_rows
                         writer.write_table(table.select(["id"]), max_chunksize=8192)
-                        if not pc.all(pc.fill_null(table["in_set"], False)).as_py():
-                            table = table.filter(pc.invert(pc.fill_null(table["in_set"], False)))
-                            store.state.upsert(table.set_column(
-                                table.schema.get_field_index("in_set"), MOLECULE_STATE_SCHEMA.field("in_set"),
-                                pa.repeat(pa.scalar(True), table.num_rows),
-                            ))
 
                 def ids():
                     with pa.memory_map(str(members), "r") as source:
@@ -411,54 +402,22 @@ def apply_preview(
                 check()
                 return count, set_id
 
-        count = 0
-        for table in changes():
-            for field, value in (("excluded", action == "enrich"),
-                                 ("exclusion_reason", reason if action == "enrich" else "")):
-                table = table.set_column(
-                    table.schema.get_field_index(field), MOLECULE_STATE_SCHEMA.field(field),
-                    pa.repeat(pa.scalar(value), table.num_rows),
-                )
-            count += store.state.upsert(table)
+        ids = [table["id"].to_numpy() for table in changes()]
+        ids = np.concatenate(ids) if ids else np.zeros(0, np.int64)
         check()
-        return (0, count) if action == "enrich" else (count, 0)
-
-
-def _excluded_batches(store, columns=(), check=lambda: None):
-    """Excluded molecules, batch by batch, with ``columns`` and their reason."""
-    import pyarrow.compute as pc
-
-    for batch in store._molecule_batches(include_excluded=True, derive_ro5=False,
-                                         columns=(*columns, "excluded", "exclusion_reason")):
-        check()
-        batch = batch.filter(pc.fill_null(batch["excluded"], False))
-        if batch.num_rows:
-            yield batch.set_column(batch.schema.get_field_index("exclusion_reason"), "exclusion_reason",
-                                   pc.fill_null(batch["exclusion_reason"], ""))
+        if action == "enrich":
+            return 0, molecule_marks.exclude(store.db, ids, reason)
+        return molecule_marks.include(store.db, ids), 0
 
 
 def cut_counts(project_db) -> list[tuple[str, int]]:
     """Excluded molecules by reason, largest first. Every cut writes its own reason (a filter
     Apply, a diversity pick, a failed preparation...), so a reason is a cut to undo."""
-    from collections import Counter
-
-    from amdockvs.project.strata_store import StrataMoleculeStore
-
-    counts = Counter()
-    for batch in _excluded_batches(StrataMoleculeStore(project_db)):
-        for item in batch["exclusion_reason"].value_counts().to_pylist():
-            counts[item["values"]] += item["counts"]
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return molecule_marks.cut_counts(project_db)
 
 
 def cut_ids(project_db, reason: str) -> list[int]:
     """Ids of the molecules excluded with exactly ``reason``: what undoing that cut re-includes,
     whether or not they pass any rule now (Recover is the rules-based one)."""
-    import pyarrow.compute as pc
-
-    from amdockvs.project.strata_store import StrataMoleculeStore
-
-    ids = []
-    for batch in _excluded_batches(StrataMoleculeStore(project_db), ("id",)):
-        ids.extend(batch.filter(pc.equal(batch["exclusion_reason"], str(reason)))["id"].to_pylist())
-    return ids
+    ids = molecule_marks.by_reason(project_db).get(reason)
+    return ids.ids().tolist() if ids else []

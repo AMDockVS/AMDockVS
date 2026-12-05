@@ -27,11 +27,12 @@ from amdockvs.models import MoleculeRecord
 from amdockvs.molecules.cut_tasks import reinclude_molecules
 from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, OUTCOMES, PREPARED_SCHEMA
 from amdockvs.molecules.filtering import (
-    apply_preview, build_preview_part, persist_outcome_properties, prepare_preview_scan, cut_ids,
+    apply_preview, build_preview_part, persist_outcome_properties, prepare_preview_scan,
 )
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.ipc_scan import decode_shard, encode_shard
 from amdockvs.project.molecule_schema import MOLECULE_COLLECTIONS
+from amdockvs.project import molecule_marks
 from amdockvs.project.strata_sinks import strata_graph_handler
 
 
@@ -680,9 +681,8 @@ class UndoCutParams(BaseModel):
     reason: str
 
 
-UNDO_CUT_CHUNK = 50_000
 UNDO_CUT_HANDLER = strata_graph_handler(nodes=({
-    "name": "molecules", "model": MoleculeRecord, "columns": ["id", "excluded", "exclusion_reason"],
+    "name": "molecules", "model": MoleculeRecord, "columns": ["id"],
     "write_mode": "upsert", "conflict_keys": ["id"],
 },))
 
@@ -690,7 +690,5 @@ UNDO_CUT_HANDLER = strata_graph_handler(nodes=({
 @job(task=reinclude_molecules, name="amdock_undo_molecule_cut_job", params_model=UndoCutParams,
      executor="thread", result_handler_factory=UNDO_CUT_HANDLER, store_results=False)
 def undo_molecule_cut_job(params, config):
-    # Ids first, all of them: the sink re-includes while this would still be reading.
-    ids = cut_ids(config["project_db"], params["reason"])
-    for start in range(0, len(ids), UNDO_CUT_CHUNK):
-        yield {"ids": ids[start:start + UNDO_CUT_CHUNK]}
+    # ponytail: the bitsets make it one write here; the chunk only gives the job a run to finish.
+    yield {"n": molecule_marks.undo(config["project_db"], params["reason"])}

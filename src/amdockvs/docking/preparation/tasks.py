@@ -70,7 +70,8 @@ def prepare_entities(payload: dict, progress_cb=None):
         {
             "id": row.get("molecule_id") or row.get("receptor_molecule_id"),
             "excluded": True,
-            "exclusion_reason": f"Docking preparation ({row['family']}): {(row['error'].strip() or 'failed').splitlines()[0]}",
+            # One cut per family: each error stays on its prep row.
+            "exclusion_reason": f"Docking preparation ({row['family']}) failed",
         }
         for row in preps
         if row["error"] is not None

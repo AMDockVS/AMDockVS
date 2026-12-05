@@ -71,9 +71,6 @@ MOLECULE_SCHEMA = pa.schema([
     pa.field("has_hs", pa.bool_()),
     pa.field("is_minimized", pa.bool_()),
     pa.field("conformer_count", pa.int32()),
-    pa.field("excluded", pa.bool_()),
-    pa.field("exclusion_reason", pa.string()),
-    pa.field("in_set", pa.bool_()),
     *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
     pa.field("pains_matches_json", pa.string()),
     pa.field("extra_data_json", pa.string()),
@@ -83,7 +80,8 @@ MOLECULE_SCHEMA = pa.schema([
 
 
 def molecule_facets(rows) -> list:
-    counts = Counter((row["role_mask"], row["usage_class"], bool(row.get("excluded"))) for row in rows)
+    # Excluded is always False here: cuts live in ms_flow bitsets and the pager subtracts them.
+    counts = Counter((row["role_mask"], row["usage_class"], False) for row in rows)
     return [[*facet, count] for facet, count in counts.items()]
 
 

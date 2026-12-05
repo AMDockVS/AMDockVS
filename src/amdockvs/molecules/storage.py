@@ -82,7 +82,7 @@ def _has_row(project_db, role: str) -> bool:
     return next(
         (batch for batch in store._molecule_batches(
             role_mask_any=mask, include_excluded=False, columns=("id",), batch_shards=1, derive_ro5=False,
-            overlays=lambda ids, _entities: (*page_state(store, ("excluded",), ids=ids.to_pylist()), roles),
+            overlays=lambda ids, _entities: (*page_state(store, (), ids=ids.to_pylist()), roles),
         ) if batch.num_rows),
         None,
     ) is not None

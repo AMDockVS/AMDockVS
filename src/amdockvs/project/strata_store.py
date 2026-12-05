@@ -18,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 import math
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
@@ -57,6 +57,8 @@ from amdockvs.core.vocab import (
     SetPurpose,
     TargetState,
 )
+from amdockvs.project import molecule_marks
+from amdockvs.project.molecule_marks import MARK_FIELDS
 from amdockvs.project.molecule_schema import (
     DESCRIPTOR_COLUMNS,
     MOLECULE_COLLECTIONS,
@@ -232,9 +234,6 @@ MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("has_hs", pa.bool_()),
     pa.field("is_minimized", pa.bool_()),
     pa.field("conformer_count", pa.int32()),
-    pa.field("excluded", pa.bool_()),
-    pa.field("exclusion_reason", pa.string()),
-    pa.field("in_set", pa.bool_()),
     *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
     pa.field("pains_matches_json", pa.string()),
     pa.field("extra_data_json", pa.string()),
@@ -616,9 +615,6 @@ class StrataMoleculeStore:
                 "has_hs": bool(rec.get("has_hs", False)),
                 "is_minimized": bool(rec.get("is_minimized", False)),
                 "conformer_count": int(rec.get("conformer_count") or 0),
-                "excluded": bool(rec.get("excluded", False)),
-                "exclusion_reason": str(rec.get("exclusion_reason") or ""),
-                "in_set": bool(rec.get("in_set", False)),
                 "pains_matches_json": _pains_to_json(pains_val),
                 "extra_data_json": _json_dump(extra_val, "{}"),
                 "smiles": str(rec.get("smiles") or ""),
@@ -632,6 +628,8 @@ class StrataMoleculeStore:
         entity_ids = self._commit_part(rows, mtype=mtype, col_name=col_name, ver=ver, folder=folder,
                                        shard_size=shard_size, union_mask=union_mask,
                                        scope=int(import_batch_id) if import_batch_id else None)
+        # Rows that arrive excluded (a record copied as is) are cut like any other.
+        self._route_marks([{**rec, "id": mid} for rec, mid in zip(records, seq_ids) if rec.get("excluded")])
         return seq_ids, entity_ids
 
     def _commit_part(self, rows: list[dict], *, mtype: str, col_name: str, ver: int, folder: Path,
@@ -820,6 +818,7 @@ class StrataMoleculeStore:
             return self._update(patches)
 
     def _update(self, patches: Sequence[Mapping[str, Any]]) -> int:
+        patches = self._route_marks(patches)
         target_ids = {int(p["id"]) for p in patches if p.get("id") is not None}
         if not target_ids:
             return 0
@@ -871,9 +870,6 @@ class StrataMoleculeStore:
                 "has_hs": bool(merged.get("has_hs", False)),
                 "is_minimized": bool(merged.get("is_minimized", False)),
                 "conformer_count": int(merged.get("conformer_count") or 0),
-                "excluded": bool(merged.get("excluded", False)),
-                "exclusion_reason": str(merged.get("exclusion_reason") or ""),
-                "in_set": bool(merged.get("in_set", False)),
                 "pains_matches_json": merged.get("pains_matches_json"),
                 "extra_data_json": _json_dump(merged.get("extra_data_json"), "{}"),
             }
@@ -885,6 +881,26 @@ class StrataMoleculeStore:
         if role_changes:
             set_role_overrides(self.db, role_changes, containers=role_containers)
         return self.state.upsert(upserts) if upserts else 0
+
+    def _route_marks(self, patches: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        """Patches without ``excluded``/``exclusion_reason``/``in_set``: an exclusion becomes a cut
+        per reason, an inclusion takes the ids out of their cuts; ``in_set`` follows the sets."""
+        out, cut, back = [], defaultdict(list), []
+        for patch in patches:
+            if not MARK_FIELDS & patch.keys():
+                out.append(patch)
+                continue
+            mid = _opt_int(patch.get("id"))
+            if mid is not None and "excluded" in patch:
+                (cut[str(patch.get("exclusion_reason") or "")] if patch["excluded"] else back).append(mid)
+            rest = {k: v for k, v in patch.items() if k not in MARK_FIELDS}
+            if rest.keys() - {"id"}:
+                out.append(rest)
+        if back:
+            molecule_marks.include(self.db, back)
+        for reason, ids in cut.items():
+            molecule_marks.exclude(self.db, ids, reason)
+        return out
 
     def deleted(self, ids: Iterable[int]) -> set[int]:
         """Those of ``ids`` a deletion holds: a tombstone keeps the ID, it is never handed out again."""
@@ -951,8 +967,8 @@ class StrataMoleculeStore:
                                        *(("ro5_violations",) if include_ro5 else ())))
         ])
         read_cols = [name for name in fields.names if name in MOLECULE_SCHEMA.names]
-        if not include_excluded and "excluded" not in read_cols:
-            read_cols.append("excluded")
+        marked = MARK_FIELDS & {*fields.names, *(() if include_excluded else ("excluded",))}
+        marks = molecule_marks.Marks(self.db, marked) if marked else None
         if include_ro5:
             read_cols.extend(name for name in ("mw", "logp", "hbd", "hba") if name not in read_cols)
 
@@ -1032,6 +1048,7 @@ class StrataMoleculeStore:
                 entry for entry in entries if not entry["retired"]
                 and (not ids or int(entry["shard"]) in physical.get(cid, ()) or covers_id(entry))
                 and (shard_selected is None or shard_selected(entry))
+                and (include_excluded or not marks.hides(entry))
             ]
             for start in range(0, len(entries), batch_shards):
                 group = entries[start:start + batch_shards]
@@ -1080,8 +1097,10 @@ class StrataMoleculeStore:
                 for name, flag in (("is_ligand", ROLE_LIGAND), ("is_receptor", ROLE_RECEPTOR),
                                    ("is_reference", ROLE_REFERENCE)):
                     data[name] = pc.not_equal(pc.bit_wise_and(roles, flag), 0)
+                if marks is not None:
+                    marks.apply(data)
                 if not include_excluded:
-                    visible = pc.invert(pc.fill_null(data["excluded"], False))
+                    visible = pc.invert(data["excluded"])
                     keep = visible if keep is None else pc.and_(keep, visible)
                 if role_mask_any is not None:
                     selected = pc.not_equal(pc.bit_wise_and(roles, int(role_mask_any)), 0)

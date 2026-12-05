@@ -7,7 +7,7 @@ from ms_flow.query import QuerySpec
 
 from amdockvs.core.constants import TABLE_LIGAND_PREPS, TABLE_MOLECULE_SET_MEMBERS, TABLE_RECEPTOR_PREPS
 from amdockvs.models import SetRecord
-from amdockvs.project.strata_store import MoleculeSetStore, StrataMoleculeStore
+from amdockvs.project.strata_store import MoleculeSetStore
 
 
 @dataclass(frozen=True)
@@ -58,33 +58,6 @@ def _normalize_ids(values: Iterable[int | str]) -> list[int]:
     return resolved
 
 
-def _sync_molecule_in_set_flags(project_db, molecule_ids: Iterable[int | str]) -> None:
-    affected_ids = _normalize_ids(molecule_ids)
-    if not affected_ids:
-        return
-    members = MoleculeSetStore(project_db).members_among(affected_ids)
-    patches = [{"id": mid, "in_set": (mid in members)} for mid in affected_ids]
-    StrataMoleculeStore(project_db).update(patches)
-
-
-def sync_all_molecule_in_set_flags(project_db) -> None:
-    all_members = MoleculeSetStore(project_db).all_member_ids()
-    mstore = StrataMoleculeStore(project_db)
-    current_in_set = {
-        int(row["id"])
-        for row in mstore.iter_molecules(include_excluded=True, columns=("id", "in_set"))
-        if row.get("in_set")
-    }
-    ids_to_false = sorted(current_in_set - all_members)
-    ids_to_true = sorted(all_members - current_in_set)
-    patches = [
-        *({"id": mid, "in_set": False} for mid in ids_to_false),
-        *({"id": mid, "in_set": True} for mid in ids_to_true),
-    ]
-    if patches:
-        mstore.update(patches)
-
-
 def create_set(
     project_db,
     *,
@@ -112,9 +85,7 @@ def replace_set_items(project_db, set_ref: SetRef | int, *, entity_kind: str, en
     set_id = int(set_ref.id if isinstance(set_ref, SetRef) else set_ref)
     item_ids = _normalize_ids(entity_ids)
     store = MoleculeSetStore(project_db)
-    previous_ids = store.members(set_id)
     store.replace(set_id, item_ids)
-    _sync_molecule_in_set_flags(project_db, list(previous_ids) + item_ids)
     return SetRef(id=set_id, entity_kind="molecule", kind="snapshot")
 
 
@@ -132,12 +103,8 @@ def create_snapshot_set(
 
 
 def delete_molecule_set(project_db, set_ref: SetRef | MoleculeSetRef | int) -> None:
-    """The set's header and members gone; its molecules stay, `in_set` only where no other set holds them."""
-    set_id = int(set_ref.id if hasattr(set_ref, "id") else set_ref)
-    store = MoleculeSetStore(project_db)
-    members = store.members(set_id)
-    store.delete(set_id)
-    _sync_molecule_in_set_flags(project_db, members)
+    """The set's header and members gone; its molecules stay."""
+    MoleculeSetStore(project_db).delete(int(set_ref.id if hasattr(set_ref, "id") else set_ref))
 
 
 def list_set_ids(project_db, set_ref: SetRef | MoleculeSetRef | ComplexSetRef | int) -> list[int]:
@@ -242,5 +209,4 @@ __all__ = [
     "prepared_molecules_spec",
     "replace_complex_set_items",
     "replace_molecule_set_items",
-    "sync_all_molecule_in_set_flags",
 ]

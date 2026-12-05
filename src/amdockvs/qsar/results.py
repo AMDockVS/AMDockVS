@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from amdockvs.project import molecule_marks
 from amdockvs.models import QSARModelRecord, QSARPredictionRecord
 from amdockvs.project.sets import QSARModelRef
 from amdockvs.project.strata_query import strata_query_rows, strata_query_scalar
-from amdockvs.project.strata_store import QSARPredictionStore, StrataMoleculeStore
+from amdockvs.project.strata_store import QSARPredictionStore
 from amdockvs.qsar.tasks import PREDICTION_COLUMNS
 
 
@@ -139,9 +140,6 @@ class ResultsMixin:
             to_exclude = [mid for mid in scored_ids if mid not in kept_set]
             if to_exclude:
                 reason = f"qsar: outside the cut of model #{model_id} ({how})"
-                StrataMoleculeStore(db).update([
-                    {"id": mid, "excluded": True, "exclusion_reason": reason}
-                    for mid in to_exclude
-                ])
+                molecule_marks.exclude(db, to_exclude, reason)
                 excluded = len(to_exclude)
         return {"kept": n_kept, "rest": n_scored - n_kept, "excluded": excluded, "ids": ids}

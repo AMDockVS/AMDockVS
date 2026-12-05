@@ -65,19 +65,28 @@ Measured on t1 (33.6M): molecule ids are global and 99.8 % dense (1 … 33.70M).
   - `MoleculeSetStore.create_from_sorted_ids` writes through `write_entity_set`; it no longer writes the file itself.
   - `molecule_scan.sidecar_batches` reads bitset set files.
 
-### 2. AMDockVS exclusions, sets and counts on bitsets
-- [ ] A filter "exclude" is one ms_flow cut:
-  - Scope 0: global molecule ids.
-  - The reason goes in the cut's metadata.
-  - Undo = deactivate the cut, so `undo_molecule_cut_job` disappears.
-  - Writes to the state's `excluded` / `exclusion_reason` stop.
-  - Old projects: excluded = old state column OR the cut union.
-- [ ] Manual exclude/include (`set_excluded_state`) is one cut per action, kept in the same list.
-- [ ] Sets: membership is the set's bitset, and the `in_set` state writes stop.
+### 2. AMDockVS exclusions, sets and counts on bitsets — done except the DuckDB-free scope counts
+`project/molecule_marks.py` holds it. `excluded`, `exclusion_reason` and `in_set` are no longer
+stored (not in the container or state schemas): `_molecule_batches` derives them from the active
+cuts and the sets. Old projects are not read (compat dropped, Mario 2026-12-04).
+- [x] An exclusion is an ms_flow cut on scope 0 (global molecule ids), reason in its metadata.
+  - Every writer goes through it: `StrataMoleculeStore._update` (sinks, chemistry/prep failures)
+    and `_write_typed_batch` route `excluded` patches to cuts, one per reason; filter Apply,
+    QSAR cut and `set_excluded_state` call `molecule_marks` directly.
+  - A molecule shows the reason of its newest cut. `exclusions.restore` rewrites only the cuts
+    holding the ids, drops emptied ones, and keeps each rewritten cut's place (`order`).
+  - Undo of a reason = `include` of the ids showing it. `undo_molecule_cut_job` stays only so
+    the views refresh when it finishes (one chunk; the work is done while planning it).
+  - Failure reasons are coarse (one cut per step / engine), not one per error message.
+- [x] Manual exclude/include (`set_excluded_state`) is one cut / one restore per action.
+- [x] Sets: `in_set` = union of the `set:*` entity-set bitsets; the `in_set` sync is gone.
 - [ ] Counts:
-  - `molecules.count(scope)` for role / excluded / set scopes is bitset algebra (library ∧ role ∧ set − cuts), with no DuckDB.
-  - Scopes that also filter columns stream the projected column with the bitset as a pre-filter.
-- [ ] Jobs: the chunker drops fragments whose id range is entirely cut, so it reads no list of ids.
+  - [x] The page index (`MoleculePageIndex`) counts `excluded` per shard with `IdSet.counts`
+    over the shard id ranges (vectorized); only shards with other changes are read.
+  - [ ] `molecules.count(scope)` for role / excluded / set scopes as bitset algebra, no DuckDB.
+  - [ ] Scopes that also filter columns stream the projected column with the bitset as a pre-filter.
+- [x] Reads skip a shard a cut hides whole (`Marks.hides`, dense id ranges only).
+- ms_flow `catalog._counts` reads a file's groups only when a cut names one of its scopes.
 
 ### 3. Column-group tables in ms_flow
 - [ ] A keyed table made of declared column groups. Each group has a base plus narrow deltas, sorted by id.

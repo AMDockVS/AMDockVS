@@ -84,10 +84,10 @@ def test_a_ligand_is_prepared_from_its_bytes_and_a_pdbqt_is_not_copied():
     assert b"ROOT" in states[1]["payload_id"].data
     assert states[2]["payload_id"] == 20  # already the engine's format: the same payload
     assert states[3]["payload_id"] is None and "no structure" in states[3]["error"]
-    # the one that failed is excluded with the engine and the error, so docking runs without it
+    # the one that failed is excluded, one cut per engine (its error stays on its prep row)
     [failed] = out["molecule_failures"]
     assert failed["id"] == 3 and failed["excluded"]
-    assert failed["exclusion_reason"].startswith("Docking preparation (ad4):") and "no structure" in failed["exclusion_reason"]
+    assert failed["exclusion_reason"] == "Docking preparation (ad4) failed"
 
 
 def test_a_blocked_docking_says_how_many_of_what_and_which():

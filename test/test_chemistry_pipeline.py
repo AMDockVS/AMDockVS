@@ -203,7 +203,7 @@ def test_a_failed_molecule_is_excluded_with_the_step_it_failed_at():
     assert [row["id"] for row in payload["molecules"]] == [1]
     [failed] = payload["molecule_failures"]
     assert failed["id"] == 2 and failed["excluded"] is True
-    assert failed["exclusion_reason"].split(":")[0] in {"standardize", "generate_3d"}
+    assert failed["exclusion_reason"] in {"Failed: standardize", "Failed: generate_3d"}  # one cut per step
 
 
 def test_3d_builds_fused_rings_etkdg_rejects_and_refuses_impossible_stereo():

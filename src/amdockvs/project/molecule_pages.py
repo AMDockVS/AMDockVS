@@ -12,6 +12,7 @@ import pyarrow.compute as pc
 from ms_flow.core.data import catalog, container
 from ms_flow.strata import active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
 
+from amdockvs.project import molecule_marks
 from amdockvs.project.molecule_scan import page_state, visibility_state_matches
 from amdockvs.project.strata_store import (
     MOLECULE_COLLECTIONS, MOLECULE_STATE_SCHEMA, ROLE_LIGAND, ROLE_RECEPTOR, StrataMoleculeStore,
@@ -164,8 +165,8 @@ class MoleculePageIndex:
         self.total = int(self.ends[-1]) if len(self.ends) else 0
 
     def _apply_changes(self, shards, facets):
-        fields = sorted({"usage_class", "excluded"} & self.filters.keys())
-        indexes = {"usage_class": 1, "excluded": 2}
+        fields = sorted({"usage_class"} & self.filters.keys())
+        indexes = {"usage_class": 1}
         used = [facets[code] for code in np.unique(shards["facet"])]
         first_facet = next((facets[code][0] for code in shards["facet"] if facets[code]), None)
         baseline = {field: first_facet[indexes[field]] for field in fields} if first_facet is not None else {}
@@ -196,30 +197,54 @@ class MoleculePageIndex:
             sidecar_role |= (shards["cid"] == cid) & np.isin(shards["shard"], list(numbers))
         has_role = (role_hi > role_lo) | sidecar_role
         count = shards["count"].copy()
+        # Facets never count a molecule excluded: the cuts (one bitset) are counted per shard here.
+        want = self.filters.get("excluded")
+        n_cut = np.zeros(len(first), dtype=np.int64)
+        if want is not None:
+            n_cut = molecule_marks.excluded(self.store.db).counts(first, last + 1)
+            if want:
+                count[n_cut == 0] = 0
         # Only shards some change reaches are judged one by one; the rest keep their facet count.
-        for k in np.flatnonzero((hi > lo) | (gone_hi > gone_lo) | has_role):
+        for k in np.flatnonzero((hi > lo) | (gone_hi > gone_lo) | has_role | (n_cut > 0)):
+            if want and not n_cut[k]:
+                continue
             local = state.slice(int(lo[k]), int(hi[k] - lo[k])) if lo[k] < hi[k] else None
             listed = facets[shards["facet"][k]]
+            n_records, n_dropped = int(shards["n_records"][k]), int(shards["n_dropped"][k])
+            dense = not n_dropped and last[k] - first[k] + 1 == n_records
+            if n_cut[k] and len(listed) == 1 and dense and local is None and not has_role[k] \
+                    and gone_hi[k] == gone_lo[k]:
+                mask, usage, _excluded, _n = listed[0]
+                count[k] = (n_cut[k] if want else n_records - n_cut[k]) if self._matches(mask, usage, want) else 0
+                continue
+            if n_cut[k]:
+                gone = deleted.slice(int(gone_lo[k]), int(gone_hi[k] - gone_lo[k])) if gone_hi[k] > gone_lo[k] else None
+                count[k] = self._recount(shards, k, local, gone, role_ids[role_lo[k]:role_hi[k]], logical_roles,
+                                         sidecar_role[k], n_records + n_dropped)
+                continue
             if not (gone_hi[k] > gone_lo[k] or has_role[k] or self._changes_visibility(local, listed)):
                 continue
             gone = deleted.slice(int(gone_lo[k]), int(gone_hi[k] - gone_lo[k])) if gone_hi[k] > gone_lo[k] else None
-            n_records, n_dropped = int(shards["n_records"][k]), int(shards["n_dropped"][k])
-            dense = not n_dropped and last[k] - first[k] + 1 == n_records
             if len(listed) == 1 and not has_role[k] and dense:
                 count[k] = self._count_uniform(int(count[k]), listed[0][0], local, gone)
                 continue
-            roles = {int(mid): logical_roles[int(mid)] for mid in role_ids[role_lo[k]:role_hi[k]]}
-            if sidecar_role[k]:
-                start = pack_entity_id(int(shards["cid"][k]), int(shards["shard"][k]), 0)
-                for identifier in range(start, start + n_records + n_dropped):
-                    if identifier in self.roles:
-                        roles[identifier] = self.roles[identifier]
-            count[k] = sum(table.num_rows for table in self._filtered(
-                [self._source_of(shards, k)], columns=tuple(self.filters), overlays=(local, gone, roles),
-            ))
+            count[k] = self._recount(shards, k, local, gone, role_ids[role_lo[k]:role_hi[k]], logical_roles,
+                                     sidecar_role[k], n_records + n_dropped)
         shards["count"] = count
         visible = count > 0
         return {name: values[visible] for name, values in shards.items()}
+
+    def _recount(self, shards, k, local, gone, role_ids, logical_roles, sidecar_role, n_rows):
+        """Shard ``k`` read and filtered: its rows that pass, with these state changes applied."""
+        roles = {int(mid): logical_roles[int(mid)] for mid in role_ids}
+        if sidecar_role:
+            start = pack_entity_id(int(shards["cid"][k]), int(shards["shard"][k]), 0)
+            for identifier in range(start, start + n_rows):
+                if identifier in self.roles:
+                    roles[identifier] = self.roles[identifier]
+        return sum(table.num_rows for table in self._filtered(
+            [self._source_of(shards, k)], columns=tuple(self.filters), overlays=(local, gone, roles),
+        ))
 
     def _source_of(self, shards, k):
         """The shard at position ``k`` as a `_filtered` source; its index entry is built here."""
@@ -232,10 +257,10 @@ class MoleculePageIndex:
             return False
         if len(facets) != 1:
             return True
-        _, usage, excluded, _ = facets[0]
+        _, usage, _, _ = facets[0]
         return any(
             pc.any(pc.fill_null(pc.not_equal(state[name], value), True)).as_py()
-            for name, value in (("usage_class", usage), ("excluded", excluded))
+            for name, value in (("usage_class", usage),)
             if name in state.column_names
         )
 
@@ -250,7 +275,7 @@ class MoleculePageIndex:
             if name in self.filters and bool(role & flag) != self.filters[name]:
                 return base_count
         mask = None
-        for name in ("usage_class", "excluded"):
+        for name in ("usage_class",):
             if name in self.filters:
                 matches = pc.equal(state[name], self.filters[name])
                 mask = matches if mask is None else pc.and_(mask, matches)

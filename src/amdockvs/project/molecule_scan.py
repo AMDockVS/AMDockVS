@@ -214,7 +214,7 @@ def _write_overlay(path, schema, batches, order, check):
         writer.commit(shards())
 
 
-def prepare_scan(project, path, columns, *, roles=False, set_id=None, all_members=False, check=lambda: None):
+def prepare_scan(project, path, columns, *, roles=False, set_id=None, check=lambda: None):
     """Project and sort overlay data once. Workers share its immutable Strata shards."""
     path.mkdir(exist_ok=True)
     store = StrataMoleculeStore(project)
@@ -253,8 +253,6 @@ def prepare_scan(project, path, columns, *, roles=False, set_id=None, all_member
 
     if set_id is not None:
         _write_overlay(path / "members.arrows", members_schema, member_batches(f"set:{set_id}"), "id", check)
-    if all_members:
-        _write_overlay(path / "all_members.arrows", members_schema, member_batches(None), "id", check)
 
 
 class _ScanOverlays:

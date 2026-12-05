@@ -362,8 +362,8 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
                 "id": mid, "name": name, "molecule_type": mtype, "usage_class": MoleculeUsageClass.GENERAL,
                 "role_mask": ROLE_LIGAND, "format": fmt, "record": text.encode("utf-8"),
                 "import_batch_id": scope, "source_index": ordinal, "n_atoms": 0, "has_3d": False,
-                "has_hs": False, "is_minimized": False, "conformer_count": 0, "excluded": False,
-                "exclusion_reason": "", "in_set": False, "extra_data_json": "{}", "smiles": smiles,
+                "has_hs": False, "is_minimized": False, "conformer_count": 0,
+                "extra_data_json": "{}", "smiles": smiles,
                 "inchikey": "",
             })
     path = Path(part["dir"]) / f".part-{uuid4().hex[:16]}.arrows"

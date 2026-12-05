@@ -211,9 +211,8 @@ def test_filter_reads_legacy_compressed_sidecars_in_bounded_batches(tmp_path, mo
                 offset = end
             assert offset == 20_001
         sample = pa.array([20, 8193, 20_000, 20_001], type=pa.int64())
-        with molecule_scan(db, ("id",), roles=True, set_id=999, all_members=True) as (_, overlays):
+        with molecule_scan(db, ("id",), roles=True, set_id=999) as (_, overlays):
             assert overlays.members("members", sample).to_pylist() == [20, 8193, 20_000]
-            assert overlays.members("all_members", sample).to_pylist() == [20, 8193, 20_000]
             assert overlays(sample, sample.cast(pa.uint64())) == (None, None, {20: 0, 8193: 1, 20_000: 0})
     finally:
         rt.close_project()

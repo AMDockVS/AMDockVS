@@ -47,7 +47,9 @@ def _chemistry_graph_payload(
         for model_row in list(update.get("model_rows") or []):
             molecule_models.append(dict(model_row))
     failed = [
-        {"id": int(f["entity_id"]), "excluded": True, "exclusion_reason": str(f.get("error") or "")}
+        # One cut per failing step, not per message: the messages are in the job's failure samples.
+        {"id": int(f["entity_id"]), "excluded": True,
+         "exclusion_reason": f"Failed: {str(f.get('error') or 'error').split(': ', 1)[0]}"}
         for f in failures
         if int(f.get("entity_id") or 0) > 0
     ]

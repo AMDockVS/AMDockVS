@@ -6,5 +6,5 @@ from amdockvs.core.jobs import task
 
 @task(name="amdock_undo_molecule_cut_batch", executor="thread")
 def reinclude_molecules(payload: dict) -> dict:
-    """State rows that re-include ``payload["ids"]``; the job's sink upserts them."""
-    return {"molecules": [{"id": i, "excluded": False, "exclusion_reason": ""} for i in payload["ids"]]}
+    """Nothing to write: the job re-included the molecules when it planned this chunk."""
+    return {"molecules": []}

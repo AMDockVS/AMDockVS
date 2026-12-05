@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping
 
+import numpy as np
+import pyarrow as pa
 from sqlmodel import select
 from ms_flow.query import QuerySpec
 from ms_flow.selection import Selection
@@ -33,8 +35,8 @@ from amdockvs.project.sets import (
     get_molecule_set,
     molecule_set_spec,
     prepared_molecules_spec,
-    sync_all_molecule_in_set_flags,
 )
+from amdockvs.project import molecule_marks
 from amdockvs.project.strata_query import StrataScope, strata_count, strata_pages
 from amdockvs.project.strata_store import (
     ActivityStore,
@@ -137,26 +139,20 @@ class MoleculeAPI:
     def excluded_ids(self) -> set[int]:
         """Every excluded molecule ID."""
         self.runtime._require_active_project()
-        return {
-            int(row["id"])
-            for row in StrataMoleculeStore(self.runtime.workspace.project_db).iter_molecules(
-                include_excluded=True, columns=("id", "excluded")
-            )
-            if row.get("excluded")
-        }
+        return set(molecule_marks.excluded(self.runtime.workspace.project_db).ids().tolist())
 
     def excluded_since(self, before: set[int], *, limit: int = 10_000) -> list[tuple[int, str, str]]:
         """``(id, name, reason)`` of molecules excluded now but not in ``before``."""
-        before_set = set(before)
-        rows = [
-            (int(row["id"]), str(row.get("name") or ""), str(row.get("exclusion_reason") or ""))
-            for row in StrataMoleculeStore(self.runtime.workspace.project_db).iter_molecules(
-                include_excluded=True, columns=("id", "name", "excluded", "exclusion_reason")
-            )
-            if row.get("excluded") and int(row["id"]) not in before_set
-        ]
-        rows.sort(key=lambda item: item[0])
-        return rows[: int(limit)]
+        db = self.runtime.workspace.project_db
+        ids = molecule_marks.excluded(db).ids()
+        if before:
+            ids = ids[~np.isin(ids, np.fromiter(before, np.int64, count=len(before)))]
+        ids = ids[: int(limit)]
+        reasons = {"id": pa.array(ids)}
+        molecule_marks.Marks(db, ("exclusion_reason",)).apply(reasons)
+        records = StrataMoleculeStore(db).get_many(ids.tolist())
+        return [(int(mid), str(getattr(records.get(int(mid)), "name", "") or ""), str(why))
+                for mid, why in zip(ids.tolist(), reasons["exclusion_reason"].to_pylist())]
 
     def cuts(self) -> list[tuple[str, int]]:
         """Excluded molecules by reason, largest first (`filtering.cut_counts`)."""
@@ -267,10 +263,6 @@ class MoleculeAPI:
     def delete_set(self, source: MoleculeSetRef | SetRecord | int) -> None:
         """Delete a molecule set; its molecules stay."""
         delete_molecule_set(self.runtime.workspace.project_db, self.resolve_set(source))
-
-    def sync_set_membership(self) -> None:
-        self.runtime._require_active_project()
-        sync_all_molecule_in_set_flags(self.runtime.workspace.project_db)
 
     def scope_clause(
         self, scope: MoleculeScope | Selection[Any], *, exclusion_reason_prefix: str = "",
@@ -799,13 +791,10 @@ class MoleculeAPI:
         resolved_ids = normalize_ids(molecule_ids)
         if not resolved_ids:
             return 0
-        flag = bool(excluded)
-        reason_str = str(reason or "") if flag else ""
-        patches = [
-            {"id": int(mid), "excluded": flag, "exclusion_reason": reason_str}
-            for mid in resolved_ids
-        ]
-        return StrataMoleculeStore(self.runtime.workspace.project_db).update(patches)
+        db = self.runtime.workspace.project_db
+        if excluded:
+            return molecule_marks.exclude(db, resolved_ids, str(reason or ""))
+        return molecule_marks.include(db, resolved_ids)
 
 
 __all__ = [

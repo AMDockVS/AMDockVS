@@ -32,3 +32,34 @@ def test_each_filter_apply_writes_its_own_reason():
     reason = _cut_reason("enrich", criteria)
     assert reason.startswith(f"{FILTER_REASON_PREFIX}:enrich ")  # Recover still finds it by prefix
     assert reason.endswith("(mw <= 500)")
+
+
+def test_cuts_and_sets_are_bitsets_the_reads_derive(tmp_path):
+    from amdockvs.project import molecule_marks
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.strata_store import MoleculeSetStore, StrataMoleculeStore
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(db, *(MoleculeRecord(id=i, name=f"m{i}", is_ligand=True) for i in range(1, 11)))
+        molecule_marks.exclude(db, [2, 3, 4], "old")
+        StrataMoleculeStore(db).update([{"id": 4, "excluded": True, "exclusion_reason": "new"}])
+        MoleculeSetStore(db).create_from_sorted_ids("s", iter([5, 6]), count=2)
+
+        rows = {r["id"]: r for r in StrataMoleculeStore(db).iter_molecules(
+            include_excluded=True, columns=("id", "excluded", "exclusion_reason", "in_set"))}
+        assert [rows[i]["exclusion_reason"] for i in (2, 4, 5)] == ["old", "new", ""]  # newest cut wins
+        assert [i for i, r in rows.items() if r["in_set"]] == [5, 6]
+        assert MoleculePageIndex.open(db, {"excluded": False}).total == 7
+        assert MoleculePageIndex.open(db, {"excluded": True}).total == 3
+        assert molecule_marks.cut_counts(db) == [("old", 2), ("new", 1)]
+
+        shard = {"meta": '{"first_id": 2, "last_id": 4}', "n_records": 3, "n_dropped": 0}
+        marks = molecule_marks.Marks(db, ("excluded",))
+        assert marks.hides(shard) and not marks.hides({**shard, "n_records": 4})  # a read skips it whole
+
+        assert molecule_marks.undo(db, "old") == 2
+        assert molecule_marks.excluded(db).ids().tolist() == [4]
+        assert molecule_marks.cut_counts(db) == [("new", 1)]
+    finally:
+        ProjectStore.clear_cached_stores()
