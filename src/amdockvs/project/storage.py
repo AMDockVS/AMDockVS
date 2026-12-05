@@ -46,7 +46,6 @@ def configure_strata_storage(project_db) -> None:
             "complexes": "annotations/complexes",
             "ligand_activities": "annotations/activities",
             "fingerprint_records": "properties/fingerprints/index",
-            "descriptor_blocks": "properties/descriptors/index",
             "ligand_preps": "preparation/ligands",
             "receptor_preps": "preparation/receptors",
             "screening_targets": "docking/targets",
@@ -225,12 +224,13 @@ def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> di
     if busy or not molecule_indexes_ready(project_db):
         return None
     MoleculeModelStore(project_db).prune_superseded()
-    from amdockvs.project.strata_store import StrataMoleculeStore
+    from amdockvs.project.strata_store import DescriptorBlockStore, StrataMoleculeStore
 
-    state = StrataMoleculeStore(project_db).state
-    # ponytail: a fixed run count; a group is rewritten whole, so not after every small write.
-    folded = state.repack([group for group in state.groups if len(state.runs(group)) > 8])
-    deltas = compact_deltas(project_db) + [f"{state.name}:{group}" for group in folded]
+    deltas = compact_deltas(project_db)
+    for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups):
+        # ponytail: a fixed run count; a group is rewritten whole, so not after every small write.
+        folded = table.repack([group for group in table.groups if len(table.runs(group)) > 8])
+        deltas += [f"{table.name}:{group}" for group in folded]
     report = store.check()
     released = len(report.unreferenced)
     if released or report.empty or report.orphans or report.strata_orphans:

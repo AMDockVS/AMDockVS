@@ -197,3 +197,25 @@ def test_state_writes_only_the_groups_a_patch_touches(tmp_path):
         assert [m.id for m in strata_all_molecules(store)][:2] == [a, mols[2].id]
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_rdkit2d_block_is_columns_cleared_and_deleted_with_the_molecule(tmp_path, caplog):
+    from amdockvs.project.deletion import clear_derived
+    from amdockvs.project.strata_store import RDKIT2D, DescriptorBlockStore
+
+    store, mols = _project(tmp_path)
+    try:
+        a, b = mols[0].id, mols[1].id
+        blocks = DescriptorBlockStore(store)
+        blocks.upsert([{"molecule_id": a, "block": RDKIT2D, "values_json": {"MolWt": 46.07, "NotADescriptor": 1}},
+                       {"molecule_id": b, "block": RDKIT2D, "values_json": '{"MolWt": 18.0}'}])
+        assert [(r["molecule_id"], r["values_json"]) for r in blocks.list(molecule_ids=[a, b])] == [
+            (a, {"MolWt": 46.07}), (b, {"MolWt": 18.0})]
+        clear_derived(store, [a])
+        delete_molecules(store, [b])
+        assert DescriptorBlockStore(store).list() == [] and DescriptorBlockStore(store).table().num_rows == 0
+        blocks.groups.set_protocol(RDKIT2D, {"rdkit": "2000.01.1"})
+        blocks.upsert([{"molecule_id": a, "values_json": {"MolWt": 46.07}}])
+        assert "RDKit" in caplog.text and blocks.table()["molecule_id"].to_pylist() == [a]
+    finally:
+        ProjectStore.clear_cached_stores()

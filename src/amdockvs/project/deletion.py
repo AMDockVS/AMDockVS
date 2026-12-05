@@ -30,6 +30,7 @@ from amdockvs.project.strata_store import (
     PAYLOAD_COLUMNS,
     BindingSiteStore,
     ComplexStore,
+    DescriptorBlockStore,
     DockingResultStore,
     LigandPrepStore,
     MoleculeSetStore,
@@ -233,6 +234,7 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     if not ids:
         return 0
     removed = cascade_delete(project_db, MOLECULES, {"id": sorted(ids)}, only=DERIVED_COLLECTIONS)
+    DescriptorBlockStore(project_db).clear(ids)  # a GroupedTable, not a declared relation
     release(project_db, _released(removed))
     results = removed.get("docking_results")
     return 0 if results is None else results.num_rows
@@ -319,6 +321,7 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
             structures.update((row.get("stored_payload_id"), row.get("current_payload_id"), row.get("properties_payload_id")))
     removed = cascade_delete(project_db, MOLECULES, {"id": id_list})
     MoleculeSetStore(project_db).remove_from_all(id_list)
+    DescriptorBlockStore(project_db).delete(id_list)
     mstore.delete(id_list)
     release(project_db, _ids(v for v in structures if v is not None) | _released(removed))
     candidates = _site_dirs(removed.get("binding_sites"))

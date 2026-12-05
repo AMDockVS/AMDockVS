@@ -13,6 +13,7 @@ molecule set headers).
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -384,12 +385,8 @@ FINGERPRINT_SCHEMA = pa.schema([
     pa.field("payload_id", pa.int64()),
 ])
 
-DESCRIPTOR_BLOCK_SCHEMA = pa.schema([
-    pa.field("molecule_id", pa.int64()),
-    pa.field("block", pa.string()),
-    pa.field("values_json", pa.string()),
-    pa.field("payload_id", pa.int64()),
-])
+RDKIT2D = "rdkit2d"
+logger = logging.getLogger(__name__)
 
 LIGAND_PREP_SCHEMA = pa.schema([
     pa.field("molecule_id", pa.int64()),
@@ -1915,45 +1912,67 @@ class FingerprintStore:
 
 
 class DescriptorBlockStore:
+    """The RDKit 2D block: one float column per descriptor in a GroupedTable keyed by molecule id.
+    ``rdkit`` is the version that computed the row; a cleared row (`clear`) has it null. The rows
+    keep the old ``{molecule_id, block, values_json}`` shape for the readers."""
+
     def __init__(self, project_db):
+        from amdockvs.chemistry.descriptors import rdkit2d_descriptor_names
+
         self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "descriptor_blocks",
-            schema=DESCRIPTOR_BLOCK_SCHEMA,
-            key=("molecule_id", "block"),
-            records_per_shard=256,
-        )
+        self.names = tuple(rdkit2d_descriptor_names())
+        # A descriptor a newer RDKit adds reads as null in the rows written before it.
+        self.groups = GroupedTable(self.db, "descriptors", {RDKIT2D: [
+            pa.field("rdkit", pa.string()), *(pa.field(name, pa.float64()) for name in self.names)]},
+            folder="properties/descriptors")
 
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        rows = [r for r in rows if str(r.get("block") or RDKIT2D) == RDKIT2D]
         if not rows:
             return 0
-        norm = [
-            {
-                "molecule_id": int(r["molecule_id"]),
-                "block": str(r["block"]),
-                "values_json": _json_dump(r.get("values_json"), "{}"),
-                "payload_id": _opt_int(r.get("payload_id")),
-            }
-            for r in rows
-        ]
-        return self.delta.upsert(norm)
+        import rdkit
 
-    def list(
-        self,
-        *,
-        molecule_ids: Sequence[int] | None = None,
-        block: str | None = None,
-    ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if block is not None:
-            flt["block"] = str(block)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
+        changed = self.groups.set_protocol(RDKIT2D, {"rdkit": rdkit.__version__})
+        if (old := changed.get("rdkit", (None,))[0]) is not None:
+            logger.warning("RDKit 2D descriptors: RDKit %s now, %s before; the stored rows were not "
+                           "recomputed (Descriptors with 'only missing' off does)", rdkit.__version__, old)
+        values = [_json_load(r.get("values_json"), {}) for r in rows]
+        self.groups.write(RDKIT2D, {
+            "id": [int(r["molecule_id"]) for r in rows], "rdkit": [rdkit.__version__] * len(rows),
+            **{name: [v.get(name) for v in values] for name in self.names}})
+        return len(rows)
+
+    def list(self, *, molecule_ids: Sequence[int] | None = None, block: str | None = None) -> list[dict[str, Any]]:
+        if block not in (None, RDKIT2D) or (molecule_ids is not None and not molecule_ids):
+            return []
+        ids = None if molecule_ids is None else IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
+        out = []
+        for row in self.groups.read(["rdkit", *self.names], ids=ids).to_pylist():
+            mid, version = row.pop("id"), row.pop("rdkit")
+            if version is not None:
+                out.append({"molecule_id": mid, "block": RDKIT2D, "payload_id": None,
+                            "values_json": {k: v for k, v in row.items() if v is not None}})
+        return out
 
     def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        """``(molecule_id, block)`` of the stored blocks: what "only missing" subtracts."""
+        held = self.groups.read(["rdkit"])
+        held = held.filter(pc.is_valid(held["rdkit"]))
+        return pa.table({"molecule_id": held["id"], "block": pa.repeat(RDKIT2D, held.num_rows)})
+
+    def _held(self, molecule_ids: Iterable[int]) -> list[int]:
+        ids = np.array(sorted({int(m) for m in molecule_ids}), dtype=np.int64)
+        return ids[self.groups.presence(RDKIT2D).contains(ids)].tolist() if len(ids) else []
+
+    def clear(self, molecule_ids: Iterable[int]) -> None:
+        """The structure changed: the rows stop counting until computed again."""
+        if ids := self._held(molecule_ids):
+            self.groups.write(RDKIT2D, {"id": ids, "rdkit": [None] * len(ids)})
+
+    def delete(self, molecule_ids: Iterable[int]) -> None:
+        """The molecules are gone (their ids never come back)."""
+        if ids := self._held(molecule_ids):
+            self.groups.delete(ids)
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> DescriptorBlockRecord:
@@ -2701,7 +2720,6 @@ RELATIONS = (
         ("molecule_models", "molecule_id"),
         ("molecule_representations", "molecule_id"),
         ("fingerprint_records", "molecule_id"),
-        ("descriptor_blocks", "molecule_id"),
         ("ligand_preps", "molecule_id"),
         ("receptor_preps", "receptor_molecule_id"),
         ("qsar_predictions", "molecule_id"),
@@ -2727,7 +2745,7 @@ RELATIONS = (
 
 # Computed from a molecule's structure: what `clear_derived` drops.
 DERIVED_COLLECTIONS = frozenset((
-    "molecule_models", "molecule_representations", "fingerprint_records", "descriptor_blocks",
+    "molecule_models", "molecule_representations", "fingerprint_records",
     "ligand_preps", "receptor_preps", "qsar_predictions", "docking_results", "interaction_results",
 ))
 
@@ -2736,7 +2754,6 @@ PAYLOAD_COLUMNS = {
     "molecule_models": ("payload_id", "data_payload_id"),
     "molecule_representations": ("payload_id",),
     "fingerprint_records": ("payload_id",),
-    "descriptor_blocks": ("payload_id",),
     "ligand_preps": ("payload_id",),
     "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
     "docking_results": ("pose_payload_id", "ligand_payload_id"),
@@ -2809,7 +2826,6 @@ __all__ = [
     "BindingSiteStore",
     "COMPLEX_SCHEMA",
     "ComplexStore",
-    "DESCRIPTOR_BLOCK_SCHEMA",
     "DESCRIPTOR_COLUMNS",
     "DOCKING_RESULT_SCHEMA",
     "DescriptorBlockStore",

@@ -6,7 +6,6 @@ correlation heatmap) and the train job's feed, which runs without the runtime.
 from __future__ import annotations
 
 from itertools import batched
-import json
 
 import numpy as np
 from ms_flow.core.database import resolve_project_store
@@ -52,13 +51,7 @@ def rdkit2d_blocks(session, ids, *, project_db=None) -> dict[int, dict[str, floa
     id_list = [int(i) for i in ids]
     if not id_list:
         return {}
-    raw_rows = DescriptorBlockStore(db).list(molecule_ids=id_list, block="rdkit2d")
-    records = [DescriptorBlockStore.to_record(r) for r in raw_rows]
-    return {
-        int(r.molecule_id): json.loads(raw) if raw is not None else dict(r.values_json)
-        for r, raw in _with_features(records, db)
-        if raw is not None or r.values_json
-    }
+    return {r["molecule_id"]: r["values_json"] for r in DescriptorBlockStore(db).list(molecule_ids=id_list)}
 
 
 def design_matrix(session, ids, *, kind: str, names, fp_radius: int, fp_nbits: int, project_db=None):

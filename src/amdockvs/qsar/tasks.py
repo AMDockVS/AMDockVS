@@ -4,7 +4,6 @@ No SQL and no job declaration here: a worker loads this module and nothing of `j
 """
 from __future__ import annotations
 
-import json
 from functools import cache
 from typing import Any
 
@@ -201,7 +200,6 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
                 "payload_id": structure_payload(row["fp_binary"], "bits", "fingerprints"),
             })
         if row.get("rdkit2d"):
-            blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": {},
-                           "payload_id": structure_payload(json.dumps(row["rdkit2d"], separators=(",", ":")),
-                                                           "json", "descriptors")})
+            blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": row["rdkit2d"],
+                           "payload_id": None})
     return {"molecules": molecules, "fingerprints": fingerprints, "descriptor_blocks": blocks}
