@@ -1213,12 +1213,13 @@ class StrataMoleculeStore:
         molecule_types: Sequence[str] | None = None,
         include_excluded: bool = True,
         columns: Sequence[str] | None = None,
+        ids: set[int] | None = None,
     ) -> pa.Table:
         """Read live molecules into Arrow without converting every cell to Python. ``columns``:
-        only these (plus the id and role columns); None: all."""
-        batches = list(self._molecule_batches(role_mask_any=role_mask_any, molecule_types=molecule_types,
-                                              include_excluded=include_excluded, columns=columns,
-                                              derive_ro5=columns is None or "ro5_violations" in columns))
+        only these (plus the id and role columns); None: all. ``ids``: only these (None: all)."""
+        batches = [] if ids is not None and not ids else list(self._molecule_batches(
+            role_mask_any=role_mask_any, molecule_types=molecule_types, include_excluded=include_excluded,
+            columns=columns, ids=ids, derive_ro5=columns is None or "ro5_violations" in columns))
         if batches:
             return pa.concat_tables(batches)
         if columns is None:

@@ -98,3 +98,60 @@ def test_scope_counts_from_bitsets_match_sql(tmp_path):
             assert scope_ids.spec_ids(db, spec).ids().tolist() == sorted(strata_ids(db, replace(spec, limit=None))), scope
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_relation_subqueries_read_as_bitsets_match_duckdb(tmp_path, monkeypatch):
+    from ms_flow.query import QuerySpec
+
+    from amdockvs.docking.repository import docked_ligands_spec
+    from amdockvs.models import BindingSite, DockingResultRecord, DockingRun, LigandActivity, LigandPrep
+    from amdockvs.models.docking import defined_box_filters
+    from amdockvs.molecules import scope_ids
+    from amdockvs.project.sets import prepared_molecules_spec
+    from amdockvs.project.strata_query import strata_query_table
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(db, *(MoleculeRecord(id=i, name=f"m{i}", is_ligand=i > 1, is_receptor=i == 1) for i in range(1, 21)))
+        strata_add(db, LigandActivity(molecule_id=3, value=1.0), LigandActivity(molecule_id=4, value=2.0))
+        box = dict(center_x=0, center_y=0, center_z=0, size_x=20, size_y=20, size_z=20)
+        strata_add(db, BindingSite(molecule_id=1, name="ok", is_active=True, **box),
+                   BindingSite(molecule_id=5, name="flat", is_active=True, **{**box, "size_z": 0}),
+                   BindingSite(molecule_id=6, name="off", is_active=False, **box))
+        strata_add(db, LigandPrep(molecule_id=7, family="vina", payload_id=11),
+                   LigandPrep(molecule_id=8, family="vina", error="boom"),
+                   LigandPrep(molecule_id=9, family="ad4", payload_id=12))
+        strata_add(db, *(DockingRun(id=i, run_id=f"r{i}", engine=e) for i, e in ((1, "vina"), (2, "gnina"), (3, "vina"))))
+        strata_add(db, *(DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=lig, docking_run_id=run,
+                                             input_key=key, pose_rank=1)
+                         for lig, run, key in ((10, 1, "a"), (11, 2, "a"), (12, 3, "b"), (13, 1, ""))))
+        specs = [
+            QuerySpec(table="amd_ligand_activities", fields=("molecule_id",)),
+            QuerySpec(table="amd_binding_sites", fields=("molecule_id",), filters={"is_active": True, **defined_box_filters()}),
+            prepared_molecules_spec(role_type="ligand", engine="vina"),
+            prepared_molecules_spec(role_type="ligand", engine="vina", is_ready=False),
+            docked_ligands_spec(receptor_id=1, engine="vina"),
+            docked_ligands_spec(receptor_id=1, engine="vina", except_run=1),
+            docked_ligands_spec(receptor_id=1, engine="vina", input_keys=["a"]),
+            QuerySpec(table="amd_docking_results", fields=("ligand_molecule_id",),
+                      filters={"docking_run_id__not_in_subquery": QuerySpec(table="amd_docking_runs", fields=("id",),
+                                                                             filters={"engine": "gnina"})}),
+        ]
+        for spec in specs:
+            sql, params = spec.compile()
+            expected = sorted(strata_query_table(db, sql, params).column(0).drop_null().to_pylist())
+            assert sorted(scope_ids.relation_values(db, spec).drop_null().to_pylist()) == expected, spec
+        assert sorted(scope_ids.relation_values(db, specs[4]).to_pylist()) == [10, 12, 13]
+        # A JOIN reads only the molecules the other table references, with the same rows.
+        from amdockvs.project import strata_query
+
+        join = "SELECT a.molecule_id, m.name FROM amd_ligand_activities a LEFT JOIN amd_molecules m ON m.id = a.molecule_id"
+        reached = []
+        real = strata_query._joined_molecule_ids
+        monkeypatch.setattr(strata_query, "_joined_molecule_ids",
+                            lambda sql, loaded: reached.append(real(sql, loaded)) or reached[-1])
+        assert sorted(tuple(r.values()) for r in strata_query.strata_query_rows(db, join)) == [(3, "m3"), (4, "m4")]
+        assert reached == [{3, 4}]
+        assert real("SELECT id FROM amd_molecules m JOIN amd_ligand_activities a ON a.molecule_id = m.id", [object()]) is None
+    finally:
+        ProjectStore.clear_cached_stores()

@@ -109,7 +109,13 @@ cuts and the sets. Old projects are not read (compat dropped, Mario 2026-12-04).
 - [x] Protocol warnings: a write with another RDKit version than the group's protocol logs a warning with `extra={"notify": ...}`; `JobFeedbackController` forwards such records (any thread) to the bell.
 
 ### 5. DuckDB for relations only
-- [ ] Joins (docking × molecules, QSAR) receive projected streams pre-filtered by bitsets. UI counts and scopes never go through DuckDB.
+- [x] Joins (docking × molecules, QSAR) receive projected streams pre-filtered by bitsets. UI counts and scopes never go through DuckDB.
+  - Relation subqueries of a scope (activities, boxes, preparations, docked ligands, nested docking-run
+    subqueries) are read by `scope_ids.relation_values`: the child store's named columns, filtered in Arrow
+    with SQL semantics; a control table (docking runs) is one compiled SQLite query. Only raw SQL (the
+    Top-N GROUP BY) still falls back to DuckDB.
+  - A query that only JOINs `amd_molecules` loads just the molecules the other tables' `*molecule_id`
+    columns reference (`strata_query._joined_molecule_ids`), not the whole library.
 
 ## Not doing (now)
 - Roaring/compressed in-memory bitsets. Ids are dense; revisit if `max_id / members` grows past ~100.

@@ -22,6 +22,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 from ms_components.ms_table.table_config import (
     ColumnDef,
     FilterOperator,
@@ -203,14 +204,17 @@ def _molecule_columns(sql: str) -> list[str] | None:
     return names + [src for alias, (src, _expr) in _MOLECULE_ALIASES.items() if alias in words and src not in names]
 
 
-def _load_strata_arrow_table(project_db, table_name: str, sql: str = "") -> tuple[pa.Table, str | None]:
+def _load_strata_arrow_table(project_db, table_name: str, sql: str = "",
+                             ids: set[int] | None = None) -> tuple[pa.Table, str | None]:
     """Return ``(arrow_table, optional_view_select_sql)`` for a Strata dataset. ``sql``: the query
     it is loaded for; given, ``amd_molecules`` loads only the columns it names, and a query that
-    scans it once gets a stream of batches (a reader) instead of the whole table in memory."""
+    scans it once gets a stream of batches (a reader) instead of the whole table in memory.
+    ``ids``: only these molecules (the ones a joined table references)."""
     if table_name == "amd_molecules":
         store, columns = StrataMoleculeStore(project_db), _molecule_columns(sql) if sql else None
         once = len(re.findall(r"\bamd_molecules\b", sql, re.I)) == 1
-        tbl = (store.reader(columns=columns) if once
+        tbl = (store.table(include_excluded=True, columns=columns, ids=ids) if ids is not None
+               else store.reader(columns=columns) if once
                else store.table(include_excluded=True, columns=columns))
         extra = "".join(f", {expr} AS {alias}" for alias, (src, expr) in _MOLECULE_ALIASES.items()
                         if src in tbl.schema.names)
@@ -306,6 +310,20 @@ def _referenced_tables(sql: str, extra: Iterable[str] = ()) -> set[str]:
     return found
 
 
+def _joined_molecule_ids(sql: str, loaded: list[pa.Table]) -> set[int] | None:
+    """The molecules a query that only JOINs ``amd_molecules`` can reach: the ``*molecule_id``
+    values of the other Strata tables it reads (results, predictions, activities). None: the
+    query reads molecules on their own (``FROM amd_molecules``, a subquery) or no table names them.
+    ponytail: assumes the join is on ``id``; a set of Python ints, fine up to a few million rows."""
+    if not loaded or re.search(r"\bFROM\s+amd_molecules\b|\bIN\s*\(\s*SELECT\b", sql, re.I):
+        return None
+    columns = [tbl[name] for tbl in loaded if isinstance(tbl, pa.Table)
+               for name in tbl.schema.names if name.endswith("molecule_id")]
+    if not columns:
+        return None
+    return {int(i) for column in columns for i in pc.unique(column).drop_null().to_pylist()}
+
+
 @contextlib.contextmanager
 def open_strata_duckdb(
     project_db,
@@ -317,10 +335,13 @@ def open_strata_duckdb(
     store = resolve_project_store(project_db)
     needed = _referenced_tables(sql, tables)
     con = duckdb.connect(database=":memory:")
+    loaded: list[pa.Table] = []
     try:
-        for tname in sorted(needed):
+        for tname in sorted(needed, key=lambda name: (name == "amd_molecules", name)):  # molecules last
             if tname in STRATA_TABLES:
-                tbl, view_sql = _load_strata_arrow_table(store, tname, sql)
+                ids = _joined_molecule_ids(sql, loaded) if tname == "amd_molecules" else None
+                tbl, view_sql = _load_strata_arrow_table(store, tname, sql, ids=ids)
+                loaded.append(tbl)
                 if view_sql is not None:
                     con.register(f"__raw_{tname}", tbl)
                     con.execute(f"CREATE VIEW {tname} AS {view_sql}")

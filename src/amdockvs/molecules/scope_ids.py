@@ -2,7 +2,8 @@
 
 A scope's spec (``molecules.api._molecule_spec``) splits in three:
 - marks and sets (``excluded``, ``in_set``, ``source_set_id``) and the relation subqueries
-  (activities, boxes, preparations) are id sets combined with ``&`` / ``-``;
+  (activities, boxes, preparations, docked ligands) are id sets combined with ``&`` / ``-``;
+  a subquery reads the child store's columns and filters them here (`relation_values`);
 - role and usage (``is_ligand``, ``is_receptor``, ``usage_class``) come from the page index,
   which knows them per shard without reading rows;
 - any other column filter streams that column, only from the shards the id sets leave.
@@ -15,6 +16,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ms_flow.core.database import resolve_project_store
 from ms_flow.strata import IdSet, read_entity_set_bits
 
 from amdockvs.core.constants import TABLE_MOLECULE_SET_MEMBERS
@@ -34,12 +36,53 @@ class Unsupported(Exception):
 def _relation_ids(project_db, spec) -> IdSet:
     if spec.table == TABLE_MOLECULE_SET_MEMBERS and set(spec.filters) == {"set_id"}:
         return read_entity_set_bits(project_db, f"set:{int(spec.filters['set_id'])}")
-    from amdockvs.project.strata_query import strata_query_table
+    try:
+        column = relation_values(project_db, spec)
+    except Unsupported:  # raw SQL (a GROUP BY Top-N), an alias column: DuckDB, one projected column
+        from amdockvs.project.strata_query import strata_query_table
 
-    # ponytail: relations still go through DuckDB, one projected column (plan phase 5).
-    sql, params = spec.compile()
-    column = strata_query_table(project_db, sql, params).column(0)
+        sql, params = spec.compile()
+        column = strata_query_table(project_db, sql, params).column(0)
     return IdSet.from_ids(pc.drop_null(column).to_numpy(zero_copy_only=False))
+
+
+def _flat(values):
+    return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+
+
+def relation_values(project_db, spec):
+    """The one column a relation subquery (``QuerySpec(table, fields=(column,), filters)``)
+    selects, without DuckDB: the child table's columns the spec names, filtered here with SQL
+    semantics; nested ``__in_subquery`` / ``__not_in_subquery`` recurse. Unsupported: raw SQL,
+    order/limit, the molecules table, a column the store does not hold as such."""
+    from amdockvs.project.strata_query import SQLITE_CONTROL_TABLES, STRATA_TABLES, _load_strata_arrow_table
+
+    if spec.query or len(spec.fields) != 1 or spec.limit is not None or spec.offset or spec.order:
+        raise Unsupported(spec.table or "query")
+    field = str(spec.fields[0]).split(".")[-1]
+    if spec.table in SQLITE_CONTROL_TABLES:  # docking runs: compile() encodes coded values (engine)
+        sql, params = spec.compile()
+        with resolve_project_store(project_db).engine.connect() as conn:
+            return pa.array([row[0] for row in conn.exec_driver_sql(sql, tuple(params)).all()])
+    if spec.table not in STRATA_TABLES or spec.table == "amd_molecules":
+        raise Unsupported(spec.table)
+    table = _load_strata_arrow_table(project_db, spec.table)[0]
+    subs = {key: value for key, value in spec.filters.items() if str(key).endswith("_subquery")}
+    columns = list(dict.fromkeys([field, *(str(key).partition("__")[0] for key in spec.filters)]))
+    if missing := set(columns) - set(table.schema.names):
+        raise Unsupported(sorted(missing))
+    table = table.select(columns)
+    mask = _mask(table, _terms({k: v for k, v in spec.filters.items() if k not in subs}, columns))
+    for key, value in subs.items():
+        name, _, op = str(key).partition("__")
+        for sub in _values(value):
+            values = _flat(relation_values(project_db, sub))
+            if op == "not_in_subquery" and not len(values):
+                continue  # NOT IN an empty set holds for every row, a null one too
+            hit = pc.fill_null(pc.is_in(table[name], value_set=values.cast(table[name].type)), False)
+            hit = hit if op == "in_subquery" else pc.and_(pc.invert(hit), pc.is_valid(table[name]))
+            mask = hit if mask is None else pc.and_(mask, hit)
+    return table[field] if mask is None else table.filter(mask)[field]
 
 
 def _values(value) -> list:
@@ -63,25 +106,32 @@ def _condition(column: pa.ChunkedArray, op: str, value):
     raise Unsupported(op)
 
 
-def where(filters: dict[str, Any]):
-    """``(columns, predicate)`` for column filters (QuerySpec syntax), predicate(table) -> bool mask
-    with SQL semantics (a null never passes). Unsupported when a key is not a plain column."""
+_OPS = (*_COMPARE, *_TEXT, "in", "not_in", "is_null", "is_not_null")
+
+
+def _terms(filters: dict[str, Any], names) -> list[tuple[str, str, Any]]:
     terms = []
     for key, value in filters.items():
         name, _, op = str(key).partition("__")
-        if name not in MOLECULE_TABLE_SCHEMA.names or (op or "eq") not in (*_COMPARE, *_TEXT, "in", "not_in",
-                                                                             "is_null", "is_not_null"):
+        if name not in names or (op or "eq") not in _OPS:
             raise Unsupported(key)
         terms.append((name, op or "eq", value))
+    return terms
 
-    def predicate(table: pa.Table):
-        mask = None
-        for name, op, value in terms:
-            hit = pc.fill_null(_condition(table[name], op, value), False)
-            mask = hit if mask is None else pc.and_(mask, hit)
-        return mask
 
-    return tuple(dict.fromkeys(name for name, _, _ in terms)), (predicate if terms else None)
+def _mask(table: pa.Table, terms):
+    mask = None
+    for name, op, value in terms:
+        hit = pc.fill_null(_condition(table[name], op, value), False)
+        mask = hit if mask is None else pc.and_(mask, hit)
+    return mask
+
+
+def where(filters: dict[str, Any]):
+    """``(columns, predicate)`` for column filters (QuerySpec syntax), predicate(table) -> bool mask
+    with SQL semantics (a null never passes). Unsupported when a key is not a plain column."""
+    terms = _terms(filters, MOLECULE_TABLE_SCHEMA.names)
+    return tuple(dict.fromkeys(name for name, _, _ in terms)), ((lambda table: _mask(table, terms)) if terms else None)
 
 
 def narrowing(project_db, filters: dict, source_set_id=None):
