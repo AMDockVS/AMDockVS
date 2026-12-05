@@ -293,3 +293,29 @@ def test_a_failure_is_told_once_and_the_jobs_after_it_add_a_line(monkeypatch):
     errors["dock2"] = errors["dock"]
     feedback._flush_failure_summary()
     assert len(shown) == 2
+
+
+def test_a_logged_notice_from_a_worker_thread_lands_in_the_log():
+    import logging
+    import threading
+
+    from PySide6.QtWidgets import QApplication
+
+    from amdockvs.ui.shell.job_feedback import JobFeedbackController
+    from amdockvs.ui.shell.notifications import WARNING
+
+    app = QApplication.instance() or QApplication([])
+    posted = []
+    fake = type("Fake", (), {"w": None, "post_notification": lambda self, *a, **k: posted.append(a)})()
+    root = logging.getLogger("amdockvs")
+    JobFeedbackController._forward_logged_notices(fake)
+    try:
+        log = logging.getLogger("amdockvs.project.strata_store")
+        worker = threading.Thread(target=lambda: (log.warning("plain"), log.warning("v %s", 2, extra={"notify": "Changed"})))
+        worker.start()
+        worker.join()
+        app.processEvents()
+        assert posted == [("Changed", "v 2", WARNING)]
+    finally:
+        for handler in [h for h in root.handlers if getattr(h, "amdock_notify", False)]:
+            root.removeHandler(handler)

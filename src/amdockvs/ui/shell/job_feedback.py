@@ -3,12 +3,13 @@ indicators and the incremental refresh of the open views while a run is insertin
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import time
 import traceback
 
-from PySide6.QtCore import QThread, Qt, QTimer
+from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 from ms_components.ms_pymol import is_interacting
 
@@ -28,6 +29,10 @@ from amdockvs.ui.resources.icons import icon as load_icon
 # ms_flow's error for a job whose prerequisite did not complete (`Engine._on_dependency_end`).
 # ponytail: matched on its text; a structured "failed because of" field in the job detail if it changes.
 _AFTER_ENDED = re.compile(r"which this one comes after, ended as")
+
+class _LogBridge(QObject):
+    posted = Signal(str, str)
+
 
 class JobFeedbackController:
     # While a job is inserting rows: poll this often for the first fill, and stop waiting for
@@ -92,7 +97,28 @@ class JobFeedbackController:
         self.notification_log.setWindowFlags(Qt.Popup)  # closes on click-away
         self.notification_log.cleared.connect(self.notifications.clear)
         self._catch_unhandled_exceptions()
+        self._forward_logged_notices()
         return self.notification_bell
+
+    def _forward_logged_notices(self) -> None:
+        """A log record with ``extra={"notify": title}``, from any thread, is posted as a warning."""
+        bridge = _LogBridge(self.w)
+        bridge.posted.connect(lambda title, text: self.post_notification(title, text, WARNING), Qt.QueuedConnection)
+        handler = logging.Handler(logging.WARNING)
+
+        def emit(record) -> None:
+            if hasattr(record, "notify"):
+                try:
+                    bridge.posted.emit(str(record.notify), record.getMessage())
+                except RuntimeError:  # the window is gone
+                    pass
+
+        handler.emit = emit
+        handler.amdock_notify = True
+        root = logging.getLogger("amdockvs")
+        for old in [h for h in root.handlers if getattr(h, "amdock_notify", False)]:  # the newest window takes over
+            root.removeHandler(old)
+        root.addHandler(handler)
 
     def _catch_unhandled_exceptions(self) -> None:
         """An exception in a slot used to reach stderr only: post it, traceback under details."""

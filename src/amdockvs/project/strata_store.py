@@ -1935,7 +1935,8 @@ class DescriptorBlockStore:
         changed = self.groups.set_protocol(RDKIT2D, {"rdkit": rdkit.__version__})
         if (old := changed.get("rdkit", (None,))[0]) is not None:
             logger.warning("RDKit 2D descriptors: RDKit %s now, %s before; the stored rows were not "
-                           "recomputed (Descriptors with 'only missing' off does)", rdkit.__version__, old)
+                           "recomputed (Descriptors with 'only missing' off does)", rdkit.__version__, old,
+                           extra={"notify": "RDKit version changed"})
         values = [_json_load(r.get("values_json"), {}) for r in rows]
         self.groups.write(RDKIT2D, {
             "id": [int(r["molecule_id"]) for r in rows], "rdkit": [rdkit.__version__] * len(rows),
