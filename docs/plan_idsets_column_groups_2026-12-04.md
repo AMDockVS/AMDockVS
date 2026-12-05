@@ -65,7 +65,7 @@ Measured on t1 (33.6M): molecule ids are global and 99.8 % dense (1 … 33.70M).
   - `MoleculeSetStore.create_from_sorted_ids` writes through `write_entity_set`; it no longer writes the file itself.
   - `molecule_scan.sidecar_batches` reads bitset set files.
 
-### 2. AMDockVS exclusions, sets and counts on bitsets — done except the DuckDB-free scope counts
+### 2. AMDockVS exclusions, sets and counts on bitsets — done
 `project/molecule_marks.py` holds it. `excluded`, `exclusion_reason` and `in_set` are no longer
 stored (not in the container or state schemas): `_molecule_batches` derives them from the active
 cuts and the sets. Old projects are not read (compat dropped, Mario 2026-12-04).
@@ -80,11 +80,16 @@ cuts and the sets. Old projects are not read (compat dropped, Mario 2026-12-04).
   - Failure reasons are coarse (one cut per step / engine), not one per error message.
 - [x] Manual exclude/include (`set_excluded_state`) is one cut / one restore per action.
 - [x] Sets: `in_set` = union of the `set:*` entity-set bitsets; the `in_set` sync is gone.
-- [ ] Counts:
+- [x] Counts:
   - [x] The page index (`MoleculePageIndex`) counts `excluded` per shard with `IdSet.counts`
     over the shard id ranges (vectorized); only shards with other changes are read.
-  - [ ] `molecules.count(scope)` for role / excluded / set scopes as bitset algebra, no DuckDB.
-  - [ ] Scopes that also filter columns stream the projected column with the bitset as a pre-filter.
+  - [x] `molecules.count(scope)` and `stream_ids` (`molecules/scope_ids.py`): marks, sets, ids and
+    relation subqueries are IdSets; role and usage come per shard from the page index (a dense
+    shard whose rows all pass is a range, not read); other column filters stream only those
+    columns, from the shards the IdSets touch. A JSON-path filter falls back to SQL.
+    Relation subqueries (activities, boxes, preps) still read their one column through DuckDB.
+  - [x] The filter preview / QSAR scan (`query_molecule_batches`) skips shards the scope's
+    IdSets leave out and drops their rows before DuckDB.
 - [x] Reads skip a shard a cut hides whole (`Marks.hides`, dense id ranges only).
 - ms_flow `catalog._counts` reads a file's groups only when a cut names one of its scopes.
 

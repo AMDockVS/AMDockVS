@@ -8,6 +8,7 @@ import pyarrow as pa
 from sqlmodel import select
 from ms_flow.query import QuerySpec
 from ms_flow.selection import Selection
+from ms_flow.strata import read_entity_set_bits
 
 from amdockvs.chemistry.filtering import SmallMoleculeFilterField
 from amdockvs.core.constants import (
@@ -582,11 +583,27 @@ class MoleculeAPI:
         resolved = as_molecule_scope(scope) if scope is not None else as_molecule_scope(self.all())
         assert resolved is not None
         spec = replace(_molecule_spec(resolved), fields=("id",))
+        if tuple(spec.order) in ((), ("id",)):
+            from amdockvs.molecules import scope_ids
+
+            try:
+                ids = scope_ids.spec_ids(self.runtime.workspace.project_db, spec).ids()
+            except (scope_ids.Unsupported, ValueError):
+                pass
+            else:
+                yield from map(int, ids[:spec.limit])
+                return
         for row in strata_pages(self.runtime.workspace.project_db, spec):
             yield int(row.get("id") or 0)
 
     def _count_scope(self, scope: MoleculeScope) -> int:
-        return strata_count(self.runtime.workspace.project_db, _molecule_spec(scope))
+        from amdockvs.molecules import scope_ids
+
+        spec = _molecule_spec(scope)
+        try:
+            return scope_ids.count(self.runtime.workspace.project_db, spec)
+        except (scope_ids.Unsupported, ValueError):  # a JSON path, packed ids: SQL answers
+            return strata_count(self.runtime.workspace.project_db, spec)
 
     def count(self, source: MoleculeSetRef | MoleculeScope | Selection[MoleculeRecord] | int | None = None) -> int:
         self.runtime._require_active_project()
@@ -596,7 +613,7 @@ class MoleculeAPI:
             assert resolved is not None
             return self._count_scope(resolved)
         set_id = int(source.id if isinstance(source, MoleculeSetRef) else source)
-        return strata_count(project_db, molecule_set_spec(set_id))
+        return len(read_entity_set_bits(project_db, f"set:{set_id}"))
 
     def has_receptors(self) -> bool:
         from amdockvs.molecules.storage import has_receptor_rows

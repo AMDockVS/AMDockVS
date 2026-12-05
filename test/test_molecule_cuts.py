@@ -1,4 +1,5 @@
 """Cuts: exclusions grouped by reason, one undone as a whole."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 from ms_flow.core.database.project import ProjectStore
@@ -61,5 +62,39 @@ def test_cuts_and_sets_are_bitsets_the_reads_derive(tmp_path):
         assert molecule_marks.undo(db, "old") == 2
         assert molecule_marks.excluded(db).ids().tolist() == [4]
         assert molecule_marks.cut_counts(db) == [("new", 1)]
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
+def test_scope_counts_from_bitsets_match_sql(tmp_path):
+    from amdockvs.molecules import scope_ids
+    from amdockvs.molecules.api import _molecule_spec
+    from amdockvs.molecules.scopes import MoleculeScope
+    from amdockvs.project import molecule_marks
+    from amdockvs.project.strata_query import strata_count, strata_ids
+    from amdockvs.project.strata_store import MoleculeSetStore, StrataMoleculeStore
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(db, *(MoleculeRecord(id=i, name=f"m{i}", is_ligand=i % 4 != 0, is_receptor=i % 4 == 0,
+                                        has_3d=i % 3 == 0, mw=100.0 * i) for i in range(1, 41)))
+        molecule_marks.exclude(db, range(5, 12), "cut")
+        StrataMoleculeStore(db).update([{"id": 20, "usage_class": "cofactor"}])
+        set_id = MoleculeSetStore(db).create_from_sorted_ids("s", iter(range(8, 30)), count=22)
+        scopes = [
+            MoleculeScope(),
+            MoleculeScope(filters={"is_ligand": True, "excluded": False}),
+            MoleculeScope(filters={"is_receptor": True}),
+            MoleculeScope(filters={"excluded": True, "has_3d": True}),
+            MoleculeScope(filters={"in_set": False, "mw__gte": 1500}),
+            MoleculeScope(filters={"usage_class": "cofactor"}),
+            MoleculeScope(filters={"id__in": [1, 2, 3, 6, 39]}, source_set_id=None),
+            MoleculeScope(filters={"excluded": False, "name__startswith": "m1"}, source_set_id=set_id),
+            MoleculeScope(filters={"is_ligand": True}, limit=5),
+        ]
+        for scope in scopes:
+            spec = _molecule_spec(scope)
+            assert scope_ids.count(db, spec) == strata_count(db, spec), scope
+            assert scope_ids.spec_ids(db, spec).ids().tolist() == sorted(strata_ids(db, replace(spec, limit=None))), scope
     finally:
         ProjectStore.clear_cached_stores()

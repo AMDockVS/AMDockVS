@@ -239,6 +239,22 @@ def query_molecule_batches(
                 return True
             return index.overlaps(bounds["first_id"], bounds["last_id"])
 
+    # The marks, sets and relations of the scope are bitsets: shards they leave out are not read and
+    # their other rows never reach DuckDB.
+    from amdockvs.molecules.scope_ids import Unsupported, narrowing
+    try:
+        keep, drop, _ = narrowing(project_db, scope.filters, scope.source_set_id)
+    except (Unsupported, ValueError):
+        keep, drop = None, None
+    if keep is not None:
+        by_selection = shard_selected
+
+        def shard_selected(entry):
+            bounds = json.loads(entry["meta"] or "{}")
+            if "first_id" in bounds and not keep.any(bounds["first_id"], bounds["last_id"] + 1):
+                return False
+            return by_selection is None or by_selection(entry)
+
     scope_fields = {key.partition("__")[0] for key in scope.filters}
     with molecule_scan(project_db, columns, snapshot=snapshot, check=check, **scan_options) as (store, overlays):
         with closing(duckdb.connect(config={"threads": 1, "memory_limit": "64MB"})) as con:
@@ -246,6 +262,11 @@ def query_molecule_batches(
                                                  shard_selected=shard_selected, batch_shards=batch_shards,
                                                  derive_ro5=False, sources=sources):
                 check()
+                if keep is not None or drop:
+                    ids = batch["id"].to_numpy()
+                    batch = batch.filter(pa.array(keep.contains(ids) if keep is not None else ~drop.contains(ids)))
+                    if not batch.num_rows:
+                        continue
                 if selected is not None:
                     candidates = index.ids(batch["id"], verdict)
                     batch = batch.filter(pc.is_in(batch["id"], value_set=candidates))

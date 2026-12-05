@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
-from ms_flow.strata import active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
+from ms_flow.strata import IdSet, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
 
 from amdockvs.project import molecule_marks
 from amdockvs.project.molecule_scan import page_state, visibility_state_matches
@@ -245,6 +245,38 @@ class MoleculePageIndex:
         return sum(table.num_rows for table in self._filtered(
             [self._source_of(shards, k)], columns=tuple(self.filters), overlays=(local, gone, roles),
         ))
+
+    def ids(self, keep=None, columns=(), predicate=None) -> IdSet:
+        """The ids passing the filters (and ``predicate`` over ``columns``), from the shards ``keep``
+        (an IdSet) touches. A shard whose every row passes and whose ids are dense is a range: it
+        is not read unless ``predicate`` needs its columns."""
+        shards = self._shards
+        first, last, n = shards["first"], shards["last"], shards["n_records"]
+        if not len(first):
+            return IdSet()
+        hit = np.ones(len(first), dtype=bool) if keep is None else keep.counts(first, last + 1) > 0
+        whole = hit & (predicate is None) & (shards["n_dropped"] == 0) & (last - first + 1 == n) & (shards["count"] == n)
+        lo = int(first[0])
+        mask = np.zeros(int(last[-1]) + 1 - lo, dtype=bool)
+        edges = np.zeros(len(mask) + 1, dtype=np.int32)
+        np.add.at(edges, first[whole] - lo, 1)
+        np.add.at(edges, last[whole] + 1 - lo, -1)
+        mask |= np.cumsum(edges[:-1]) > 0
+        for table in self._filtered(self._sources(np.flatnonzero(hit & ~whole)), columns=(*self.filters, *columns)):
+            if predicate is not None:
+                table = table.filter(predicate(table))
+            mask[table["id"].to_numpy() - lo] = True
+        return IdSet.from_mask(mask, lo)
+
+    def _sources(self, ks):
+        """Shards at positions ``ks`` as `_filtered` sources, each container's index read once."""
+        rows = defaultdict(list)
+        for k in ks:
+            rows[int(self._shards["container"][k])].append(int(self._shards["row"][k]))
+        for at, picked in rows.items():
+            cid, path = self._containers[at]
+            info, index = container.read_index_table(path)
+            yield cid, path, info, index.take(picked).to_pylist()
 
     def _source_of(self, shards, k):
         """The shard at position ``k`` as a `_filtered` source; its index entry is built here."""
