@@ -103,10 +103,10 @@ cuts and the sets. Old projects are not read (compat dropped, Mario 2026-12-04).
 - [x] `set_protocol(group, dict)` returns `compare(old, new)` (`{key: (old, new)}`); `protocol(group)` reads it back.
 - 1M ids, 2 groups, 7 runs: write 0.7 s, read both groups 0.13 s, one group 0.05 s, repack 0.23 s.
 
-### 4. AMDockVS state and descriptors on groups
-- [ ] Split `molecule_state` into groups: identity/flags, filter descriptors, PAINS, JSON extras.
-- [ ] Move `descriptor_blocks` (`values_json`) to a columnar `rdkit2d` group.
-- [ ] Add the protocol-change warnings in the UI.
+### 4. AMDockVS state and descriptors on groups — done
+- [x] `molecule_state` is a `GroupedTable` (`STATE_GROUPS`: core, descriptors, pains, extras). A patch rewrites only the groups it touches; `__has_<group>` flags say where a group's values replace the library's. Deletions are its tombstones; idle upkeep repacks a group past 8 runs.
+- [x] The RDKit 2D block is the `descriptors:rdkit2d` group, one float64 column per descriptor plus `rdkit` (the version). No JSON payload per molecule. Not a declared relation: `clear_derived` nulls `rdkit` and `delete_molecules` tombstones the rows. A descriptor a newer RDKit adds reads as null in older rows.
+- [x] Protocol warnings: a write with another RDKit version than the group's protocol logs a warning with `extra={"notify": ...}`; `JobFeedbackController` forwards such records (any thread) to the bell.
 
 ### 5. DuckDB for relations only
 - [ ] Joins (docking × molecules, QSAR) receive projected streams pre-filtered by bitsets. UI counts and scopes never go through DuckDB.
