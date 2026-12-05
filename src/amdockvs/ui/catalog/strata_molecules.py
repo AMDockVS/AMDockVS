@@ -17,7 +17,7 @@ from amdockvs.io.batches import batch_field
 from amdockvs.models import MoleculeRecord
 from amdockvs.project.molecule_pages import MoleculePageIndex, PAGE_FILTER_FIELDS
 from amdockvs.project.molecule_scan import molecule_state_record_count
-from amdockvs.project.strata_query import StrataQueryBuilder
+from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
 from amdockvs.ui.catalog.common import (
     BoundTableWidget, PREVIEW_2D_COLUMN_FIELD, StrataSmartTableView,
     molecule_2d_preview_paint_for_runtime, molecule_2d_preview_tooltip,

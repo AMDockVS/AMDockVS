@@ -185,7 +185,8 @@ class StrataSmartTableView(SmartTableView):
     and real SQLite catalog/control tables to ms_components' SQLAlchemy QueryBuilder."""
 
     def _make_builder(self, db, config: TableConfig):
-        from amdockvs.project.strata_query import StrataQueryBuilder, is_strata_model
+        from amdockvs.project.strata_query import is_strata_model
+        from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
         from ms_components.ms_table.query_builder import QueryBuilder
 
         if is_strata_model(getattr(config, "model_class", None)):
