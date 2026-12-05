@@ -313,9 +313,9 @@ def _referenced_tables(sql: str, extra: Iterable[str] = ()) -> set[str]:
 def _joined_molecule_ids(sql: str, loaded: list[pa.Table]) -> set[int] | None:
     """The molecules a query that only JOINs ``amd_molecules`` can reach: the ``*molecule_id``
     values of the other Strata tables it reads (results, predictions, activities). None: the
-    query reads molecules on their own (``FROM amd_molecules``, a subquery) or no table names them.
+    query reads molecules on their own (``FROM amd_molecules``, a subquery too) or no table names them.
     ponytail: assumes the join is on ``id``; a set of Python ints, fine up to a few million rows."""
-    if not loaded or re.search(r"\bFROM\s+amd_molecules\b|\bIN\s*\(\s*SELECT\b", sql, re.I):
+    if not loaded or re.search(r"\bFROM\s+amd_molecules\b", sql, re.I):
         return None
     columns = [tbl[name] for tbl in loaded if isinstance(tbl, pa.Table)
                for name in tbl.schema.names if name.endswith("molecule_id")]
