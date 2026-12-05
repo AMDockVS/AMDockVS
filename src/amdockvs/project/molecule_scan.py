@@ -132,8 +132,36 @@ def page_state(store, columns, *, ids=None, sort_ids=False):
     return live if live.num_rows else None, dead if len(dead) else None
 
 
+_VISIBILITY: dict = {}  # (project, state files as committed, baseline) -> visibility_state_matches
+
+
+def _state_signature(store):
+    """The state overlay's files as the catalog committed them: any write to it changes this."""
+    role = store.state.name
+    version = catalog.active_version_id(store.db, role)
+    spec = catalog.shard_spec(role=role, generation_id=version, location="", status__in=list(catalog.LIVE))
+    files = catalog.files(store.db, spec) if version is not None else ()
+    return str(store.db.db_path), version, tuple((f["id"], f["n_rows"], f["n_retired"], f["end"]) for f in files)
+
+
 def visibility_state_matches(store, baseline):
-    """Stream the overlay and check whether its visibility fields agree with a common base facet."""
+    """Stream the overlay and check whether its visibility fields agree with a common base facet.
+    Remembered per committed state (every table refresh asks; reading the overlay is ~50 ms per
+    660k edits)."""
+    key = None
+    if store.db.publication is None:
+        key = (_state_signature(store), tuple(sorted(baseline.items())))
+        if (known := _VISIBILITY.get(key)) is not None:
+            return known
+    matches = _visibility_state_matches(store, baseline)
+    if key is not None:
+        if len(_VISIBILITY) >= 64:  # ponytail: wholesale reset, an LRU if many projects stay open
+            _VISIBILITY.clear()
+        _VISIBILITY[key] = matches
+    return matches
+
+
+def _visibility_state_matches(store, baseline):
     for batch in _delta_batches(store, [*baseline, "__deleted"]):
         if pc.any(batch["__deleted"]).as_py():
             return False

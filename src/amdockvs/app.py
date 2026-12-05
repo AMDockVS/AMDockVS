@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -283,6 +284,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("Starting engine WITHOUT IMPORTS...", time.time() - start)
 
     from amdockvs.runtime import AMDockVSRuntime
+    # pyarrow imports pandas at its first array (its pandas checks); without this, a reader thread
+    # pays it (~0.2 s, ~1.4 s contended) while the window paints, holding the GIL.
+    with contextlib.suppress(ImportError):
+        import pandas  # noqa: F401
     print("Starting engine...", time.time() - start)
     runtime = AMDockVSRuntime()
     startup_error: Exception | None = None

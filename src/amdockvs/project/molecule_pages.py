@@ -1,11 +1,12 @@
 """ID-ordered pages of typed molecules using the Strata container and shard indexes."""
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
-from collections import defaultdict
-from itertools import accumulate
+from collections import OrderedDict, defaultdict
 import json
+from threading import Lock
 
+import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.data import catalog, container
@@ -18,28 +19,108 @@ from amdockvs.project.strata_store import (
 
 
 PAGE_FILTER_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "excluded"))
+# A shard's meta as `molecule_schema.write_part` dumps it, cut at ", " into these three fields; a meta
+# written otherwise is parsed as JSON.
+_META_FIELDS = ('{"first_id": ', '"last_id": ', '"facets": ')
+
+
+def _shard_facts(index: pa.Table):
+    """``(first, last, facets)`` of each row of a container index: two int64 arrays and the facets
+    as JSON text. None when a shard names no facets. Vectorized (string kernels, no regex): an
+    index holds thousands of shards and this runs on a reader thread that shares the GIL with the GUI."""
+    meta = pc.fill_null(index["meta"], "")
+    parts = pc.split_pattern(meta, ", ", max_splits=2)
+    fields = []
+    if pc.all(pc.equal(pc.list_value_length(parts), 3)).as_py() and pc.all(pc.ends_with(meta, "}")).as_py():
+        for at, prefix in enumerate(_META_FIELDS):
+            part = pc.list_element(parts, at)
+            if not pc.all(pc.starts_with(part, prefix)).as_py():
+                break
+            fields.append(pc.utf8_slice_codeunits(part, len(prefix)))
+    if len(fields) == 3:
+        try:
+            first, last = (pc.cast(field, pa.int64()).to_numpy(zero_copy_only=False) for field in fields[:2])
+        except pa.ArrowInvalid:
+            pass
+        else:
+            return first, last, pc.utf8_slice_codeunits(fields[2], 0, -1)
+    first, last, facets = [], [], []
+    for text in meta.to_pylist():
+        summary = json.loads(text or "{}")
+        if "facets" not in summary:
+            return None
+        first.append(summary["first_id"])
+        last.append(summary["last_id"])
+        facets.append(json.dumps(summary["facets"]))
+    return np.array(first, dtype=np.int64), np.array(last, dtype=np.int64), pa.chunked_array([facets], pa.string())
+
+
+_PARSED: OrderedDict = OrderedDict()  # (index file as on disk, n_rows, n_retired) -> its live shards as arrays
+_PARSED_LOCK = Lock()
+_PARSED_MAX = 1024  # ponytail: ~4k shards x 7 int64 each (~230 KB) a container; ~230 MB at 1024
+
+
+def _container_shards(path, n_rows, n_retired):
+    """A container's first ``n_rows`` index rows: the live ones as arrays (index row, id bounds,
+    facet code into ``texts``, counts), or None when a shard names no facets. Kept while the index
+    file is unchanged, so a container is parsed once, not at every table refresh; the index itself
+    is read again (``container.read_index_table``) only for the shards a page reads."""
+    stat = container.index_path(path).stat()
+    key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size, int(n_rows), int(n_retired or 0))
+    with _PARSED_LOCK:
+        if key in _PARSED:
+            _PARSED.move_to_end(key)
+            return _PARSED[key]
+    index = container.read_index_table(path)[1].slice(0, n_rows)
+    retired = index["retired"]
+    retired = (pc.fill_null(retired, False) if retired.null_count else retired).to_numpy()
+    live = np.flatnonzero(~retired)
+    shards = {name: np.zeros(0, np.int64) for name in ("first", "last", "shard", "n_records", "n_dropped", "code")}
+    shards["row"], shards["texts"] = live, []
+    if len(live):
+        index = index if len(live) == index.num_rows else index.take(live)
+        facts = _shard_facts(index)
+        if facts is None:
+            shards = None
+        else:
+            shards["first"], shards["last"] = facts[0], facts[1]
+            encoded = facts[2].dictionary_encode()
+            offsets = np.cumsum([0, *(len(chunk.dictionary) for chunk in encoded.chunks)])
+            shards["texts"] = [text for chunk in encoded.chunks for text in chunk.dictionary.to_pylist()]
+            shards["code"] = np.concatenate([offset + chunk.indices.to_numpy(zero_copy_only=False)
+                                             for offset, chunk in zip(offsets, encoded.chunks)]).astype(np.int64)
+            for name in ("shard", "n_records", "n_dropped"):
+                column = index[name]
+                shards[name] = (pc.fill_null(column, 0) if column.null_count else column).to_numpy().astype(np.int64)
+    with _PARSED_LOCK:
+        _PARSED[key] = shards
+        while len(_PARSED) > _PARSED_MAX:
+            _PARSED.popitem(last=False)
+    return shards
 
 
 class MoleculePageIndex:
     """Id-ordered pages over every shard of the active molecule versions.
 
     Import parts commit in completion order, so a container's shards are disjoint but not sorted:
-    the index sorts all shards by their id bounds (from the shard metas; no data is read).
+    the index sorts all shards by their id bounds (from the shard metas; no data is read). Shards
+    are kept as parallel arrays (position k in id order); a shard's index entry is built only when
+    a page reads it.
     """
 
     def __init__(self, store, filters):
         self.store, self.filters = store, filters
         self.roles = active_role_overrides(store.db)
-        self.shard_counts: dict[tuple[int, int], int] = {}
         self._keeps: dict[tuple, bool] = {}
 
     @classmethod
     def open(cls, project, filters):
         store = StrataMoleculeStore(project)
         instance = cls(store, filters)
-        shards = []
-        # ponytail: reads every container index (~130k shard metas at 33M); persist a sorted
-        # shard list per version if opening the table gets slow.
+        containers, columns = [], defaultdict(list)
+        codes: dict[str, int] = {}  # facet list (JSON text) -> its position in `facets`
+        # ponytail: the first open parses every container index (~130k shards at 33M, ~0.1 s);
+        # persist a sorted shard list per version if that ever shows.
         for role, _ in MOLECULE_COLLECTIONS.values():
             version = catalog.active_version_id(project, role)
             if version is None:
@@ -49,37 +130,53 @@ class MoleculePageIndex:
                     continue
                 if row["location"] or row["status"] not in catalog.READABLE:
                     return None
-                info, entries = container.read_index(row["path"])
-                for entry in entries[:row["n_rows"]]:
-                    if entry["retired"]:
-                        continue
-                    summary = json.loads(entry["meta"] or "{}")
-                    if "facets" not in summary:
-                        return None
-                    shards.append((summary["first_id"], summary["last_id"], row["id"], row["path"], info,
-                                   entry, instance._count(summary["facets"]), summary["facets"]))
-        shards.sort(key=lambda item: item[0])
-        if any(a[1] >= b[0] for a, b in zip(shards, shards[1:])):
+                parsed = _container_shards(row["path"], row["n_rows"], row["n_retired"])
+                if parsed is None:
+                    return None
+                if not len(parsed["row"]):
+                    continue
+                local = np.array([codes.setdefault(text, len(codes)) for text in parsed["texts"]], dtype=np.int64)
+                columns["facet"].append(local[parsed["code"]])
+                for name in ("first", "last", "row", "shard", "n_records", "n_dropped"):
+                    columns[name].append(parsed[name])
+                columns["container"].append(np.full(len(parsed["row"]), len(containers)))
+                columns["cid"].append(np.full(len(parsed["row"]), row["id"], dtype=np.int64))
+                containers.append((row["id"], row["path"]))
+        instance._containers = containers
+        if not containers:
+            instance._set_shards({name: np.zeros(0, np.int64) for name in (
+                "first", "last", "container", "row", "cid", "shard", "n_records", "n_dropped", "count")})
+            return instance
+        shards = {name: np.concatenate(parts) for name, parts in columns.items()}
+        facets = [json.loads(text) for text in codes]
+        shards["count"] = np.array([instance._count(facet) for facet in facets], dtype=np.int64)[shards["facet"]]
+        order = np.argsort(shards["first"], kind="stable")
+        shards = {name: values[order] for name, values in shards.items()}
+        if np.any(shards["last"][:-1] >= shards["first"][1:]):
             return None
-        instance.shards = instance._apply_changes(shards)
-        instance.last_ids = [item[1] for item in instance.shards]
-        instance.ends = list(accumulate(item[6] for item in instance.shards))
-        instance.total = instance.ends[-1] if instance.ends else 0
+        instance._set_shards(instance._apply_changes(shards, facets))
         return instance
 
-    def _apply_changes(self, shards):
+    def _set_shards(self, shards):
+        self._shards = shards
+        self.last_ids = shards["last"]
+        self.ends = np.cumsum(shards["count"])
+        self.total = int(self.ends[-1]) if len(self.ends) else 0
+
+    def _apply_changes(self, shards, facets):
         fields = sorted({"usage_class", "excluded"} & self.filters.keys())
         indexes = {"usage_class": 1, "excluded": 2}
-        first_facet = next((facet for shard in shards for facet in shard[-1]), None)
+        used = [facets[code] for code in np.unique(shards["facet"])]
+        first_facet = next((facets[code][0] for code in shards["facet"] if facets[code]), None)
         baseline = {field: first_facet[indexes[field]] for field in fields} if first_facet is not None else {}
         uniform = all(facet[indexes[field]] == value
-                      for shard in shards for facet in shard[-1] for field, value in baseline.items())
+                      for listed in used for facet in listed for field, value in baseline.items())
         if uniform and visibility_state_matches(self.store, baseline):
             state = deleted = None
         else:
             state, deleted = page_state(self.store, fields, sort_ids=True)
-        state_ids = state["id"].to_numpy() if state is not None and fields else ()
-        gone_ids = deleted.to_numpy() if deleted is not None else ()
+        state_ids = state["id"].to_numpy() if state is not None and fields else np.zeros(0, np.int64)
+        gone_ids = deleted.to_numpy() if deleted is not None else np.zeros(0, np.int64)
         logical_roles = {}
         role_changes = defaultdict(set)
         if {"is_ligand", "is_receptor"} & self.filters.keys():
@@ -89,38 +186,46 @@ class MoleculePageIndex:
                     role_changes[cid].add(shard)
                 else:
                     logical_roles[identifier] = mask
-        role_ids = sorted(logical_roles)
-        visible = []
-        for first, last, cid, path, info, entry, count, facets in shards:
-            lo, hi = bisect_left(state_ids, first), bisect_right(state_ids, last)
-            gone_lo = bisect_left(gone_ids, first)
-            role_lo = bisect_left(role_ids, first)
-            has_deletion = gone_lo < len(gone_ids) and gone_ids[gone_lo] <= last
-            has_role = (
-                (role_lo < len(role_ids) and role_ids[role_lo] <= last)
-                or entry["shard"] in role_changes.get(cid, ())
-            )
-            local = state.slice(lo, hi - lo) if lo < hi else None
-            if has_deletion or has_role or self._changes_visibility(local, facets):
-                gone = deleted.slice(gone_lo, bisect_right(gone_ids, last) - gone_lo) if has_deletion else None
-                dense = not entry["n_dropped"] and last - first + 1 == entry["n_records"]
-                if len(facets) == 1 and not has_role and dense:
-                    count = self._count_uniform(count, facets[0][0], local, gone)
-                else:
-                    roles = {mid: logical_roles[mid] for mid in role_ids[role_lo:bisect_right(role_ids, last)]}
-                    if entry["shard"] in role_changes.get(cid, ()):
-                        start = pack_entity_id(cid, entry["shard"], 0)
-                        for identifier in range(start, start + entry["n_records"] + entry["n_dropped"]):
-                            if identifier in self.roles:
-                                roles[identifier] = self.roles[identifier]
-                    count = sum(table.num_rows for table in self._filtered(
-                        [(cid, path, info, [entry])], columns=tuple(self.filters),
-                        overlays=(local, gone, roles),
-                    ))
-                self.shard_counts[(cid, entry["shard"])] = count
-            if count:
-                visible.append((first, last, cid, path, info, entry, count))
-        return visible
+        role_ids = np.array(sorted(logical_roles), dtype=np.int64)
+        first, last = shards["first"], shards["last"]
+        lo, hi = np.searchsorted(state_ids, first, "left"), np.searchsorted(state_ids, last, "right")
+        gone_lo, gone_hi = np.searchsorted(gone_ids, first, "left"), np.searchsorted(gone_ids, last, "right")
+        role_lo, role_hi = np.searchsorted(role_ids, first, "left"), np.searchsorted(role_ids, last, "right")
+        sidecar_role = np.zeros(len(first), dtype=bool)
+        for cid, numbers in role_changes.items():
+            sidecar_role |= (shards["cid"] == cid) & np.isin(shards["shard"], list(numbers))
+        has_role = (role_hi > role_lo) | sidecar_role
+        count = shards["count"].copy()
+        # Only shards some change reaches are judged one by one; the rest keep their facet count.
+        for k in np.flatnonzero((hi > lo) | (gone_hi > gone_lo) | has_role):
+            local = state.slice(int(lo[k]), int(hi[k] - lo[k])) if lo[k] < hi[k] else None
+            listed = facets[shards["facet"][k]]
+            if not (gone_hi[k] > gone_lo[k] or has_role[k] or self._changes_visibility(local, listed)):
+                continue
+            gone = deleted.slice(int(gone_lo[k]), int(gone_hi[k] - gone_lo[k])) if gone_hi[k] > gone_lo[k] else None
+            n_records, n_dropped = int(shards["n_records"][k]), int(shards["n_dropped"][k])
+            dense = not n_dropped and last[k] - first[k] + 1 == n_records
+            if len(listed) == 1 and not has_role[k] and dense:
+                count[k] = self._count_uniform(int(count[k]), listed[0][0], local, gone)
+                continue
+            roles = {int(mid): logical_roles[int(mid)] for mid in role_ids[role_lo[k]:role_hi[k]]}
+            if sidecar_role[k]:
+                start = pack_entity_id(int(shards["cid"][k]), int(shards["shard"][k]), 0)
+                for identifier in range(start, start + n_records + n_dropped):
+                    if identifier in self.roles:
+                        roles[identifier] = self.roles[identifier]
+            count[k] = sum(table.num_rows for table in self._filtered(
+                [self._source_of(shards, k)], columns=tuple(self.filters), overlays=(local, gone, roles),
+            ))
+        shards["count"] = count
+        visible = count > 0
+        return {name: values[visible] for name, values in shards.items()}
+
+    def _source_of(self, shards, k):
+        """The shard at position ``k`` as a `_filtered` source; its index entry is built here."""
+        cid, path = self._containers[shards["container"][k]]
+        info, index = container.read_index_table(path)
+        return cid, path, info, [index.slice(int(shards["row"][k]), 1).to_pylist()[0]]
 
     def _changes_visibility(self, state, facets):
         if state is None:
@@ -189,26 +294,25 @@ class MoleculePageIndex:
             yield table if mask is None else table.filter(mask)
 
     def offset_after(self, identifier: int) -> int:
-        at = bisect_right(self.last_ids, identifier)
-        offset = self.ends[at - 1] if at else 0
-        if at == len(self.shards):
+        at = int(np.searchsorted(self.last_ids, identifier, "right"))
+        offset = int(self.ends[at - 1]) if at else 0
+        if at == len(self.last_ids):
             return offset
-        first, _, cid, path, info, entry, _ = self.shards[at]
-        if identifier >= first:
-            for table in self._filtered([(cid, path, info, [entry])]):
+        if identifier >= self._shards["first"][at]:
+            for table in self._filtered([self._source_of(self._shards, at)]):
                 offset += pc.sum(pc.less_equal(table["id"], identifier)).as_py() or 0
         return offset
 
     def page(self, offset: int, size: int) -> list[dict] | None:
         if offset >= self.total:
             return []
-        at = bisect_right(self.ends, offset)
-        leading = offset - (self.ends[at - 1] if at else 0)
+        at = int(np.searchsorted(self.ends, offset, "right"))
+        leading = offset - (int(self.ends[at - 1]) if at else 0)
         sources = []
         available = -leading
-        for _, _, cid, path, info, entry, count in self.shards[at:]:
-            sources.append((cid, path, info, [entry]))
-            available += count
+        for k in range(at, len(self.ends)):
+            sources.append(self._source_of(self._shards, k))
+            available += int(self._shards["count"][k])
             if available >= size:
                 break
 
