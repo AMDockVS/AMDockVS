@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import json
-from bisect import bisect_left
 from contextlib import ExitStack, closing, contextmanager
 from functools import lru_cache
-from itertools import batched, chain
+from itertools import chain
 from pathlib import Path
 from struct import unpack_from
 from tempfile import TemporaryDirectory
@@ -14,12 +13,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ms_flow.core.data import catalog, container
+from ms_flow.core.data import container
 from ms_flow.core.data.overlays import ACTIVE, ENTITY_SET_KIND, ROLE_OVERRIDE_KIND
 from ms_flow.query import QuerySpec, db_pages
 
 from amdockvs.project.ipc_scan import ShardLookup, encode_shard, sort_batches
-from amdockvs.project.strata_store import StrataMoleculeStore
+from amdockvs.project.strata_store import (
+    HAS, MOLECULE_STATE_SCHEMA, STATE_GROUP_OF, StrataMoleculeStore, state_batches, state_overlay,
+)
 
 
 def sidecar_batches(project_db, kind, *, key=None):
@@ -98,58 +99,18 @@ def _stream_integer_sidecar(source, schema):
                 yield pa.record_batch(arrays, schema=schema)
 
 
-def _delta_batches(store, fields, *, ids=None):
-    role = store.state.name
-    version = catalog.active_version_id(store.db, role)
-    if version is None:
-        return
-    spec = catalog.shard_spec(role=role, generation_id=version, location="", status__in=list(catalog.LIVE))
-    wanted = sorted(ids) if ids is not None else None
-
-    def intersects(entry):
-        if wanted is None or entry["stat_min"] is None or entry["stat_max"] is None:
-            return True
-        at = bisect_left(wanted, entry["stat_min"])
-        return at < len(wanted) and wanted[at] <= entry["stat_max"]
-
-    for file in catalog.files(store.db, spec):
-        path = file["path"]
-        info, entries = container.read_index(path)
-        live = [e for e in entries[:file["n_rows"]] if not e["retired"] and intersects(e)]
-        for group in batched(live, 128):
-            yield container.read_table(path, info, group, fields)
-
-
 def page_state(store, columns, *, ids=None, sort_ids=False):
-    """Read a narrow state projection, or hydrate just the IDs of a displayed page."""
-    fields = list(dict.fromkeys(("id", *columns, "__seq", "__deleted")))
-    batches = _delta_batches(store, fields, ids=ids)
-    if ids is not None:
-        wanted = pa.array(ids, type=pa.int64())
-        batches = (batch.filter(pc.is_in(batch["id"], value_set=wanted)) for batch in batches)
-    tables = [batch for batch in batches if batch.num_rows]
-    if not tables:
-        return None, None
-    latest = store.state._latest(tables)
-    gone = pc.fill_null(latest["__deleted"], False)
-    dead = latest.filter(gone)["id"].combine_chunks()
-    live = latest.filter(pc.invert(gone)).drop_columns(["__seq", "__deleted"])
-    if sort_ids:
-        live = live.sort_by("id")
-        dead = pc.take(dead, pc.sort_indices(dead))
-    return live if live.num_rows else None, dead if len(dead) else None
+    """Read a narrow state projection, or hydrate just the IDs of a displayed page (rows come
+    in id order, `sort_ids` is kept for the callers)."""
+    return state_overlay(store.state, columns, ids=ids)
 
 
 _VISIBILITY: dict = {}  # (project, state files as committed, baseline) -> visibility_state_matches
 
 
 def _state_signature(store):
-    """The state overlay's files as the catalog committed them: any write to it changes this."""
-    role = store.state.name
-    version = catalog.active_version_id(store.db, role)
-    spec = catalog.shard_spec(role=role, generation_id=version, location="", status__in=list(catalog.LIVE))
-    files = catalog.files(store.db, spec) if version is not None else ()
-    return str(store.db.db_path), version, tuple((f["id"], f["n_rows"], f["n_retired"], f["end"]) for f in files)
+    """The state's artifacts as committed: any write to it changes this."""
+    return str(store.db.db_path), store.state.version()
 
 
 def visibility_state_matches(store, baseline):
@@ -170,21 +131,18 @@ def visibility_state_matches(store, baseline):
 
 
 def _visibility_state_matches(store, baseline):
-    for batch in _delta_batches(store, [*baseline, "__deleted"]):
-        if pc.any(batch["__deleted"]).as_py():
-            return False
+    if store.state.deleted():
+        return False
+    for batch in state_batches(store.state, list(baseline)):
         for name, value in baseline.items():
-            if pc.any(pc.fill_null(pc.not_equal(batch[name], value), True)).as_py():
+            differs = pc.fill_null(pc.not_equal(batch[name], value), True)
+            if pc.any(pc.and_(batch[HAS + STATE_GROUP_OF[name]], differs)).as_py():
                 return False
     return True
 
 
 def molecule_state_record_count(project_db):
-    role = "molecule_state"
-    version = catalog.active_version_id(project_db, role)
-    if version is None:
-        return 0
-    return catalog.record_count(project_db, catalog.shard_spec(role=role, generation_id=version), whole=True)
+    return len(StrataMoleculeStore(project_db).state.ids())
 
 
 def _write_overlay(path, schema, batches, order, check):
@@ -218,16 +176,25 @@ def prepare_scan(project, path, columns, *, roles=False, set_id=None, check=lamb
     """Project and sort overlay data once. Workers share its immutable Strata shards."""
     path.mkdir(exist_ok=True)
     store = StrataMoleculeStore(project)
-    fields = [name for name in store.state.storage_schema.names if name == "id" or name in columns]
-    state_schema = pa.schema([store.state.storage_schema.field(name) for name in (*fields, "__deleted")])
+    names = [name for name in columns if name in STATE_GROUP_OF]
+    groups = dict.fromkeys(STATE_GROUP_OF[name] for name in names)
+    state_schema = pa.schema([pa.field("id", pa.int64()), *(MOLECULE_STATE_SCHEMA.field(n) for n in names),
+                              *(pa.field(HAS + g, pa.bool_()) for g in groups), pa.field("__deleted", pa.bool_())])
 
-    def state_batches():
-        for table in _delta_batches(store, [*fields, "__deleted", "__seq"]):
-            for batch in table.to_batches(max_chunksize=8192):
-                check()
-                yield batch
+    def overlay_batches():  # live rows, then the deleted ids (disjoint: reads hide deleted ones)
+        for table in state_batches(store.state, names):
+            check()
+            yield from table.append_column("__deleted", pa.repeat(False, table.num_rows)).to_batches(8192)
+        dead = store.state.deleted()
+        for lo in range(dead.base, dead.end, 1 << 20):
+            check()
+            ids = pa.array(dead.ids(lo, lo + (1 << 20)), pa.int64())
+            if len(ids):
+                yield pa.record_batch([ids, *(pa.nulls(len(ids), f.type) for f in list(state_schema)[1:-1]),
+                                       pa.repeat(True, len(ids))], schema=state_schema)
 
-    _write_overlay(path / "state.arrows", state_schema, state_batches(), "id, __seq DESC", check)
+    if names or store.state.deleted():
+        _write_overlay(path / "state.arrows", state_schema, overlay_batches(), "id", check)
 
     if roles:
         schema = pa.schema([("id", pa.uint64()), ("mask", pa.uint8())])

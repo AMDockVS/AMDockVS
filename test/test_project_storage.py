@@ -17,6 +17,7 @@ from amdockvs.models.molecules import (
     molecule_indexes_ready,
 )
 from amdockvs.project.deletion import delete_molecules
+from amdockvs.project.strata_store import StrataMoleculeStore
 from amdockvs.project.storage import (
     check_storage,
     compact_if_idle,
@@ -90,7 +91,6 @@ def test_a_replaced_structure_is_released_once_the_jobs_end(tmp_path):
 
 
 def test_storage_check_skips_reference_scan_for_a_library_without_payloads(tmp_path, monkeypatch):
-    from amdockvs.project.strata_store import StrataMoleculeStore
 
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
     try:
@@ -172,8 +172,28 @@ def test_idle_upkeep_compacts_delta_collections_of_many_small_writes(tmp_path):
         for name in ("a", "b", "c") * 10:  # thirty single-row state writes, one live row
             strata_update_molecule(store, mols[0].id, name=name)
         assert compact_if_idle(store, busy=True) is None
-        assert "molecule_state" in compact_if_idle(store, busy=False)["deltas"]
+        assert "molecule_state:core" in compact_if_idle(store, busy=False)["deltas"]
+        assert len(StrataMoleculeStore(store).state.runs("core")) == 1
         assert compact_if_idle(store, busy=False) is None
         assert strata_all_molecules(store)[0].name == "c"
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
+def test_state_writes_only_the_groups_a_patch_touches(tmp_path):
+    store, mols = _project(tmp_path)
+    try:
+        a, b = mols[0].id, mols[1].id
+        strata_update_molecule(store, a, mw=180.5, pains_matches=["x"])
+        strata_update_molecule(store, a, name="renamed")
+        strata_update_molecule(store, b, extra_data={"k": 1})
+        state = StrataMoleculeStore(store).state
+        assert {g: len(state.presence(g)) for g in state.groups} == {"core": 1, "descriptors": 1, "pains": 1, "extras": 1}
+        rows = {r["id"]: r for r in StrataMoleculeStore(store).iter_molecules(include_excluded=True)}
+        assert rows[a]["name"] == "renamed" and rows[a]["mw"] == 180.5 and "x" in rows[a]["pains_matches_json"]
+        assert rows[b]["name"] == "m1" and rows[b]["mw"] is None and '"k"' in rows[b]["extra_data_json"]
+        StrataMoleculeStore(store).delete([b])
+        assert StrataMoleculeStore(store).deleted([a, b]) == {b}
+        assert [m.id for m in strata_all_molecules(store)][:2] == [a, mols[2].id]
     finally:
         ProjectStore.clear_cached_stores()

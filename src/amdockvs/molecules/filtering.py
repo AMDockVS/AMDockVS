@@ -351,7 +351,7 @@ def persist_outcome_properties(project_db, outcomes):
 
     from amdockvs.molecules.filter_index import calculated_values
     from amdockvs.molecules.filter_properties import merge_values
-    from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, StrataMoleculeStore
+    from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, STATE_GROUP_OF, StrataMoleculeStore
 
     outcomes = outcomes.filter(pc.is_valid(outcomes["properties"]))
     saved = []
@@ -361,10 +361,14 @@ def persist_outcome_properties(project_db, outcomes):
     with store.db.publish():
         for batch in store._molecule_batches(ids=set(outcomes["id"].to_pylist()), include_excluded=True,
                                              columns=MOLECULE_STATE_SCHEMA.names, derive_ro5=False):
-            batch, changed = merge_values(batch, calculated_values(outcomes, batch))
+            calculated = calculated_values(outcomes, batch)
+            batch, changed = merge_values(batch, calculated)
             if changed:
                 ids = pa.array(sorted(changed), type=pa.int64())
-                store.state.upsert(batch.filter(pc.is_in(batch["id"], value_set=ids)).select(MOLECULE_STATE_SCHEMA.names))
+                rows = batch.filter(pc.is_in(batch["id"], value_set=ids))
+                names = {name for values in calculated.values() for name in values}
+                for group in {STATE_GROUP_OF[name] for name in names if name in STATE_GROUP_OF}:
+                    store.state.write(group, rows.select(store.state.schema_of(group).names))
                 saved.append(ids)
     return pa.concat_arrays(saved) if saved else pa.array([], type=pa.int64())
 

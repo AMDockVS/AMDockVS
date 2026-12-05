@@ -35,6 +35,8 @@ from ms_flow.strata import (
     SET_NULL,
     cascade_delete,
     DeltaCollection,
+    GroupedTable,
+    IdSet,
     Relation,
     active_role_overrides,
     add_to_entity_set,
@@ -238,6 +240,46 @@ MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("pains_matches_json", pa.string()),
     pa.field("extra_data_json", pa.string()),
 ])
+
+# The state is one table of column groups: a write touches only the groups it changes.
+_DESCRIPTOR_NAMES = frozenset(name for name, _ in DESCRIPTOR_COLUMNS)
+STATE_GROUPS = {
+    "core": [f for f in MOLECULE_STATE_SCHEMA if f.name != "id" and f.name not in _DESCRIPTOR_NAMES
+             and f.name not in ("pains_matches_json", "extra_data_json")],
+    "descriptors": [f for f in MOLECULE_STATE_SCHEMA if f.name in _DESCRIPTOR_NAMES],
+    "pains": [MOLECULE_STATE_SCHEMA.field("pains_matches_json")],
+    "extras": [MOLECULE_STATE_SCHEMA.field("extra_data_json")],
+}
+STATE_GROUP_OF = {f.name: group for group, fields in STATE_GROUPS.items() for f in fields}
+HAS = "__has_"  # a state column of a group replaces the base only where the group holds the id
+
+
+def state_batches(state, columns=None, *, ids=None):
+    """The state's rows for ``columns`` (all by default) a shard at a time, in id order, each
+    with a ``__has_<group>`` flag per group of those columns. Deleted ids are left out."""
+    names = [n for n in (MOLECULE_STATE_SCHEMA.names if columns is None else columns) if n in STATE_GROUP_OF]
+    if not names:
+        return
+    groups = list(dict.fromkeys(STATE_GROUP_OF[n] for n in names))
+    presence = {group: state.presence(group) for group in groups}
+    for table in state.batches(names, ids=ids):
+        keys = table["id"].to_numpy()
+        for group in groups:
+            table = table.append_column(HAS + group, pa.array(presence[group].contains(keys)))
+        yield table
+
+
+def state_overlay(state, columns=None, *, ids=None) -> tuple[pa.Table | None, pa.Array | None]:
+    """``(rows, deleted ids)`` of the state (`state_batches` as one table), None for none.
+    ``ids`` limits both to those molecules."""
+    want = None if ids is None else IdSet.from_ids(np.fromiter(ids, dtype=np.int64))
+    dead = state.deleted()
+    if want is not None:
+        dead = dead & want
+    tables = list(state_batches(state, columns, ids=want))
+    deleted = pa.array(dead.ids(), pa.int64()) if dead else None
+    return (pa.concat_tables(tables) if tables else None), deleted
+
 
 # Above this (an upper bound), whole-library reads look the state up on disk instead of loading it.
 STATE_IN_MEMORY_ROWS = 500_000
@@ -537,21 +579,15 @@ class StrataMoleculeStore:
 
     Base rows are immutable inside ``molecules:<type>`` containers with per-type shard sizing
     (small_molecule=256, peptide=64, protein=4, nucleotide=4, polymer=16). Mutable properties
-    (``current_payload_id``, descriptors, ``excluded``/``exclusion_reason``, ``in_set``,
-    ``extra_data``, soft-delete tombstones) live in the ``molecule_state`` DeltaCollection.
+    (``current_payload_id``, descriptors, PAINS, ``extra_data``, soft-delete tombstones) live in
+    the ``molecule_state`` GroupedTable (`STATE_GROUPS`); exclusions and sets are id bitsets.
     Per-molecule role overrides live in ``ms_flow.strata.set_role_overrides`` with O(1)
     container-level ``role_mask`` pruning.
     """
 
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.state = DeltaCollection(
-            self.db,
-            "molecule_state",
-            schema=MOLECULE_STATE_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+        self.state = GroupedTable(self.db, "molecule_state", STATE_GROUPS, folder="molecules/state")
 
     @staticmethod
     def collection_info(molecule_type: str) -> tuple[str, str, int]:
@@ -676,8 +712,8 @@ class StrataMoleculeStore:
         Changes the physical entity ids: only when no job reads the molecules (the caller's
         check). The version it replaces, and its files, go at once. Returns, per collection
         repacked, the rows dropped."""
-        _state, deleted = self._state_map()
-        if deleted is None:
+        gone = self.state.deleted()
+        if not gone:
             return {}
         dropped: dict[str, int] = {}
         for mtype, (col_name, directory) in MOLECULE_COLLECTIONS.items():
@@ -693,7 +729,7 @@ class StrataMoleculeStore:
                         first = _json_load(entry["meta"], {}).get("first_id", 0)
                         shards.append((first, int(crow["id"]), crow["path"], info, entry))
                         total += int(entry["n_records"]) + int(entry["n_dropped"])
-            dead = sum(pc.sum(pc.is_in(batch["id"], value_set=deleted)).as_py() or 0
+            dead = sum(int(gone.contains(batch["id"].to_numpy()).sum())
                        for batch in self._molecule_batches(
                            molecule_types=[mtype], include_excluded=True, columns=("id",), derive_ro5=False,
                            overlays=(None, None, {})))
@@ -789,26 +825,12 @@ class StrataMoleculeStore:
         return out_ids
 
     def _state_rows(self) -> int:
-        """Upper bound of ``molecule_state`` rows (shards × shard size), from the catalog only."""
-        ver = catalog.active_version_id(self.db, self.state.name)
-        if ver is None:
-            return 0
-        shards = sum(int(row["n_rows"] or 0) for row in catalog.files(
-            self.db, catalog.shard_spec(role=self.state.name, generation_id=ver)))
-        return shards * self.state.records_per_shard
+        """How many molecules have a state row (bitsets only, no rows read)."""
+        return len(self.state.ids())
 
-    def _state_map(self, ids=None) -> tuple[pa.Table | None, pa.Array | None]:
-        """``(latest live state rows, deleted ids)`` of ``molecule_state``, in Arrow (None: none).
-
-        ``ids`` limits the read to those molecules (pruned by key)."""
-        filters = {"id": sorted(ids)} if ids else None
-        latest = self.state.read_latest(tombstones=True, filters=filters)
-        if not latest.num_rows:
-            return None, None
-        gone = pc.fill_null(latest["__deleted"], False)
-        live = latest.filter(pc.invert(gone)).drop_columns(["__deleted"])
-        deleted = latest.filter(gone)["id"].combine_chunks().cast(pa.int64())
-        return (live if live.num_rows else None), (deleted if len(deleted) else None)
+    def _state_map(self, ids=None, columns=None) -> tuple[pa.Table | None, pa.Array | None]:
+        """``(state rows, deleted ids)`` (`state_overlay`); ``ids`` limits the read to those molecules."""
+        return state_overlay(self.state, columns, ids=sorted(ids) if ids else None)
 
     def update(self, patches: Sequence[Mapping[str, Any]]) -> int:
         """Apply sparse field updates to existing molecules via ``molecule_state`` DeltaCollection."""
@@ -827,7 +849,8 @@ class StrataMoleculeStore:
             for batch in self._molecule_batches(include_excluded=True, ids=target_ids)
             for row in batch.to_pylist()
         }
-        upserts = []
+        upserts: dict[str, list[dict]] = defaultdict(list)
+        current_done: set[int] = set()
         role_changes: dict[int, int] = {}
         role_containers: dict[int, int] = {}
         for patch in patches:
@@ -877,10 +900,15 @@ class StrataMoleculeStore:
                 val = merged.get(col_name_d)
                 state_row[col_name_d] = _opt_float(val) if pa.types.is_floating(col_type) else _opt_int(val)
             current[mid] = {**merged, **state_row}
-            upserts.append(state_row)
+            current_done.add(mid)
+            fields = {{"pains_matches": "pains_matches_json", "extra_data": "extra_data_json"}.get(k, k) for k in patch}
+            for group in {STATE_GROUP_OF[name] for name in fields if name in STATE_GROUP_OF}:
+                upserts[group].append({"id": mid, **{f.name: state_row[f.name] for f in STATE_GROUPS[group]}})
         if role_changes:
             set_role_overrides(self.db, role_changes, containers=role_containers)
-        return self.state.upsert(upserts) if upserts else 0
+        for group, rows in upserts.items():  # a whole group per row: its columns replace the base together
+            self.state.write(group, pa.Table.from_pylist(rows, schema=self.state.schema_of(group)))
+        return len(current_done)
 
     def _route_marks(self, patches: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
         """Patches without ``excluded``/``exclusion_reason``/``in_set``: an exclusion becomes a cut
@@ -907,13 +935,13 @@ class StrataMoleculeStore:
         ids = sorted({int(i) for i in ids})
         if not ids:
             return set()
-        rows = self.state.read_latest(columns=["id"], filters={"id": ids}, tombstones=True)
-        return {int(i) for i, gone in zip(rows["id"].to_pylist(), rows["__deleted"].to_pylist()) if gone}
+        hit = self.state.deleted().contains(np.array(ids, dtype=np.int64))
+        return {i for i, gone in zip(ids, hit) if gone}
 
     def delete(self, ids: Sequence[int]) -> int:
         """Soft-delete molecules by sequential ``id`` via ``molecule_state`` tombstones."""
-        clean = [(int(i),) for i in dict.fromkeys(int(x) for x in ids if x is not None)]
-        return self.state.delete(clean, create=True) if clean else 0
+        clean = [int(x) for x in ids if x is not None]
+        return self.state.delete(clean) if clean else 0
 
     def set_roles(self, overrides: Mapping[int, int], *, reason: str = "") -> int | None:
         """Override ``role_mask`` for specific molecules (sequential ``id`` or physical ``entity_id``).
@@ -1084,10 +1112,10 @@ class StrataMoleculeStore:
                     continue
                 if state is not None:
                     index = pc.index_in(data["id"], value_set=state["id"])
-                    has_state = pc.is_valid(index)
                     for name in state.column_names:
                         if name != "id" and name in data:
-                            data[name] = pc.if_else(has_state, pc.take(state[name], index), data[name])
+                            has = pc.fill_null(pc.take(state[HAS + STATE_GROUP_OF[name]], index), False)
+                            data[name] = pc.if_else(has, pc.take(state[name], index), data[name])
                 roles = pc.fill_null(data["role_mask"], 0)
                 if legacy_ids is not None:
                     roles = pc.coalesce(pc.take(legacy_masks, pc.index_in(entity_ids, value_set=legacy_ids)), roles)
@@ -2798,6 +2826,10 @@ __all__ = [
     "MOLECULE_SCHEMA",
     "MOLECULE_SHARD_SIZES",
     "MOLECULE_STATE_SCHEMA",
+    "STATE_GROUPS",
+    "STATE_GROUP_OF",
+    "state_batches",
+    "state_overlay",
     "MOLECULE_TABLE_SCHEMA",
     "MoleculeModelStore",
     "MoleculeRepresentationStore",
