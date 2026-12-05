@@ -10,6 +10,7 @@ from pathlib import Path
 from struct import unpack_from
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -32,7 +33,14 @@ def sidecar_batches(project_db, kind, *, key=None):
             reader = pa.ipc.open_file(source, options=pa.ipc.IpcReadOptions(use_threads=False))
             metadata = json.loads(row["metadata_json"] or "{}")
             size = metadata.get("n_members", metadata.get("n_overrides", 0))
-            if size > 8192:
+            if "bits" in reader.schema.names:  # an ms_flow IdSet: ids in windows of 1M slots
+                from ms_flow.strata import IdSet
+
+                bits = IdSet.from_table(reader.read_all())
+                for lo in range(bits.base, bits.end, 1 << 20):
+                    ids = pa.table({"entity_id": bits.ids(lo, lo + (1 << 20)).astype(np.uint64)})
+                    yield from ids.to_batches(max_chunksize=8192)
+            elif size > 8192:
                 yield from _stream_integer_sidecar(source, reader.schema)
             else:
                 for i in range(reader.num_record_batches):

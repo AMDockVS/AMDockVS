@@ -13,7 +13,6 @@ molecule set headers).
 from __future__ import annotations
 
 import json
-import os
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -2559,28 +2558,12 @@ class MoleculeSetStore:
 
     def create_from_sorted_ids(self, name: str, ids: Iterable[int], *, count: int) -> int:
         """Publish a new filter set from an ordered, unique stream of logical IDs."""
-        from itertools import batched
+        from ms_flow.strata import IdSet
 
-        from ms_flow.artifacts import ArtifactRegistry
-        from ms_flow.core.data.overlays import ACTIVE, ENTITY_SET_KIND, OVERLAYS_DIR
-
+        members = IdSet.from_ids(np.fromiter(ids, dtype=np.int64, count=int(count)))
         with self.db.publish():
             set_id = self._create_header(name, "filter")
-            rel = OVERLAYS_DIR / "sets" / f"set_{set_id}-{uuid4().hex[:12]}.arrow"
-            path = Path(self.db.db_path).parent / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self.db.publication.created.append(path)
-            schema = pa.schema([("entity_id", pa.uint64())])
-            with path.open("wb") as sink:
-                with pa.ipc.new_file(sink, schema) as writer:
-                    for batch in batched(ids, 8192):
-                        writer.write_batch(pa.record_batch([pa.array(batch, type=pa.uint64())], schema=schema))
-                sink.flush()
-                os.fsync(sink.fileno())
-            ArtifactRegistry(self.db).register(
-                entity_kind=ENTITY_SET_KIND, artifact_kind=self._set_key(set_id), path=rel.as_posix(),
-                format="arrow", status=ACTIVE, metadata={"n_members": count},
-            )
+            write_entity_set(self.db, self._set_key(set_id), members)
         return set_id
 
     def replace(self, set_id: int, entity_ids: Iterable[int]) -> int:

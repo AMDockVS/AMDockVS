@@ -83,7 +83,7 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
         MoleculeRepresentationStore(db).upsert(
             [{"molecule_id": molecule_id, "repr_type": ReprType.SEQUENCE_AA, "value": "", "payload_id": seq_pid}]
         )
-        artifact_id = exclude(db, {1: [2, 5]}, ipc_sidecar=True)
+        artifact_id = exclude(db, {1: [2, 5]})
 
         # Verify unified relative data/ layout and zero legacy .vol files
         project_dir = tmp_path / "project"
@@ -105,7 +105,7 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
         assert sequences_by_molecule_ids(db, [molecule_id]) == {molecule_id: "MKV"}
         artifact, = ArtifactRegistry(db).find(entity_kind="exclusion", status=None)
         assert (artifact.id, artifact.format) == (artifact_id, "arrow")
-        assert active_exclusions(db).by_scope[1].tolist() == [2, 5]
+        assert active_exclusions(db).ids(1).ids().tolist() == [2, 5]
     finally:
         runtime.shutdown()
 
