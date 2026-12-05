@@ -93,17 +93,15 @@ cuts and the sets. Old projects are not read (compat dropped, Mario 2026-12-04).
 - [x] Reads skip a shard a cut hides whole (`Marks.hides`, dense id ranges only).
 - ms_flow `catalog._counts` reads a file's groups only when a cut names one of its scopes.
 
-### 3. Column-group tables in ms_flow
-- [ ] A keyed table made of declared column groups. Each group has a base plus narrow deltas, sorted by id.
-- [ ] All groups split shards on common id ranges. Reading two groups of shard k zips batches; there is no join.
-- [ ] Reads are a streaming k-way merge per group (latest wins), touching only the groups of the requested columns. Missing ids give nulls.
-- [ ] One presence `IdSet` per group, so "who lacks these values" reads nothing.
-- [ ] Repack is streaming with bounded memory:
-  1. Fold the deltas.
-  2. Purge tombstones.
-  3. Realign the shards.
-  - Regrouping groups is deferred.
-- [ ] A protocol per group, stored as opaque JSON, with a `compare` helper.
+### 3. Column-group tables in ms_flow — done
+`ms_flow.core.data.groups.GroupedTable(project_db, name, {group: schema}, span=65536)`, tests in `tests/test_groups.py`.
+- [x] A keyed table made of declared column groups. Each write is one run of a group: an Arrow IPC file with the key and only the columns written, sorted by id, registered as an `ms_artifacts` row (`grouped_table`, `<name>:<group>`). A run that skips a column keeps its old values.
+- [x] Shards are fixed id spans (shard k = ids `[k*span, (k+1)*span)`), one record batch per shard in every run, so all groups are aligned by construction and there is nothing to realign.
+- [x] `batches(columns, ids=)` yields one table per shard: per column, the runs naming it are concatenated and the newest wins per id (stable argsort, not a heap merge). Groups are aligned by `searchsorted` over the live ids. Only the groups of the requested columns are opened. Missing values are nulls.
+- [x] One presence `IdSet` sidecar per run; `presence(group)` is their union (cached by path). Deleted ids are tombstone `IdSet` artifacts that reads subtract; writing a tombstoned id is an error.
+- [x] `repack()` folds each group into one run, a shard at a time, without the deleted ids, and drops the tombstones once every group is repacked. Old files go on commit. Regrouping is deferred.
+- [x] `set_protocol(group, dict)` returns `compare(old, new)` (`{key: (old, new)}`); `protocol(group)` reads it back.
+- 1M ids, 2 groups, 7 runs: write 0.7 s, read both groups 0.13 s, one group 0.05 s, repack 0.23 s.
 
 ### 4. AMDockVS state and descriptors on groups
 - [ ] Split `molecule_state` into groups: identity/flags, filter descriptors, PAINS, JSON extras.
