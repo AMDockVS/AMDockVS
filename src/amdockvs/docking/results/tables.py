@@ -3,8 +3,8 @@
 These are declarative specs, not widgets: every computed column here is a
 :class:`StrataExpr` that :class:`StrataQueryBuilder` evaluates inside DuckDB over
 Strata Arrow tables and the SQLite ``amd_docking_runs`` / ``amd_codes`` tables.
-They live outside ``ui/`` so widgets stay free of SQLAlchemy. Importing ``table_config``
-still runs the ``ms_table`` package ``__init__``, which loads Qt: only the UI imports this.
+They live outside ``ui/`` so widgets stay free of SQLAlchemy; ``ms_table`` imports lazily,
+so ``table_config`` loads no Qt (ms_components > 0.9.0).
 """
 from __future__ import annotations
 

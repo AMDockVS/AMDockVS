@@ -8,8 +8,6 @@ import amdockvs
 QT_ALLOWED = {
     "amdockvs.__main__": "starts the application.",
     "amdockvs.app": "the Qt application itself.",
-    "amdockvs.docking.results.tables": "table configs of the results view, imported only by the UI "
-                                       "(ms_table's package __init__ loads its widgets).",
 }
 
 
