@@ -182,3 +182,26 @@ def test_a_handler_with_write_gets_the_whole_group():
     handler = Grouped()
     _Handled(handler).write([1, 2, 3])
     assert handler.calls == [[1, 2, 3]]
+
+
+def _read_where(workspace, scope_spec):
+    from amdockvs.molecules.api import count_spec
+
+    return os.getpid(), count_spec(workspace, scope_spec)
+
+
+def test_reads_go_to_the_engines_process(tmp_path, monkeypatch):
+    """`runtime.read` runs the reading where the engine runs: off the GUI process's GIL."""
+    from amdockvs.molecules.api import _molecule_spec
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MSFLOW_ENGINE_HOST", "process")
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="reads", folder=tmp_path / "reads", description="")
+        scope = runtime.molecules.select()
+        pid, total = runtime.read(_read_where, _molecule_spec(scope))
+        assert pid == runtime.workspace.engine.process.pid != os.getpid()
+        assert total == runtime.molecules.count(scope) == 0
+    finally:
+        runtime.shutdown()

@@ -86,7 +86,7 @@ from amdockvs.molecules.api import ensure_molecule_set_ref
 from amdockvs.models import MoleculeRecord
 from amdockvs.models.docking import box_error, defined_box_sql
 from amdockvs.project.sets import ComplexSetRef, MoleculeSetRef, prepared_molecules_spec
-from amdockvs.project.strata_query import StrataScope, strata_count, strata_ids
+from amdockvs.project.strata_query import StrataScope, strata_ids
 from amdockvs.project.strata_store import (
     BindingSiteStore,
     DockingResultStore,
@@ -213,18 +213,16 @@ class DockingAPI:
             raise ValueError("role_type must be 'ligand' or 'receptor'.")
         # Count each side alone first: a family with no state row of that kind anywhere needs
         # no join with the scope (the common case before the first preparation).
+        from amdockvs.molecules.api import _molecule_spec
+
         molecules = self.runtime.molecules
-        project_db = self.runtime.workspace.project_db
         flags = {"is_ligand" if normalized_role == "ligand" else "is_receptor": True, "prepared_engine_key": normalized_engine}
 
-        def in_scope(ready: bool) -> int:
-            states = prepared_molecules_spec(role_type=normalized_role, engine=normalized_engine, is_ready=ready)
-            if not strata_count(project_db, states):
-                return 0
-            return molecules.count(molecules.filter(scope, filters={**flags, "prepared": ready}))
+        def side(ready: bool):
+            return (prepared_molecules_spec(role_type=normalized_role, engine=normalized_engine, is_ready=ready),
+                    _molecule_spec(molecules.filter(scope, filters={**flags, "prepared": ready})))
 
-        total = molecules.count(scope)
-        return {"total": total, "ready": in_scope(True) if total else 0, "failed": in_scope(False) if total else 0}
+        return self.runtime.read(preparation_counts, _molecule_spec(scope), side(True), side(False))
 
     def unprepared_molecules_clause(self, *, role_type: str, engines: list[str] | tuple[str, ...]):
         """Opaque SmartTable clause selecting molecules not ready for every engine family."""
@@ -234,9 +232,8 @@ class DockingAPI:
             raise ValueError("role_type must be 'ligand' or 'receptor'.")
         normalized_engines = tuple(
             dict.fromkeys(str(value or "").strip().lower() for value in engines if str(value or "").strip()))
-        project_db = self.runtime.workspace.project_db
         prepared = tuple(prepared_molecules_spec(role_type=role, engine=engine) for engine in normalized_engines)
-        if not all(scope_ids.relation_ids(project_db, spec) for spec in prepared):
+        if not self.runtime.read(all_select_some, prepared):
             return None  # a family nothing is ready for leaves every row in: no anti-join to run
         if not normalized_engines:
             return None
@@ -1652,3 +1649,21 @@ class DockingAPI:
 
 
 __all__ = ["DockingAPI"]
+
+
+def preparation_counts(workspace, total, ready, failed) -> dict[str, int]:
+    """`preparation_summary`'s counts in one `runtime.read`: `ready` and `failed` are (states spec,
+    scope spec) pairs; a side with no state row of its kind anywhere needs no join with the scope
+    (the common case before the first preparation)."""
+    from amdockvs.molecules.api import count_spec
+
+    def in_scope(states, spec) -> int:
+        return count_spec(workspace, spec) if scope_ids.relation_ids(workspace.project_db, states) else 0
+
+    n = count_spec(workspace, total)
+    return {"total": n, "ready": in_scope(*ready) if n else 0, "failed": in_scope(*failed) if n else 0}
+
+
+def all_select_some(workspace, specs) -> bool:
+    """Whether every relation spec selects at least one molecule (a `runtime.read`)."""
+    return all(scope_ids.relation_ids(workspace.project_db, spec) for spec in specs)

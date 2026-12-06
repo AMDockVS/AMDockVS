@@ -593,23 +593,16 @@ class MoleculeAPI:
             yield int(row.get("id") or 0)
 
     def _count_scope(self, scope: MoleculeScope) -> int:
-        from amdockvs.molecules import scope_ids
-
-        spec = _molecule_spec(scope)
-        try:
-            return scope_ids.count(self.runtime.workspace.project_db, spec)
-        except (scope_ids.Unsupported, ValueError):  # a JSON path, packed ids: SQL answers
-            return strata_count(self.runtime.workspace.project_db, spec)
+        return self.runtime.read(count_spec, _molecule_spec(scope))
 
     def count(self, source: MoleculeSetRef | MoleculeScope | Selection[MoleculeRecord] | int | None = None) -> int:
         self.runtime._require_active_project()
-        project_db = self.runtime.workspace.project_db
         if source is None or is_molecule_scope(source):
             resolved = as_molecule_scope(source) if source is not None else as_molecule_scope(self.all())
             assert resolved is not None
             return self._count_scope(resolved)
         set_id = int(source.id if isinstance(source, MoleculeSetRef) else source)
-        return len(read_entity_set_bits(project_db, f"set:{set_id}"))
+        return self.runtime.read(set_size, set_id)
 
     def has_receptors(self) -> bool:
         from amdockvs.molecules.storage import has_receptor_rows
@@ -816,3 +809,18 @@ __all__ = [
     "MoleculeSetRef",
     "ensure_molecule_set_ref",
 ]
+
+
+def count_spec(workspace, spec) -> int:
+    """How many molecules `spec` selects (a `runtime.read`): bitsets and the page index, SQL for the rest."""
+    from amdockvs.molecules import scope_ids
+
+    try:
+        return scope_ids.count(workspace.project_db, spec)
+    except (scope_ids.Unsupported, ValueError):  # a JSON path, packed ids: SQL answers
+        return strata_count(workspace.project_db, spec)
+
+
+def set_size(workspace, set_id: int) -> int:
+    """How many members the molecule set has (a `runtime.read`)."""
+    return len(read_entity_set_bits(workspace.project_db, f"set:{int(set_id)}"))

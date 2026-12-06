@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -107,8 +108,11 @@ class AMDockVSRuntime(AppRuntime):
             app_id=AMDOCKVS_APP_ID,
             logger_name=AMDOCKVS_APP_ID,
             project_resources=AMDOCKVS_PROJECT_RESOURCES,
-            # the engine in this process unless MSFLOW_ENGINE_HOST=process puts it in ms_flow's
-            # child, where it does not share the GUI thread's GIL (tests: `inline_engine`)
+            # The engine runs in ms_flow's child, off the GUI thread's GIL: inline, a fast job keeps
+            # this process's GIL busy (16 threads: -30 % throughput, 60 stalls >= 100 ms a minute and a
+            # half). Inline only where there is no child (Windows) or to diagnose
+            # (MSFLOW_ENGINE_HOST=inline; tests: `inline_engine`).
+            engine_host=os.environ.get("MSFLOW_ENGINE_HOST") or ("process" if os.name == "posix" else "inline"),
         )
         # A host kept with no environment named is given the one of this app.
         self.workspace.host_env = self._host_env
@@ -800,6 +804,15 @@ class AMDockVSRuntime(AppRuntime):
         if pending:
             raise TimeoutError(f"Jobs did not finish before timeout: {sorted(pending)}")
         return {job_id: self.wait_for_job(job_id, poll_s=0.0) for job_id in ordered_job_ids}
+
+    def read(self, fn, /, *args, **kwargs):
+        """`fn(workspace, *args, **kwargs)` where ms_flow's engine runs, and its value. In its process
+        the reading holds that process's GIL, not this one's; inline (or in that process) it runs here.
+        Blocks until the value comes: call it off the GUI thread. `fn` has to be importable."""
+        workspace = self.workspace
+        if workspace.engine_host != "process":
+            return fn(workspace, *args, **kwargs)
+        return workspace.request(fn, *args, **kwargs).result()
 
     def cancel_job(self, job_id: str) -> None:
         self._require_active_project()

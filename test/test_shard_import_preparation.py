@@ -86,6 +86,7 @@ def test_split_fragments_stores_each_real_component(runtime, tmp_path):
     assert list(runtime.molecules.stream_ids()) == [1, 2]
 
 
+@pytest.mark.usefixtures("inline_engine")  # it patches what the job reads
 def test_strata_extends_an_underestimated_import_in_blocks(runtime, tmp_path, monkeypatch):
     from ms_flow.strata import RecordRanges
     from amdockvs.io import api, jobs
@@ -110,6 +111,7 @@ def test_strata_extends_an_underestimated_import_in_blocks(runtime, tmp_path, mo
     assert runtime.molecules.get(11).name == "extra"
 
 
+@pytest.mark.usefixtures("inline_engine")  # it patches what the job reads
 def test_strata_reserves_unspanned_outputs_before_publishing(runtime, tmp_path, monkeypatch):
     from amdockvs.io import formats, shards
 
