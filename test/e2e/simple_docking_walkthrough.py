@@ -213,7 +213,13 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
                         app.quit()
                     return
                 if "receptor" not in tutorial.dialogs:
-                    if "open-receptor" not in clicked:
+                    if "receptor" not in tutorial.catalogs:
+                        return  # the tutorial binds the catalog when it reaches the import step
+                    if not tutorial.catalogs["receptor"].isVisible():
+                        if "catalog-receptor" not in clicked:
+                            binding = tutorial.controller.targets["receptor"]
+                            click(binding.widget(), "catalog-receptor", binding.rect().center())
+                    elif "open-receptor" not in clicked:
                         click(tutorial.import_buttons["receptor"], "open-receptor")
                     return
                 if not tutorial._import_paths("receptor"):

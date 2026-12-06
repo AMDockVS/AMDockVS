@@ -279,7 +279,9 @@ class SimpleDockingTutorial(QObject):
         for dialog in self.dialogs.values():
             dialog.hide()  # Back can leave a modal import dialog before it submits.
         view_id = RECEPTOR_VIEW_ID if role == "receptor" else LIGANDS_VIEW_ID
-        catalog = self.window.central_widget.open_view(view_id)
+        views = self.window.central_widget
+        # A project just created opens its catalogs off the GUI thread: the tab may not be there yet.
+        catalog = views.open_view(view_id) or views.open_or_focus_view(view_id)
         if catalog is None:
             raise ValueError(f"The {role} catalog is unavailable.")
         self.catalogs[role] = catalog
