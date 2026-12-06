@@ -3,21 +3,19 @@ from __future__ import annotations
 
 from copy import copy
 from datetime import datetime
+from itertools import count
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 from ms_components.ms_table import (
     AlignHint, ColumnDef, ColumnKind, FilterOperator, TableConfig, TableLoadMode, choices_from_class,
 )
-from ms_flow.query import QuerySpec, db_pages
 
-from amdockvs.core.constants import TABLE_IMPORT_BATCHES
 from amdockvs.core.payloads import molecule_payload_id
 from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.io.batches import batch_field
 from amdockvs.models import MoleculeRecord
-from amdockvs.molecules import scope_ids
-from amdockvs.project.molecule_pages import MoleculePageIndex, PAGE_FILTER_FIELDS
-from amdockvs.project.molecule_scan import molecule_state_record_count
+from amdockvs.project import table_reads
+from amdockvs.project.molecule_pages import PAGE_FILTER_FIELDS
 from amdockvs.project.strata_query import StrataScope
 from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
 from amdockvs.ui.catalog.common import (
@@ -90,10 +88,14 @@ def create_molecule_set(runtime, objects, role):
     run_async(create, created, failed)  # members written to a sidecar and the in_set flags synced: not on the GUI thread
 
 
+_SNAPSHOTS = count(1)
+
+
 class _CatalogQuery(StrataQueryBuilder):
+    _native_snapshot = None  # a refresh's token: its count and pages share one page index, kept where reads run
+
     def reset_native_snapshot(self):
-        # A GUI refresh owns one snapshot, shared by its count and subsequent pages.
-        self._native_snapshot = {}
+        self._native_snapshot = next(_SNAPSHOTS)
 
     def _attach_locations(self, rows: list[dict]) -> list[dict]:
         if self._config.column_by_field("container_id") is None:
@@ -102,13 +104,14 @@ class _CatalogQuery(StrataQueryBuilder):
         identifiers = [identifier for identifier in payloads if identifier]
         if not identifiers:
             return rows
-        positions = self._db.payloads.locations(identifiers)
+        positions = table_reads.read(self._db, table_reads.payload_locations, identifiers)
         for row, identifier in zip(rows, payloads):
             if position := positions.get(identifier):
                 row["container_id"], row["shard_index"] = position
         return rows
 
-    def _native_index(self):
+    def _native_key(self):
+        """(filters, drops, token) of the page index that answers this query, or None: SQL does."""
         if not self._db_open() or self._search_text:
             return None
         clauses = tuple(self._external_clauses.values())
@@ -126,68 +129,43 @@ class _CatalogQuery(StrataQueryBuilder):
         if any(col.field not in {"source", "format"} or col.expr != batch_field(MoleculeRecord, col.field)
                for col in self._expr_columns()):
             return None
-        snapshot = getattr(self, "_native_snapshot", None)
-        if snapshot is None:
-            return self._open_index(filters, clauses)
-        key = (tuple(sorted(filters.items())), tuple((clause.sql, tuple(clause.params)) for clause in clauses))
-        if key not in snapshot:
-            snapshot[key] = self._open_index(filters, clauses)
-        return snapshot[key]
-
-    def _open_index(self, filters, clauses):
-        index = MoleculePageIndex.open(self._db, filters)
-        if index is None or not clauses:
-            return index
-        drop = None
-        for clause in clauses:  # NOT IN every spec: out = the ids all of them select
-            out = scope_ids.relation_ids(self._db, clause.not_in_all[0])
-            for spec in clause.not_in_all[1:]:
-                out = out & scope_ids.relation_ids(self._db, spec)
-            drop = out if drop is None else drop | out
-        return index.without(drop)
+        drops = tuple(tuple(clause.not_in_all) for clause in clauses)
+        return tuple(sorted(filters.items())), drops, self._native_snapshot
 
     def count(self):
-        index = self._native_index()
-        return index.total if index is not None else super().count()
+        if (key := self._native_key()) is not None:
+            if (total := table_reads.read(self._db, table_reads.native_total, *key)) is not None:
+                return total
+        return super().count()
 
-    def _native_rows(self, index, offset):
-        rows = index.page(offset, self._page_size + 1)
+    def _native_rows(self, key, offset, after=None):
+        expressions = self._expr_columns()
+        rows = table_reads.read(
+            self._db, table_reads.native_page, *key, offset, self._page_size + 1, after,
+            tuple(col.field for col in expressions),
+        )
         if rows is None:
             return None
         more = len(rows) > self._page_size
-        rows = rows[:self._page_size]
-        expressions = self._expr_columns()
-        if expressions and (ids := sorted({row["import_batch_id"] for row in rows if row["import_batch_id"]})):
-            batches = {row["id"]: row for row in db_pages(self._db, QuerySpec(
-                table=TABLE_IMPORT_BATCHES, fields=("id", "source", "format"), filters={"id__in": ids},
-            ))}
-        else:
-            batches = {}
-        for row in rows:
-            data = batches.get(row["import_batch_id"], {})
-            for n, col in enumerate(expressions):
-                row[f"__expr_{n}__"] = data.get(col.field)
-        return self._attach_locations([self._row_to_dict(row, expressions) for row in rows]), more
+        return self._attach_locations([self._row_to_dict(row, expressions) for row in rows[:self._page_size]]), more
 
     def fetch_window_after(self, cursor):
-        if (index := self._native_index()) is not None:
-            offset = index.offset_after(int(cursor[1])) if cursor is not None else 0
-            if (window := self._native_rows(index, offset)) is not None:
+        if (key := self._native_key()) is not None:
+            after = int(cursor[1]) if cursor is not None else None
+            if (window := self._native_rows(key, 0, after)) is not None:
                 return window
         rows, more = super().fetch_window_after(cursor)
         return self._attach_locations(rows), more
 
     def fetch_window_at(self, page_index, anchor=None, anchor_page=0):
-        if (index := self._native_index()) is not None:
-            if (window := self._native_rows(index, max(0, int(page_index)) * self._page_size)) is not None:
+        if (key := self._native_key()) is not None:
+            if (window := self._native_rows(key, max(0, int(page_index)) * self._page_size)) is not None:
                 return window
         rows, more = super().fetch_window_at(page_index, anchor, anchor_page)
         return self._attach_locations(rows), more
 
 
 class StrataMoleculeTable(StrataSmartTableView):
-    _ASYNC_STATE_ROWS = 100_000
-
     def _make_builder(self, db, config):
         if config.model_class is MoleculeRecord:
             return _CatalogQuery(db, config)
@@ -203,15 +181,10 @@ class StrataMoleculeTable(StrataSmartTableView):
 
     def refresh(self, reset_page=True):
         builder = self._builder
-        if (
-            not isinstance(builder, _CatalogQuery)
-            or not self._is_infinite_mode()
-            or not builder._db_open()
-            or molecule_state_record_count(builder._db) <= self._ASYNC_STATE_ROWS
-        ):
+        if not isinstance(builder, _CatalogQuery) or not self._is_infinite_mode() or not builder._db_open():
             return super().refresh(reset_page)
 
-        # Keep Qt responsive while the first page's index accounts for a large state overlay.
+        # The first page and its count are read off the GUI thread, whatever the library's size.
         self._virtual_selected_rows.clear()
         self._virtual_current_row = self._virtual_anchor_row = None
         builder.set_page(1)

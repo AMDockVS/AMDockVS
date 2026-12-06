@@ -205,3 +205,25 @@ def test_reads_go_to_the_engines_process(tmp_path, monkeypatch):
         assert total == runtime.molecules.count(scope) == 0
     finally:
         runtime.shutdown()
+
+
+def test_table_reads_go_to_the_engines_process(tmp_path, monkeypatch):
+    """A table's SQL runs where the engine runs once its project is active; here when no runtime registered it."""
+    from ms_flow.core.database import resolve_project_store
+
+    from amdockvs.project import table_reads
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MSFLOW_ENGINE_HOST", "process")
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="tables", folder=tmp_path / "tables", description="")
+        store = resolve_project_store(runtime.workspace.project_db)
+        assert table_reads.read(store, _pid) == runtime.workspace.engine.process.pid != os.getpid()
+        assert table_reads.read(type("Unregistered", (), {})(), _pid) == os.getpid()
+    finally:
+        runtime.shutdown()
+
+
+def _pid(workspace):
+    return os.getpid()

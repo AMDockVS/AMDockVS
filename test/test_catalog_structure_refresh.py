@@ -76,7 +76,7 @@ def catalog_scene(request, tmp_path, monkeypatch):
             feedback._views_stale = False
             feedback.finished_timer = SimpleNamespace(start=lambda: feedback._after_jobs_finished())
             window.show()
-            app.processEvents()
+            _wait(app, lambda: view.table._model.loaded_count >= 2)  # the first page loads off the GUI thread
             view.table.view.selectRow(1)
             selected = view.table.get_selected_object()
             window.viewer.select_table_row(view.table.view)

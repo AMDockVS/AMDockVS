@@ -183,17 +183,15 @@ def test_large_project_opens_tools_on_demand(tmp_path, monkeypatch):
         runtime.shutdown()
 
 
-def test_ligand_catalog_builds_a_large_state_index_off_the_gui_thread(tmp_path, monkeypatch):
+def test_ligand_catalog_builds_a_large_state_index_off_the_gui_thread(tmp_path, monkeypatch, inline_engine):
     from threading import current_thread
     from time import monotonic, sleep
 
     from amdockvs.project.molecule_pages import MoleculePageIndex
     from amdockvs.project.strata_store import StrataMoleculeStore
-    from amdockvs.ui.catalog.strata_molecules import StrataMoleculeTable
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
-    monkeypatch.setattr(StrataMoleculeTable, "_ASYNC_STATE_ROWS", 0)
     app = QApplication.instance() or QApplication([])
     runtime = AMDockVSRuntime()
     window = None

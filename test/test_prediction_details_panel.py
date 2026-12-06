@@ -57,6 +57,7 @@ def prediction_scene(tmp_path, monkeypatch):
             build.receptor_predict_section.setChecked(True)
             app.processEvents()
             view = window.central_widget.open_view(MOLECULES_VIEW_ID)
+            _wait(app, lambda: view.table._model.loaded_count >= 2)  # the first page loads off the GUI thread
             view.table.view.selectRow(0)
             window.viewer.select_table_row(view.table.view)
             view._load_object_in_pymol(view.table.get_selected_object())

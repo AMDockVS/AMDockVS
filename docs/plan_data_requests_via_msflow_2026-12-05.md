@@ -251,3 +251,28 @@ per minute, plus every stall of 100 ms or more.
   - The 424 ms stall at submit is gone.
   - Still there: 656 ms at startup and 516 ms on the first DS open. Both are UI build plus the
     table reads, i.e. the next step above.
+
+2026-12-06, tables:
+
+- The tables read in P2 through `amdockvs/project/table_reads.py` (Qt-free):
+  - The builders still build their SQL and hydrate rows in P1. Only the executions go through
+    `table_reads.read(db, fn, ...)`: `sql_scalar`, `sql_rows`, `payload_locations`, and
+    `native_total` / `native_page` for the molecule page index.
+  - The page index stays in P2, in an LRU of 8 keyed by (filters, relation specs, refresh token).
+    It no longer rebuilds the builder from `TableConfig` in P2, so the config split noted above
+    is not needed.
+  - The runtime registers its `read` for the project store on activation. Without a registered
+    store the read runs in place.
+  - The catalog's first page and count always load off the GUI thread; the 100k-state threshold
+    is gone.
+  - Test: `test_table_reads_go_to_the_engines_process`.
+- Lag probe, process mode, 2 runs:
+
+  | Phase | Max before | Max after | Ticks >= 100 ms after |
+  |---|---|---|---|
+  | startup | 629 ms | 81–92 ms | 0 |
+  | first DS open | 530 ms | 194–218 ms | 1 |
+  | job | 161 ms | 125–143 ms | 1 |
+
+  - The rest of the DS-open stall is building the widgets: py-spy puts most of it in
+    `ms_stepper.add_widget`, i.e. Qt polishing the studio's widget tree. No data is read there.

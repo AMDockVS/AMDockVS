@@ -10,9 +10,8 @@ from typing import Any, Mapping
 from ms_components.ms_table.table_config import ColumnDef, FilterOperator, FilterSpec, SortSpec, TableConfig
 from ms_flow.core.database import resolve_project_store
 
-from amdockvs.project.strata_query import (
-    StrataExpr, StrataScope, _hydrate_dto, _pk_name_for, strata_query_rows, strata_query_scalar,
-)
+from amdockvs.project import table_reads
+from amdockvs.project.strata_query import StrataExpr, StrataScope, _hydrate_dto, _pk_name_for
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -336,7 +335,7 @@ class StrataQueryBuilder:
             return 0
         where_sql, params, tables = self._build_where()
         sql = f"SELECT COUNT(*) FROM {self._table_name} AS main{where_sql}"
-        return int(strata_query_scalar(self._db, sql, params, tables=tables, default=0) or 0)
+        return int(table_reads.read(self._db, table_reads.sql_scalar, sql, params, tables, 0) or 0)
 
     def all_ids(self) -> list[int]:
         if not self._pk_name or not self._db_open():
@@ -344,7 +343,7 @@ class StrataQueryBuilder:
         where_sql, w_params, w_tables = self._build_where()
         order_sql, o_params, o_tables = self._build_order()
         sql = f"SELECT main.{_quote_ident(self._pk_name)} AS _pk FROM {self._table_name} AS main{where_sql}{order_sql}"
-        rows = strata_query_rows(self._db, sql, [*w_params, *o_params], tables=[*w_tables, *o_tables])
+        rows = table_reads.read(self._db, table_reads.sql_rows, sql, [*w_params, *o_params], [*w_tables, *o_tables])
         return [int(r["_pk"]) for r in rows if r.get("_pk") is not None]
 
     def cursor_of(self, row_dict: dict) -> tuple[Any, Any]:
@@ -401,7 +400,7 @@ class StrataQueryBuilder:
         sql = f"SELECT {select_sql} FROM {self._table_name} AS main{where_sql}{order_sql} LIMIT ?"
         all_params = [*s_params, *w_params, *ks_params, *o_params, limit]
         all_tables = [*s_tables, *w_tables, *ks_tables, *o_tables]
-        raw_rows = strata_query_rows(self._db, sql, all_params, tables=all_tables)
+        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables)
         has_more = len(raw_rows) > self._page_size
         out = [self._row_to_dict(r, expr_cols) for r in raw_rows[: self._page_size]]
         return out, has_more
@@ -426,7 +425,7 @@ class StrataQueryBuilder:
         sql = f"SELECT {select_sql} FROM {self._table_name} AS main{where_sql}{order_sql} LIMIT ? OFFSET ?"
         all_params = [*s_params, *w_params, *o_params, limit, offset]
         all_tables = [*s_tables, *w_tables, *o_tables]
-        raw_rows = strata_query_rows(self._db, sql, all_params, tables=all_tables)
+        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables)
         has_more = len(raw_rows) > self._page_size
         out = [self._row_to_dict(r, expr_cols) for r in raw_rows[: self._page_size]]
         return out, has_more

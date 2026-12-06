@@ -3,11 +3,13 @@ from __future__ import annotations
 import inspect
 import os
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 from uuid import UUID, uuid4
 
+from ms_flow.core.database import resolve_project_store
 from ms_flow.runtime import AppRuntime
 
 from amdockvs.core.constants import (
@@ -32,6 +34,7 @@ from amdockvs.core.jobs import configs as job_configs
 from amdockvs.core.job_titles import job_title
 from amdockvs.core.jobs import jobs_setup
 from amdockvs.core.paths import set_default_project_root
+from amdockvs.project import table_reads
 from amdockvs.project.summaries import JobStatus, ProjectSummary
 from amdockvs.molecules.storage import general_ligand_count
 
@@ -342,6 +345,8 @@ class AMDockVSRuntime(AppRuntime):
         self._check_qsar_models_schema()
         open_strata_storage(self.workspace.project_db)
         ensure_codes(self.workspace.project_db)
+        # the tables of this project read where the engine runs
+        table_reads.readers[resolve_project_store(self.workspace.project_db)] = weakref.WeakMethod(self.read)
         set_default_project_root(Path(context.path).expanduser().resolve())
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
