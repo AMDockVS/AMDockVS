@@ -268,3 +268,55 @@ def test_roles_and_sets_survive_moved_physical_ids(tmp_path, monkeypatch):
         assert sorted(MoleculeSetStore(db).members(sid)) == sorted([ids[2], ids[3]])
     finally:
         rt.close_project()
+
+def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, monkeypatch):
+    """The DS pushes ``molecule_type`` and an "unprepared" clause: both are answered by the page
+    index and id bitsets; the SQL path must never run (it froze the GUI on a 3.8M library)."""
+    from ms_components.ms_table import FilterOperator, FilterSpec
+    from ms_flow.core.database import ProjectStore
+    from ms_flow.query import QuerySpec
+    from ms_flow.strata import IdSet
+
+    from amdockvs.core.constants import TABLE_MOLECULES
+    from amdockvs.models import MoleculeRecord
+    from amdockvs.molecules import scope_ids
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.project.strata_query import StrataScope
+    from amdockvs.ui.catalog.common import batch_columns
+    from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
+    from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
+
+    db = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(db)
+        store = StrataMoleculeStore(db)
+        for start in range(0, 2048, 1024):
+            store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
+
+        def sql_path(*_args, **_kwargs):
+            raise AssertionError("fell back to DuckDB")
+
+        for name in ("count", "fetch_window_at", "fetch_window_after"):
+            monkeypatch.setattr(StrataQueryBuilder, name, sql_path)
+        relations = {"a": IdSet.from_ids([5, 6, 7, 2000]), "b": IdSet.from_ids([6, 7, 2000, 2001])}
+        monkeypatch.setattr(scope_ids, "relation_ids", lambda _db, spec: relations[spec])
+
+        builder = _CatalogQuery(db, molecule_table_config(batch_columns(MoleculeRecord), page_size=20))
+        builder.set_filters([
+            FilterSpec("is_ligand", FilterOperator.EQ, True),
+            FilterSpec("excluded", FilterOperator.EQ, False),
+            FilterSpec("molecule_type", FilterOperator.EQ, "small_molecule"),
+        ])
+        builder.set_external_clause("prep", StrataScope("1 = 1", not_in_all=("a", "b")))
+        assert builder.count() == 2045  # out: what both specs select (6, 7, 2000)
+        page, more = builder.fetch_window_at(0)
+        assert more and [row["id"] for row in page] == [*range(1, 6), *range(8, 23)]
+
+        def spec(**filters):
+            return QuerySpec(table=TABLE_MOLECULES, fields=("id",), filters={"is_ligand": True, **filters})
+
+        assert scope_ids.count(db, spec(molecule_type="small_molecule", molecule_type__in=["small_molecule"])) == 2048
+        assert scope_ids.count(db, spec(molecule_type="small_molecule", molecule_type__in=["protein"])) == 0
+        assert scope_ids.count(db, spec(molecule_type__in=["protein", "small_molecule"])) == 2048
+    finally:
+        db.disconnect()

@@ -421,18 +421,17 @@ def count_entity_rows(
     filters: Mapping[str, Any] | None = None,
     extra_filters: Mapping[str, Any] | None = None,
 ) -> int:
-    """How many rows match the scope — one COUNT(*), nothing materialized."""
-    return strata_count(
-        project_db,
-        molecule_scope_spec(
-            entity_kind=entity_kind,
-            engine=engine,
-            set_id=set_id,
-            filters=filters,
-            extra_filters=extra_filters,
-            order=(),
-        ),
+    """How many rows match the scope: bitsets and the page index; DuckDB only for what they can't."""
+    from amdockvs.molecules import scope_ids
+
+    spec = molecule_scope_spec(
+        entity_kind=entity_kind, engine=engine, set_id=set_id, filters=filters,
+        extra_filters=extra_filters, order=(),
     )
+    try:
+        return scope_ids.count(project_db, spec)
+    except scope_ids.Unsupported:
+        return strata_count(project_db, spec)
 
 
 def iter_entity_rows(

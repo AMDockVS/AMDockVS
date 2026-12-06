@@ -4,8 +4,8 @@ A scope's spec (``molecules.api._molecule_spec``) splits in three:
 - marks and sets (``excluded``, ``in_set``, ``source_set_id``) and the relation subqueries
   (activities, boxes, preparations, docked ligands) are id sets combined with ``&`` / ``-``;
   a subquery reads the child store's columns and filters them here (`relation_values`);
-- role and usage (``is_ligand``, ``is_receptor``, ``usage_class``) come from the page index,
-  which knows them per shard without reading rows;
+- role, usage and type (``is_ligand``, ``is_receptor``, ``usage_class``, ``molecule_type``) come
+  from the page index, which knows them per shard (type: per collection) without reading rows;
 - any other column filter streams that column, only from the shards the id sets leave.
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ from amdockvs.core.constants import TABLE_MOLECULE_SET_MEMBERS
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import MOLECULE_TABLE_SCHEMA
 
-PAGE_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class"))
+PAGE_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "molecule_type"))
 _COMPARE = {"eq": pc.equal, "ne": pc.not_equal, "gt": pc.greater, "gte": pc.greater_equal,
             "lt": pc.less, "lte": pc.less_equal}
 _TEXT = {"contains": pc.match_substring, "startswith": pc.starts_with, "endswith": pc.ends_with}
@@ -33,7 +33,7 @@ class Unsupported(Exception):
     """A filter only SQL can answer (a JSON path, an unknown column): the caller falls back."""
 
 
-def _relation_ids(project_db, spec) -> IdSet:
+def relation_ids(project_db, spec) -> IdSet:
     if spec.table == TABLE_MOLECULE_SET_MEMBERS and set(spec.filters) == {"set_id"}:
         return read_entity_set_bits(project_db, f"set:{int(spec.filters['set_id'])}")
     try:
@@ -148,9 +148,9 @@ def narrowing(project_db, filters: dict, source_set_id=None):
     if source_set_id is not None:
         narrow(read_entity_set_bits(project_db, f"set:{int(source_set_id)}"))
     for sub in _values(filters.pop("id__in_subquery", None)):
-        narrow(_relation_ids(project_db, sub))
+        narrow(relation_ids(project_db, sub))
     for sub in _values(filters.pop("id__not_in_subquery", None)):
-        drop = drop | _relation_ids(project_db, sub)
+        drop = drop | relation_ids(project_db, sub)
     for key in ("id", "id__in"):
         if key in filters:
             narrow(IdSet.from_ids(np.array(_values(filters.pop(key)), dtype=np.int64)))
@@ -173,11 +173,21 @@ def spec_ids(project_db, spec) -> IdSet:
     if keep is not None and not keep:
         return keep
     page = {key: filters.pop(key) for key in list(filters) if key in PAGE_FIELDS}
+    # A type list is one page index per type (types pick collections): the union of their ids.
+    types = [None]
+    if "molecule_type__in" in filters:
+        listed = list(dict.fromkeys(_values(filters.pop("molecule_type__in"))))
+        if "molecule_type" not in page:
+            types = listed
+        elif page["molecule_type"] not in listed:
+            return IdSet()
     columns, predicate = where(filters)
-    index = MoleculePageIndex.open(project_db, page)
-    if index is None:
-        raise Unsupported("page index")
-    found = index.ids(keep=keep, columns=columns, predicate=predicate)
+    found = IdSet()
+    for mtype in types:
+        index = MoleculePageIndex.open(project_db, page if mtype is None else {**page, "molecule_type": mtype})
+        if index is None:
+            raise Unsupported("page index")
+        found = found | index.ids(keep=keep, columns=columns, predicate=predicate)
     return (found & keep if keep is not None else found) - drop
 
 

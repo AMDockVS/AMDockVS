@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import duckdb
@@ -106,6 +106,9 @@ class StrataScope:
     sql: str
     params: tuple[Any, ...] = ()
     tables: tuple[str, ...] = ()
+    # The same predicate as bitsets, for readers that skip SQL: the ids every one of these
+    # relation specs selects are out. Empty: the SQL is the only form. `&` and `|` drop it.
+    not_in_all: tuple[Any, ...] = field(default=(), compare=False)
 
     def __and__(self, other: "StrataScope") -> "StrataScope":
         return StrataScope(

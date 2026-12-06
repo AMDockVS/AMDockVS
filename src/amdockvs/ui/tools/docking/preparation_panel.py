@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QWidget,
 )
+from ms_flow.strata import IdSet
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.failures import recover_with, show_failures
 from amdockvs.ui.common.job_follower import JobFollower
@@ -202,7 +203,7 @@ class PreparationPanel:
         # keeps the experiment combination (type + usage class) on it. Per-engine prep status
         # is its own tab (PREP_STATUS_VIEW_ID) — only the counts stay, on the action bar.
         panel = ToolPanel(self)
-        self._prep_started: dict[str, set[int]] = {}  # follower noun -> the ids excluded before its run
+        self._prep_started: dict[str, IdSet] = {}  # follower noun -> the ids excluded before its run
         self.failures_dialog = None
 
         # Preparation area (image-3 design): a vertical target list on the left drives a

@@ -15,8 +15,10 @@ from amdockvs.core.payloads import molecule_payload_id
 from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.io.batches import batch_field
 from amdockvs.models import MoleculeRecord
+from amdockvs.molecules import scope_ids
 from amdockvs.project.molecule_pages import MoleculePageIndex, PAGE_FILTER_FIELDS
 from amdockvs.project.molecule_scan import molecule_state_record_count
+from amdockvs.project.strata_query import StrataScope
 from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
 from amdockvs.ui.catalog.common import (
     BoundTableWidget, PREVIEW_2D_COLUMN_FIELD, StrataSmartTableView,
@@ -107,13 +109,16 @@ class _CatalogQuery(StrataQueryBuilder):
         return rows
 
     def _native_index(self):
-        if not self._db_open() or self._external_clauses or self._search_text:
+        if not self._db_open() or self._search_text:
             return None
+        clauses = tuple(self._external_clauses.values())
+        if not all(isinstance(clause, StrataScope) and clause.not_in_all for clause in clauses):
+            return None  # only clauses with a bitset form skip DuckDB
         if any(sort.field != "id" or sort.descending for sort in self._sorts):
             return None
         filters = {}
         for item in self._all_filters():
-            expected = str if item.field == "usage_class" else bool
+            expected = str if item.field in {"usage_class", "molecule_type"} else bool
             if (item.field not in PAGE_FILTER_FIELDS or item.op != FilterOperator.EQ
                     or not isinstance(item.value, expected) or item.field in filters):
                 return None
@@ -123,11 +128,23 @@ class _CatalogQuery(StrataQueryBuilder):
             return None
         snapshot = getattr(self, "_native_snapshot", None)
         if snapshot is None:
-            return MoleculePageIndex.open(self._db, filters)
-        key = tuple(sorted(filters.items()))
+            return self._open_index(filters, clauses)
+        key = (tuple(sorted(filters.items())), tuple((clause.sql, tuple(clause.params)) for clause in clauses))
         if key not in snapshot:
-            snapshot[key] = MoleculePageIndex.open(self._db, filters)
+            snapshot[key] = self._open_index(filters, clauses)
         return snapshot[key]
+
+    def _open_index(self, filters, clauses):
+        index = MoleculePageIndex.open(self._db, filters)
+        if index is None or not clauses:
+            return index
+        drop = None
+        for clause in clauses:  # NOT IN every spec: out = the ids all of them select
+            out = scope_ids.relation_ids(self._db, clause.not_in_all[0])
+            for spec in clause.not_in_all[1:]:
+                out = out & scope_ids.relation_ids(self._db, spec)
+            drop = out if drop is None else drop | out
+        return index.without(drop)
 
     def count(self):
         index = self._native_index()

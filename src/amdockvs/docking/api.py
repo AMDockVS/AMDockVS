@@ -76,6 +76,7 @@ from amdockvs.docking.preparation.jobs import (
     prepare_receptors_job,
 )
 from amdockvs.core.normalize import PathLike
+from amdockvs.molecules import scope_ids
 from amdockvs.molecules.scopes import MoleculeScope, is_molecule_scope, scope_payload
 from amdockvs.binding_sites.repository import active_sites, site_payload
 from amdockvs.docking.residues import residues_in_box
@@ -234,10 +235,8 @@ class DockingAPI:
         normalized_engines = tuple(
             dict.fromkeys(str(value or "").strip().lower() for value in engines if str(value or "").strip()))
         project_db = self.runtime.workspace.project_db
-        if any(
-            not strata_count(project_db, prepared_molecules_spec(role_type=role, engine=engine))
-            for engine in normalized_engines
-        ):
+        prepared = tuple(prepared_molecules_spec(role_type=role, engine=engine) for engine in normalized_engines)
+        if not all(scope_ids.relation_ids(project_db, spec) for spec in prepared):
             return None  # a family nothing is ready for leaves every row in: no anti-join to run
         if not normalized_engines:
             return None
@@ -254,7 +253,7 @@ class DockingAPI:
                 for _ in normalized_engines
             ]
         sql = parts[0] if len(parts) == 1 else " OR ".join(f"({p})" for p in parts)
-        return StrataScope(sql=sql, params=normalized_engines)
+        return StrataScope(sql=sql, params=normalized_engines, not_in_all=prepared)
 
     def receptor_setup_clause(self, *, engines: list[str] | tuple[str, ...]):
         """SmartTable clause for receptors needing preparation or an active search box."""

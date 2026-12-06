@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+import copy
 import json
 from threading import Lock
 
@@ -19,7 +20,7 @@ from amdockvs.project.strata_store import (
 )
 
 
-PAGE_FILTER_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "excluded"))
+PAGE_FILTER_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "excluded", "molecule_type"))
 # A shard's meta as `molecule_schema.write_part` dumps it, cut at ", " into these three fields; a meta
 # written otherwise is parsed as JSON.
 _META_FIELDS = ('{"first_id": ', '"last_id": ', '"facets": ')
@@ -111,18 +112,28 @@ class MoleculePageIndex:
 
     def __init__(self, store, filters):
         self.store, self.filters = store, filters
+        # molecule_type picks the collections; the rows are filtered on the rest.
+        self.row_filters = {field: value for field, value in filters.items() if field != "molecule_type"}
         self.roles = active_role_overrides(store.db)
+        self._drop: IdSet | None = None
         self._keeps: dict[tuple, bool] = {}
 
     @classmethod
     def open(cls, project, filters):
+        wanted_type = filters.get("molecule_type")
+        if wanted_type is not None and wanted_type not in MOLECULE_COLLECTIONS:
+            return None  # "unknown" and the like live inside the small-molecule collection: rows decide
         store = StrataMoleculeStore(project)
         instance = cls(store, filters)
         containers, columns = [], defaultdict(list)
         codes: dict[str, int] = {}  # facet list (JSON text) -> its position in `facets`
         # ponytail: the first open parses every container index (~130k shards at 33M, ~0.1 s);
         # persist a sorted shard list per version if that ever shows.
-        for role, _ in MOLECULE_COLLECTIONS.values():
+        # ponytail: the small-molecule collection also holds rows typed "unknown"; they count as
+        # small molecules here. A per-shard type facet would make it exact.
+        for mtype, (role, _) in MOLECULE_COLLECTIONS.items():
+            if wanted_type is not None and mtype != wanted_type:
+                continue
             version = catalog.active_version_id(project, role)
             if version is None:
                 continue
@@ -243,7 +254,7 @@ class MoleculePageIndex:
                 if identifier in self.roles:
                     roles[identifier] = self.roles[identifier]
         return sum(table.num_rows for table in self._filtered(
-            [self._source_of(shards, k)], columns=tuple(self.filters), overlays=(local, gone, roles),
+            [self._source_of(shards, k)], columns=tuple(self.row_filters), overlays=(local, gone, roles),
         ))
 
     def ids(self, keep=None, columns=(), predicate=None) -> IdSet:
@@ -262,7 +273,7 @@ class MoleculePageIndex:
         np.add.at(edges, first[whole] - lo, 1)
         np.add.at(edges, last[whole] + 1 - lo, -1)
         mask |= np.cumsum(edges[:-1]) > 0
-        for table in self._filtered(self._sources(np.flatnonzero(hit & ~whole)), columns=(*self.filters, *columns)):
+        for table in self._filtered(self._sources(np.flatnonzero(hit & ~whole)), columns=(*self.row_filters, *columns)):
             if predicate is not None:
                 table = table.filter(predicate(table))
             mask[table["id"].to_numpy() - lo] = True
@@ -345,10 +356,26 @@ class MoleculePageIndex:
         for table in self.store._molecule_batches(sources=sources, include_excluded=True,
                                                   columns=columns, overlays=overlays, derive_ro5=columns is None):
             mask = None
-            for field, value in self.filters.items():
+            for field, value in self.row_filters.items():
                 matches = pc.equal(table[field], value)
                 mask = matches if mask is None else pc.and_(mask, matches)
+            if self._drop is not None:
+                kept = pa.array(~self._drop.contains(table["id"]))
+                mask = kept if mask is None else pc.and_(mask, kept)
             yield table if mask is None else table.filter(mask)
+
+    def without(self, drop: IdSet) -> "MoleculePageIndex":
+        """This index less the ids in ``drop``: per-shard counts from the bitsets, pages filtered by it."""
+        if not drop:
+            return self
+        out = copy.copy(self)
+        out._drop = drop if self._drop is None else self._drop | drop
+        shards = dict(self._shards)
+        # Only the shards ``drop`` touches are looked at; a shard whose rows all pass is a range.
+        gone = (self.ids(keep=drop) & drop).counts(shards["first"], shards["last"] + 1)
+        shards["count"] = shards["count"] - gone
+        out._set_shards(shards)
+        return out
 
     def offset_after(self, identifier: int) -> int:
         at = int(np.searchsorted(self.last_ids, identifier, "right"))

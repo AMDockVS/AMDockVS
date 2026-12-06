@@ -3,12 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping
 
-import numpy as np
 import pyarrow as pa
 from sqlmodel import select
 from ms_flow.query import QuerySpec
 from ms_flow.selection import Selection
-from ms_flow.strata import read_entity_set_bits
+from ms_flow.strata import IdSet, read_entity_set_bits
 
 from amdockvs.chemistry.filtering import SmallMoleculeFilterField
 from amdockvs.core.constants import (
@@ -137,18 +136,15 @@ class MoleculeAPI:
         self.runtime._require_active_project()
         return StrataMoleculeStore(self.runtime.workspace.project_db).get(int(molecule_id))
 
-    def excluded_ids(self) -> set[int]:
-        """Every excluded molecule ID."""
+    def excluded_ids(self) -> IdSet:
+        """Every excluded molecule ID, as a bitset."""
         self.runtime._require_active_project()
-        return set(molecule_marks.excluded(self.runtime.workspace.project_db).ids().tolist())
+        return molecule_marks.excluded(self.runtime.workspace.project_db)
 
-    def excluded_since(self, before: set[int], *, limit: int = 10_000) -> list[tuple[int, str, str]]:
+    def excluded_since(self, before: IdSet, *, limit: int = 10_000) -> list[tuple[int, str, str]]:
         """``(id, name, reason)`` of molecules excluded now but not in ``before``."""
         db = self.runtime.workspace.project_db
-        ids = molecule_marks.excluded(db).ids()
-        if before:
-            ids = ids[~np.isin(ids, np.fromiter(before, np.int64, count=len(before)))]
-        ids = ids[: int(limit)]
+        ids = (molecule_marks.excluded(db) - before).ids()[: int(limit)]
         reasons = {"id": pa.array(ids)}
         molecule_marks.Marks(db, ("exclusion_reason",)).apply(reasons)
         records = StrataMoleculeStore(db).get_many(ids.tolist())
