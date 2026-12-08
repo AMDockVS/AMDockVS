@@ -361,3 +361,29 @@ once, on the user's click; the same with or without the uncommitted ms_monitor w
   already native). A name search is one scan of the name column per shard with
   `pc.match_substring(ignore_case=True)` / `pc.match_like`, with the same progress and partial
   rows as the other column scans. Map the search box and LIKE to it.
+
+## 2026-12-08 (evening): prep total known, build methods, text search measured
+
+- Prepare ligands counts the ligands still to prepare (`unprepared_filters`: the scope plus
+  `prepared_<engine>: False`, in the query), sizes its chunks from that count and declares the
+  total. The feed reads the same rows, so the Monitor shows "n / N". If a running job prepares
+  some meanwhile, the engine corrects the total when the feed ends.
+- Build steps per ligand (`build_operations`): protonate with the chosen method, then 3D for
+  those without it (embedding only adds generic Hs). Dimorphite and pKasso go through SMILES and
+  drop the coordinates, so a ligand that had 3D is embedded again. The Preparation step's
+  Advanced section offers Compute's methods (protonation method, pH, 3D method).
+- Text search, measured on a copy of t3 (3.87M ligands, one process per method, peak RSS added
+  over the open project):
+
+  | column / term       | Arrow scan (today) | Arrow ignore_case | DuckDB LIKE (fallback) | column kept in RAM            |
+  |---------------------|--------------------|-------------------|------------------------|-------------------------------|
+  | name / `4uwh`       | 1.21 s, +100 MB    | 1.55 s, +97 MB    | 1.14 s, +137 MB        | 1.3 s build, 0.28 s, +138 MB  |
+  | name / `_A_`        | 1.28 s, +114 MB    | 1.49 s, +114 MB   | 1.08 s, +144 MB        | 1.4 s build, 0.28 s, +150 MB  |
+  | smiles / `C(=O)N`   | 2.24 s, +60 MB     | 2.20 s, +60 MB    | 1.42 s, +109 MB        | 1.5 s build, 0.43 s, +251 MB  |
+
+  Decision: keep the Arrow scan. It has the least memory, runs in P2, and shows progress and
+  partial rows. DuckDB is up to 0.8 s faster but uses about 50 MB more and returns nothing
+  until it ends. A column kept in RAM is 4-5x faster per query, but it holds 140-250 MB per
+  column for each open project, which would not fit the 100M target. If the scan has to get
+  faster, scan the shards on a few threads (Arrow compute releases the GIL). The search box is
+  case-insensitive, so it uses `ignore_case=True` (about +0.3 s).
