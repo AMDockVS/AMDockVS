@@ -14,7 +14,7 @@ sys.path.insert(0, "//src")
 from amdockvs.runtime import AMDockVSRuntime
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow, QToolButton, QWidget
 
 from amdockvs.ui.main_window import AMDockVSMainWindow
@@ -695,7 +695,9 @@ def test_tool_buttons_are_flat_and_keep_result_views_available(tmp_path, monkeyp
              if f.field == "id"), None)
         window.selection.set("ligand", [1])
         build = window.tools.open_tool(BUILD_ID)
-        app.processEvents()
+        for _ in range(3):  # the tables load off the GUI thread; a view adopts the selection then
+            QThreadPool.globalInstance().waitForDone()
+            app.processEvents()
         assert build.isVisible() and not studio.isVisible()
         assert id_filter(MOLECULES_VIEW_ID) == [1] == id_filter(LIGANDS_VIEW_ID)
         for view_id in (MOLECULES_VIEW_ID, LIGANDS_VIEW_ID):  # ...and the ID column says so

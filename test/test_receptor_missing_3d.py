@@ -152,6 +152,7 @@ def test_build_choice_opens_proteins_without_submitting_preparation(receptor_stu
 def test_a_fully_structured_scope_does_not_show_an_alert(receptor_studio, monkeypatch):
     scene = receptor_studio
     scene.window.selection.set("receptor", [scene.ids[0]])
+    _settle(scene, lambda: None)  # the tables reload off the GUI thread
     monkeypatch.setattr(scene.studio, "_ask_missing_receptor_3d",
                         lambda *_args: pytest.fail("A 3D receptor should not produce an alert"))
     _settle(scene, scene.studio._prepare_receptors)
@@ -161,6 +162,7 @@ def test_a_fully_structured_scope_does_not_show_an_alert(receptor_studio, monkey
 def test_escape_keeps_the_existing_skip_path_for_an_all_sequence_scope(receptor_studio):
     scene = receptor_studio
     scene.window.selection.set("receptor", [scene.ids[1]])
+    _settle(scene, lambda: None)  # the tables reload off the GUI thread
     seen = _answer_dialog(scene, "escape")
     _settle(scene, scene.studio._prepare_receptors)
     assert len(seen) == 1 and scene.submitted and scene.followed

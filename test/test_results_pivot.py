@@ -32,6 +32,16 @@ from strata_seed import strata_add
 _PIVOT_TMPDIRS: list[str] = []
 
 
+@pytest.fixture(autouse=True)
+def _table_queries_inline(monkeypatch):
+    """These tests are about the Results logic, not the threads: the tables' queries run inline
+    (their async delivery is ms_components' own tests)."""
+    import ms_components.ms_table.smart_table_view as stv
+
+    inline = SimpleNamespace(start=lambda runnable: runnable.run())
+    monkeypatch.setattr(stv, "QThreadPool", SimpleNamespace(globalInstance=lambda: inline))
+
+
 def _cleanup_pivot_tmpdirs() -> None:
     for d in _PIVOT_TMPDIRS:
         shutil.rmtree(d, ignore_errors=True)

@@ -449,7 +449,11 @@ class BoundTableWidget(QWidget):
         to_query_spec() pushed down as a subquery — do that when a tool has to run on 10^5
         filtered rows, not before.
         """
-        if self._table is None or not self._is_narrowed():
+        if self._table is None:
+            return None
+        if not self._selection_adopted:  # asked before the first page landed (it loads async)
+            self._adopt_selection()
+        if not self._is_narrowed():
             return None
         return [int(value) for value in self._table.all_filtered_ids() if int(value) > 0]
 

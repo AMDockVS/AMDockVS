@@ -534,6 +534,7 @@ class DockingResultsWidget(QWidget):
         old_signature = getattr(self, "_receptor_signature", None)
         self._receptor_signature = signature
         if self._receptor_refreshing:
+            self._receptor_refreshing = False
             self.data_refreshed.emit(old_signature is not None and signature != old_signature)
         if self._select_id(self.receptor_table, self._selected_receptor_id, notify=False):
             return
@@ -591,11 +592,8 @@ class DockingResultsWidget(QWidget):
             # was picked again, so the pane stayed empty until the tab was revisited.
             auto_select = True
         if preserve_view and not changed:
-            self._ligand_refreshing = True
-            try:
-                self.ligand_table.refresh_preserving_view()
-            finally:
-                self._ligand_refreshing = False
+            self._ligand_refreshing = True  # cleared when the (async) load lands
+            self.ligand_table.refresh_preserving_view()
             return
         self._refresh_ligands(auto_select=auto_select)
 
@@ -644,11 +642,8 @@ class DockingResultsWidget(QWidget):
             if column.field in columns:
                 column.expr = columns[column.field]
         self.ligand_table._model.set_column_visible("protocol_label", not protocol_hash)
-        self._receptor_refreshing = True
-        try:
-            self.receptor_table.refresh_preserving_view()
-        finally:
-            self._receptor_refreshing = False
+        self._receptor_refreshing = True  # cleared when the (async) load lands
+        self.receptor_table.refresh_preserving_view()
 
     def _refresh_ligands(self, *, auto_select: bool = False, preserve_context: bool = False) -> None:
         self._scope_receptors_to_program()
@@ -656,11 +651,8 @@ class DockingResultsWidget(QWidget):
             self._selected_ligand_id = None
             self._show_detail(None)
         self._auto_select_ligand = auto_select
-        self._ligand_refreshing = True
-        try:
-            self.ligand_table.set_filters(self._ligand_filters())
-        finally:
-            self._ligand_refreshing = False
+        self._ligand_refreshing = True  # cleared when the (async) load lands
+        self.ligand_table.set_filters(self._ligand_filters())
 
     def _on_ligands_loaded(self, *_args) -> None:
         rows = self._loaded_objects(self.ligand_table)
@@ -668,6 +660,7 @@ class DockingResultsWidget(QWidget):
         old_signature = getattr(self, "_ligand_signature", None)
         self._ligand_signature = signature
         if self._ligand_refreshing:
+            self._ligand_refreshing = False
             self.data_refreshed.emit(old_signature is not None and signature != old_signature)
         # With no ligand in scope there is no ligand for "No poses for this ligand" to be about.
         self.pose_table.set_empty_state(None if rows else "No poses for this receptor and filter scope")
@@ -870,11 +863,8 @@ class DockingResultsWidget(QWidget):
             return False
         self._last_fill_refresh = now
         if self.receptor_table._model.loaded_count == 0:
-            self._receptor_refreshing = True
-            try:
-                self.receptor_table.refresh()
-            finally:
-                self._receptor_refreshing = False
+            self._receptor_refreshing = True  # cleared when the (async) load lands
+            self.receptor_table.refresh()
             return bool(force and self.receptor_table._model.loaded_count > 0)
         if self._selected_receptor_id is None:
             self.receptor_table.select_first_row()
@@ -888,27 +878,18 @@ class DockingResultsWidget(QWidget):
     def refresh_counts(self) -> bool:
         if self._selected_receptor_id is not None:
             self._reload_protocols(auto_select=False, protocols_only=True)
-        self._receptor_refreshing = True
-        try:
-            self.receptor_table.refresh_preserving_view()
-        finally:
-            self._receptor_refreshing = False
+        self._receptor_refreshing = True  # cleared when the (async) load lands
+        self.receptor_table.refresh_preserving_view()
         return bool(self.ligand_table.refresh_counts())
 
     def refresh_view(self) -> None:
-        self._receptor_refreshing = True
-        try:
-            self.receptor_table.refresh_preserving_view()
-        finally:
-            self._receptor_refreshing = False
+        self._receptor_refreshing = True  # cleared when the (async) load lands
+        self.receptor_table.refresh_preserving_view()
         if self._selected_receptor_id is not None:
             # Load completed rows now: a live heartbeat can supersede the protocol
             # lookup, and its count-only response would otherwise leave an empty view.
-            self._ligand_refreshing = True
-            try:
-                self.ligand_table.refresh_preserving_view()
-            finally:
-                self._ligand_refreshing = False
+            self._ligand_refreshing = True  # cleared when the (async) load lands
+            self.ligand_table.refresh_preserving_view()
             self._reload_protocols(auto_select=False, protocols_only=True)
 
     refresh_results_view = refresh_view

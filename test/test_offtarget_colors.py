@@ -27,6 +27,14 @@ def _result(receptor, ligand, rank, score, run=1):
                                docking_run_id=run, pose_rank=rank, score=score)
 
 
+@pytest.fixture(autouse=True)
+def _table_queries_inline(monkeypatch):
+    """The tables read their pages off the GUI thread; here each read runs where it is asked."""
+    import ms_components.ms_table.smart_table_view as stv
+    inline = SimpleNamespace(start=lambda runnable: runnable.run())
+    monkeypatch.setattr(stv, "QThreadPool", SimpleNamespace(globalInstance=lambda: inline))
+
+
 @pytest.fixture
 def db(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
