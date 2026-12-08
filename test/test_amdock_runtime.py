@@ -645,6 +645,9 @@ def test_a_ligand_the_engine_cannot_prepare_is_excluded_and_docking_runs_without
         ])
         [(_, name, reason)] = runtime.molecules.excluded_since(started)
         assert name == "BAD_P5" and reason == "Docking preparation (ad4) failed"
+        # The receptor run, side by side with it, failed nothing: its report lists no ligand.
+        assert runtime.molecules.excluded_since(started, role="receptor") == []
+        assert len(runtime.molecules.excluded_since(started, role="ligand")) == 1
 
         docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1, executor_name="thread")
         assert runtime.wait_for_jobs([docking_job], timeout_s=120)[docking_job].status == "completed"
