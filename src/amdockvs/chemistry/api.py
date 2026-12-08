@@ -295,7 +295,7 @@ class ChemistryAPI:
         if normalized_method in {"openbabel", "pkasso"}:
             status = protonation_tool_status(self.runtime, normalized_method)
             if not status.installed or status.command is None:
-                raise RuntimeError(f"{status.message} Install its runtime from Build first.")
+                raise RuntimeError(f"{status.message} Install its runtime from Compute first.")
             params["tool_command"] = str(status.command)
             # A GPU pKasso's PyTorch cannot run on would only be held idle: the bridge puts
             # Uni-pKa on the CPU then. So a known "no" frees it. Only a known answer, never the

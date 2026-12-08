@@ -229,12 +229,12 @@ def protonate_molecule_batch(
     elif normalized == "openbabel":
         command = Path(str(params.get("tool_command") or "")).expanduser().resolve()
         if not command.is_file():
-            raise RuntimeError("OpenBabel is not installed. Install its runtime from Build first.")
+            raise RuntimeError("OpenBabel is not installed. Install its runtime from Compute first.")
         results = _openbabel(entries, command=command, ph=ph)
     elif normalized == "pkasso":
         python = Path(str(params.get("tool_command") or "")).expanduser().resolve()
         if not python.is_file():
-            raise RuntimeError("pKasso is not installed. Install its runtime from Build first.")
+            raise RuntimeError("pKasso is not installed. Install its runtime from Compute first.")
         results = _pkasso(
             entries,
             python=python,

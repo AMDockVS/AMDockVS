@@ -132,7 +132,7 @@ def scope_spec(params: P2RankPredictionParams) -> QuerySpec:
 
 
 MISSING_STRUCTURE_HINT = (
-    "Generate one in Build > Proteins > 3D generation (ESMFold), or import a PDB/mmCIF file."
+    "Generate one in Compute > Proteins > 3D generation (ESMFold), or import a PDB/mmCIF file."
 )
 
 

@@ -88,7 +88,7 @@ class ClustersWidget(QWidget):
         self.select_button = QPushButton("Use as selection", self)
         self.select_button.setToolTip(
             "Make the ligands listed below (the run's representatives, or the picked cluster) the "
-            "ligand selection: the Ligands table, Docking and Build then work on them."
+            "ligand selection: the Ligands table, Docking and Compute then work on them."
         )
         self.select_button.clicked.connect(self._use_as_selection)
         self.exclude_button = QPushButton("Exclude non-representatives", self)
@@ -361,7 +361,7 @@ class ClustersWidget(QWidget):
             return
         store.set("ligand", ids)
         self.status.setText(
-            f"{len(ids)} ligand(s) selected: the Ligands table, Docking and Build now work on them. "
+            f"{len(ids)} ligand(s) selected: the Ligands table, Docking and Compute now work on them. "
             f"Clear the ID filter of the Ligands table to drop the selection."
         )
 

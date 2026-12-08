@@ -50,7 +50,7 @@ class ToolEntry:
 TOOLS: tuple[ToolEntry, ...] = (
     ToolEntry("tool_docking", "Docking Studio", DOCKING_VIEW_ID, "target.svg", 1, section="top"),
     ToolEntry("tool_qsar", "QSAR", QSAR_BUILD_VIEW_ID, "qsar.svg", 2, section="middle"),
-    ToolEntry("tool_build", "Build", BUILD_ID, "build.svg", 3),
+    ToolEntry("tool_build", "Compute", BUILD_ID, "build.svg", 3),
     ToolEntry("tool_pockets", "Pocket Detection", POCKET_DETECTION_VIEW_ID, "binding_site.svg", 4),
     ToolEntry("tool_filter", "Filter", FILTER_ID, "filter.svg", 5),
     ToolEntry("tool_diversity", "Diversity", SELECTION_VIEW_ID, "diversity.svg", 6),
