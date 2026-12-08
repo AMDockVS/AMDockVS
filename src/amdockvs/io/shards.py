@@ -18,6 +18,7 @@ extension. The ordinal also stays in the `source_index` column.
 from __future__ import annotations
 
 import io
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterator
@@ -26,6 +27,8 @@ from uuid import uuid4
 from ms_flow.core.data.shard import SUFFIX
 from amdockvs.core.constants import ShardKind
 
+from amdockvs.io.import_stats import (FILTERED_PREFILTER, IMPORTED, MULTI_MODEL_PDBQT, TOO_MANY_FRAGMENTS,
+                                      UNREADABLE, bump, write_import_stats)
 from amdockvs.io.parsers import iter_record_span
 from amdockvs.io.loaders import verify_source_version
 from amdockvs.io.payloads import ImportBatchPayload
@@ -145,8 +148,14 @@ def stored_record_format(input_format: str) -> str:
     return FileFormat.SMILES if input_format == FileFormat.SMILES else FileFormat.SDF
 
 
-def _span_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any]]:
-    """The records of a byte range of a library file (SDF, mol2, SMILES table)."""
+def _span_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any, dict | None]]:
+    """The records of a byte range of a library file (SDF, mol2, SMILES table), each with the
+    extra columns of a SMILES table (None for the other formats: their tags are on the molecule)."""
+    from amdockvs.io.transformers.smiles import smiles_table_columns, smiles_tokens
+
+    config = dict(batch.parse_config or {})
+    header = [str(name or "").strip() for name in config.get("header_names") or ()]
+    used = set(smiles_table_columns(config))
     for record in iter_record_span(
         file_path=batch.file_path,
         input_format=batch.input_format,
@@ -156,19 +165,22 @@ def _span_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any]
         delimiter=str((batch.parse_config or {}).get("delimiter") or " "),
     ):
         raw = str(record.get("raw") or "")
-        mol = None
+        mol, columns = None, None
         if batch.input_format == FileFormat.SMILES:
-            raw = smiles_record(raw, dict(batch.parse_config or {}))
+            tokens = smiles_tokens(raw, config) if header else ()
+            columns = {name: tokens[i] for i, name in enumerate(header)
+                       if name and i not in used and i < len(tokens) and tokens[i]}
+            raw = smiles_record(raw, config)
         if batch.input_format == FileFormat.MOL2:
             # Parsed once: the molecule the filter judges is the one that was written out, so
             # the filter decides on chemistry and a filtered import stores what an unfiltered
             # one would.
             mol = mol_from_record(raw, FileFormat.MOL2)
             raw = _sdf_record(mol)
-        yield int(record["source_index"]), raw, mol
+        yield int(record["source_index"]), raw, mol, columns
 
 
-def _structure_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any]]:
+def _structure_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any, None]]:
     """The records of a feed that carries no byte range.
 
     A format with no record separator — one mol/mdl block, a PDB, a PDBQT, an mmCIF — is fed as
@@ -188,11 +200,13 @@ def _structure_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str,
     first_index = int((list(batch.records) or list(batch.entries) or [{}])[0].get("source_index") or 0)
     stored = 0
     for position, mol in enumerate(read_mols(batch.file_path)):
+        if mol is not None and not (mol.HasProp("_Name") and mol.GetProp("_Name").strip()):  # a PDB(QT) names none
+            mol.SetProp("_Name", Path(batch.file_path).stem)
         record = _sdf_record(mol)
         if not record:
             continue
         stored += 1
-        yield first_index + position, record, mol
+        yield first_index + position, record, mol, None
     if not stored:
         # Silence here would be an import that completes with nothing in it: this file is the
         # whole record, so failing to read it is a failed import, not a filtered-out molecule.
@@ -209,6 +223,8 @@ def filter_ligand_span(payload: dict[str, Any]) -> list[dict[str, Any]]:
     so it runs in parallel; the surviving bytes travel back to the parent, which is the only
     process that writes shards.
     """
+    from amdockvs.io.transformers.sdf import _mol_source_properties
+
     batch = ImportBatchPayload.model_validate(payload)
     passes = htp_mol_filter(batch.prefilter, batch.molecule_kind)
     record_format = stored_record_format(batch.input_format)  # what each candidate's bytes are in
@@ -217,31 +233,89 @@ def filter_ligand_span(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if prepare is not None and _needs_sdf(batch.prefilter):
         stored_format = FileFormat.SDF  # explicit Hs and 3D coordinates don't survive a SMILES
     spanned = batch.span_count > 0 and batch.span_offset >= 0
+    small = str(batch.molecule_kind or "small_molecule") == "small_molecule"
     records: list[tuple[int, str]] = []
-    for source_index, raw, mol in (_span_candidates(batch) if spanned else _structure_candidates(batch)):
+    info: list[dict[str, Any]] = []  # per record: its structure fields, properties and activities
+    tally: dict[str, int] = {}
+    identity = batch.prefilter.identity_keys() if batch.prefilter else ()
+    # A PDBQT file already is the ad4 input: kept to register it as prepared (no re-preparation).
+    pdbqt = FileFormat.PDBQT if str(batch.input_format) == FileFormat.PDBQT and not spanned else None
+    if pdbqt and _pdbqt_models(batch.file_path) > 1:
+        # Several models of one molecule are poses, a docking result: not a ligand to screen.
+        return [{"import_batch_id": batch.import_batch_id, "input_format": stored_format,
+                 "records": [], "info": [], "tally": {MULTI_MODEL_PDBQT: 1}}]
+    for source_index, raw, mol, columns in (_span_candidates(batch) if spanned else _structure_candidates(batch)):
         if not raw:
             continue
         # Every record is parsed, filter or not: one that does not read is not a molecule, and
         # a library that looks clean but isn't costs more at docking time than the parse here.
         mol = mol if mol is not None else mol_from_record(raw, record_format)
-        if mol is None:
+        if mol is None or not mol.GetNumAtoms():  # an empty block parses, but is no molecule
+            bump(tally, UNREADABLE)
             continue
+        properties = columns if columns is not None else _mol_source_properties(mol)
         kept = passes is None or passes(cull_mol(mol, batch))
         if prepare is None:
-            if kept:
-                records.append((source_index, raw))
-            continue
-        # Each molecule of the record is judged on its own, as a row import judges it: the
-        # record's own may be filtered out while a fragment split off it is kept.
-        texts = prepare(mol, batch.molecule_kind, stored_format, keep_record=kept, passes=passes)
-        records.extend((source_index, text) for text in texts)
+            if not kept:
+                bump(tally, FILTERED_PREFILTER)
+                continue
+            out = [(_largest_fragment(mol) if small else mol, True)]
+        else:
+            # Each molecule of the record is judged on its own, as a row import judges it: the
+            # record's own may be filtered out while a fragment split off it is kept.
+            out, reason = prepare(mol, batch.molecule_kind, keep_record=kept, passes=passes)
+            if not kept or reason:
+                bump(tally, reason or FILTERED_PREFILTER)
+        for stored, own in out:
+            text = raw if stored is mol and stored_format == record_format else _stored_record(stored, stored_format)
+            if not text:
+                continue
+            records.append((source_index, text))
+            info.append(_record_info(stored, properties, prefilter=batch.prefilter if own else None))
+            if identity:
+                from amdockvs.io.rows import identity_fields
+
+                info[-1]["identity"] = identity_fields(stored, identity)
+            # Only the file's own molecule, unchanged: a cut or a preparation made another one.
+            info[-1]["prepared"] = pdbqt and stored is mol and prepare is None
+    if pdbqt and len(info) == 1 and info[0]["prepared"]:
+        info[0]["prepared"] = Path(batch.file_path).read_text()
+    else:
+        for item in info:
+            item["prepared"] = None
     return [
         {
             "import_batch_id": batch.import_batch_id,
             "input_format": stored_format,
             "records": records,
+            "info": info,
+            "tally": tally,
         }
     ]
+
+
+def _pdbqt_models(path) -> int:
+    import re
+
+    return len(re.findall(rb"^MODEL\b", Path(path).read_bytes(), flags=re.MULTILINE))
+
+
+def _record_info(mol, properties: dict[str, str], *, prefilter) -> dict[str, Any]:
+    """What a molecule row keeps of a stored molecule besides its bytes: the structure fields
+    (read off the molecule already parsed: no extra parse), the record's properties (SD tags or
+    a table's extra columns: external ids, assay values) and, for the record's own molecule, the
+    activities the import maps from them."""
+    from amdockvs.chemistry.state import molecule_state_metadata
+
+    state = molecule_state_metadata(mol)["state"]
+    activities = []
+    if prefilter is not None and properties:
+        listed = [{"key": key, "value_text": value} for key, value in properties.items()]
+        activities = [spec for spec in prefilter.activity_specs_from_properties(listed) or ()
+                      if spec.get("value") is not None]
+    return {"n_atoms": int(mol.GetNumAtoms()), "has_3d": bool(state["has_3d"]),
+            "has_hs": bool(state["has_hs"]), "conformer_count": int(state["conformer_count"]),
+            "properties": properties, "activities": activities}
 
 
 def _preparation(prefilter):
@@ -256,33 +330,54 @@ def _preparation(prefilter):
     if prefilter is None or not (prefilter.prep_active() or prefilter.split_fragments):
         return None
 
-    def prepare(mol, molecule_kind: str, stored_format: str, *, keep_record: bool = True, passes=None) -> list[str]:
-        """``keep_record``: the record's own molecule passed the filter. ``passes`` is that
+    def prepare(mol, molecule_kind: str, *, keep_record: bool = True, passes=None):
+        """-> ([(molecule, is the record's own)], why the record's own was dropped or None).
+        ``keep_record``: the record's own molecule passed the filter. ``passes`` is that
         filter, which every split-off fragment has to pass on its own too."""
         from amdockvs.io.rows import evaluate_ligand_mol, prep_ligand_mol
         from amdockvs.molecules.fragments import extra_fragment_molecules
 
         name = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
-        out = []
+        out, reason = [], None
         if keep_record:
-            decision, _reason = evaluate_ligand_mol(mol=mol, metadata=None, prefilter=prefilter, molecule_kind=molecule_kind)
+            decision, reason = evaluate_ligand_mol(mol=mol, metadata=None, prefilter=prefilter, molecule_kind=molecule_kind)
             if decision is not None:
                 kept = decision.kept_mol
                 for key in mol.GetPropNames():  # the record's SD tags (activity, ids) stay on what it keeps
                     if not kept.HasProp(key):
                         kept.SetProp(key, mol.GetProp(key))
                 kept.SetProp("_Name", name)
-                out.append(kept)
+                out.append((kept, True))
         if prefilter.split_fragments:
             for fragment_index, fragment in extra_fragment_molecules(mol):
                 if passes is not None and not passes(fragment):
                     continue
                 fragment = prep_ligand_mol(fragment, prefilter)
                 fragment.SetProp("_Name", f"{name} [frag{fragment_index:02d}]")
-                out.append(fragment)
-        return [text for text in (_stored_record(m, stored_format) for m in out) if text]
+                out.append((fragment, False))
+        return out, reason
 
     return prepare
+
+
+def _largest_fragment(mol):
+    """The molecule itself when it is one, else its largest ligand fragment (the one a row
+    import keeps, `largest_ligand_fragment`) with the record's name and SD tags."""
+    from rdkit import Chem
+
+    from amdockvs.molecules.fragments import largest_ligand_fragment
+
+    if len(Chem.GetMolFrags(mol, sanitizeFrags=False)) <= 1:
+        return mol
+    kept = largest_ligand_fragment(mol)
+    if kept is mol:
+        return mol
+    for key in mol.GetPropNames():
+        if not kept.HasProp(key):
+            kept.SetProp(key, mol.GetProp(key))
+    if mol.HasProp("_Name"):
+        kept.SetProp("_Name", mol.GetProp("_Name"))
+    return kept
 
 
 def _needs_sdf(prefilter) -> bool:
@@ -337,40 +432,56 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
     (group,) = filter_ligand_span(payload)
     if version is not None:
         verify_source_version(batch.file_path, version)
-    records = group["records"]
-    if not records:
-        return []
+    records, info, tally = group["records"], group["info"], group["tally"]
     fmt = group["input_format"]
     scope = int(batch.import_batch_id)
     ranges = tuple(RecordRange(scope, *map(int, item)) for item in part["ranges"])
     mtype = str(batch.molecule_kind or MoleculeType.SMALL_MOLECULE)
-    rows, at = [], 0
+    from amdockvs.io.rows import identity_representations
+
+    rows, activities, preps, representations, at = [], [], [], [], 0
     while at < len(records):
-        ordinal = records[at][0]
-        texts = []
+        ordinal, first = records[at][0], at
         while at < len(records) and records[at][0] == ordinal:
-            texts.append(records[at][1])
             at += 1
-        if len(texts) > width:  # ponytail: skipped uncounted; report a count when someone asks
+        if at - first > width:  # its ids would run into the next record's
+            bump(tally, TOO_MANY_FRAGMENTS)
             continue
-        for k, text in enumerate(texts):
+        for k in range(at - first):
+            text, fields = records[first + k][1], info[first + k]
             mid = record_id(ranges, ordinal * width + k)
             if mid is None:
                 raise ValueError(f"{Path(batch.file_path).name}: record {ordinal} has no reserved id")
             name, smiles = _record_name(text, fmt)
+            properties = fields["properties"]
             rows.append({
                 "id": mid, "name": name, "molecule_type": mtype, "usage_class": MoleculeUsageClass.GENERAL,
                 "role_mask": ROLE_LIGAND, "format": fmt, "record": text.encode("utf-8"),
-                "import_batch_id": scope, "source_index": ordinal, "n_atoms": 0, "has_3d": False,
-                "has_hs": False, "is_minimized": False, "conformer_count": 0,
-                "extra_data_json": "{}", "smiles": smiles,
-                "inchikey": "",
+                "import_batch_id": scope, "source_index": ordinal, "n_atoms": fields["n_atoms"],
+                "has_3d": fields["has_3d"], "has_hs": fields["has_hs"], "is_minimized": False,
+                "conformer_count": fields["conformer_count"], "extra_data_json": "{}", "smiles": smiles,
+                "inchikey": "", "properties_json": json.dumps(properties) if properties else None,
             })
+            activities += [{**spec, "molecule_id": mid} for spec in fields["activities"]]
+            representations += identity_representations(fields.get("identity") or {}, molecule_id=mid)
+            if fields.get("prepared"):
+                preps.append({"molecule_id": mid, "family": "ad4", "pdbqt": fields["prepared"]})
+    bump(tally, IMPORTED, len(rows))
+    # ponytail: a retried span counts twice, as in the rows path; count in the sink if that matters
+    write_import_stats(batch.storage_dir, tally)
+    if not rows:
+        return []
     path = Path(part["dir"]) / f".part-{uuid4().hex[:16]}.arrows"
     path.parent.mkdir(parents=True, exist_ok=True)
     write_part(path, rows, molecule_type=mtype, shard_size=max(1, int(part["shard_records"])), scope=scope)
     receipt = file_row(path, part=str(part["id"]), role=str(part["role"]), generation_id=part["generation_id"])
     receipt["import_batch_id"] = scope
+    if activities:
+        receipt["activities"] = activities
+    if preps:
+        receipt["preps"] = preps
+    if representations:
+        receipt["representations"] = representations
     return [receipt]
 
 
@@ -401,6 +512,7 @@ class ShardImportWriter:
         self._writers: dict[tuple[int, str], Any] = {}
         self._batches: set[int] = set()
         self._role: str | None = None
+        self._activities: dict[tuple[int, str], dict] = {}  # by (molecule, endpoint): a replay adds none
         self.failed: list[str] = []
 
     def write(self, results: list) -> None:
@@ -410,8 +522,16 @@ class ShardImportWriter:
         from amdockvs.project.strata_store import _molecule_index_summary
 
         groups: dict[tuple[int, str], list[dict]] = {}
+        activities: dict[str, list[dict]] = {}
+        preps: dict[str, list[dict]] = {}
+        representations: dict[str, list[dict]] = {}
         for result in results:
             for receipt in list(result or []):
+                if receipt.get("activities") or receipt.get("preps") or receipt.get("representations"):
+                    receipt = dict(receipt)
+                    activities[str(receipt["part"])] = receipt.pop("activities", None) or []
+                    preps[str(receipt["part"])] = receipt.pop("preps", None) or []
+                    representations[str(receipt["part"])] = receipt.pop("representations", None) or []
                 if receipt.get("import_batch_id") is not None:
                     self._batches.add(int(receipt["import_batch_id"]))
                 groups.setdefault((int(receipt["generation_id"]), str(receipt["role"])), []).append(receipt)
@@ -424,9 +544,35 @@ class ShardImportWriter:
                     prefix=self._prefix, index_summary=_molecule_index_summary)
             done = writer.commit_parts(receipts)
             self.failed += [r["error"] for r in done if r.get("error")]
+            for r in done:
+                for spec in activities.get(str(r["part"]), ()) if not r.get("error") else ():
+                    self._activities[(int(spec["molecule_id"]), str(spec.get("activity_type") or ""))] = spec
+            committed = [str(r["part"]) for r in done if not r.get("error")]
+            self._store_preps([p for part in committed for p in preps.get(part, ())])
+            identity = [row for part in committed for row in representations.get(part, ())]
+            if identity:  # where the alerts job and the rows path put them, so every reader finds them
+                from amdockvs.project.strata_store import MoleculeRepresentationStore
+
+                MoleculeRepresentationStore(self._project_db).upsert(identity)
             files = {catalog.split_shard_id(s)[0] for r in done for s in r.get("shards") or ()}
             if files:
                 catalog.or_container_role_mask(self._project_db, files, ROLE_LIGAND)
+
+    def _store_preps(self, preps: list[dict]) -> None:
+        """Imported PDBQT files, registered as their molecules' ad4 preparation, as the rows path
+        does. Written as they commit, not held: a PDBQT library is all of them."""
+        if not preps:
+            return
+        from amdockvs.core.constants import SERIES_PREPARED
+        from amdockvs.core.payloads import structure_payload
+        from amdockvs.project.strata_sinks import _put_payloads
+        from amdockvs.project.strata_store import LigandPrepStore
+
+        # ponytail: a replayed part stores its PDBQT again (the older payload becomes dead bytes)
+        rows = [{"molecule_id": p["molecule_id"], "family": p["family"],
+                 "payload_id": structure_payload(p["pdbqt"], "pdbqt", SERIES_PREPARED)} for p in preps]
+        _put_payloads(self._project_db, rows)
+        LigandPrepStore(self._project_db).upsert(rows)
 
     def handle(self, chunk_id: str, result: Any) -> None:
         self.write([result])
@@ -447,6 +593,11 @@ class ShardImportWriter:
         for writer in self._writers.values():
             writer.close()
         self._writers.clear()
+        if self._activities:  # the import's activities, as the rows path stores them
+            from amdockvs.project.strata_store import ActivityStore
+
+            ActivityStore(self._project_db).upsert(list(self._activities.values()))
+            self._activities.clear()
         self._count()
 
     def _count(self) -> None:

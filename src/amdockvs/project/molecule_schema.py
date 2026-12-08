@@ -76,6 +76,9 @@ MOLECULE_SCHEMA = pa.schema([
     pa.field("extra_data_json", pa.string()),
     pa.field("smiles", pa.string()),
     pa.field("inchikey", pa.string()),
+    # The record's own properties as imported (SD tags, a table's extra columns): JSON, or null.
+    # Container-only like `record`: read on demand (`StrataMoleculeStore.properties`).
+    pa.field("properties_json", pa.string()),
 ])
 
 

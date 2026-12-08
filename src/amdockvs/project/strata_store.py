@@ -316,6 +316,8 @@ MOLECULE_TABLE_SCHEMA = pa.schema([
     pa.field("smiles", pa.string()),
     pa.field("inchikey", pa.string()),
 ])
+# Columns only the containers hold (the record bytes, its imported properties): read when named.
+_CONTAINER_ONLY = frozenset(MOLECULE_SCHEMA.names) - frozenset(MOLECULE_TABLE_SCHEMA.names)
 
 MOLECULE_MODEL_SCHEMA = pa.schema([
     pa.field("id", pa.int64()),
@@ -986,7 +988,7 @@ class StrataMoleculeStore:
     ) -> Iterator[pa.Table]:
         include_ro5 = derive_ro5 or columns is None or "ro5_violations" in columns
         fields = MOLECULE_TABLE_SCHEMA if columns is None else pa.schema([
-            MOLECULE_SCHEMA.field("record") if name == "record" else MOLECULE_TABLE_SCHEMA.field(name)
+            MOLECULE_SCHEMA.field(name) if name in _CONTAINER_ONLY else MOLECULE_TABLE_SCHEMA.field(name)
             for name in dict.fromkeys((*columns, "id", "entity_id", "role_mask",
                                        "is_ligand", "is_receptor", "is_reference",
                                        *(("ro5_violations",) if include_ro5 else ())))
@@ -1178,6 +1180,14 @@ class StrataMoleculeStore:
             if len(out) == len(wanted):
                 break
         return out
+
+    def properties(self, mol_id: int) -> dict[str, str]:
+        """The molecule's properties as imported (SD tags, a table's extra columns); {} if none."""
+        for table in self._molecule_batches(include_excluded=True, ids={int(mol_id)},
+                                            columns=("properties_json",), derive_ro5=False):
+            for value in table.column("properties_json").to_pylist():
+                return dict(_json_load(value, {}) or {})
+        return {}
 
     def find_by_batch_source(
         self,

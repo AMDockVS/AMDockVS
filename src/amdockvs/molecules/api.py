@@ -130,6 +130,7 @@ class MoleculeAPI:
         current_model_data: dict | None = None
         plddt_model: MoleculeModel | None = None
         plddt_model_data: dict | None = None
+        properties: dict | None = None  # as imported: SD tags, a table's extra columns
 
     def get(self, molecule_id: int) -> MoleculeRecord | None:
         """Return one molecule from Strata."""
@@ -243,7 +244,16 @@ class MoleculeAPI:
             current_model_data=current_data,
             plddt_model=plddt_model,
             plddt_model_data=current_data if plddt_model is current_model else model_data(plddt_model),
+            properties=self._properties(molecule),
         )
+
+    def _properties(self, molecule: MoleculeRecord) -> dict[str, str]:
+        """A container import keeps them on the row; a row import in its batch's payload."""
+        from amdockvs.io.properties import read_source_properties
+
+        project_db = self.runtime.workspace.project_db
+        return (StrataMoleculeStore(project_db).properties(int(molecule.id))
+                or read_source_properties(project_db, molecule.properties_payload_id, molecule.source_index))
 
     def list_sets(self) -> list[SetRecord]:
         """List saved molecule sets newest first."""

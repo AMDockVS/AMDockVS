@@ -214,3 +214,106 @@ def test_two_imports_take_disjoint_ids(make_runtime, tmp_path):
         _commit(params, config, [write_ligand_span(chunk) for chunk in chunks])
     mols = _molecules(db)
     assert len(mols) == 4 and len({m[2] for m in mols}) == 4 and len({m[0] for m in mols}) == 2
+
+
+def test_a_container_import_keeps_structure_fields_properties_activities_and_its_tally(make_runtime, tmp_path):
+    """What the rows path kept and the container path once dropped (2026-12-05): a 3D SDF reads
+    as 3D, its SD tags show in Details, the mapped tag becomes an activity, and the import counts
+    what it skipped."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from amdockvs.core.constants import RESOURCE_IMPORT_STATS
+    from amdockvs.io.import_stats import drain_import_stats
+
+    sdf = tmp_path / "lib.sdf"
+    with Chem.SDWriter(str(sdf)) as writer:
+        for i, smiles in enumerate(["CCO", "CC(=O)O.[Na+]"]):
+            mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+            AllChem.EmbedMolecule(mol, randomSeed=1)
+            mol.SetProp("_Name", f"M{i}")
+            mol.SetProp("ZINC_ID", f"ZINC{i}")
+            mol.SetProp("IC50", "100")
+            writer.write(mol)
+    sdf.write_text(sdf.read_text() + "broken\n  x\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n")
+    rt = make_runtime()
+    jobs_ = rt.loader.load_ligands([sdf], prefilter={"activity_property": "IC50", "activity_unit": "nM"})
+    assert {r.status for r in rt.wait_for_jobs(jobs_, timeout_s=120).values()} == {"completed"}
+
+    molecules = sorted(rt.molecules.stream(), key=lambda m: m.name)
+    assert [(m.name, m.n_atoms, m.has_3d, m.has_hs, m.conformer_count) for m in molecules] == [
+        ("M0", 9, True, True, 1), ("M1", 8, True, True, 1)]  # M1: the acetate, not the Na+
+    assert rt.molecules.details(molecules[0].id).properties == {"ZINC_ID": "ZINC0", "IC50": "100"}
+    assert sorted((a.value, a.unit, a.activity_type) for a in rt.qsar.list_activities()) == [(100.0, "nM", "IC50")] * 2
+    assert rt.docking.check_ligand_preparation_required()["missing"]["ligands_has_3d"] == [], rt.docking.check_ligand_preparation_required()
+    tally = drain_import_stats(rt.get_project_resource_path(RESOURCE_IMPORT_STATS))
+    assert (tally.get("imported"), tally.get("unreadable")) == (2, 1)
+
+
+def test_an_imported_pdbqt_counts_as_prepared_and_keeps_its_file_name(make_runtime, tmp_path):
+    """A PDBQT already is the ad4 input: the container import registers it as the molecule's
+    preparation (the file's own bytes), as the rows path did, so docking does not re-prepare it."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from amdockvs.docking.preparation.entities import _prepare_ligand
+    from amdockvs.docking.repository import count_entity_rows
+    from amdockvs.project.strata_store import LigandPrepStore
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1O"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    Chem.MolToMolFile(mol, str(tmp_path / "phenol.sdf"))
+    pdbqt = _prepare_ligand(source_path=tmp_path / "phenol.sdf", output_path=tmp_path / "phenol.pdbqt")
+    rt = make_runtime()
+    assert {r.status for r in rt.wait_for_jobs(rt.loader.load_ligands([pdbqt]), timeout_s=120).values()} == {"completed"}
+
+    (molecule,) = list(rt.molecules.stream())
+    assert molecule.name == "phenol"
+    db = rt.workspace.project_db
+    (prep,) = LigandPrepStore(db).list()
+    assert (prep["molecule_id"], prep["family"]) == (molecule.id, "ad4")
+    assert db.payloads.get(prep["payload_id"]) == Path(pdbqt).read_bytes()
+    assert count_entity_rows(db, entity_kind="ligand", engine="ad4", filters={"prepared_engine": True}) == 1
+
+
+def test_identity_keys_are_computed_at_import_only_when_asked(make_runtime, tmp_path):
+    """Each key off by default (InChIKey ~2.5x the import time, canonical SMILES ~2x) and asked
+    for on its own; the identity job computes one later, for the molecules still without it."""
+    from amdockvs.core.vocab import ReprType
+    from amdockvs.project.strata_store import MoleculeRepresentationStore
+
+    rt = make_runtime()
+    plain = _library(tmp_path, "plain.smi", ["CCO"])
+    keyed = _library(tmp_path, "keyed.smi", ["c1ccccc1O"])
+    for path, policy in ((plain, None), (keyed, {"inchikey": True})):
+        assert {r.status for r in rt.wait_for_jobs(rt.loader.load_ligands([path], prefilter=policy),
+                                                    timeout_s=120).values()} == {"completed"}
+
+    def keys():
+        return {(r["repr_type"], r["value"]) for r in MoleculeRepresentationStore(rt.workspace.project_db).list()}
+
+    assert keys() == {(ReprType.INCHI_KEY, "ISWSIDIOOBJBQZ-UHFFFAOYSA-N")}
+    rt.wait_for_jobs([rt.qsar.compute_descriptors(identity="canonical_smiles", executor_name="thread")], timeout_s=120)
+    assert keys() == {(ReprType.INCHI_KEY, "ISWSIDIOOBJBQZ-UHFFFAOYSA-N"),
+                      (ReprType.SMILES_CANONICAL, "CCO"), (ReprType.SMILES_CANONICAL, "Oc1ccccc1")}
+    # PAINS is its own job: it writes no identity key.
+    rt.wait_for_jobs([rt.qsar.compute_descriptors(alerts=True, executor_name="thread")], timeout_s=120)
+    assert len(keys()) == 3
+
+
+def test_a_multi_model_pdbqt_is_rejected_as_a_results_file(make_runtime, tmp_path):
+    """Several models in one PDBQT are poses of one molecule, a docking result: the file is
+    skipped and the import summary says why."""
+    from amdockvs.core.constants import RESOURCE_IMPORT_STATS
+    from amdockvs.io.import_stats import drain_import_stats, summarize
+
+    rt = make_runtime()
+    single = _library(tmp_path, "ok.smi", ["CCO"])
+    body = "ROOT\nATOM      1  C   UNL     1       0.000   0.000   0.000  0.00  0.00     0.000 C \nENDROOT\nTORSDOF 0\n"
+    poses = tmp_path / "poses.pdbqt"
+    poses.write_text("".join(f"MODEL {i}\n{body}ENDMDL\n" for i in (1, 2)))
+    jobs = rt.loader.load_ligands([single, poses])
+    assert {r.status for r in rt.wait_for_jobs(jobs, timeout_s=120).values()} == {"completed"}
+    assert [m.name for m in rt.molecules.stream()] == ["m0"]
+    summary = summarize(drain_import_stats(rt.get_project_resource_path(RESOURCE_IMPORT_STATS)))
+    assert summary == "Imported 1 of 2 - 1 skipped (1 invalid file(s): multi-model PDBQT, possibly docking results)."

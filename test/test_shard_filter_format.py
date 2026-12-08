@@ -171,3 +171,16 @@ def test_an_unreadable_molecule_fails_instead_of_importing_nothing(tmp_path):
     the filter rejected. Completing with zero shards would say the library imported fine."""
     with pytest.raises(ValueError, match="No molecule could be read"):
         _fed_groups(tmp_path, "one.pdb", "REMARK nothing here\nEND\n")
+
+
+def test_an_unprepared_import_keeps_the_largest_fragment_like_a_row_import(tmp_path):
+    smi = tmp_path / "salts.smi"
+    smi.write_text("CCO single\nc1ccccc1C(=O)O.c1ccccc1C(=O)O.[Na+] dimer\n", encoding="utf-8")
+    (group,) = filter_ligand_span({
+        "kind": "ligand", "file_path": str(smi), "storage_dir": str(tmp_path / "shards"),
+        "input_format": "smiles", "primary_role": "ligand", "molecule_kind": "small_molecule",
+        "span_offset": 0, "span_end": smi.stat().st_size, "span_first_index": 0, "span_count": 2,
+    })
+    texts = [text for _index, text in group["records"]]
+    assert texts[0].startswith("CCO")  # one molecule: the record as it was
+    assert "." not in texts[1].split()[0] and texts[1].endswith("dimer")

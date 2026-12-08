@@ -17,6 +17,8 @@ FILTERED_PREFILTER = "filtered_prefilter"   # HTP/streaming cull (SMARTS, ranges
 NO_VALID_FRAGMENT = "no_valid_fragment"     # nothing usable after fragment selection
 FILTERED_PROPERTY = "filtered_property"     # drug-likeness/property filter on the kept fragment
 INVALID_SEQUENCE = "invalid_sequence"       # letters outside the alphabet of the chosen type
+TOO_MANY_FRAGMENTS = "too_many_fragments"   # more split-off molecules than a record has ids for
+MULTI_MODEL_PDBQT = "multi_model_pdbqt"     # a whole file: several poses, i.e. a docking result
 
 
 def bump(tally: dict[str, int], reason: str, count: int = 1) -> None:
@@ -69,6 +71,8 @@ def summarize(tally: dict[str, Any]) -> str:
         NO_VALID_FRAGMENT: "no valid fragment",
         FILTERED_PROPERTY: "filtered",
         INVALID_SEQUENCE: "invalid sequence",
+        TOO_MANY_FRAGMENTS: "too many fragments",
+        MULTI_MODEL_PDBQT: "invalid file(s): multi-model PDBQT, possibly docking results",
     }
     # Merge the two filter buckets under one label for the summary.
     merged: dict[str, int] = {}
@@ -87,6 +91,8 @@ __all__ = [
     "NO_VALID_FRAGMENT",
     "FILTERED_PROPERTY",
     "INVALID_SEQUENCE",
+    "TOO_MANY_FRAGMENTS",
+    "MULTI_MODEL_PDBQT",
     "bump",
     "write_import_stats",
     "drain_import_stats",

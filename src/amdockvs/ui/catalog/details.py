@@ -159,6 +159,8 @@ class CatalogDetailsView(QWidget):
                     "Unit": latest.unit,
                 },
             )
+        if details.properties:
+            self._add_section("Properties", dict(details.properties))
         self.json_text.setPlainText(json.dumps(dict(molecule.extra_data or {}), indent=2, ensure_ascii=False, default=str))
         self._sync_actions()
 
