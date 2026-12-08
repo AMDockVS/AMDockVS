@@ -276,3 +276,13 @@ per minute, plus every stall of 100 ms or more.
 
   - The rest of the DS-open stall is building the widgets: py-spy puts most of it in
     `ms_stepper.add_widget`, i.e. Qt polishing the studio's widget tree. No data is read there.
+
+### 2026-12-07, Docking Studio open
+
+The ~200 ms left on opening the Docking Studio was not the widget build but QStepper's stylesheet:
+it sat on the stepper, so mounting each step re-polished every widget the step holds (120-150 ms
+of `_mount`). ms_components `perf/stepper-chrome-qss` (c6e1f41) puts the rules on the chrome
+widgets (navigation, header, separator); `set_qss` still styles the stepper. `open_tool("docking")`
+185-251 → 60-100 ms; the stall tick of opening it (with its first paint) 103-147 ms.
+The largest tick left in the probe is the submit + the Jobs window's first build (110-270 ms,
+once, on the user's click; the same with or without the uncommitted ms_monitor work).
