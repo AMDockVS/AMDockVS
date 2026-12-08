@@ -344,6 +344,12 @@ class PreparationPanel:
         self.force_prepare_ligands.toggled.connect(lambda _=False: self._sync_ligand_table_filter())
         self.force_prepare_ligands.toggled.connect(lambda _=False: self._dispatch_refresh())  # counts follow it too
         form.addRow(self.force_prepare_ligands)
+        # The steps before the engine's, in the same job: a ligand ends prepared or excluded.
+        self.build_3d_ligands = QCheckBox("Generate missing 3D (RDKit ETKDGv3, adds the Hs)", page)
+        self.add_hs_ligands = QCheckBox("Add missing hydrogens (charges as they are)", page)
+        for box in (self.build_3d_ligands, self.add_hs_ligands):
+            box.setChecked(True)
+            form.addRow(box)
         return self._in_scroll(page)
 
     def _build_family_prep_page(self, engine: str, specs: list) -> QWidget:
@@ -760,76 +766,37 @@ class PreparationPanel:
         target = self._selected_prep_target()
         programs = self._distinct_prep_programs() if target is None else [target]
         job_ids: dict[str, str] = {}
-        before: list[tuple[str, str]] = []  # jobs that run ahead of the row preparation (3D)
         ligand_scope = self._prep_ligand_scope()
         # Read on the GUI thread; the submits run off it (each is a round trip to the engine).
         options = dict(
             force=self.force_prepare_ligands.isChecked(),
             executor_name=self.ligand_prep_destination.executor_name(),
+            build_3d=self.build_3d_ligands.isChecked(),
+            add_hs=self.add_hs_ligands.isChecked(),
         )
 
-        def submit(scope=ligand_scope, **deferred) -> None:
+        def submit() -> None:
             for program in programs:
                 if program not in job_ids:
                     job_ids[program] = self.runtime.docking.prepare_ligands(
-                        program=program, ligand_set=scope, **options, **deferred)
-
-        def generate_3d_then_submit() -> None:
-            job_3d = self.runtime.chemistry.generate_3d_ligands(
-                ligands=self.runtime.molecules.filter(ligand_scope, filters={"has_3d": False}),
-                executor_name=options["executor_name"],
-            )
-            before.append(("3D generation", str(job_3d)))
-            # Submitted now, runs after: the preparation resolves its ligands once the 3D job
-            # is done, so the submit-time 3D check would refuse what is about to exist. Only those
-            # with 3D: a 3D job canceled alone leaves it the ones it got to.
-            # Sized for all of them: at submit few have 3D yet.
-            from amdockvs.core.configuration import auto_chunk_size
-
-            submit(self.runtime.molecules.filter(ligand_scope, filters={"has_3d": True}),
-                   batch_size=auto_chunk_size(self.runtime.molecules.count(ligand_scope)),
-                   depends_on=[str(job_3d)], check_required=False)
+                        program=program, ligand_set=ligand_scope, **options)
 
         def failed(exc: Exception) -> None:
             self.prepare_ligands_button.setEnabled(True)
+            self._follow_prep(self.ligand_prep_jobs, job_ids)
             if isinstance(exc, MissingLigand3DError):
-                # The fix is one job away, so offer it here instead of sending the user off.
-                choice = self._ask_missing_3d(exc.count)
-                if choice == "generate":
-                    self.prepare_ligands_button.setEnabled(False)
-                    run_async(generate_3d_then_submit, submitted, on_error=failed, owner=self)
-                    return
-                self._follow_prep(self.ligand_prep_jobs, job_ids, before=before)
-                if choice == "build":
-                    self.window().tools.open_tool(BUILD_ID)
+                self._warn("Prepare Ligands", f"{exc.count} ligand(s) have no 3D coordinates: check "
+                           "\"Generate missing 3D\", or build them in Compute.")
                 return
-            self._follow_prep(self.ligand_prep_jobs, job_ids, before=before)
             self._error("Prepare Ligands", exc)
 
         def submitted(_result) -> None:
             self.prepare_ligands_button.setEnabled(True)
-            self._follow_prep(self.ligand_prep_jobs, job_ids, before=before)
+            self._follow_prep(self.ligand_prep_jobs, job_ids)
             self.stepper.set_current_index(2)
 
         self.prepare_ligands_button.setEnabled(False)
         run_async(submit, submitted, on_error=failed, owner=self)
-
-    def _ask_missing_3d(self, count: int) -> str:
-        """What to do about ligands with no 3D coordinates: "generate", "build" or "" (cancel)."""
-        box = QMessageBox(
-            QMessageBox.Warning, "Prepare Ligands",
-            f"{int(count)} ligand(s) have no 3D coordinates, and this preparation needs them.",
-            parent=self,
-        )
-        box.setInformativeText(
-            "Generate them now with the default settings and prepare as soon as they are ready, "
-            "or open Build to choose protonation, the 3D method and minimization yourself."
-        )
-        generate = box.addButton("Generate 3D and prepare", QMessageBox.AcceptRole)
-        build = box.addButton("Open Build…", QMessageBox.ActionRole)
-        box.addButton(QMessageBox.Cancel)
-        box.exec()
-        return {generate: "generate", build: "build"}.get(box.clickedButton(), "")
 
     def _follow_prep(self, follower, job_ids: dict[str, str], unit: str = "batches", before=()) -> None:
         # ponytail: one entry per program; they run side by side, so "step i of n" only

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ms_flow.engine import chain, report, task
+
 from amdockvs.core.payloads import read_placed
 from amdockvs.core.rows import prep_row
 from amdockvs.docking.preparation.profiles import get_preparation_profile
@@ -79,3 +81,53 @@ def prepare_entities(payload: dict, progress_cb=None):
     return {f"{entity_kind}_preps": preps, "molecule_failures": failures}
 
 
+
+
+# What the 3D and the Hs steps run: Generate 3D's defaults (ETKDGv3 adds the Hs), and the Hs of a
+# 3D ligand added where they go, its charges as they are (no pH model).
+_BUILD_STEPS = {"3d": [["generate_3d", {"method": "etkdgv3", "random_seed": 0xF00D, "fragment_mode": "keep"}]],
+                "hs": [["protonate", {"method": "explicit_hs"}]]}
+
+
+@task()
+def built_ligands(payload: dict):
+    """The 3D a ligand lacks and the Hs a 3D ligand lacks, when the job asks for them
+    (`payload["build"]`): written to the molecule as Build writes them, so it ends with
+    has_3d/has_hs; one that fails is excluded and not prepared."""
+    build = dict(payload.get("build") or {})
+    groups: dict[str, list] = {}
+    for row in payload.get("rows") or () if payload.get("entity_kind") == "ligand" else ():
+        need = "3d" if not row.get("has_3d") else "hs" if not row.get("has_hs") else None
+        if need and build.get(need):
+            groups.setdefault(need, []).append(row)
+    out: dict[str, list] = {"molecules": [], "molecule_models": [], "molecule_failures": []}
+    if not groups:
+        return out
+    from amdockvs.chemistry.service import transform_ligand_rows
+    from amdockvs.chemistry.tasks import _chemistry_graph_payload
+
+    for need, rows in groups.items():
+        result = transform_ligand_rows(operations=_BUILD_STEPS[need], rows=read_placed(rows, "structure"),
+                                       progress_cb=lambda percent: report(float(percent) / 100.0))
+        for node, values in _chemistry_graph_payload(result["updates"], result["failures"]).items():
+            out[node].extend(values)
+    return out
+
+
+@task()
+def prepared_entities(payload: dict, previous: dict):
+    """`prepare_entities` on what `built_ligands` left: a built ligand from its new structure,
+    one it could not build left out (it is excluded already)."""
+    built = {int(row["id"]): row["current_payload_id"] for row in previous.get("molecules") or ()
+             if row.get("current_payload_id") is not None}
+    failed = {int(row["id"]) for row in previous.get("molecule_failures") or ()}
+    if built or failed:
+        payload = {**payload, "rows": [
+            {**row, "structure": built[int(row["id"])].data, "structure_kind": "sdf"}
+            if int(row["id"]) in built else row
+            for row in payload.get("rows") or () if int(row["id"]) not in failed]}
+    return prepare_entities(payload, lambda percent: report(float(percent) / 100.0))
+
+
+# One ligand preparation: what the engine needs first, then the engine's input.
+prepare_ligands_chain = chain(built_ligands, prepared_entities)

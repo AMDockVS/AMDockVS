@@ -428,7 +428,11 @@ class DockingAPI:
             executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
             depends_on: list[str] | None = None,
             check_required: bool = True,
+            build_3d: bool = True,
+            add_hs: bool = True,
     ) -> str:
+        """`build_3d`/`add_hs`: a ligand without 3D gets it (with its Hs), one with 3D and no Hs
+        gets them, in the same job before the engine's preparation; one that fails is excluded."""
         if ligands is not None:
             if ligand_set is not None:
                 raise ValueError("Pass either ligands or ligand_set, not both.")
@@ -439,7 +443,7 @@ class DockingAPI:
         # In a deferred pipeline (workflow) prepare is submitted up-front to WAIT for the 3D job,
         # so a submit-time has_3d gate would always fail — pass check_required=False to skip it;
         # the prepare job's chunk build runs after its dependencies and sees the 3D ligands.
-        if check_required:
+        if check_required and not build_3d:
             requirement_check = self.check_ligand_preparation_required(program=program_spec.key, ligand_set=ligand_set)
             if not bool(requirement_check.get("ready")):
                 counts = requirement_check.get("counts") or {}
@@ -471,6 +475,8 @@ class DockingAPI:
             ligand_filters=ligand_filters,
             engine=program_spec.preparation_engine,
             force=force,
+            build_3d=build_3d,
+            add_hs=add_hs,
         )
         return self._submit_preparation_job(
             prepare_ligands_job,
@@ -975,6 +981,7 @@ class DockingAPI:
             selected_top_n: int | None = None,
             selected_max_score: float | None = None,
             replace_existing: bool = False,
+            queue_top_n: int = 0,
     ) -> str:
         """Run docking over ligands (None = every ligand) against receptors.
 
@@ -983,6 +990,8 @@ class DockingAPI:
         An off-target stage sets ``selected_from_receptor_id``/``selected_top_n``: the other
         receptors dock only that receptor's Top-N ligands, read when the job starts — so it
         `depends_on` the target's job. ``selected_max_score`` keeps only those at or below it.
+        ``queue_top_n`` applies on a cluster's queue only: the poses of that many ligands come
+        back (0 = all of them), the scores of every pair always do.
         """
         if selected_top_n is not None and selected_from_receptor_id is None:
             raise ValueError("selected_top_n requires selected_from_receptor_id.")
@@ -1120,7 +1129,8 @@ class DockingAPI:
         cpu = program_spec.resource_requirements(resolved_engine_config)["cpu_required"]
         if self.runtime.is_queue(executor_name):
             return self._run_rows_on_queue(params, executor_name=executor_name, cpu=cpu, depends_on=depends_on,
-                                           reset_results=reset_results, program_spec=program_spec)
+                                           reset_results=reset_results, program_spec=program_spec,
+                                           top_n=max(0, int(queue_top_n or 0)))
         if reset_results:
             clear_previous_docking(self.runtime.workspace.project_db, program=program_spec)
         job_id = self.runtime.submit_job(
@@ -1144,10 +1154,11 @@ class DockingAPI:
         return job_id
 
     def _run_rows_on_queue(self, params: DockingJobParams, *, executor_name: str, cpu: int, depends_on,
-                           reset_results: bool, program_spec) -> str:
+                           reset_results: bool, program_spec, top_n: int = 0) -> str:
         """`run` over rows on a cluster's queue: the chunks of `docking_job`, made now, as one job of
         the queue (`dock_rows_campaign`). Made now, so it waits for no job: what it docks is what is
-        prepared when it is submitted."""
+        prepared when it is submitted. With `top_n`, only the poses of its best `top_n` ligands
+        travel back (the scores of every pair come either way)."""
         self._check_queue(params, depends_on)
         project_db = self.runtime.workspace.project_db
         if reset_results:
@@ -1160,8 +1171,9 @@ class DockingAPI:
         if not json.loads(manifest.read_text(encoding="utf-8"))["elements"]:
             manifest.unlink(missing_ok=True)
             raise RuntimeError("Nothing to dock: every pair in scope already has a result.")
-        return self.runtime.submit_campaign(dock_rows_campaign, params={**values, "elements": str(manifest)},
-                                            executor_name=executor_name)
+        return self.runtime.submit_campaign(
+            dock_rows_campaign, params={**values, "elements": str(manifest), "top_n": int(top_n)},
+            executor_name=executor_name)
 
     def _check_queue(self, params: DockingJobParams, depends_on=None) -> None:
         """What keeps a run over rows from a cluster's queue, raised."""

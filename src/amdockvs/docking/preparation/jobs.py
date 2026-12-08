@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import JobSpec
-from amdockvs.docking.preparation.tasks import prepare_entities
+from amdockvs.docking.preparation.tasks import prepare_entities, prepare_ligands_chain
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY, batch_size_for
 from amdockvs.chemistry.structures import inline_records
@@ -17,7 +17,8 @@ from amdockvs.docking.repository import (
     iter_entity_rows,
     molecule_scope_spec,
 )
-from amdockvs.models import LigandPrep, MoleculeRecord, ReceptorPrep
+from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
+from amdockvs.models import LigandPrep, MoleculeModel, MoleculeRecord, ReceptorPrep
 from amdockvs.project.strata_sinks import strata_graph_handler
 from amdockvs.project.strata_store import BindingSiteStore, ReceptorPrepStore
 
@@ -50,6 +51,17 @@ PREP_UPSERT = strata_graph_handler(
             "write_mode": "upsert",
             "conflict_keys": ["id"],
         },
+        # What a ligand preparation built first (`built_ligands`): the molecule's new structure,
+        # as Build writes it. extra_data is left as it is.
+        {
+            "name": "molecules",
+            "model": MoleculeRecord,
+            "columns": ["id", "has_3d", "has_hs", "is_minimized", "conformer_count", "current_payload_id",
+                        *BASIC_DESCRIPTOR_FIELDS, "n_atoms"],
+            "write_mode": "upsert",
+            "conflict_keys": ["id"],
+        },
+        {"name": "molecule_models", "model": MoleculeModel},
     ),
 )
 
@@ -68,6 +80,9 @@ class PreparationJobParams(BaseModel):
     keep_waters: bool = False
     keep_cofactors: bool = False
     ion_charges: bool = False  # bare Mg/Mn/Ca/Fe/Cu at their formal charge, not 0 (zinc stays 0)
+    # Ligands only: the steps before the engine's, for those that lack what they make.
+    build_3d: bool = False
+    add_hs: bool = False
 
 
 def scope_spec(params: PreparationJobParams, *, entity_kind: str) -> QuerySpec:
@@ -103,7 +118,7 @@ def _rows_for_preparation(
         engine=engine,
         set_id=set_id,
         filters=filters,
-        fields=("id", "stored_payload_id", "current_payload_id", "has_3d", "prepared_payload_id"),
+        fields=("id", "stored_payload_id", "current_payload_id", "has_3d", "has_hs", "prepared_payload_id"),
         order=("id",),
         batch_size=batch_size,
     )
@@ -197,6 +212,7 @@ def _iter_preparation_batches(
             "keep_waters": bool(params.keep_waters),
             "keep_cofactors": bool(params.keep_cofactors),
             "ion_charges": bool(params.ion_charges),
+            "build": {"3d": bool(params.build_3d), "hs": bool(params.add_hs)},
         }
 
     emitted = False
@@ -251,9 +267,11 @@ class PrepareLigandsJobSpec(_PrepareEntitiesJobSpec):
     required = ()
     produces = ()
     steps = ("read the ligands (a PDBQT one is kept as it is)",
-             "check each has 3D coordinates: none is an error, run Generate 3D first",
+             "no 3D, when asked: generate_ligand_3d (RDKit ETKDGv3, adds the Hs)",
+             "3D without Hs, when asked: Chem.AddHs(addCoords=True), charges as they are",
              "PDBQT: prepare_ligand_vina_pdbqt_from_mol (ms_adtools)",
-             "store a preparation row per ligand")
+             "store the new structures and a preparation row per ligand; one that failed is excluded")
+    run_chunk = prepare_ligands_chain
 
     @staticmethod
     def build_chunks(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
