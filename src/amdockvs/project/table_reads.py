@@ -12,6 +12,8 @@ import weakref
 from collections import OrderedDict
 from types import SimpleNamespace
 
+import pyarrow as pa
+
 # The project store a table holds -> the `read` of the runtime it belongs to (a WeakMethod).
 readers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
@@ -44,25 +46,57 @@ def payload_locations(workspace, identifiers):
 # ponytail: one lock and 8 indexes; per-key locks if two tables opening at once ever waits too long.
 _indexes: OrderedDict = OrderedDict()
 _lock = threading.Lock()
+# token -> (rows read, rows to read) of the column scan that token's index is waiting on.
+_progress: dict = {}
 
 
 def _index(project, filters, drops, token):
-    """The page index of `filters` minus the ids every spec of each `drops` group selects. With a
-    token (one GUI refresh) it is kept for that refresh's count and pages; None: opened each time."""
+    """The page index of `filters` minus the ids every spec of each `drops` group selects. A page
+    field (role, usage, type) picks shards; any other plain column (QuerySpec syntax: ``mw__lte``)
+    is a bitset: the state flags from their cache, the rest from one scan of those columns. With a
+    token (one GUI refresh) it is kept for that refresh's count and pages; None: opened each time.
+    None when no index answers (a JSON path, a LIKE: the table falls back to SQL)."""
     from amdockvs.molecules import scope_ids
-    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.molecule_pages import PAGE_FILTER_FIELDS, MoleculePageIndex
 
     def open_():
-        index = MoleculePageIndex.open(project, dict(filters))
-        if index is None or not drops:
+        page = {key: value for key, value in filters if key in PAGE_FILTER_FIELDS}
+        rest = {key: list(value) if isinstance(value, tuple) else value
+                for key, value in filters if key not in PAGE_FILTER_FIELDS}
+        index = MoleculePageIndex.open(project, page)
+        if index is None:
+            return None
+        if drops:
+            drop = None
+            for specs in drops:  # NOT IN every spec: out = the ids all of them select
+                out = scope_ids.relation_ids(project, specs[0])
+                for spec in specs[1:]:
+                    out = out & scope_ids.relation_ids(project, spec)
+                drop = out if drop is None else drop | out
+            index = index.without(drop)
+        if not rest:
             return index
-        drop = None
-        for specs in drops:  # NOT IN every spec: out = the ids all of them select
-            out = scope_ids.relation_ids(project, specs[0])
-            for spec in specs[1:]:
-                out = out & scope_ids.relation_ids(project, spec)
-            drop = out if drop is None else drop | out
-        return index.without(drop)
+        try:
+            keep = None
+            for name in [key for key, value in rest.items() if scope_ids.is_flag_term(key, value)]:
+                bits = scope_ids.flag_ids(project, name, bool(rest.pop(name)))
+                keep = bits if keep is None else keep & bits
+            columns, predicate = scope_ids.where(rest)
+        except scope_ids.Unsupported:
+            return None
+        if predicate is None:
+            return index.within(keep)
+
+        def progress(done, total):
+            _progress[token] = (done, total)
+
+        try:
+            found = index.ids(keep=keep, columns=columns, predicate=predicate, progress=progress)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, TypeError):
+            return None  # a value the column's type does not compare with: SQL casts it
+        finally:
+            _progress.pop(token, None)
+        return index.within(found if keep is None else found & keep)
 
     if token is None:
         return open_()
@@ -74,6 +108,11 @@ def _index(project, filters, drops, token):
                 _indexes.popitem(last=False)
         _indexes.move_to_end(key)
         return _indexes[key]
+
+
+def native_progress(_workspace, token):
+    """(rows read, rows to read) of the scan the index of `token` waits on; None when none runs."""
+    return _progress.get(token)
 
 
 def native_total(workspace, filters, drops, token):

@@ -6,10 +6,13 @@ A scope's spec (``molecules.api._molecule_spec``) splits in three:
   a subquery reads the child store's columns and filters them here (`relation_values`);
 - role, usage and type (``is_ligand``, ``is_receptor``, ``usage_class``, ``molecule_type``) come
   from the page index, which knows them per shard (type: per collection) without reading rows;
+- the state flags (``has_3d``, ``has_hs``, ``is_minimized``) are cached bitsets, one per value,
+  rebuilt when the molecule state or the containers change (`flag_ids`);
 - any other column filter streams that column, only from the shards the id sets leave.
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import numpy as np
@@ -24,6 +27,7 @@ from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import MOLECULE_TABLE_SCHEMA
 
 PAGE_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "molecule_type"))
+FLAG_FIELDS = ("has_3d", "has_hs", "is_minimized")
 _COMPARE = {"eq": pc.equal, "ne": pc.not_equal, "gt": pc.greater, "gte": pc.greater_equal,
             "lt": pc.less, "lte": pc.less_equal}
 _TEXT = {"contains": pc.match_substring, "startswith": pc.starts_with, "endswith": pc.ends_with}
@@ -164,6 +168,62 @@ def narrowing(project_db, filters: dict, source_set_id=None):
     return (None if keep is None else keep - drop), drop, filters
 
 
+# db path -> (signature, {(flag, value): IdSet}); one lock: two checks asking at once build once.
+_flags: dict[str, tuple] = {}
+_flags_lock = threading.Lock()
+
+
+def _flags_signature(store) -> tuple:
+    from ms_flow.core.data import catalog
+
+    from amdockvs.project.strata_store import MOLECULE_COLLECTIONS
+
+    files = []
+    for role, _ in MOLECULE_COLLECTIONS.values():
+        version = catalog.active_version_id(store.db, role)
+        if version is not None:
+            files += [(row["id"], row["n_rows"], row["n_retired"]) for row in
+                      catalog.files(store.db, catalog.shard_spec(role=role, generation_id=version))]
+        files.append((role, version))
+    return store.state.version(), tuple(files)
+
+
+def is_flag_term(key: str, value) -> bool:
+    """``has_3d = True`` and the like, also as 1 / 0 (the tables filter the flags as integers)."""
+    return key in FLAG_FIELDS and isinstance(value, (bool, int, float)) and value in (0, 1)
+
+
+def flag_ids(project_db, name: str, value: bool) -> IdSet:
+    """The molecules whose state flag ``name`` equals ``value`` (a null matches neither), from one
+    scan of the three flag columns, kept until the molecule state or the containers change.
+    Unsupported when no page index answers."""
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    store = StrataMoleculeStore(project_db)
+    key = str(store.db.db_path)
+    # ponytail: any state write (a prep job's chunk) rebuilds all three by a full scan (~2 s at
+    # 3.9M); patch the sets from the written ids if a running job makes the checks lag.
+    with _flags_lock:
+        signature = _flags_signature(store)
+        cached = _flags.get(key)
+        if cached is None or cached[0] != signature:
+            index = MoleculePageIndex.open(project_db, {})
+            if index is None:
+                raise Unsupported("page index")
+            hits: dict[tuple, list] = {(flag, v): [] for flag in FLAG_FIELDS for v in (True, False)}
+            for table in index.batches(FLAG_FIELDS):
+                ids = table["id"].to_numpy()
+                for flag in FLAG_FIELDS:
+                    column = table[flag]
+                    hits[flag, True].append(ids[pc.fill_null(column, False).to_numpy(zero_copy_only=False)])
+                    hits[flag, False].append(ids[pc.fill_null(pc.invert(column), False).to_numpy(zero_copy_only=False)])
+            cached = signature, {k: IdSet.from_ids(np.concatenate(v) if v else np.zeros(0, np.int64))
+                                 for k, v in hits.items()}
+            _flags[key] = cached
+        return cached[1][name, bool(value)]
+
+
 def spec_ids(project_db, spec) -> IdSet:
     """The molecules a ``amd_molecules`` QuerySpec selects (limit and order ignored). Raises
     Unsupported when part of it needs SQL."""
@@ -172,6 +232,9 @@ def spec_ids(project_db, spec) -> IdSet:
     keep, drop, filters = narrowing(project_db, spec.filters)
     if keep is not None and not keep:
         return keep
+    for key in [k for k in filters if is_flag_term(k, filters[k])]:
+        bits = flag_ids(project_db, key, bool(filters.pop(key)))
+        keep = bits if keep is None else keep & bits
     page = {key: filters.pop(key) for key in list(filters) if key in PAGE_FIELDS}
     # A type list is one page index per type (types pick collections): the union of their ids.
     types = [None]

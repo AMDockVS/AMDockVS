@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from time import monotonic
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -179,7 +180,19 @@ def run_filter_application(payload):
         index = _saved_index(directory)
         if (directory / "applied.json").exists():
             return
-        result = apply_preview(store, index, scope, criteria, check=check,
+        summary = json.loads((directory / "summary.json").read_text())
+        total = summary["nonmatched" if params.action == "enrich" else "matched"]
+        last = [0.0]
+
+        def progress(done, force=False):  # what the Molecule Filter's bar polls, as in the preview
+            if force or monotonic() - last[0] >= 0.25:
+                last[0] = monotonic()
+                _write_json(directory / "progress.json", {
+                    "done": done, "total": total, "stage": "Applying", "visited": done, "library_total": total,
+                    "percent": 100 * min(done, total) / max(1, total)})
+
+        progress(0, force=True)
+        result = apply_preview(store, index, scope, criteria, check=check, progress=progress,
                                exclusion_reason_prefix=params.exclusion_reason_prefix,
                                action=params.action, reason=params.reason, set_name=params.set_name)
         _write_json(directory / "applied.json", result)

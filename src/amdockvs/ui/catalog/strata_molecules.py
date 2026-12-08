@@ -5,6 +5,7 @@ from copy import copy
 from datetime import datetime
 from itertools import count
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 from ms_components.ms_table import (
     AlignHint, ColumnDef, ColumnKind, FilterOperator, TableConfig, TableLoadMode, choices_from_class,
@@ -121,11 +122,24 @@ class _CatalogQuery(StrataQueryBuilder):
             return None
         filters = {}
         for item in self._all_filters():
-            expected = str if item.field in {"usage_class", "molecule_type"} else bool
-            if (item.field not in PAGE_FILTER_FIELDS or item.op != FilterOperator.EQ
-                    or not isinstance(item.value, expected) or item.field in filters):
+            if item.field in PAGE_FILTER_FIELDS:
+                expected = str if item.field in {"usage_class", "molecule_type"} else bool
+                if item.op != FilterOperator.EQ or not isinstance(item.value, expected) or item.field in filters:
+                    return None
+                filters[item.field] = item.value
+                continue
+            # Any other plain column: a bitset where the reads run (QuerySpec syntax).
+            # ponytail: LIKE/ILIKE stay SQL; a case-folded substring op in scope_ids if name search lags.
+            suffix = self._SPEC_OPS.get(item.op)
+            column = self._config.column_by_field(item.field)
+            key = f"{item.field}{suffix}"
+            if suffix is None or (column is not None and column.expr is not None) or key in filters:
                 return None
-            filters[item.field] = item.value
+            value = tuple(item.value) if isinstance(item.value, (list, tuple, set, frozenset)) else item.value
+            if not all(v is None or isinstance(v, (bool, int, float, str))
+                       for v in (value if isinstance(value, tuple) else (value,))):
+                return None  # a subquery, an expression: SQL
+            filters[key] = value
         if any(col.field not in {"source", "format"} or col.expr != batch_field(MoleculeRecord, col.field)
                for col in self._expr_columns()):
             return None
@@ -185,32 +199,51 @@ class StrataMoleculeTable(StrataSmartTableView):
             return super().refresh(reset_page)
 
         # The first page and its count are read off the GUI thread, whatever the library's size.
-        self._virtual_selected_rows.clear()
-        self._virtual_current_row = self._virtual_anchor_row = None
+        # The rows on screen stay until that page replaces them; a strip over them says how far
+        # the scan of a column filter is.
         builder.set_page(1)
         self._new_generation()
         reader = copy(builder)
         reader._external = {key: list(filters) for key, filters in builder._external.items()}
         reader._external_clauses = dict(builder._external_clauses)
-        self._infinite_pages = {}
-        self._infinite_page_cursors = {0: None}
-        self._infinite_frontier_page = self._infinite_loaded_end = self._infinite_total_hint = 0
-        self._infinite_has_more = self._infinite_total_exact = False
-        self._model.load_data([], 0, 1, window_start=0, total_is_exact=False)
-        self._table.verticalScrollBar().setValue(0)
+        generation = self._generation
 
-        def read():
-            page = reader.fetch_window_after(None)
-            return page, reader.count() if page[1] else len(page[0])
-
-        def show(result):
-            page, total = result
+        def show(page):
+            self._loading_overlay.setText("Loading…")
             builder._native_snapshot = reader._native_snapshot
-            self._infinite_total_hint = total
-            self._infinite_total_exact = True
+            self._virtual_selected_rows.clear()
+            self._virtual_current_row = self._virtual_anchor_row = None
+            self._infinite_pages = {}
+            self._infinite_page_cursors = {0: None}
+            self._infinite_frontier_page = self._infinite_loaded_end = 0
+            self._infinite_total_hint = len(page[0]) + int(page[1])
+            self._infinite_has_more, self._infinite_total_exact = page[1], not page[1]
+            self._model.load_data([], 0, 1, window_start=0, total_is_exact=False)
+            self._table.verticalScrollBar().setValue(0)
             self._store_infinite_page(0, page)
+            if page[1]:  # the index is the refresh's (its token): the count is not another scan
+                self._run_async(reader.count, self._apply_count)
 
-        self._jump(read, show)
+        self._jump(lambda: reader.fetch_window_after(None), show)
+        strip = self._loading_overlay
+        strip.setGeometry(0, 0, self._table.viewport().width(), strip.sizeHint().height() + 8)
+        token = reader._native_snapshot
+
+        def poll():
+            if self._generation != generation or not self._loading_more:
+                strip.setText("Loading…")
+                return
+
+            def shown(state):
+                if self._generation == generation and self._loading_more:
+                    if state:
+                        done, total = state
+                        strip.setText(f"Filtering… {done:,} / {total:,} rows ({100 * done // max(1, total)} %)")
+                    QTimer.singleShot(300, poll)
+
+            self._run_async(lambda: table_reads.read(self._db, table_reads.native_progress, token), shown)
+
+        QTimer.singleShot(300, poll)
 
     def ensure_viewport_filled(self, force=False):
         if self._loading_more:

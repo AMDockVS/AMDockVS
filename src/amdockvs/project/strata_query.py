@@ -441,6 +441,8 @@ def strata_rows(
         table, fields=fields, filters=filters, order=order,
         limit=limit, offset=offset, query=query, params=params,
     )
+    if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
+        return list(rows)
     sql, bind = spec.compile()
     return strata_query_rows(project_db, sql, bind)
 
@@ -475,11 +477,52 @@ def strata_pages(
     page_size: int = 500,
 ) -> Iterator[dict[str, Any]]:
     """Yield rows matching ``spec`` (drop-in replacement for ``ms_flow.query.db_pages``)."""
+    if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
+        yield from rows
+        return
     sql, params = spec.compile()
     with open_strata_duckdb(project_db, sql=sql) as con:
         rows = con.execute(sql, _normalize_params(params)).fetch_record_batch(max(1, int(page_size)))
         for batch in rows:
             yield from batch.to_pylist()
+
+
+# ponytail: by-id reads up to this many rows; a larger scope still scans (a job's work, not a check's).
+BY_ID_ROWS = 100_000
+
+
+def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]] | None:
+    """The rows of a molecule spec the bitsets answer, read by id: shards holding none of its ids
+    are not opened and the state is looked up for those ids only (5 receptors of 3.9M molecules:
+    17 s and 600 MB through the whole-library scan). None when SQL has to answer."""
+    from amdockvs.molecules import scope_ids
+
+    fields = tuple(spec.fields or ())
+    if (spec.query or spec.offset or tuple(spec.order) not in ((), ("id",))
+            or not set(fields) <= {*MOLECULE_TABLE_SCHEMA.names, *_MOLECULE_ALIASES}):
+        return None
+    try:
+        ids = scope_ids.spec_ids(project_db, spec)
+    except (scope_ids.Unsupported, ValueError):
+        return None
+    wanted = ids.ids()[:spec.limit] if spec.limit is not None else ids.ids()
+    if fields == ("id",):  # the bitset is the answer: no row is read, however many
+        return ({"id": int(i)} for i in wanted)
+    if len(wanted) > BY_ID_ROWS:
+        return None
+    if not len(wanted):
+        return []
+    columns = [_MOLECULE_ALIASES[n][0] if n in _MOLECULE_ALIASES else n for n in fields] or None
+    table = StrataMoleculeStore(project_db).table(include_excluded=True, columns=columns,
+                                                  ids={int(i) for i in wanted})
+    for alias, (src, _expr) in _MOLECULE_ALIASES.items():
+        if src in table.schema.names and alias not in table.schema.names:
+            values = table[src] if alias == "extra_data" else pc.fill_null(table[src], "null")
+            table = table.append_column(alias, values)
+    table = table.sort_by("id")
+    if fields:
+        table = table.select(list(dict.fromkeys(fields)))
+    return table.to_pylist()
 
 
 def strata_ids(project_db, spec: QuerySpec, *, key: str = "id") -> list[int]:

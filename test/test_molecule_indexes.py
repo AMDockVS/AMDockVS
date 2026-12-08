@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -231,10 +233,56 @@ def test_catalog_pages_read_only_the_requested_shards_and_apply_overlays(tmp_pat
 
         store.append_records([{"id": 3074, "name": "later"}, {"id": 3073, "name": "earlier"}])
         builder.reset_native_snapshot()
-        assert builder._native_index() is None
+        from amdockvs.project import table_reads
+        # ids appended out of order: no page index answers, the table falls back to SQL
+        assert table_reads.read(builder._db, table_reads.native_total, *builder._native_key()) is None
         assert builder.count() == 3071
         page, more = builder.fetch_window_at(153)
         assert not more and [row["id"] for row in page[-4:]] == [3071, 3072, 3073, 3074]
+    finally:
+        db.disconnect()
+
+
+def test_flag_filter_as_integer_is_a_bitset_and_its_short_page_reads_only_its_shards(tmp_path, monkeypatch):
+    """The tables filter has_3d as ``= 1``: that is the cached flag bitset, not a column scan, and
+    a page shorter than the page size reads the shards holding its rows, not every empty one."""
+    from ms_components.ms_table import FilterOperator, FilterSpec
+    from ms_flow.core.data import container
+    from ms_flow.core.database import ProjectStore
+
+    from amdockvs.models import MoleculeRecord
+    from amdockvs.molecules import scope_ids
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.ui.catalog.common import batch_columns
+    from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
+
+    db = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(db)
+        store = StrataMoleculeStore(db)
+        for start in range(0, 4096, 1024):
+            store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
+        store.update([{"id": 5, "has_3d": True}, {"id": 3000, "has_3d": True}])
+        config = molecule_table_config(batch_columns(MoleculeRecord), page_size=20, default_filters=[
+            FilterSpec("excluded", FilterOperator.EQ, False), FilterSpec("has_3d", FilterOperator.EQ, 1),
+        ])
+        builder = _CatalogQuery(db, config)
+        where = scope_ids.where
+        monkeypatch.setattr(scope_ids, "where", lambda rest: where(rest) if not rest else pytest.fail(f"scan {rest}"))
+        calls = []
+        read_table = container.read_table
+
+        def tracked(path, info, entries, columns=None, **options):
+            entries = list(entries)
+            calls.extend((path, entry["shard"]) for entry in entries
+                         if (info.get("app") or {}).get("molecule_type"))
+            return read_table(path, info, entries, columns, **options)
+
+        assert builder.count() == 2
+        monkeypatch.setattr(container, "read_table", tracked)
+        page, more = builder.fetch_window_at(0)
+        assert not more and [row["id"] for row in page] == [5, 3000]
+        assert len(set(calls)) == 2
     finally:
         db.disconnect()
 

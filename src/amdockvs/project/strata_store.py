@@ -2767,13 +2767,12 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
         if conn.exec_driver_sql("SELECT 1 FROM ms_payloads LIMIT 1").first() is None:
             return set()
     refs: set[int] = set()
-    for row in StrataMoleculeStore(store).iter_molecules(
-        include_excluded=True,
-        columns=("stored_payload_id", "current_payload_id", "properties_payload_id"),
-    ):
-        for k in ("stored_payload_id", "current_payload_id", "properties_payload_id"):
-            if row.get(k) is not None:
-                refs.add(int(row[k]))
+    columns = ("stored_payload_id", "current_payload_id", "properties_payload_id")
+    for table in StrataMoleculeStore(store)._molecule_batches(include_excluded=True, columns=columns,
+                                                              derive_ro5=False):
+        # Arrow, not a dict per row: most rows share one payload per shard.
+        for k in columns:
+            refs.update(pc.unique(table[k].drop_null()).to_pylist())
     for row in MoleculeModelStore(store).list():
         for k in ("payload_id", "data_payload_id"):
             if row.get(k) is not None:

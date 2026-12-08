@@ -402,7 +402,8 @@ class JobFeedbackController:
             self.failure_summary_timer.start()
 
     def on_job_upserted(self, job_id: str, state) -> None:
-        if self._is_filter_job(state):
+        # A preview reads the library; an Apply excludes or tags molecules: the tables must re-read.
+        if self._is_filter_job(state) and getattr(state, "name", "") != "amdock_apply_molecule_filter_job":
             self._filter_job_ids.add(job_id)
         if not state.is_terminal:
             self._running_jobs.add(job_id)

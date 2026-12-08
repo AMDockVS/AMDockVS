@@ -369,10 +369,8 @@ class AMDockVSRuntime(AppRuntime):
 
     def check_storage(self) -> tuple[str, str, str]:
         """(level, title, text) of a fast check of the project's payload volumes."""
-        from amdockvs.project.storage import check_storage
-
         self._require_active_project()
-        return check_storage(self.workspace.project_db)
+        return self.read(_check_storage)
 
     def compact_storage_if_due(self) -> dict | None:
         """Once no job is active, release the structures no row uses and compact the payload volumes
@@ -932,3 +930,10 @@ __all__ = [
     "AMDOCKVS_SCOPE_ID",
     "AMDockVSRuntime",
 ]
+
+
+def _check_storage(workspace):
+    """`AMDockVSRuntime.check_storage` where the engine runs: it reads every molecule's payload ids."""
+    from amdockvs.project.storage import check_storage
+
+    return check_storage(workspace.project_db)

@@ -116,6 +116,7 @@ class MoleculePageIndex:
         self.row_filters = {field: value for field, value in filters.items() if field != "molecule_type"}
         self.roles = active_role_overrides(store.db)
         self._drop: IdSet | None = None
+        self._keep: IdSet | None = None
         self._keeps: dict[tuple, bool] = {}
 
     @classmethod
@@ -257,10 +258,10 @@ class MoleculePageIndex:
             [self._source_of(shards, k)], columns=tuple(self.row_filters), overlays=(local, gone, roles),
         ))
 
-    def ids(self, keep=None, columns=(), predicate=None) -> IdSet:
+    def ids(self, keep=None, columns=(), predicate=None, progress=None) -> IdSet:
         """The ids passing the filters (and ``predicate`` over ``columns``), from the shards ``keep``
         (an IdSet) touches. A shard whose every row passes and whose ids are dense is a range: it
-        is not read unless ``predicate`` needs its columns."""
+        is not read unless ``predicate`` needs its columns. ``progress(done, total)``: rows read."""
         shards = self._shards
         first, last, n = shards["first"], shards["last"], shards["n_records"]
         if not len(first):
@@ -273,11 +274,20 @@ class MoleculePageIndex:
         np.add.at(edges, first[whole] - lo, 1)
         np.add.at(edges, last[whole] + 1 - lo, -1)
         mask |= np.cumsum(edges[:-1]) > 0
-        for table in self._filtered(self._sources(np.flatnonzero(hit & ~whole)), columns=(*self.row_filters, *columns)):
+        read = np.flatnonzero(hit & ~whole)
+        total, done = int(shards["count"][read].sum()), 0
+        for table in self._filtered(self._sources(read), columns=(*self.row_filters, *columns)):
+            if progress is not None:
+                done += table.num_rows
+                progress(done, total)
             if predicate is not None:
                 table = table.filter(predicate(table))
             mask[table["id"].to_numpy() - lo] = True
         return IdSet.from_mask(mask, lo)
+
+    def batches(self, columns):
+        """Every row of the index (``id`` + ``columns``), as Arrow batches in shard order."""
+        return self._filtered(self._sources(range(len(self._shards["first"]))), columns=tuple(columns))
 
     def _sources(self, ks):
         """Shards at positions ``ks`` as `_filtered` sources, each container's index read once."""
@@ -350,8 +360,13 @@ class MoleculePageIndex:
 
     def _filtered(self, sources, columns=None, overlays=None):
         if overlays is None:
+            # Only the state columns this read returns: all of them read every state group per batch
+            # (3/4 of an 11 s `has_3d` count over 3.9M ligands).
+            wanted = MOLECULE_STATE_SCHEMA.names if columns is None else [
+                name for name in MOLECULE_STATE_SCHEMA.names if name in columns]
+
             def overlays(ids, _entities):
-                return (*page_state(self.store, MOLECULE_STATE_SCHEMA.names, ids=ids.to_pylist()), self.roles)
+                return (*page_state(self.store, wanted, ids=ids.to_pylist()), self.roles)
 
         for table in self.store._molecule_batches(sources=sources, include_excluded=True,
                                                   columns=columns, overlays=overlays, derive_ro5=columns is None):
@@ -361,6 +376,9 @@ class MoleculePageIndex:
                 mask = matches if mask is None else pc.and_(mask, matches)
             if self._drop is not None:
                 kept = pa.array(~self._drop.contains(table["id"]))
+                mask = kept if mask is None else pc.and_(mask, kept)
+            if self._keep is not None:
+                kept = pa.array(self._keep.contains(table["id"]))
                 mask = kept if mask is None else pc.and_(mask, kept)
             yield table if mask is None else table.filter(mask)
 
@@ -374,6 +392,17 @@ class MoleculePageIndex:
         # Only the shards ``drop`` touches are looked at; a shard whose rows all pass is a range.
         gone = (self.ids(keep=drop) & drop).counts(shards["first"], shards["last"] + 1)
         shards["count"] = shards["count"] - gone
+        out._set_shards(shards)
+        return out
+
+    def within(self, keep: IdSet) -> "MoleculePageIndex":
+        """This index cut to the ids of ``keep`` it holds: per-shard counts from the bitset."""
+        out = copy.copy(self)
+        out._keep = keep if self._keep is None else self._keep & keep
+        if self._drop is not None:
+            out._keep = out._keep - self._drop
+        shards = dict(self._shards)
+        shards["count"] = out._keep.counts(shards["first"], shards["last"] + 1)
         out._set_shards(shards)
         return out
 
@@ -395,8 +424,10 @@ class MoleculePageIndex:
         sources = []
         available = -leading
         for k in range(at, len(self.ends)):
+            if not (count := int(self._shards["count"][k])):
+                continue  # a filter's few rows: a short last page must not read every empty shard
             sources.append(self._source_of(self._shards, k))
-            available += int(self._shards["count"][k])
+            available += count
             if available >= size:
                 break
 

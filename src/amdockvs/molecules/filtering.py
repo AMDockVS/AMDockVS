@@ -375,9 +375,10 @@ def persist_outcome_properties(project_db, outcomes):
 
 def apply_preview(
     project_db, path, scope, criteria, *, action, reason="", exclusion_reason_prefix="", set_name="",
-    check=lambda: None,
+    check=lambda: None, progress=lambda done: None,
 ):
-    """Use the approved IDs, rechecking those candidates against live state in one publication."""
+    """Use the approved IDs, rechecking those candidates against live state in one publication.
+    ``progress(done)``: approved candidates rechecked so far, after each batch."""
     import pyarrow as pa
     import pyarrow.compute as pc
     from ms_flow.strata import IdSet
@@ -393,12 +394,15 @@ def apply_preview(
             return merge_values(batch, index.calculated(batch))[0]
 
         def changes():
+            done = 0
             for batch, result in _evaluated_batches(
                 store.db, scope, criteria, exclusion_reason_prefix=exclusion_reason_prefix,
                 selected=(index, approved), extra_columns=MOLECULE_STATE_SCHEMA.names, check=check,
                 transform=use_cached,
             ):
                 ids = pa.array([mid for mid, verdict in result if verdict == approved], type=pa.int64())
+                done += len(ids)
+                progress(done)
                 if len(ids):
                     yield batch.filter(pc.is_in(batch["id"], value_set=ids)).select(MOLECULE_STATE_SCHEMA.names)
 

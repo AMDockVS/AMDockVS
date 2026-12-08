@@ -526,11 +526,14 @@ class MoleculeFilterWidget(QWidget):
             return
         self._set_running(True)
         self.summary_label.setText("Building filter preview.")
+        self._track_progress(preview)
+        self._wait_for_filter_job(job_id, preview.summary, lambda counts: self._show_preview(plan, preview, counts))
+
+    def _track_progress(self, preview) -> None:
         self._progress_preview = preview
         self.progress_bar.show()
         self._update_progress()
         self._progress_timer.start()
-        self._wait_for_filter_job(job_id, preview.summary, lambda counts: self._show_preview(plan, preview, counts))
 
     def _wait_for_filter_job(self, job_id, read_result, on_result) -> None:
         def work():
@@ -590,6 +593,7 @@ class MoleculeFilterWidget(QWidget):
             return
         self._set_running(True)
         self.summary_label.setText("Applying the approved filter preview.")
+        self._track_progress(preview)
         self._wait_for_filter_job(job_id, preview.applied, lambda result: self._on_applied(plan, counts, result))
 
     def _on_applied(self, plan: dict[str, Any], counts: dict[str, int], result) -> None:
