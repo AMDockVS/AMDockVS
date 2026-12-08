@@ -66,8 +66,10 @@ def _run_kind() -> StrataExpr:
 
 
 def _molecule_name(col: str) -> StrataExpr:
+    """The molecule's name, or `#id` when it was imported without one (a SMILES file with no titles)."""
     return StrataExpr(
-        f"(SELECT m.name FROM {TABLE_MOLECULES} m WHERE m.id = main.{col} LIMIT 1)",
+        f"COALESCE((SELECT NULLIF(m.name, '') FROM {TABLE_MOLECULES} m WHERE m.id = main.{col} LIMIT 1), "
+        f"'#' || CAST(main.{col} AS VARCHAR))",
         tables=(TABLE_MOLECULES,),
     )
 
