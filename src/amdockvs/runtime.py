@@ -95,6 +95,14 @@ _JOB_PREREQS = {
 
 _ENDED = ("completed", "completed_with_errors", "failed", "canceled")  # ms_flow's terminal states
 
+def _job_side(name: str) -> Optional[str]:
+    """"ligand" / "receptor" when the job's name says which molecules it works on, None: both
+    (docking, a generic import). Prepare receptors does not wait for a ligand 3D job."""
+    lowered = str(name or "").lower()
+    sides = [side for side in ("ligand", "receptor") if side in lowered]
+    return sides[0] if len(sides) == 1 else None
+
+
 def _job_category(name: str) -> Optional[str]:
     lowered = str(name or "").lower()
     for substring, category in _JOB_CATEGORY_RULES:
@@ -732,12 +740,16 @@ class AMDockVSRuntime(AppRuntime):
 
     def resolve_job_dependencies(self, job, explicit: Optional[list[str]] = None) -> Optional[list[str]]:
         """Union of explicit depends_on and the ids of active jobs this one should wait for."""
-        category = _job_category(getattr(job, "name", "") or "")
+        name = getattr(job, "name", "") or ""
+        category, side = _job_category(name), _job_side(name)
         prereqs = _JOB_PREREQS.get(category or "", ())
         deps: list[str] = list(explicit or [])
         if prereqs or category == "chemistry":
             for status in self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
                 active_category = _job_category(status.task_type)
+                active_side = _job_side(status.task_type)
+                if side and active_side and side != active_side:
+                    continue  # receptors and ligands are different molecules
                 serial_chemistry = category == "chemistry" and active_category == "chemistry"
                 if (active_category in prereqs or serial_chemistry) and status.job_id not in deps:
                     deps.append(status.job_id)
@@ -817,10 +829,16 @@ class AMDockVSRuntime(AppRuntime):
             return fn(workspace, *args, **kwargs)
         return workspace.request(fn, *args, **kwargs).result()
 
-    def cancel_job(self, job_id: str) -> None:
+    def cancel_job(self, job_id: str, *, keep_dependents: bool = False) -> None:
+        """Cancel `job_id`; the jobs waiting for it fail with it, or with `keep_dependents` stop
+        waiting and run on what it did."""
         self._require_active_project()
         engine_id = self._engine_ids().get(str(job_id))
-        if engine_id is not None:  # only a job of this session can still be running
+        if engine_id is None:  # only a job of this session can still be running
+            return
+        if keep_dependents:
+            self.workspace.engine.cancel(engine_id, keep_dependents=True)
+        else:
             self.workspace.engine.cancel(engine_id)
 
     def run_destinations(self, job=None) -> list[tuple[str, str]]:

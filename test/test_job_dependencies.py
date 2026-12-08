@@ -56,6 +56,17 @@ def test_prepare_waits_for_import_and_chemistry():
     assert set(deps) == {"imp1", "chem1"}
 
 
+def test_receptor_preparation_does_not_wait_for_ligand_jobs():
+    rt = _FakeRuntime([
+        _Status("imp1", "amdock_load_ligands_file_job"),
+        _Status("chem1", "amdock_ligand_chemistry_job"),
+        _Status("rchem", "amdock_receptor_chemistry_job"),
+        _Status("imp2", "amdock_materialize_import_batch"),  # says no side: both wait for it
+    ])
+    assert set(rt.resolve_job_dependencies(_Job("amdock_prepare_receptors_job"), None)) == {"rchem", "imp2"}
+    assert set(rt.resolve_job_dependencies(_Job("amdock_prepare_ligands_job"), None)) == {"imp1", "chem1", "imp2"}
+
+
 def test_chemistry_jobs_are_serialized_to_protect_current_path():
     rt = _FakeRuntime([
         _Status("chem1", "amdock_ligand_chemistry_job"),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtWidgets import QMenu, QMessageBox, QWidget
 
 from ms_components.tool_panel import ActionBar, format_count
 
@@ -32,6 +32,7 @@ class JobFollower(QObject):
         self._units: dict[str, str] = {}
         self._states: dict[str, object] = {}
         self._outcomes: dict[str, str] = {}
+        self._skipped: set[str] = set()  # stages canceled alone: the rest went on without them
         self._connected = False
         bar.cancel_requested.connect(self.cancel)
         bar.details_requested.connect(self._open_jobs_monitor)
@@ -44,7 +45,7 @@ class JobFollower(QObject):
         self._connect()
         self._stages = [(str(stage[0]), str(stage[1])) for stage in stages]
         self._units = {str(stage[1]): str(stage[2]) for stage in stages if len(stage) > 2}
-        self._states, self._outcomes = {}, {}
+        self._states, self._outcomes, self._skipped = {}, {}, set()
         self.unit = unit or self.unit
         self.bar.start("Queued", self._step_text(0))
 
@@ -65,20 +66,29 @@ class JobFollower(QObject):
         if len(self._outcomes) < len(self._stages):
             self._render()
             return
-        outcomes = set(self._outcomes.values())
+        outcomes = {status for job_id, status in self._outcomes.items() if job_id not in self._skipped}
         status = next((s for s in ("failed", "canceled") if s in outcomes), "completed")
         headline = {"completed": f"{self.noun} completed", "canceled": f"{self.noun} cancelled"}.get(
             status, f"{self.noun} {status}"
         )
         self.bar.finish(headline, "Open Jobs for the log" if status == "failed" else "", failures=self._failures())
         self._stages = []
+        self.bar.cancel_button.setMenu(None)
         self.finished.emit(status)
 
     def cancel(self) -> None:
-        pending = [job_id for job_id in self.job_ids if job_id not in self._outcomes]
+        self._cancel([job_id for job_id in self.job_ids if job_id not in self._outcomes])
+
+    def cancel_only(self, job_id: str) -> None:
+        """Cancel one stage; the later ones stop waiting for it and run on what it did."""
+        self._skipped.add(job_id)
+        self._cancel([job_id], keep_dependents=True)
+
+    def _cancel(self, job_ids: list[str], **options) -> None:
+        self.bar.cancel_button.setMenu(None)
         try:
-            for job_id in pending:
-                self._host.runtime.cancel_job(job_id)
+            for job_id in job_ids:
+                self._host.runtime.cancel_job(job_id, **options)
         except Exception as exc:  # noqa: BLE001 - the jobs keep running; let the user retry
             self.bar.cancel_button.setEnabled(True)
             QMessageBox.warning(self._host, f"Cancel {self.noun}", str(exc))
@@ -89,16 +99,34 @@ class JobFollower(QObject):
             return
         running = [item for item in pending if getattr(self._states.get(item[2]), "status", "") == "running"]
         index, stage, job_id = (running or pending)[0]
+        self._set_cancel_menu(index, stage, job_id)
         state = self._states.get(job_id)
         if state is None or state.status != "running":
             self.bar.start("Queued", self._step_text(index) or "Waiting for earlier jobs or a free worker")
             return
-        total = int(state.chunks_total) or None
         busy = int(state.chunks_running)
         detail = " · ".join(filter(None, (self._step_text(index), f"{format_count(busy)} running" if busy else "")))
-        self.bar.set_progress(
-            int(state.chunks_done), total, stage=stage, unit=self._units.get(job_id, self.unit), failures=self._failures(), detail=detail
-        )
+        if int(getattr(state, "items_total", 0) or 0):  # the job counts what it works on (ligands): say that
+            done, total, unit = int(state.items_done), int(state.items_total), state.items_unit or self.unit
+        else:
+            done, total, unit = int(state.chunks_done), int(state.chunks_total) or None, self._units.get(job_id, self.unit)
+        self.bar.set_progress(done, total, stage=stage, unit=unit, failures=self._failures(), detail=detail)
+
+    def _set_cancel_menu(self, index: int, stage: str, job_id: str) -> None:
+        """With later stages waiting, Cancel offers to cancel this one alone."""
+        button = self.bar.cancel_button
+        later = [s for s, j in self._stages[index + 1:] if j not in self._outcomes and j not in self._skipped]
+        if not later or job_id in self._skipped or not button.isEnabled():
+            button.setMenu(None)
+            return
+        if button.menu() is not None and button.menu().property("job_id") == job_id:
+            return
+        menu = QMenu(button)
+        menu.setProperty("job_id", job_id)
+        menu.addAction(f"Cancel all {len(later) + 1} steps", lambda: (button.setEnabled(False), self.cancel()))
+        menu.addAction(f"Cancel only {stage}: {' · '.join(dict.fromkeys(later))} go on with what it did",
+                       lambda: self.cancel_only(job_id))
+        button.setMenu(menu)
 
     def _step_text(self, index: int) -> str:
         return f"step {index + 1} of {len(self._stages)}" if len(self._stages) > 1 else ""

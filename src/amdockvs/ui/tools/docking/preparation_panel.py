@@ -768,11 +768,11 @@ class PreparationPanel:
             executor_name=self.ligand_prep_destination.executor_name(),
         )
 
-        def submit(**deferred) -> None:
+        def submit(scope=ligand_scope, **deferred) -> None:
             for program in programs:
                 if program not in job_ids:
                     job_ids[program] = self.runtime.docking.prepare_ligands(
-                        program=program, ligand_set=ligand_scope, **options, **deferred)
+                        program=program, ligand_set=scope, **options, **deferred)
 
         def generate_3d_then_submit() -> None:
             job_3d = self.runtime.chemistry.generate_3d_ligands(
@@ -781,8 +781,14 @@ class PreparationPanel:
             )
             before.append(("3D generation", str(job_3d)))
             # Submitted now, runs after: the preparation resolves its ligands once the 3D job
-            # is done, so the submit-time 3D check would refuse what is about to exist.
-            submit(depends_on=[str(job_3d)], check_required=False)
+            # is done, so the submit-time 3D check would refuse what is about to exist. Only those
+            # with 3D: a 3D job canceled alone leaves it the ones it got to.
+            # Sized for all of them: at submit few have 3D yet.
+            from amdockvs.core.configuration import auto_chunk_size
+
+            submit(self.runtime.molecules.filter(ligand_scope, filters={"has_3d": True}),
+                   batch_size=auto_chunk_size(self.runtime.molecules.count(ligand_scope)),
+                   depends_on=[str(job_3d)], check_required=False)
 
         def failed(exc: Exception) -> None:
             self.prepare_ligands_button.setEnabled(True)
