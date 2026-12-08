@@ -383,4 +383,14 @@ def job(*, task, name: Optional[str] = None, params_model: Any = None, executor:
     return declare
 
 
-__all__ = ["JobDefinition", "JobSpec", "STATUS", "configs", "job", "task"]
+def handler_output(spec) -> Callable[..., Any]:
+    """A `JobSpec`'s handler as the `output` of a job of ms_flow written by hand (a campaign of
+    that job: what comes back from the cluster goes to the same tables, `JobDefinition.engine`
+    does this for the job itself)."""
+    def output(params, project):
+        values = params.model_dump(mode="python") if hasattr(params, "model_dump") else dict(params or {})
+        return _Handled(spec.result_handler_factory(values, configs[project]))
+    return output
+
+
+__all__ = ["JobDefinition", "JobSpec", "STATUS", "configs", "handler_output", "job", "task"]

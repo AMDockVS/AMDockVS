@@ -93,6 +93,8 @@ class DockingRunRequest:
     offtarget_top_n: int = 0
     offtarget_max_score: float | None = None  # by-threshold selection; top_n is then the ceiling
     replace_existing: bool = False
+    # On a cluster's queue: the poses of this many best ligands come back (0 = every pose).
+    queue_top_n: int = 0
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,10 @@ Ligand rows (`dock_rows_campaign`): the chunks `docking_job` would run here, eac
 bytes but where they are (`with_input_references`), the payload containers they live in sent
 whole to the host (ms_flow sends a file once, and a host that has it is not sent it again); what
 comes back is what that job writes, to the same tables.
+
+With a `top_n` the poses stay there and only the scores come back; the campaign then ranks what
+it docked and brings home the poses of its best `top_n` ligands alone (`docking.tasks.top_poses`),
+which a screening of millions needs: a score is a row, a pose is a file.
 """
 from __future__ import annotations
 
@@ -12,15 +16,15 @@ import json
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from ms_flow.campaign import Stage, campaign
+from ms_flow.campaign import From, Stage, campaign
 from ms_flow.runner import plain, unplain
 
-from amdockvs.core.jobs import configs
+from amdockvs.core.jobs import configs, handler_output
 from amdockvs.core.vocab import TargetState
 from amdockvs.docking.jobs import DockingJobParams, DockingJobSpec, _supersede
 from amdockvs.docking.repository import project_db_path
 from amdockvs.docking.results.repository import find_docking_run
-from amdockvs.docking.tasks import dock_rows
+from amdockvs.docking.tasks import dock_rows, dock_rows_scores, fetch_poses, top_poses
 from amdockvs.screening.campaign import reopen_run
 
 
@@ -64,9 +68,11 @@ def clear_transport(project_db) -> int:
 
 
 class DockRowsCampaignParams(DockingJobParams):
-    """`DockingJobParams`, and the manifest its chunks became when it was submitted (`pack_rows`)."""
+    """`DockingJobParams`, the manifest its chunks became when it was submitted (`pack_rows`), and
+    how many of its ligands bring their poses home (`top_n`, 0 = all of them)."""
 
     elements: str
+    top_n: int = 0
 
 
 def _rows_ended(params: DockRowsCampaignParams, project, snapshot) -> None:
@@ -84,7 +90,7 @@ def _rows_ended(params: DockRowsCampaignParams, project, snapshot) -> None:
 
 
 @campaign(name="amdock_dock_rows_campaign", params_model=DockRowsCampaignParams,
-          output=DockingJobSpec.output_spec, finalize=_rows_ended)
+          output=handler_output(DockingJobSpec), finalize=_rows_ended)
 def dock_rows_campaign(params: DockRowsCampaignParams, project) -> list[Stage]:
     try:
         manifest = json.loads(Path(params.elements).read_text(encoding="utf-8"))
@@ -95,7 +101,12 @@ def dock_rows_campaign(params: DockRowsCampaignParams, project) -> list[Stage]:
     reopen_run(project_db, docking_run_id=find_docking_run(
         project_db, run_id=params.run_id, engine=params.engine, run_kind="screening",
         protocol_hash=str(params.protocol_metadata.hash or "")))
-    return [Stage("vs", dock_rows, unplain(manifest["elements"]))]
+    elements = unplain(manifest["elements"])
+    if not params.top_n:
+        return [Stage("vs", dock_rows, elements)]
+    # The poses of the best ligands come in a second stage, from the files the first one left there.
+    return [Stage("vs", dock_rows_scores, elements),
+            Stage("top", fetch_poses, From("vs", top_poses, (int(params.top_n),)))]
 
 
 __all__ = ["clear_transport", "DockRowsCampaignParams", "dock_rows_campaign", "pack_rows", "transport_folder"]

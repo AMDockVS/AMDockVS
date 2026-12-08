@@ -813,12 +813,14 @@ class DockingJobSpec(JobSpec):
     params_model = DockingJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
-    # One node per step of `dock_with_interactions`; a pose in both is stored once.
+    # One node per step of `dock_with_interactions`; a pose in both is stored once. `docking_poses`
+    # is a campaign's second stage (`docking.tasks.fetch_poses`): a pose for a row already stored.
     result_handler_factory = staticmethod(
         strata_graph_handler(
             nodes=(
                 {"name": "docking_results", "model": DockingResultRecord},
                 {"name": "interaction_results", "model": InteractionsResult},
+                {"name": "docking_poses", "table": "amd_docking_results", "write_mode": "poses"},
             )
         )
     )

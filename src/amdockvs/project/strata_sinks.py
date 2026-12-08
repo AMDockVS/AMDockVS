@@ -216,7 +216,9 @@ def _write_node(
         return [r.get("receptor_entity_id") for r in rows]
 
     if canonical == "amd_docking_results":
-        return DockingResultStore(project_db).upsert(rows)
+        store = DockingResultStore(project_db)
+        # `poses`: the rows are already there and only their pose is new (`attach_poses`).
+        return store.attach_poses(rows) if mode == "poses" else store.upsert(rows)
 
     if canonical == "amd_interaction_results":
         return InteractionStore(project_db).upsert(rows)

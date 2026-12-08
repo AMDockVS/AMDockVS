@@ -95,6 +95,7 @@ class DockingSubmissionService:
                     engine_config=config,
                     compute_interactions=request.compute_interactions,
                     replace_existing=request.replace_existing,
+                    queue_top_n=int(request.queue_top_n or 0),
                 )
                 key = protocol_job_key(protocol, index)
                 reference_id = request.offtarget_reference_id

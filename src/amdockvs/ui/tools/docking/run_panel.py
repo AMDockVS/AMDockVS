@@ -122,6 +122,18 @@ class RunPanel:
         run_layout = run_box.form
         advanced = panel.advanced
         self.run_destination = add_run_on(advanced, self.runtime)
+        # A queue only: every score comes home, the poses of the best N ligands alone (D14).
+        self.queue_top_n = _spinbox(minimum=0, maximum=1_000_000, value=0)
+        self.queue_top_n.setSpecialValueText("Every pose")
+        self.queue_top_n.setToolTip(
+            "On a cluster's queue the poses stay there while the run scores every pair; when it "
+            "ends, only the poses of this many best ligands (each by its best score) travel back. "
+            "Every pose is what a screening of millions cannot bring home."
+        )
+        advanced.add_row("Poses brought back", self.queue_top_n)
+        self._advanced_form = advanced.form
+        self._sync_queue_top_n()
+        self.run_destination.currentIndexChanged.connect(lambda _index: self._sync_queue_top_n())
         self.skip_existing_check = QCheckBox("Skip pairs already docked", run_box)
         self.skip_existing_check.setChecked(True)
         self.skip_existing_check.setToolTip(
@@ -709,6 +721,7 @@ class RunPanel:
             "protocols": protocols,
             "hit_threshold": float(self.hit_threshold.value()),
             "hit_cap": int(self.hit_cap.value()),
+            "queue_top_n": int(self.queue_top_n.value()),
             "offtarget_reference_id": (
                 int(self.offtarget_reference_combo.currentData())
                 if self.offtarget_reference_combo.currentData() is not None
@@ -824,6 +837,11 @@ class RunPanel:
             owner=self,  # a panel destroyed meanwhile (the app closing) is told nothing
         )
 
+    def _sync_queue_top_n(self) -> None:
+        """"Poses brought back" means something on a cluster's queue only."""
+        resources = getattr(self.run_destination, "resources", None)
+        self._advanced_form.setRowVisible(self.queue_top_n, bool(resources is not None and resources.queue()))
+
     def _sync_hit_cap_label(self) -> None:
         reference_id = self.offtarget_reference_combo.currentData()
         # A run keeps everything it docks: the selection only filters the off-target funnel.
@@ -912,6 +930,7 @@ class RunPanel:
             offtarget_top_n=int(params.get("hit_cap") or 0),
             offtarget_max_score=float(params["hit_threshold"]),
             replace_existing=bool(params.get("replace_existing")),
+            queue_top_n=int(params.get("queue_top_n") or 0),
         )
         try:
             submission = self.submission_service.submit(

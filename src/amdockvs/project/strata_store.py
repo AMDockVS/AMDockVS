@@ -2283,6 +2283,24 @@ class DockingResultStore:
         self.delta.upsert(norm)
         return ids
 
+    def attach_poses(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        """The pose of a row that was stored without one (a campaign that brought home only the
+        poses of its best ligands, `docking.tasks.fetch_poses`): `pose_payload_id` set on the row
+        of the same run, pair and rank, and nothing else touched."""
+        wanted = {(int(r["docking_run_id"]), int(r["receptor_molecule_id"]), int(r["ligand_molecule_id"]),
+                   int(r.get("pose_rank") or 1)): int(r["pose_payload_id"])
+                  for r in rows if r.get("pose_payload_id") is not None}
+        if not wanted:
+            return []
+        found = self.delta.read_latest(filters={
+            "docking_run_id": sorted({key[0] for key in wanted}),
+            "ligand_molecule_id": sorted({key[2] for key in wanted}),
+        }).to_pylist()
+        mine = [{**row, "pose_payload_id": wanted[key]} for row in found
+                if (key := (int(row["docking_run_id"]), int(row["receptor_molecule_id"]),
+                            int(row["ligand_molecule_id"]), int(row.get("pose_rank") or 1))) in wanted]
+        return self.upsert(mine)
+
     def delete(self, ids: Sequence[int]) -> int:
         return self.delta.delete([(int(i),) for i in ids]) if ids else 0
 
