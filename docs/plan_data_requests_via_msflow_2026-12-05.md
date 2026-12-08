@@ -340,3 +340,24 @@ once, on the user's click; the same with or without the uncommitted ms_monitor w
 - Prepare receptors no longer waits for ligand jobs (`runtime._job_side`).
 - Left: name LIKE filters have no progress (`scope_ids.where` has no LIKE → SQL);
   filter-as-selection / a persistent "marked" set (answer pending).
+
+## 2026-12-08 (later): one prep job, async first page, rows while filtering, marks
+
+- Prepare ligands is one job, a chain: build (3D with ETKDGv3, or Hs alone) for the ligands
+  that lack them, then the engine prep. A ligand that cannot be built is excluded and never
+  prepared; the rest leave with `has_3d`/`has_hs` and their prep. Cancel stops only this job;
+  no Generate 3D job runs first. The Preparation panel has two checkboxes, both checked by default:
+  "Generate missing 3D" and "Add missing hydrogens". With 3D unchecked, the old check still
+  refuses (`MissingLigand3DError`).
+- `SmartTableView.refresh()` reads the first page off the GUI thread in infinite mode
+  (ms_components), so Preview & Run opens without waiting for it.
+- A column scan (the "Filtering…" strip) shows the rows found so far: each poll returns the
+  first page of what passed, and the table shows it while the scan goes on. ponytail: one
+  page; stream more if one page is not enough.
+- Marks: in infinite mode, Ctrl/Shift keeps the rows marked out of the window (evicted rows
+  keep their marks, up to 10k). `get_selected_objects` returns them after the loaded ones, so
+  context actions ("Select" = id filter) act on all of them. A plain click resets the marks.
+- Text and id search as bitsets (not built): ids are an `IdSet` straight away (`id__in` is
+  already native). A name search is one scan of the name column per shard with
+  `pc.match_substring(ignore_case=True)` / `pc.match_like`, with the same progress and partial
+  rows as the other column scans. Map the search box and LIKE to it.

@@ -60,7 +60,8 @@ def payload_locations(workspace, identifiers):
 # ponytail: one lock and 8 indexes; per-key locks if two tables opening at once ever waits too long.
 _indexes: OrderedDict = OrderedDict()
 _lock = threading.Lock()
-# token -> (rows read, rows to read) of the column scan that token's index is waiting on.
+# token -> (rows read, rows to read, the index of what passed so far) of the column scan that
+# token's index is waiting on.
 _progress: dict = {}
 
 
@@ -101,8 +102,8 @@ def _index(project, filters, drops, token):
         if predicate is None:
             return index.within(keep)
 
-        def progress(done, total):
-            _progress[token] = (done, total)
+        def progress(done, total, found):
+            _progress[token] = (done, total, lambda: index.within(found() if keep is None else found() & keep))
 
         try:
             found = index.ids(keep=keep, columns=columns, predicate=predicate, progress=progress)
@@ -124,9 +125,15 @@ def _index(project, filters, drops, token):
         return _indexes[key]
 
 
-def native_progress(_workspace, token):
-    """(rows read, rows to read) of the scan the index of `token` waits on; None when none runs."""
-    return _progress.get(token)
+def native_progress(workspace, token, size=0, batch_fields=()):
+    """(rows read, rows to read, the first `size` rows found so far) of the scan the index of
+    `token` waits on; None when none runs. The rows let a table show what the scan has found
+    before it ends. ponytail: one page; more of it as the scan goes if one page is not enough."""
+    state = _progress.get(token)
+    if state is None:
+        return None
+    done, total, found = state
+    return done, total, _rows(workspace.project_db, found(), 0, size, None, batch_fields) if size else None
 
 
 def native_total(workspace, filters, drops, token):
@@ -138,14 +145,15 @@ def native_total(workspace, filters, drops, token):
 def native_page(workspace, filters, drops, token, offset, size, after, batch_fields):
     """`size` rows from `offset` (or after id `after`), each with its import batch's
     `batch_fields` as `__expr_<n>__`; None when no index answers."""
+    index = _index(workspace.project_db, filters, drops, token)
+    return None if index is None else _rows(workspace.project_db, index, offset, size, after, batch_fields)
+
+
+def _rows(project, index, offset, size, after, batch_fields):
     from ms_flow.query import QuerySpec, db_pages
 
     from amdockvs.core.constants import TABLE_IMPORT_BATCHES
 
-    project = workspace.project_db
-    index = _index(project, filters, drops, token)
-    if index is None:
-        return None
     if after is not None:
         offset = index.offset_after(int(after))
     rows = index.page(offset, size)

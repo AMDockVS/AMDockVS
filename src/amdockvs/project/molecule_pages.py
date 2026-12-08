@@ -261,7 +261,8 @@ class MoleculePageIndex:
     def ids(self, keep=None, columns=(), predicate=None, progress=None) -> IdSet:
         """The ids passing the filters (and ``predicate`` over ``columns``), from the shards ``keep``
         (an IdSet) touches. A shard whose every row passes and whose ids are dense is a range: it
-        is not read unless ``predicate`` needs its columns. ``progress(done, total)``: rows read."""
+        is not read unless ``predicate`` needs its columns. ``progress(done, total, found)``: rows
+        read, and ``found()`` the ids that passed so far (an IdSet, built when called)."""
         shards = self._shards
         first, last, n = shards["first"], shards["last"], shards["n_records"]
         if not len(first):
@@ -277,12 +278,12 @@ class MoleculePageIndex:
         read = np.flatnonzero(hit & ~whole)
         total, done = int(shards["count"][read].sum()), 0
         for table in self._filtered(self._sources(read), columns=(*self.row_filters, *columns)):
-            if progress is not None:
-                done += table.num_rows
-                progress(done, total)
+            done += table.num_rows
             if predicate is not None:
                 table = table.filter(predicate(table))
             mask[table["id"].to_numpy() - lo] = True
+            if progress is not None:
+                progress(done, total, lambda: IdSet.from_mask(mask.copy(), lo))
         return IdSet.from_mask(mask, lo)
 
     def batches(self, columns):

@@ -394,3 +394,48 @@ def test_flag_bitsets_follow_a_running_job_by_patching_what_it_wrote(tmp_path, m
         assert patched == rebuilt and patched[True] == [5, 1500]
     finally:
         db.disconnect()
+
+
+def test_a_column_scan_gives_the_rows_it_found_before_it_ends(tmp_path):
+    """While a column filter scans the shards, the table can show the first page of what it found
+    so far (the 'Filtering…' poll); the page that lands at the end is the same rows, complete."""
+    from ms_components.ms_table import FilterOperator, FilterSpec
+    from ms_flow.core.database import ProjectStore
+
+    from amdockvs.models import MoleculeRecord
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.ui.catalog.common import batch_columns
+    from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
+
+    db = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(db)
+        store = StrataMoleculeStore(db)
+        for start in range(0, 4096, 1024):
+            store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
+        config = molecule_table_config(batch_columns(MoleculeRecord), page_size=20, default_filters=[
+            FilterSpec("excluded", FilterOperator.EQ, False), FilterSpec("name", FilterOperator.EQ, "mol-3000"),
+        ])
+        builder = _CatalogQuery(db, config)
+        builder.reset_native_snapshot()
+        seen = []
+        scan = MoleculePageIndex.ids
+
+        def watched(self, *args, progress=None, **options):
+            def told(done, total, found):
+                progress(done, total, found)
+                seen.append(builder.scan_progress(builder._native_snapshot))
+            return scan(self, *args, progress=told, **options)
+
+        MoleculePageIndex.ids = watched
+        try:
+            assert builder.count() == 1
+        finally:
+            MoleculePageIndex.ids = scan
+        names = [[row["name"] for row in rows] for _done, _total, rows in seen]
+        assert names[0] == [] and names[-1] == ["mol-3000"]  # empty until its shard was read
+        assert [row["name"] for row in builder.fetch_window_at(0)[0]] == ["mol-3000"]
+        assert builder.scan_progress(builder._native_snapshot) is None  # no scan runs any more
+    finally:
+        db.disconnect()

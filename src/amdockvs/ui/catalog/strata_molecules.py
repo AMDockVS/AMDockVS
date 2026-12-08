@@ -163,6 +163,17 @@ class _CatalogQuery(StrataQueryBuilder):
         more = len(rows) > self._page_size
         return self._attach_locations([self._row_to_dict(row, expressions) for row in rows[:self._page_size]]), more
 
+    def scan_progress(self, token):
+        """(rows read, rows to read, the first page found so far as table rows) of the column scan
+        this query's index waits on; None when none runs."""
+        expressions = self._expr_columns()
+        state = table_reads.read(self._db, table_reads.native_progress, token, self._page_size,
+                                 tuple(col.field for col in expressions))
+        if state is None:
+            return None
+        done, total, rows = state
+        return done, total, self._attach_locations([self._row_to_dict(row, expressions) for row in rows or ()])
+
     def fetch_window_after(self, cursor):
         if (key := self._native_key()) is not None:
             after = int(cursor[1]) if cursor is not None else None
@@ -228,6 +239,7 @@ class StrataMoleculeTable(StrataSmartTableView):
         strip = self._loading_overlay
         strip.setGeometry(0, 0, self._table.viewport().width(), strip.sizeHint().height() + 8)
         token = reader._native_snapshot
+        found = [False]  # the rows shown are the scan's, not the previous query's
 
         def poll():
             if self._generation != generation or not self._loading_more:
@@ -237,11 +249,17 @@ class StrataMoleculeTable(StrataSmartTableView):
             def shown(state):
                 if self._generation == generation and self._loading_more:
                     if state:
-                        done, total = state
-                        strip.setText(f"Filtering… {done:,} / {total:,} rows ({100 * done // max(1, total)} %)")
+                        done, total, rows = state
+                        strip.setText(f"Filtering… {done:,} / {total:,} rows ({100 * done // max(1, total)} %)"
+                                      + (f" · {len(rows):,}{'+' if len(rows) >= reader.page_size else ''} found"
+                                         if rows else ""))
+                        if rows and (len(rows) > self._model.loaded_count or not found[0]):
+                            # What the scan found so far, while it goes on: the page that lands replaces it.
+                            found[0] = True
+                            self._model.load_data(rows, len(rows), 1, window_start=0, total_is_exact=False)
                     QTimer.singleShot(300, poll)
 
-            self._run_async(lambda: table_reads.read(self._db, table_reads.native_progress, token), shown)
+            self._run_async(lambda: reader.scan_progress(token), shown)
 
         QTimer.singleShot(300, poll)
 
