@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from itertools import batched
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +15,7 @@ from amdockvs.qsar.tasks import (
     PREDICTION_COLUMNS,
     calculate_alerts_batch,
     calculate_descriptor_batch,
+    calculate_identity_batch,
     predict_rows_task,
     train_model_task,
 )
@@ -27,8 +28,10 @@ from amdockvs.core.constants import (
     TABLE_DESCRIPTOR_BLOCKS,
     TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
+    TABLE_REPRESENTATIONS,
 )
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
+from amdockvs.core.vocab import ReprType
 from amdockvs.molecules.filtering import property_available, query_molecule_batches, scope_conditions
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.models import (
@@ -52,6 +55,8 @@ class DescriptorJobParams(BaseModel):
     only_missing: bool = Field(default=False)
     # The alerts job: "missing" = PAINS never computed (JSON null, what a library import leaves).
     alerts: bool = Field(default=False)
+    # The identity job: "inchikey" or "canonical_smiles"; "missing" = no such representation.
+    identity: Literal["inchikey", "canonical_smiles"] | None = None
     compute_fingerprints: bool = Field(default=False)
     fp_radius: int = Field(default=2, ge=1)
     fp_nbits: int = Field(default=2048, ge=64)
@@ -136,6 +141,10 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
         resolved["id__not_in_subquery"] = QuerySpec(
             table=TABLE_DESCRIPTOR_BLOCKS, fields=("molecule_id",), filters={"block": "rdkit2d"}
         )
+    elif params.only_missing and params.identity:
+        resolved["id__not_in_subquery"] = QuerySpec(
+            table=TABLE_REPRESENTATIONS, fields=("molecule_id",), filters={"repr_type": IDENTITY_REPR[params.identity]}
+        )
     elif params.only_missing and params.alerts:
         resolved["pains_matches"] = "null"
     elif params.only_missing:
@@ -158,6 +167,8 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
         )
     if in_specs:
         resolved["id__in_subquery"] = in_specs
+    if "id__in" in filters:  # the scope's own pick (the table selection a tool runs on)
+        resolved["id__in"] = [int(i) for i in filters["id__in"]]
     if params.molecule_ids is not None:
         resolved["id__in"] = [int(i) for i in params.molecule_ids]
     for key in ("n_atoms__gt", "n_atoms__gte", "n_atoms__lt", "n_atoms__lte", "mw__gte", "mw__lte", "fragment_count"):
@@ -199,7 +210,7 @@ def _iter_descriptor_batches(project_db, params: DescriptorJobParams, places: bo
                     field for field in params.filter_properties if not row[f"has_{field}"]
                 ]
             items.append(item)
-        yield {"items": items, "fp": fp_spec, "rdkit2d": bool(params.rdkit2d)}
+        yield {"items": items, "fp": fp_spec, "rdkit2d": bool(params.rdkit2d), "identity": params.identity}
 
 
 @job(
@@ -229,6 +240,11 @@ ALERTS_GRAPH_OUTPUT = strata_graph_handler(
             "conflict_keys": ["id"],
             "validate_model": False,
         },
+    ),
+)
+
+IDENTITY_GRAPH_OUTPUT = strata_graph_handler(
+    nodes=(
         {
             "name": "molecule_representations",
             "model": MoleculeRepresentation,
@@ -251,13 +267,35 @@ ALERTS_GRAPH_OUTPUT = strata_graph_handler(
     result_handler_factory=ALERTS_GRAPH_OUTPUT,
 )
 def calculate_molecule_alerts_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    """PAINS and identity keys on demand: a library import leaves them out (~80 % of its chemistry)."""
+    """PAINS on demand: a library import leaves them out."""
     parsed = DescriptorJobParams(**{**params, "alerts": True, "compute_fingerprints": False})
     config_map = dict(config or {})
     project_db = config_map.get("project_db")
     if project_db is None:
         raise ValueError("calculate_molecule_alerts_job requires project_db in config.")
     yield from _iter_descriptor_batches(project_db, parsed, places=far_from_disk(config_map))
+
+
+IDENTITY_REPR = {"inchikey": ReprType.INCHI_KEY, "canonical_smiles": ReprType.SMILES_CANONICAL}
+
+
+@job(
+    task=calculate_identity_batch,
+    name="amdock_calculate_molecule_identity_job",
+    params_model=DescriptorJobParams,
+    executor="compute",
+    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
+    result_handler_factory=IDENTITY_GRAPH_OUTPUT,
+)
+def calculate_molecule_identity_job(params: dict, config: dict | None = None) -> Iterator[dict]:
+    """One identity key (InChIKey or canonical SMILES) on demand: an import computes it only if asked."""
+    parsed = DescriptorJobParams(**{**params, "compute_fingerprints": False})
+    if parsed.identity is None:
+        raise ValueError("calculate_molecule_identity_job requires identity ('inchikey' or 'canonical_smiles').")
+    project_db = dict(config or {}).get("project_db")
+    if project_db is None:
+        raise ValueError("calculate_molecule_identity_job requires project_db in config.")
+    yield from _iter_descriptor_batches(project_db, parsed, places=far_from_disk(dict(config or {})))
 
 
 class TrainJobParams(BaseModel):

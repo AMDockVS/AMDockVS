@@ -145,18 +145,24 @@ class ImportPrepareForm(QWidget):
         layout.addRow(self.add_hs)
         layout.addRow(self.gen_3d)
         layout.addRow(self.canonical_tautomer)
-        self.all_descriptors = _checkbox("Compute all descriptors (logP, HBA, rotatable bonds)", checked=False)
-        self.all_descriptors.setToolTip(
-            "They are ~90 % of the descriptor cost, so a library import leaves them to the descriptor "
-            "job. A filter that needs them offers that job."
-        )
+        # Descriptors are no longer computed at import (the tools compute them): no checkbox for them.
+        # Slowdowns measured on 100k SMILES (2026-12-05): 1.7 s plain, 4.0 s InChIKey, 3.3 s SMILES.
+        self.inchikey = _checkbox("Compute InChIKey (import ~2.5x slower)", checked=False)
+        self.canonical_smiles = _checkbox("Compute canonical SMILES (import ~2x slower)", checked=False)
+        for box in (self.inchikey, self.canonical_smiles):
+            box.setToolTip(
+                "Identity keys match activities and find duplicates. Recommended: leave this off and "
+                "compute it later, on demand, as a separate job (Compute tool)."
+            )
         layout.addRow(self.split_fragments)
-        layout.addRow(self.all_descriptors)
+        layout.addRow(self.inchikey)
+        layout.addRow(self.canonical_smiles)
 
     def contribute(self, policy: dict[str, Any]) -> None:
         policy.update(
             {
-                "all_descriptors": self.all_descriptors.isChecked(),
+                "inchikey": self.inchikey.isChecked(),
+                "canonical_smiles": self.canonical_smiles.isChecked(),
                 "add_hs": self.add_hs.isChecked(),
                 "gen_3d": self.gen_3d.isChecked(),
                 "canonical_tautomer": self.canonical_tautomer.isChecked(),

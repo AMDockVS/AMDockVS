@@ -10,6 +10,7 @@ _LAZY_EXPORTS = {
     "calculate_descriptor_batch": ("amdockvs.qsar.tasks", "calculate_descriptor_batch"),
     "calculate_molecule_alerts_job": ("amdockvs.qsar.jobs", "calculate_molecule_alerts_job"),
     "calculate_molecule_descriptors_job": ("amdockvs.qsar.jobs", "calculate_molecule_descriptors_job"),
+    "calculate_molecule_identity_job": ("amdockvs.qsar.jobs", "calculate_molecule_identity_job"),
     "classification_metrics": ("amdockvs.qsar.modeling", "classification_metrics"),
     "fit_model": ("amdockvs.qsar.modeling", "fit_model"),
     "load_model": ("amdockvs.qsar.modeling", "load_model"),

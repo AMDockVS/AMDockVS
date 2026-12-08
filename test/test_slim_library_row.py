@@ -77,7 +77,10 @@ def test_library_rows_are_slim_until_the_alerts_job(tmp_path, monkeypatch):
         rt.wait_for_jobs([rt.qsar.compute_descriptors(alerts=True, executor_name="thread")], timeout_s=300)
         general = _rows(rt, "general")
         assert general["a"][0] == [] and general["b"][0]
-        assert all(row[1] and row[2] for row in general.values())
+        assert not any(row[1] or row[2] for row in general.values())  # PAINS only: no identity keys
+        rt.wait_for_jobs([rt.qsar.compute_descriptors(identity=key, executor_name="thread")
+                          for key in ("inchikey", "canonical_smiles")], timeout_s=300)
+        assert all(row[1] and row[2] for row in _rows(rt, "general").values())
         counts = rt.molecules.evaluate_filter(scope, criteria)
         assert (counts["skipped"], counts["evaluable"], counts["matched"]) == (0, 2, 1)
     finally:
@@ -132,12 +135,11 @@ def test_filter_preview_computes_and_keeps_its_result_until_applied(tmp_path, mo
         assert prompts == []
         _, saved, counts = widget._displayed_preview
         assert counts["matched"] == counts["nonmatched"] == 1
-        assert counts["computed"] == 2 and counts["persisted"] == (2 if persist else 0)
+        # n_atoms comes from the import (2026-12-05): "fail" fails it before PAINS is computed.
+        assert counts["computed"] == 1 and counts["persisted"] == (1 if persist else 0)
         assert saved.progress()["percent"] == 100
         assert "Matched 1" in widget.summary_label.text()
-        assert [rt.molecules.get(ids[name]).n_atoms for name in ("pass", "fail", "outside")] == (
-            [3, 4, 0] if persist else [0, 0, 0]
-        )
+        assert [rt.molecules.get(ids[name]).n_atoms for name in ("pass", "fail", "outside")] == [3, 4, 2]
         assert rt.molecules.get(ids["pass"]).mw == 200.0
         assert rt.molecules.get(ids["fail"]).pains_matches is None
         assert not rt.molecules.get(ids["fail"]).excluded
@@ -302,17 +304,18 @@ def test_filter_preview_short_circuits_atom_count_and_ro5_before_pains(tmp_path,
         status = rt.wait_for_job(job)
         assert status.status == "completed", status.error
         assert rt.workspace.origin(job)["params"]["ipc_results"] is True
-        assert preview.summary() == {"scanned": 6, "matched": 1, "nonmatched": 4, "computed": 4,
-                                     "evaluable": 5, "skipped": 1, "persisted": 4}
+        # n_atoms comes from the import (2026-12-05): "atom_count" fails on it, nothing computed.
+        assert preview.summary() == {"scanned": 6, "matched": 1, "nonmatched": 4, "computed": 3,
+                                     "evaluable": 5, "skipped": 1, "persisted": 3}
         info, shards = container.read_index(preview.index)
         table = container.read_table(preview.index, info, shards, ["id", "properties"])
         computed = {mid: {k: v for k, v in props.items() if v is not None}
                     for mid, props in zip(table["id"].to_pylist(), table["properties"].to_pylist()) if props is not None}
-        assert computed[ids["atom_count"]] == {"n_atoms": 26}
-        assert set(computed[ids["ro5"]]) == {"n_atoms", "mw", "logp", "hbd", "hba"}
+        assert ids["atom_count"] not in computed
+        assert set(computed[ids["ro5"]]) == {"mw", "logp", "hbd", "hba"}
         assert computed[ids["pains"]]["pains_matches_json"] != "[]"
         assert computed[ids["pass"]]["pains_matches_json"] == "[]"
-        assert set(computed) == {ids[name] for name in ("atom_count", "ro5", "pains", "pass")}
+        assert set(computed) == {ids[name] for name in ("ro5", "pains", "pass")}
 
         job = rt.molecules.submit_filter_application(preview, action="enrich", reason="filter test")
         status = rt.wait_for_job(job)

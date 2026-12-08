@@ -112,7 +112,7 @@ def calculate_rdkit2d_descriptors(mol) -> dict[str, float]:
 
 
 def calculate_alert_rows(items: list[dict]) -> list[dict]:
-    """PAINS alerts and identity keys per item: what a library import leaves for later.
+    """PAINS alerts per item: what a library import leaves for later.
     An unreadable structure is left out, so its row keeps saying "not computed"."""
     from amdockvs.chemistry.filtering import molecule_pains_matches
     from amdockvs.chemistry.structures import mol_from_bytes
@@ -125,8 +125,6 @@ def calculate_alert_rows(items: list[dict]) -> list[dict]:
         rows.append({
             "id": int(item["molecule_id"]),
             "pains_matches": list(molecule_pains_matches(mol)),
-            "canonical_smiles": canonical_smiles(mol) or None,
-            "inchikey": inchikey(mol) or None,
         })
     return rows
 

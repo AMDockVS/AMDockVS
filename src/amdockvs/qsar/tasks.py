@@ -47,16 +47,32 @@ _ALERT_COLUMNS = ("pains_matches",)
 
 @task(
     name="amdock_calculate_alerts_batch",
-    description="Calculate PAINS alerts and identity keys for one ligand batch.",
+    description="Calculate PAINS alerts for one ligand batch.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_alerts_batch(payload: dict):
     rows = calculate_alert_rows(read_placed(payload.get("items") or (), "structure"))
-    return {
-        "molecules": [{"id": row["id"], "pains_matches": row["pains_matches"]} for row in rows],
-        "molecule_representations": [r for row in rows for r in identity_representations(row, molecule_id=row["id"])],
-    }
+    return {"molecules": [{"id": row["id"], "pains_matches": row["pains_matches"]} for row in rows]}
+
+
+@task(
+    name="amdock_calculate_identity_batch",
+    description="Calculate one identity key (InChIKey or canonical SMILES) for one ligand batch.",
+    executor="compute",
+    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
+)
+def calculate_identity_batch(payload: dict):
+    from amdockvs.chemistry.structures import mol_from_bytes
+    from amdockvs.io.rows import identity_fields
+
+    key = str(payload["identity"])
+    rows = []
+    for item in read_placed(payload.get("items") or (), "structure"):
+        mol = mol_from_bytes(item.get("structure"), item.get("structure_kind")) if item.get("structure") else None
+        if mol is not None:  # unreadable: left out, so it keeps saying "not computed"
+            rows += identity_representations(identity_fields(mol, (key,)), molecule_id=int(item["molecule_id"]))
+    return {"molecule_representations": rows}
 
 
 def _bits(mol, radius: int, nbits: int):

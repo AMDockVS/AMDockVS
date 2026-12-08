@@ -139,8 +139,10 @@ class MoleculeBuildWidget(QWidget):
 
         self.small_molecules_tab = ToolPanel(self.tabs)
         self.proteins_tab = ToolPanel(self.tabs)
+        self.properties_tab = ToolPanel(self.tabs)
         self.tabs.addTab(self.small_molecules_tab, "Small molecules")
         self.tabs.addTab(self.proteins_tab, "Proteins")
+        self.tabs.addTab(self.properties_tab, "Properties")
 
         self.batch_size_receptors = _spinbox(minimum=1, maximum=256, value=8)
         small = self.small_molecules_tab
@@ -366,6 +368,29 @@ class MoleculeBuildWidget(QWidget):
         for section in self._protein_sections():
             section.toggled.connect(self._sync_protein_button)
 
+        # Small-molecule properties, each its own job on demand: an import computes none of them
+        # unless asked, and PAINS is not a descriptor (they filter together, never compute together).
+        props = self.properties_tab
+        section = props.add_section(
+            "Small molecules", description="Each ticked property runs as its own job, on the molecules shown."
+        )
+        self.property_boxes = {
+            "inchikey": _checkbox("InChIKey"),
+            "canonical_smiles": _checkbox("Canonical SMILES"),
+            "descriptors": _checkbox("Descriptors (MW, logP, HBD, HBA, TPSA, rotatable bonds…)"),
+            "pains": _checkbox("PAINS alerts"),
+        }
+        for box in self.property_boxes.values():
+            section.add_row(box)
+            box.toggled.connect(self._sync_properties_button)
+        self.properties_recompute = _checkbox("Recompute values already stored")
+        props.advanced.add_row(self.properties_recompute)
+        self.properties_destination = add_run_on(props.advanced, self.runtime)
+        self.run_properties_button = props.action_bar.add_action(QPushButton("Run", props))
+        self.run_properties_button.clicked.connect(self._run_properties)
+        self.properties_jobs = JobFollower(self, props.action_bar, noun="Compute")
+        self._sync_properties_button()
+
         self.receptor_protonation_method.currentIndexChanged.connect(
             self._sync_receptor_protonation_options
         )
@@ -583,12 +608,55 @@ class MoleculeBuildWidget(QWidget):
         )
         # The selection made in Ligands/Receptors (for Docking, say) is the one built on: each
         # tab shows its own role's, as the table's id filter, and _scope() reads it from there.
-        on_small = self.tabs.currentWidget() is self.small_molecules_tab
+        on_small = self.tabs.currentWidget() is not self.proteins_tab
         widget.bind_selection("ligand" if on_small else "receptor")
 
     def _on_scope_changed(self, *_args) -> None:
         self._sync_molecules_scope()
         self._refresh_protein_summary()
+        self._refresh_properties_summary()
+
+    # --- properties: one job per ticked property ----------------------------------------------
+    _PROPERTY_JOBS = {  # compute_descriptors kwargs and the follower's label
+        "inchikey": ({"identity": "inchikey"}, "InChIKey"),
+        "canonical_smiles": ({"identity": "canonical_smiles"}, "Canonical SMILES"),
+        "descriptors": ({}, "Descriptors"),
+        "pains": ({"alerts": True}, "PAINS alerts"),
+    }
+
+    def _sync_properties_button(self, *_args) -> None:
+        ticked = any(box.isChecked() for box in self.property_boxes.values())
+        self.run_properties_button.setEnabled(ticked)
+        self.run_properties_button.setToolTip("" if ticked else "Tick at least one property.")
+
+    def _refresh_properties_summary(self) -> None:
+        bar = self.properties_tab.action_bar
+        if bar.is_running:
+            return
+        try:
+            scope = self._scope(MoleculeType.SMALL_MOLECULE)
+        except Exception:  # noqa: BLE001 - no project open yet
+            bar.set_summary("")
+            return
+        molecules = self.runtime.molecules
+        self._summarize(bar, lambda: f"{format_count(molecules.count(scope))} molecules")
+
+    def _run_properties(self) -> None:
+        scope = self._scope(MoleculeType.SMALL_MOLECULE)
+        stages = []
+        try:
+            for key, box in self.property_boxes.items():
+                if box.isChecked():
+                    options, label = self._PROPERTY_JOBS[key]
+                    job_id = self.runtime.qsar.compute_descriptors(
+                        molecule_set=scope, only_missing=not self.properties_recompute.isChecked(),
+                        executor_name=self.properties_destination.executor_name(), **options,
+                    )
+                    stages.append((label, job_id, "batches"))
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            QMessageBox.critical(self, "Compute properties", str(exc))
+        if stages:
+            self.properties_jobs.follow(stages)
 
     def _sync_receptor_protonation_options(self, *_args) -> None:
         uses_pdb2pqr = self.receptor_protonation_method.currentData() == "pdb2pqr"
@@ -1134,7 +1202,7 @@ class MoleculeBuildWidget(QWidget):
 def register_build_workspace(window) -> None:
     window.register_main_view(
         BUILD_ID,
-        "Molecule Build",
+        "Compute",
         lambda: MoleculeBuildWidget(runtime=window.runtime, parent=window.central_widget),
     )
 

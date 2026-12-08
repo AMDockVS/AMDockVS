@@ -163,8 +163,9 @@ def structure_fields(mol, values=None, *, full: bool = True, all_descriptors: bo
     }
 
 
-def identity_fields(mol) -> dict[str, Any]:
-    return {"canonical_smiles": canonical_smiles(mol) or None, "inchikey": inchikey(mol) or None}
+def identity_fields(mol, keys=("canonical_smiles", "inchikey")) -> dict[str, Any]:
+    compute = {"canonical_smiles": canonical_smiles, "inchikey": inchikey}
+    return {key: compute[key](mol) or None for key in keys}
 
 
 def identity_representations(fields: dict[str, Any], **owner: Any) -> list[dict[str, Any]]:

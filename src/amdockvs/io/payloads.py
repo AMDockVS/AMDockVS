@@ -53,6 +53,14 @@ class ImportPrefilterPolicy(BaseModel):
     # A library import leaves logP, HBA and rotatable bonds for the descriptor job (a curated one
     # always has them); with this on, every row gets them at import.
     all_descriptors: bool = False
+    # Identity keys (molecule_representations) at import, each on its own. Off: InChIKey costs
+    # ~3x the parse, canonical SMILES ~1.4x; the identity job (`qsar.compute_descriptors(identity=)`)
+    # computes either later, on demand.
+    inchikey: bool = False
+    canonical_smiles: bool = False
+
+    def identity_keys(self) -> tuple[str, ...]:
+        return tuple(key for key in ("inchikey", "canonical_smiles") if getattr(self, key))
     # HTP import-mode extensions: richer pre-materialization filters so huge libraries
     # (tens of millions) are culled while streaming, before any DB row or file is written.
     max_ro5_violations: int | None = Field(default=None, ge=0)

@@ -28,6 +28,7 @@ from amdockvs.qsar.features import design_matrix, fingerprint_matrix
 from amdockvs.qsar.jobs import (
     DescriptorJobParams,
     calculate_molecule_alerts_job,
+    calculate_molecule_identity_job,
     calculate_molecule_descriptors_job,
 )
 from amdockvs.qsar.model_analysis import ModelAnalysisMixin
@@ -118,14 +119,16 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
         alerts: bool = False,
         rdkit2d: bool = False,
         molecule_ids: list[int] | None = None,
+        identity: str | None = None,
     ) -> str:
         """Submit the descriptor job. only_missing=True skips ligands that already have
         descriptors computed (MoleculeRecord.mw populated). With compute_fingerprints=True it
         also stores a Morgan fingerprint per ligand, and only_missing then means "lacks that
         fingerprint" so FPs can be added to already-described ligands. rdkit2d=True also stores
         the full RDKit 2D block the models train on (only_missing: lacks that block). With
-        alerts=True it is the alerts job instead: PAINS and identity keys, which a library import
-        leaves out. molecule_ids narrows the scope to those molecules."""
+        alerts=True it is the alerts job instead: PAINS only, which a library import leaves out.
+        identity="inchikey" or "canonical_smiles" is the identity job instead: that one key
+        (molecule_representations). molecule_ids narrows the scope to those molecules."""
         self.runtime._require_active_project()
         molecule_set_ref = (
             None
@@ -147,11 +150,13 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
             fp_radius=int(fp_radius),
             fp_nbits=int(fp_nbits),
             alerts=bool(alerts),
+            identity=identity,
             rdkit2d=bool(rdkit2d),
             molecule_ids=None if molecule_ids is None else [int(i) for i in molecule_ids],
         )
         return self.runtime.submit_job(
-            calculate_molecule_alerts_job if alerts else calculate_molecule_descriptors_job,
+            calculate_molecule_identity_job if identity
+            else calculate_molecule_alerts_job if alerts else calculate_molecule_descriptors_job,
             params=params.model_dump(mode="python"),
             executor_name=executor_name,
             depends_on=depends_on,

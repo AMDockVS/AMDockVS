@@ -83,10 +83,11 @@ def _group_titles(page):
 
 
 def test_build_uses_molecule_type_tabs_and_requested_groups(build_widget):
-    assert build_widget.tabs.count() == 2
-    assert [build_widget.tabs.tabText(index) for index in range(2)] == [
+    assert build_widget.tabs.count() == 3
+    assert [build_widget.tabs.tabText(index) for index in range(3)] == [
         "Small molecules",
         "Proteins",
+        "Properties",
     ]
     assert [section.title() for section in build_widget.small_molecules_tab.findChildren(ToolSection)] == [
         "Protonation",
@@ -193,6 +194,22 @@ def test_build_run_buttons_use_chemistry_api(build_widget, monkeypatch):
     assert protein_call[1]["receptors"].molecule_type == MoleculeType.PROTEIN
     assert protein_call[1]["method"] == "reduce"
     assert protein_call[1]["depends_on"] == ["fix-job"]
+
+
+def test_each_ticked_property_is_its_own_job_on_the_small_molecules(build_widget):
+    calls = []
+    build_widget.runtime.qsar = SimpleNamespace(
+        compute_descriptors=lambda **kw: calls.append(kw) or f"job-{len(calls)}")
+    assert not build_widget.run_properties_button.isEnabled()
+    for key in ("inchikey", "descriptors", "pains"):
+        build_widget.property_boxes[key].setChecked(True)
+    build_widget.run_properties_button.click()
+
+    assert [{k: v for k, v in call.items() if k in ("identity", "alerts")} for call in calls] == [
+        {"identity": "inchikey"}, {}, {"alerts": True}]
+    assert all(call["only_missing"] and call["molecule_set"].molecule_type == MoleculeType.SMALL_MOLECULE
+               for call in calls)
+    assert build_widget.properties_jobs.job_ids == ["job-1", "job-2", "job-3"]
 
 
 def test_protein_run_follows_the_whole_chain(build_widget, monkeypatch):

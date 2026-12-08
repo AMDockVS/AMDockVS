@@ -30,6 +30,7 @@ _LABELS = {
     "amdock_cluster_molecules_job": "Clustering",
     "amdock_calculate_molecule_descriptors_job": "Descriptors",
     "amdock_calculate_molecule_descriptor_alerts_job": "Structural alerts",
+    "amdock_calculate_molecule_identity_job": "Identity keys",
     "amdock_qsar_train_job": "QSAR training",
     "amdock_qsar_predict_rows_job": "QSAR prediction",
     "amdock_preview_molecule_filter_job": "Preview molecule filter",
