@@ -6,6 +6,8 @@ from html import escape
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -245,6 +247,7 @@ class PreparationPanel:
         prep_section.add_row(prep_box)
 
         advanced = panel.advanced
+        self._add_build_methods(advanced)
         self.ligand_prep_destination = add_run_on(advanced, self.runtime)
 
         # The launch button acts on the whole step, not on the option page that happens to be
@@ -345,12 +348,49 @@ class PreparationPanel:
         self.force_prepare_ligands.toggled.connect(lambda _=False: self._dispatch_refresh())  # counts follow it too
         form.addRow(self.force_prepare_ligands)
         # The steps before the engine's, in the same job: a ligand ends prepared or excluded.
-        self.build_3d_ligands = QCheckBox("Generate missing 3D (RDKit ETKDGv3, adds the Hs)", page)
-        self.add_hs_ligands = QCheckBox("Add missing hydrogens (charges as they are)", page)
+        self.build_3d_ligands = QCheckBox("Generate missing 3D", page)
+        self.add_hs_ligands = QCheckBox("Add missing hydrogens", page)
+        for box in (self.build_3d_ligands, self.add_hs_ligands):
+            box.setToolTip("The method it runs is in this step's Advanced section.")
         for box in (self.build_3d_ligands, self.add_hs_ligands):
             box.setChecked(True)
             form.addRow(box)
         return self._in_scroll(page)
+
+    def _add_build_methods(self, advanced) -> None:
+        """How the build steps run, for a ligand that needs them: the same methods Compute
+        offers, with its defaults. Their own settings (pKasso's model, embedding attempts) stay
+        in Compute — this is the choice a preparation needs, not a second Build tool."""
+        self.prep_protonation_method = QComboBox(advanced)
+        for label, key in (("Explicit Hs (RDKit)", "explicit_hs"), ("Dimorphite-DL", "dimorphite"),
+                           ("OpenBabel", "openbabel"), ("pKasso", "pkasso")):
+            self.prep_protonation_method.addItem(label, key)
+        self.prep_protonation_ph = QDoubleSpinBox(advanced)
+        self.prep_protonation_ph.setRange(0.0, 14.0)
+        self.prep_protonation_ph.setSingleStep(0.1)
+        self.prep_protonation_ph.setDecimals(1)
+        self.prep_protonation_ph.setValue(7.4)
+        self.prep_embed_method = QComboBox(advanced)
+        self.prep_embed_method.addItem("ETKDGv3", "etkdgv3")
+        self.prep_embed_method.addItem("srETKDGv3 (small rings)", "sretkdgv3")
+        advanced.add_row("Protonation", self.prep_protonation_method)
+        advanced.add_row("pH", self.prep_protonation_ph)
+        advanced.add_row("3D method", self.prep_embed_method)
+        # Explicit Hs predicts no states: its pH would mean nothing.
+        def ph_row() -> None:
+            advanced.form.setRowVisible(
+                self.prep_protonation_ph, str(self.prep_protonation_method.currentData()) != "explicit_hs")
+
+        self.prep_protonation_method.currentIndexChanged.connect(lambda _index: ph_row())
+        ph_row()
+
+    def _build_methods(self) -> dict:
+        """The build settings of a launch: what prepare_ligands passes to its chemistry steps."""
+        return dict(
+            protonation={"method": str(self.prep_protonation_method.currentData() or "explicit_hs"),
+                         "ph": float(self.prep_protonation_ph.value())},
+            embedding={"method": str(self.prep_embed_method.currentData() or "etkdgv3")},
+        )
 
     def _build_family_prep_page(self, engine: str, specs: list) -> QWidget:
         # Family-specific prep options (Meeko / AutoDockTools for the AD4 family). Placeholder
@@ -773,6 +813,7 @@ class PreparationPanel:
             executor_name=self.ligand_prep_destination.executor_name(),
             build_3d=self.build_3d_ligands.isChecked(),
             add_hs=self.add_hs_ligands.isChecked(),
+            **self._build_methods(),
         )
 
         def submit() -> None:
@@ -1017,9 +1058,11 @@ class PreparationPanel:
         # Captured now, not at run time: a workflow step keeps the destination it was saved with.
         executor = self.ligand_prep_destination.executor_name()
 
-        def submit(rt, programs=programs, scope=scope, force=force, executor=executor):
+        build = dict(build_3d=self.build_3d_ligands.isChecked(), add_hs=self.add_hs_ligands.isChecked(),
+                     **self._build_methods())
+        def submit(rt, programs=programs, scope=scope, force=force, executor=executor, build=build):
             return [rt.docking.prepare_ligands(program=p, ligand_set=scope, force=force,
-                                               executor_name=executor, check_required=False)
+                                               executor_name=executor, check_required=False, **build)
                     for p in programs]
 
         save_to_workflow(self.window(), kind="prepare_ligands", name="Prepare ligands", category="prepare", submit=submit)

@@ -16,18 +16,20 @@ def store(tmp_path):
     return ProjectStore.open_at(tmp_path / "project.db")
 
 
-def _fake_rows(pulled: list[int], total: int, structure: int, prepared: int | None):
+def _fake_rows(pulled: list[int], total: int, structure: int, asked: list[dict]):
     def iter_entity_rows(project_db, **kwargs):
+        asked.append(dict(kwargs.get("filters") or {}))
         for i in range(1, total + 1):
             pulled.append(i)
-            yield {"id": i, "current_payload_id": structure, "prepared_payload_id": prepared}
+            yield {"id": i, "current_payload_id": structure}
     return iter_entity_rows
 
 
-def _batches(monkeypatch, store, *, total, batch_size, force=False, prepared=None):
+def _batches(monkeypatch, store, *, total, batch_size, force=False, asked=None):
     pulled: list[int] = []
     structure = seed_payload(store, "CCO\n", "smi")
-    monkeypatch.setattr(preparation_jobs, "iter_entity_rows", _fake_rows(pulled, total, structure, prepared))
+    monkeypatch.setattr(preparation_jobs, "iter_entity_rows",
+                        _fake_rows(pulled, total, structure, asked if asked is not None else []))
     chunks = _iter_preparation_batches(
         project_db=store,
         entity_kind="ligand",
@@ -54,13 +56,18 @@ def test_an_empty_scope_still_closes_the_job_with_one_chunk(monkeypatch, store):
     assert [chunk["rows"] for chunk in chunks] == [[]]
 
 
-def test_already_prepared_rows_are_skipped_unless_forced(monkeypatch, store):
-    done = seed_payload(store, "REMARK prepared\n", "pdbqt")
-    chunks, _ = _batches(monkeypatch, store, total=5, batch_size=2, prepared=done)
-    assert [chunk["rows"] for chunk in chunks] == [[]]
+def test_already_prepared_rows_are_left_out_by_the_query_unless_forced(monkeypatch, store):
+    # The scope is narrowed in SQL, not after the fact: that is what makes the counted total and
+    # the chunks the feed yields agree, so the job knows how many it has.
+    asked: list[dict] = []
+    chunks, _ = _batches(monkeypatch, store, total=5, batch_size=2, asked=asked)
+    next(chunks)
+    assert asked[-1]["prepared_ad4"] is False
 
-    chunks, _ = _batches(monkeypatch, store, total=5, batch_size=2, force=True, prepared=done)
+    asked.clear()
+    chunks, _ = _batches(monkeypatch, store, total=5, batch_size=2, force=True, asked=asked)
     assert [len(chunk["rows"]) for chunk in chunks] == [2, 2, 1]
+    assert "prepared_ad4" not in asked[-1]
 
 
 def test_a_ligand_is_prepared_from_its_bytes_and_a_pdbqt_is_not_copied():

@@ -74,6 +74,7 @@ from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
     prepare_ligands_job,
     prepare_receptors_job,
+    unprepared_filters,
 )
 from amdockvs.core.normalize import PathLike
 from amdockvs.molecules import scope_ids
@@ -347,6 +348,7 @@ class DockingAPI:
             params: PreparationJobParams,
             executor_name: str,
             depends_on: list[str] | None = None,
+            total_chunks: int | None = None,
     ) -> str:
         self.runtime._require_active_project()
         return self.runtime.submit_job(
@@ -354,6 +356,7 @@ class DockingAPI:
             params=params.model_dump(mode="python"),
             executor_name=executor_name,
             depends_on=depends_on,
+            total_chunks=total_chunks,
         )
 
     def check_ligand_preparation_required(
@@ -430,9 +433,15 @@ class DockingAPI:
             check_required: bool = True,
             build_3d: bool = True,
             add_hs: bool = True,
+            protonation: Mapping[str, Any] | None = None,
+            embedding: Mapping[str, Any] | None = None,
     ) -> str:
-        """`build_3d`/`add_hs`: a ligand without 3D gets it (with its Hs), one with 3D and no Hs
-        gets them, in the same job before the engine's preparation; one that fails is excluded."""
+        """`build_3d`/`add_hs`: a ligand without 3D gets it, one with no Hs gets them, in the same
+        job before the engine's preparation; one that fails is excluded.
+
+        `protonation`/`embedding` are the Compute settings those steps run with (method, pH,
+        seed...); unset, they are Compute's defaults (explicit Hs, ETKDGv3). Protonation runs
+        before the 3D, since embedding only adds generic Hs."""
         if ligands is not None:
             if ligand_set is not None:
                 raise ValueError("Pass either ligands or ligand_set, not both.")
@@ -464,11 +473,15 @@ class DockingAPI:
             self.runtime, ligand_set, name="prepare_ligands_input")
         ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
         ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
-        if not batch_size:
-            batch_size = auto_chunk_size(count_entity_rows(
-                self.runtime.workspace.project_db, entity_kind="ligand", engine=program_spec.preparation_engine,
-                set_id=None if ligand_set_ref is None else int(ligand_set_ref.id), filters=ligand_filters,
-            ))
+        # The ligands still to prepare: their count sizes the chunks and is the job's total (the
+        # engine corrects it at the end of the feed if a running job prepared some meanwhile).
+        to_prepare = count_entity_rows(
+            self.runtime.workspace.project_db, entity_kind="ligand", engine=program_spec.preparation_engine,
+            set_id=None if ligand_set_ref is None else int(ligand_set_ref.id),
+            filters=unprepared_filters(ligand_filters, entity_kind="ligand",
+                                       engine=program_spec.preparation_engine, force=force),
+        )
+        batch_size = batch_size or auto_chunk_size(to_prepare)
         params = PreparationJobParams(
             batch_size=batch_size,
             ligand_set_id=None if ligand_set_ref is None else int(ligand_set_ref.id),
@@ -477,12 +490,16 @@ class DockingAPI:
             force=force,
             build_3d=build_3d,
             add_hs=add_hs,
+            # Checked here, where the external tool can still be resolved (the worker only runs it).
+            protonation=self.runtime.chemistry._step_params("protonate", dict(protonation or {})),
+            embedding=dict(embedding or {}),
         )
         return self._submit_preparation_job(
             prepare_ligands_job,
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
+            total_chunks=max(1, -(-to_prepare // batch_size)),
         )
 
     def prepare_receptors(

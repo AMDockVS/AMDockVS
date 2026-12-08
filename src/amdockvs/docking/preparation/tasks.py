@@ -4,7 +4,8 @@ No SQL and no job declaration here: a worker loads this module and nothing of `j
 """
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Mapping
 
 from ms_flow.engine import chain, report, task
 
@@ -83,31 +84,59 @@ def prepare_entities(payload: dict, progress_cb=None):
 
 
 
-# What the 3D and the Hs steps run: Generate 3D's defaults (ETKDGv3 adds the Hs), and the Hs of a
-# 3D ligand added where they go, its charges as they are (no pH model).
-_BUILD_STEPS = {"3d": [["generate_3d", {"method": "etkdgv3", "random_seed": 0xF00D, "fragment_mode": "keep"}]],
-                "hs": [["protonate", {"method": "explicit_hs"}]]}
+# Compute's own defaults, for a job that was given none.
+DEFAULT_PROTONATION = {"method": "explicit_hs", "ph": 7.4}
+DEFAULT_EMBEDDING = {"method": "etkdgv3", "random_seed": 0xF00D, "fragment_mode": "keep"}
+# The methods that protonate through SMILES: whatever 3D the ligand had is gone, so it is
+# embedded again afterwards.
+_DROPS_3D = {"dimorphite", "pkasso"}
+
+
+def build_operations(row: Mapping[str, Any], build: Mapping[str, Any]) -> list[list]:
+    """The chemistry steps a ligand row needs before the engine's preparation, in order.
+
+    Protonation first, because generating 3D only adds generic Hs: a ligand with no 3D is
+    protonated by the chosen method and then embedded. One that has 3D but no Hs is only
+    protonated, unless the method goes through SMILES and drops its coordinates.
+    """
+    protonation = {**DEFAULT_PROTONATION, **dict(build.get("protonate") or {})}
+    embedding = {**DEFAULT_EMBEDDING, **dict(build.get("embed") or {})}
+    needs_3d = not row.get("has_3d") and bool(build.get("3d"))
+    needs_hs = not row.get("has_hs") and bool(build.get("hs"))
+    steps: list[list] = []
+    if needs_hs or needs_3d:
+        steps.append(["protonate", protonation])
+    if needs_3d or (steps and str(protonation.get("method")) in _DROPS_3D):
+        steps.append(["generate_3d", embedding])
+    return steps
 
 
 @task()
 def built_ligands(payload: dict):
-    """The 3D a ligand lacks and the Hs a 3D ligand lacks, when the job asks for them
+    """The 3D a ligand lacks and the Hs a ligand lacks, when the job asks for them
     (`payload["build"]`): written to the molecule as Build writes them, so it ends with
-    has_3d/has_hs; one that fails is excluded and not prepared."""
+    has_3d/has_hs; one that fails is excluded and not prepared.
+
+    Rows needing the same steps go through `transform_ligand_rows` together, so a batched
+    method (every protonation backend) runs once per group, not once per ligand."""
     build = dict(payload.get("build") or {})
     groups: dict[str, list] = {}
+    steps_by_key: dict[str, list[list]] = {}
     for row in payload.get("rows") or () if payload.get("entity_kind") == "ligand" else ():
-        need = "3d" if not row.get("has_3d") else "hs" if not row.get("has_hs") else None
-        if need and build.get(need):
-            groups.setdefault(need, []).append(row)
+        steps = build_operations(row, build)
+        if not steps:
+            continue
+        key = json.dumps(steps, sort_keys=True, default=str)
+        steps_by_key[key] = steps
+        groups.setdefault(key, []).append(row)
     out: dict[str, list] = {"molecules": [], "molecule_models": [], "molecule_failures": []}
     if not groups:
         return out
     from amdockvs.chemistry.service import transform_ligand_rows
     from amdockvs.chemistry.tasks import _chemistry_graph_payload
 
-    for need, rows in groups.items():
-        result = transform_ligand_rows(operations=_BUILD_STEPS[need], rows=read_placed(rows, "structure"),
+    for key, rows in groups.items():
+        result = transform_ligand_rows(operations=steps_by_key[key], rows=read_placed(rows, "structure"),
                                        progress_cb=lambda percent: report(float(percent) / 100.0))
         for node, values in _chemistry_graph_payload(result["updates"], result["failures"]).items():
             out[node].extend(values)

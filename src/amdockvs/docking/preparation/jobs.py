@@ -7,16 +7,13 @@ from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import JobSpec
-from amdockvs.docking.preparation.tasks import prepare_entities, prepare_ligands_chain
+from amdockvs.docking.preparation.tasks import build_operations, prepare_entities, prepare_ligands_chain
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY, batch_size_for
 from amdockvs.chemistry.structures import inline_records
 from amdockvs.core.payloads import far_from_disk, inline_structure, molecule_payload_id, payload_store, placed
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
-from amdockvs.docking.repository import (
-    iter_entity_rows,
-    molecule_scope_spec,
-)
+from amdockvs.docking.repository import iter_entity_rows, molecule_scope_spec
 from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models import LigandPrep, MoleculeModel, MoleculeRecord, ReceptorPrep
 from amdockvs.project.strata_sinks import strata_graph_handler
@@ -80,26 +77,39 @@ class PreparationJobParams(BaseModel):
     keep_waters: bool = False
     keep_cofactors: bool = False
     ion_charges: bool = False  # bare Mg/Mn/Ca/Fe/Cu at their formal charge, not 0 (zinc stays 0)
-    # Ligands only: the steps before the engine's, for those that lack what they make.
+    # Ligands only: the steps before the engine's, for those that lack what they make, and the
+    # settings those steps run with (Compute's own, or what the panel's Advanced section says).
     build_3d: bool = False
     add_hs: bool = False
+    protonation: dict[str, Any] = Field(default_factory=dict)
+    embedding: dict[str, Any] = Field(default_factory=dict)
 
 
 def scope_spec(params: PreparationJobParams, *, entity_kind: str) -> QuerySpec:
     """The scope of a preparation, fully declared: the same WHERE that feeds the feed.
 
-    `strata_count` over this spec gives the ceiling of the scope: with `force=False` the feed also
-    drops rows already prepared, which this spec does not say. That is why this job does not
-    declare `total_chunks` — over-declaring would leave it never completing.
+    For ligands with `force=False` it leaves out the ones already prepared, so counting it gives
+    the job's total. Receptors keep them: a flexible site can still be missing its own.
     """
     return molecule_scope_spec(
         entity_kind=entity_kind,
         engine=params.engine,
         set_id=params.ligand_set_id if entity_kind == "ligand" else params.receptor_set_id,
-        filters=params.ligand_filters if entity_kind == "ligand" else params.receptor_filters,
+        filters=unprepared_filters(
+            params.ligand_filters if entity_kind == "ligand" else params.receptor_filters,
+            entity_kind=entity_kind, engine=params.engine, force=bool(params.force)),
         fields=("id", "stored_payload_id", "current_payload_id", "has_3d"),
         order=("id",),
     )
+
+
+def unprepared_filters(filters: Mapping[str, Any] | None, *, entity_kind: str, engine: str,
+                       force: bool) -> dict[str, Any]:
+    """`filters` narrowed to the ligands not yet prepared for `engine`, unless `force`: the
+    count that declares the job's total and the feed that makes its chunks read the same rows."""
+    if force or entity_kind == "receptor":
+        return dict(filters or {})
+    return {**(filters or {}), f"prepared_{str(engine).strip().lower()}": False}
 
 
 def _rows_for_preparation(
@@ -112,22 +122,18 @@ def _rows_for_preparation(
     force: bool,
     batch_size: int,
 ) -> Iterator[dict[str, Any]]:
-    rows = iter_entity_rows(
+    # Receptors: `_expand_receptor_sites` decides what is missing, since a receptor whose
+    # rigid row is ready can still be missing a site's flexible preparation.
+    return iter_entity_rows(
         project_db,
         entity_kind=entity_kind,
         engine=engine,
         set_id=set_id,
-        filters=filters,
+        filters=unprepared_filters(filters, entity_kind=entity_kind, engine=engine, force=force),
         fields=("id", "stored_payload_id", "current_payload_id", "has_3d", "has_hs", "prepared_payload_id"),
         order=("id",),
         batch_size=batch_size,
     )
-    if force or entity_kind == "receptor":
-        # Receptors: `_expand_receptor_sites` decides what is missing, since a receptor whose
-        # rigid row is ready can still be missing a site's flexible preparation.
-        return rows
-
-    return (row for row in rows if not row.get("prepared_payload_id"))
 
 
 def _expand_receptor_sites(project_db, rows: list[dict[str, Any]], *, family: str,
@@ -212,7 +218,8 @@ def _iter_preparation_batches(
             "keep_waters": bool(params.keep_waters),
             "keep_cofactors": bool(params.keep_cofactors),
             "ion_charges": bool(params.ion_charges),
-            "build": {"3d": bool(params.build_3d), "hs": bool(params.add_hs)},
+            "build": {"3d": bool(params.build_3d), "hs": bool(params.add_hs),
+                      "protonate": dict(params.protonation), "embed": dict(params.embedding)},
         }
 
     emitted = False
@@ -249,6 +256,13 @@ def _build_preparation_chunks(
     )
 
 
+def preparation_label(payload: dict) -> str:
+    """What a preparation chunk goes by in the monitor: `ligands 12-340 (128)`."""
+    ids = [int(row.get("id") or 0) for row in payload.get("rows") or ()]
+    kind = f"{payload.get('entity_kind') or 'molecule'}s"
+    return f"{kind} {min(ids)}-{max(ids)} ({len(ids)})" if ids else f"{kind} (none)"
+
+
 class _PrepareEntitiesJobSpec(JobSpec):
     description = "Prepare ligands or receptors with a registered profile and persist their preparation rows."
     params_model = PreparationJobParams
@@ -257,6 +271,7 @@ class _PrepareEntitiesJobSpec(JobSpec):
     result_handler_factory = staticmethod(PREP_UPSERT)
     output_flush_every = DEFAULT_OUTPUT_FLUSH_EVERY
     store_results = False
+    task_label = staticmethod(preparation_label)
 
     run_chunk = staticmethod(prepare_entities)
 
@@ -266,12 +281,22 @@ class PrepareLigandsJobSpec(_PrepareEntitiesJobSpec):
     task_name = "amdock_prepare_ligands_task"
     required = ()
     produces = ()
-    steps = ("read the ligands (a PDBQT one is kept as it is)",
-             "no 3D, when asked: generate_ligand_3d (RDKit ETKDGv3, adds the Hs)",
-             "3D without Hs, when asked: Chem.AddHs(addCoords=True), charges as they are",
-             "PDBQT: prepare_ligand_vina_pdbqt_from_mol (ms_adtools)",
-             "store the new structures and a preparation row per ligand; one that failed is excluded")
     run_chunk = prepare_ligands_chain
+
+    @staticmethod
+    def steps(params) -> tuple[str, ...]:
+        """What a ligand goes through, with the settings the build steps were given: only the
+        steps a ligand can actually need are listed."""
+        parsed = params if isinstance(params, PreparationJobParams) else PreparationJobParams(**dict(params or {}))
+        build = {"3d": parsed.build_3d, "hs": parsed.add_hs,
+                 "protonate": parsed.protonation, "embed": parsed.embedding}
+        from amdockvs.chemistry.pipeline import describe_step
+
+        missing = build_operations({"has_3d": False, "has_hs": False}, build)
+        return ("read the ligands (a PDBQT one is kept as it is)",
+                *(f"what it lacks: {describe_step(name, step)}" for name, step in missing),
+                "PDBQT: prepare_ligand_vina_pdbqt_from_mol (ms_adtools)",
+                "store the new structures and a preparation row per ligand; one that failed is excluded")
 
     @staticmethod
     def build_chunks(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:

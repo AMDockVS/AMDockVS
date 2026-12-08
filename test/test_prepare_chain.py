@@ -27,6 +27,21 @@ def test_the_chain_excludes_what_it_cannot_build_and_prepares_the_rest():
     assert set(preps) == {1} and preps[1]["error"] is None
 
 
+def test_the_steps_a_row_needs_follow_the_chosen_methods():
+    from amdockvs.docking.preparation.tasks import build_operations
+
+    build = {"3d": True, "hs": True, "protonate": {"method": "dimorphite", "ph": 7.0}, "embed": {}}
+    # No 3D: protonated with the chosen method first, since embedding only adds generic Hs.
+    assert [name for name, _ in build_operations({}, build)] == ["protonate", "generate_3d"]
+    # 3D without Hs: dimorphite goes through SMILES and drops the coordinates, so it embeds again.
+    assert [name for name, _ in build_operations({"has_3d": True}, build)] == ["protonate", "generate_3d"]
+    explicit = {**build, "protonate": {"method": "explicit_hs"}}
+    assert [name for name, _ in build_operations({"has_3d": True}, explicit)] == ["protonate"]
+    assert build_operations({"has_3d": True, "has_hs": True}, build) == []  # straight to the engine
+    assert build_operations({}, {"3d": False, "hs": False}) == []  # not asked for
+    assert build_operations({}, build)[0][1]["ph"] == 7.0
+
+
 def test_prepare_ligands_builds_3d_and_hs_in_the_same_job(tmp_path, monkeypatch):
     pytest.importorskip("ms_adtools")
     _patch_fake_home(monkeypatch, tmp_path)
@@ -43,7 +58,10 @@ def test_prepare_ligands_builds_3d_and_hs_in_the_same_job(tmp_path, monkeypatch)
 
         with pytest.raises(MissingLigand3DError):  # asked not to build: refused, as before
             runtime.docking.prepare_ligands(build_3d=False, executor_name="thread")
-        _wait_completed(runtime, [runtime.docking.prepare_ligands(batch_size=4, executor_name="thread")])
+        job_id = runtime.docking.prepare_ligands(batch_size=2, executor_name="thread")
+        # The scope is counted before the feed runs: 4 ligands in chunks of 2 is a known total.
+        assert runtime.get_job_status(job_id).chunks_total == 2
+        _wait_completed(runtime, [job_id])
 
         rows = list(runtime.molecules.stream(scope))
         assert rows and all(row.has_3d and row.has_hs and not row.excluded for row in rows)
