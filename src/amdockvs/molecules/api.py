@@ -141,15 +141,19 @@ class MoleculeAPI:
         self.runtime._require_active_project()
         return molecule_marks.excluded(self.runtime.workspace.project_db)
 
-    def excluded_since(self, before: IdSet, *, limit: int = 10_000) -> list[tuple[int, str, str]]:
-        """``(id, name, reason)`` of molecules excluded now but not in ``before``."""
+    def excluded_since(self, before: IdSet, *, role: str | None = None,
+                       limit: int = 10_000) -> list[tuple[int, str, str]]:
+        """``(id, name, reason)`` of molecules excluded now but not in ``before``; with ``role``
+        ("ligand"/"receptor") only those in that role, so a run sees none of what a run of the
+        other role excluded meanwhile."""
         db = self.runtime.workspace.project_db
         ids = (molecule_marks.excluded(db) - before).ids()[: int(limit)]
         reasons = {"id": pa.array(ids)}
         molecule_marks.Marks(db, ("exclusion_reason",)).apply(reasons)
         records = StrataMoleculeStore(db).get_many(ids.tolist())
         return [(int(mid), str(getattr(records.get(int(mid)), "name", "") or ""), str(why))
-                for mid, why in zip(ids.tolist(), reasons["exclusion_reason"].to_pylist())]
+                for mid, why in zip(ids.tolist(), reasons["exclusion_reason"].to_pylist())
+                if role is None or getattr(records.get(int(mid)), f"is_{role}", False)]
 
     def cuts(self) -> list[tuple[str, int]]:
         """Excluded molecules by reason, largest first (`filtering.cut_counts`)."""

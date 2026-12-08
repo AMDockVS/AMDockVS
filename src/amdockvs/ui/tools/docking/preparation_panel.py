@@ -851,7 +851,8 @@ class PreparationPanel:
     def _report_prep_failures(self, follower) -> None:
         since = self._prep_started.pop(follower.noun, None)
         if since is not None:
-            run_async(lambda: self.runtime.molecules.excluded_since(since),
+            role = "receptor" if follower.noun.lower().startswith("receptor") else "ligand"
+            run_async(lambda: self.runtime.molecules.excluded_since(since, role=role),
                       lambda rows: self._show_prep_failures(follower.noun, rows), owner=self)
 
     def _show_prep_failures(self, noun: str, rows: list[tuple[int, str, str]]) -> None:
@@ -941,10 +942,10 @@ class PreparationPanel:
             parent=self,
         )
         box.setInformativeText(
-            "Open Build → Proteins to predict structures from their sequences, "
+            "Open Compute → Proteins to predict structures from their sequences, "
             "or continue preparing the receptors that already have 3D coordinates."
         )
-        build = box.addButton("Open Build → Proteins…", QMessageBox.ActionRole)
+        build = box.addButton("Open Compute → Proteins…", QMessageBox.ActionRole)
         proceed = box.addButton("Continue and skip", QMessageBox.AcceptRole)
         box.setDefaultButton(proceed)
         box.setEscapeButton(proceed)
@@ -1057,9 +1058,9 @@ class PreparationPanel:
         force = self.force_prepare_ligands.isChecked()
         # Captured now, not at run time: a workflow step keeps the destination it was saved with.
         executor = self.ligand_prep_destination.executor_name()
-
         build = dict(build_3d=self.build_3d_ligands.isChecked(), add_hs=self.add_hs_ligands.isChecked(),
                      **self._build_methods())
+
         def submit(rt, programs=programs, scope=scope, force=force, executor=executor, build=build):
             return [rt.docking.prepare_ligands(program=p, ligand_set=scope, force=force,
                                                executor_name=executor, check_required=False, **build)

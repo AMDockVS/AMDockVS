@@ -125,7 +125,7 @@ def test_continue_warns_about_only_the_selected_sequence_and_prepares_3d_recepto
     # The warning names the receptor it is about (T1), instead of "1 receptor(s)".
     assert len(seen) == 1 and seen[0][0].startswith("sequence has no 3D structure")
     assert "will be skipped" in seen[0][0]
-    assert "Build → Proteins" in seen[0][1]
+    assert "Compute → Proteins" in seen[0][1]
     assert scene.submitted and scene.followed
     for params in scene.submitted:
         fed = [row["id"] for row in db_pages(scene.runtime.workspace.project_db,
@@ -139,7 +139,7 @@ def test_continue_warns_about_only_the_selected_sequence_and_prepares_3d_recepto
 
 def test_build_choice_opens_proteins_without_submitting_preparation(receptor_studio):
     scene = receptor_studio
-    seen = _answer_dialog(scene, "Open Build → Proteins…")
+    seen = _answer_dialog(scene, "Open Compute → Proteins…")
     _settle(scene, scene.studio._prepare_receptors)
     assert len(seen) == 1 and not scene.submitted and not scene.followed
     assert scene.window.tools.active_tool == BUILD_ID
