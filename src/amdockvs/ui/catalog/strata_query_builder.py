@@ -327,6 +327,20 @@ class StrataQueryBuilder:
 
     # ── Execution API (matches ms_components QueryBuilder) ─────────────────
 
+    def _scope(self) -> tuple:
+        """The role / usage / type equalities of a molecule table: P2 loads only those molecules
+        when they are few (Results' receptors among millions of ligands)."""
+        from amdockvs.project.molecule_pages import PAGE_FILTER_FIELDS
+
+        if self._table_name != "amd_molecules":
+            return ()
+        return tuple(sorted(
+            (f.field, f.value) for f in self._all_filters()
+            if f.field in PAGE_FILTER_FIELDS and f.op == FilterOperator.EQ
+            and isinstance(f.value, (bool, int, str))
+            and getattr(self._config.column_by_field(f.field), "expr", None) is None
+        ))
+
     def _db_open(self) -> bool:
         return self._db is not None and getattr(self._db, "engine", None) is not None
 
@@ -335,7 +349,7 @@ class StrataQueryBuilder:
             return 0
         where_sql, params, tables = self._build_where()
         sql = f"SELECT COUNT(*) FROM {self._table_name} AS main{where_sql}"
-        return int(table_reads.read(self._db, table_reads.sql_scalar, sql, params, tables, 0) or 0)
+        return int(table_reads.read(self._db, table_reads.sql_scalar, sql, params, tables, 0, self._scope()) or 0)
 
     def all_ids(self) -> list[int]:
         if not self._pk_name or not self._db_open():
@@ -343,7 +357,8 @@ class StrataQueryBuilder:
         where_sql, w_params, w_tables = self._build_where()
         order_sql, o_params, o_tables = self._build_order()
         sql = f"SELECT main.{_quote_ident(self._pk_name)} AS _pk FROM {self._table_name} AS main{where_sql}{order_sql}"
-        rows = table_reads.read(self._db, table_reads.sql_rows, sql, [*w_params, *o_params], [*w_tables, *o_tables])
+        rows = table_reads.read(self._db, table_reads.sql_rows, sql, [*w_params, *o_params], [*w_tables, *o_tables],
+                                 self._scope())
         return [int(r["_pk"]) for r in rows if r.get("_pk") is not None]
 
     def cursor_of(self, row_dict: dict) -> tuple[Any, Any]:
@@ -400,7 +415,7 @@ class StrataQueryBuilder:
         sql = f"SELECT {select_sql} FROM {self._table_name} AS main{where_sql}{order_sql} LIMIT ?"
         all_params = [*s_params, *w_params, *ks_params, *o_params, limit]
         all_tables = [*s_tables, *w_tables, *ks_tables, *o_tables]
-        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables)
+        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables, self._scope())
         has_more = len(raw_rows) > self._page_size
         out = [self._row_to_dict(r, expr_cols) for r in raw_rows[: self._page_size]]
         return out, has_more
@@ -425,7 +440,7 @@ class StrataQueryBuilder:
         sql = f"SELECT {select_sql} FROM {self._table_name} AS main{where_sql}{order_sql} LIMIT ? OFFSET ?"
         all_params = [*s_params, *w_params, *o_params, limit, offset]
         all_tables = [*s_tables, *w_tables, *o_tables]
-        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables)
+        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables, self._scope())
         has_more = len(raw_rows) > self._page_size
         out = [self._row_to_dict(r, expr_cols) for r in raw_rows[: self._page_size]]
         return out, has_more

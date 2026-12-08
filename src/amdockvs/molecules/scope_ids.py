@@ -188,6 +188,37 @@ def _flags_signature(store) -> tuple:
     return store.state.version(), tuple(files)
 
 
+def _patched(store, cached, signature) -> dict | None:
+    """The cached flag sets moved to ``signature`` by reading only the rows the state runs written
+    since wrote (a running job's chunks); None when anything else changed (a delete, a repack, a
+    protocol, the containers): the caller rescans."""
+    (old_version, old_files), sets = cached
+    new_version, new_files = signature
+    if old_files != new_files or not set(old_version) <= set(new_version):
+        return None
+    added = set(new_version) - set(old_version)
+    runs = {run.id: run for group in store.state.groups for run in store.state.runs(group)}
+    if not added <= runs.keys():
+        return None
+    written = IdSet()
+    for identifier in added:
+        if any(flag in runs[identifier].columns for flag in FLAG_FIELDS):
+            written = written | IdSet.read(runs[identifier].ids_path)
+    if not written:
+        return sets
+    if len(written) > 500_000:
+        return None  # ponytail: a rescan (~2 s) beats a set of millions of Python ints
+    table = store.table(include_excluded=True, columns=list(FLAG_FIELDS), ids=set(written.ids().tolist()))
+    ids = table["id"].to_numpy()
+    out = {}
+    for flag in FLAG_FIELDS:
+        column = table[flag]
+        for value, mask in ((True, column), (False, pc.invert(column))):
+            hit = ids[pc.fill_null(mask, False).to_numpy(zero_copy_only=False)]
+            out[flag, value] = (sets[flag, value] - written) | IdSet.from_ids(hit)
+    return out
+
+
 def is_flag_term(key: str, value) -> bool:
     """``has_3d = True`` and the like, also as 1 / 0 (the tables filter the flags as integers)."""
     return key in FLAG_FIELDS and isinstance(value, (bool, int, float)) and value in (0, 1)
@@ -202,11 +233,11 @@ def flag_ids(project_db, name: str, value: bool) -> IdSet:
 
     store = StrataMoleculeStore(project_db)
     key = str(store.db.db_path)
-    # ponytail: any state write (a prep job's chunk) rebuilds all three by a full scan (~2 s at
-    # 3.9M); patch the sets from the written ids if a running job makes the checks lag.
     with _flags_lock:
         signature = _flags_signature(store)
         cached = _flags.get(key)
+        if cached is not None and cached[0] != signature and (sets := _patched(store, cached, signature)) is not None:
+            cached = _flags[key] = signature, sets
         if cached is None or cached[0] != signature:
             index = MoleculePageIndex.open(project_db, {})
             if index is None:

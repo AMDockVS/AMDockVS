@@ -368,3 +368,29 @@ def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, m
         assert scope_ids.count(db, spec(molecule_type__in=["protein", "small_molecule"])) == 2048
     finally:
         db.disconnect()
+
+
+def test_flag_bitsets_follow_a_running_job_by_patching_what_it_wrote(tmp_path, monkeypatch):
+    """A job's chunk writes a run: the flag bitsets patch its ids in, equal to a full rebuild."""
+    from ms_flow.core.database import ProjectStore
+
+    from amdockvs.molecules import scope_ids
+    from amdockvs.project.storage import configure_strata_storage
+
+    db = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    try:
+        configure_strata_storage(db)
+        store = StrataMoleculeStore(db)
+        store.append_records([{"name": f"mol-{i}"} for i in range(2000)])
+        store.update([{"id": 5, "has_3d": True}, {"id": 7, "has_3d": True}])
+        assert scope_ids.flag_ids(db, "has_3d", True).count() == 2
+        store.update([{"id": 7, "has_3d": False}, {"id": 1500, "has_3d": True}])
+        patch, hits = scope_ids._patched, []
+        monkeypatch.setattr(scope_ids, "_patched", lambda *a: hits.append(sets := patch(*a)) or sets)
+        patched = {value: scope_ids.flag_ids(db, "has_3d", value).ids().tolist() for value in (True, False)}
+        scope_ids._flags.clear()
+        rebuilt = {value: scope_ids.flag_ids(db, "has_3d", value).ids().tolist() for value in (True, False)}
+        assert hits and hits[0] is not None  # patched, not rebuilt
+        assert patched == rebuilt and patched[True] == [5, 1500]
+    finally:
+        db.disconnect()

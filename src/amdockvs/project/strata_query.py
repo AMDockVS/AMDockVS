@@ -326,8 +326,10 @@ def open_strata_duckdb(
     *,
     sql: str = "",
     tables: Iterable[str] = (),
+    molecule_ids: set[int] | None = None,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Open an in-memory DuckDB connection with only the referenced Strata/SQLite tables registered."""
+    """Open an in-memory DuckDB connection with only the referenced Strata/SQLite tables registered.
+    ``molecule_ids``: ``amd_molecules`` holds only these (the query's filters are a subset of them)."""
     store = resolve_project_store(project_db)
     needed = _referenced_tables(sql, tables)
     con = duckdb.connect(database=":memory:")
@@ -335,7 +337,8 @@ def open_strata_duckdb(
     try:
         for tname in sorted(needed, key=lambda name: (name == "amd_molecules", name)):  # molecules last
             if tname in STRATA_TABLES:
-                ids = _joined_molecule_ids(sql, loaded) if tname == "amd_molecules" else None
+                ids = (None if tname != "amd_molecules" else molecule_ids if molecule_ids is not None
+                       else _joined_molecule_ids(sql, loaded))
                 tbl, view_sql = _load_strata_arrow_table(store, tname, sql, ids=ids)
                 loaded.append(tbl)
                 if view_sql is not None:
@@ -363,9 +366,10 @@ def strata_query_rows(
     params: Sequence[Any] = (),
     *,
     tables: Iterable[str] = (),
+    molecule_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Run SQL against Strata Arrow tables + SQLite control tables and return dicts."""
-    with open_strata_duckdb(project_db, sql=sql, tables=tables) as con:
+    with open_strata_duckdb(project_db, sql=sql, tables=tables, molecule_ids=molecule_ids) as con:
         cur = con.execute(sql, _normalize_params(params))
         cols = [d[0] for d in (cur.description or ())]
         return [dict(zip(cols, row)) for row in cur.fetchall()]
@@ -377,9 +381,10 @@ def strata_query_scalar(
     params: Sequence[Any] = (),
     *,
     tables: Iterable[str] = (),
+    molecule_ids: set[int] | None = None,
     default: Any = None,
 ) -> Any:
-    with open_strata_duckdb(project_db, sql=sql, tables=tables) as con:
+    with open_strata_duckdb(project_db, sql=sql, tables=tables, molecule_ids=molecule_ids) as con:
         row = con.execute(sql, _normalize_params(params)).fetchone()
         return default if row is None else row[0]
 

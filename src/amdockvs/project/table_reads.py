@@ -27,16 +27,30 @@ def read(db, fn, /, *args):
     return reader(fn, *args)
 
 
-def sql_scalar(workspace, sql, params, tables, default=0):
+# A scope this small loads only its molecules into DuckDB (the receptors: a few rows of millions).
+SCOPED_ROWS = 100_000
+
+
+def _scoped_ids(project, scope):
+    """The ids of `scope` (page fields: role, usage, type) when few enough to load only them, else
+    None (the query reads the whole library). The SQL still filters them: this only narrows."""
+    if not scope or (index := _index(project, scope, (), None)) is None or index.total > SCOPED_ROWS:
+        return None
+    return set(index.ids().ids().tolist())
+
+
+def sql_scalar(workspace, sql, params, tables, default=0, scope=()):
     from amdockvs.project.strata_query import strata_query_scalar
 
-    return strata_query_scalar(workspace.project_db, sql, params, tables=tables, default=default)
+    return strata_query_scalar(workspace.project_db, sql, params, tables=tables, default=default,
+                               molecule_ids=_scoped_ids(workspace.project_db, scope))
 
 
-def sql_rows(workspace, sql, params, tables):
+def sql_rows(workspace, sql, params, tables, scope=()):
     from amdockvs.project.strata_query import strata_query_rows
 
-    return strata_query_rows(workspace.project_db, sql, params, tables=tables)
+    return strata_query_rows(workspace.project_db, sql, params, tables=tables,
+                             molecule_ids=_scoped_ids(workspace.project_db, scope))
 
 
 def payload_locations(workspace, identifiers):
