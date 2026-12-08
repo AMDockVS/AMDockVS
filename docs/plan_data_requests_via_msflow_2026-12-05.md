@@ -286,3 +286,37 @@ widgets (navigation, header, separator); `set_qss` still styles the stepper. `op
 185-251 → 60-100 ms; the stall tick of opening it (with its first paint) 103-147 ms.
 The largest tick left in the probe is the submit + the Jobs window's first build (110-270 ms,
 once, on the user's click; the same with or without the uncommitted ms_monitor work).
+
+### 2026-12-07, table filters and the Molecule Filter's Apply
+
+- State flags (`has_3d`, `has_hs`, `is_minimized`) are a cached bitset per value
+  (`scope_ids.flag_ids`). One scan builds them; they rebuild when `state.version()` or the
+  containers change. The tables filter the flags as `= 1` / `= 0`, so ints count as flags too.
+  - Flag count: 11.5 s → 1.2 s first, ~13–55 ms after.
+  - Prepare Ligands check: 3 s → 1.36 s first, 148 ms after.
+- Any other plain column filter (QuerySpec syntax, `mw__lte`) is one scan of that column in P2,
+  with progress (`table_reads.native_progress`).
+  - The ligand table keeps its rows under a "Filtering… n / total rows" strip.
+  - Results match SQL.
+
+  | Filter | Before | After |
+  |---|---|---|
+  | `formal_charge >= 1` | 18 s, empty table | 2.9 s |
+  | `mw <= 250` | — | 3.3 s |
+  | `has_3d = 1` | minutes | 1.5 s |
+
+- `has_3d = 1` used to read every empty shard. A page shorter than the page size never filled,
+  so `page()` read every shard's columns and state. It now skips shards with no row
+  (75 ms for 5 rows of 3.9M).
+- The Molecule Filter's Apply writes `progress.json` as the preview does ("Applying n / total").
+  - Its end now marks the open views stale, so the ligand table re-reads (3.79M → 923).
+  - The preview still does not mark them stale.
+- ms_components 902aeba: `refresh_preserving_view` reads its page off the GUI thread even with
+  a cursor. The 10 s freeze in `freeze_stacks.log` was the table's Refresh button.
+- ms_components 56eca42: a query that lands after its table closed no longer prints a
+  `RuntimeError`.
+- Left:
+  - Reads still on the DS P1 thread: the cofactor notice, `method_misfit_receptor_ids`,
+    `check_receptors`, `_flex_block_reason`, `has_receptors`/`has_ligands`.
+  - PyMOL `show_catalog_molecule` → `structure`.
+  - The Apply spends ~8 s at 0 % before its first batch.
