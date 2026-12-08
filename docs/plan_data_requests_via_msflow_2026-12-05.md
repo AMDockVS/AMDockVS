@@ -320,3 +320,23 @@ once, on the user's click; the same with or without the uncommitted ms_monitor w
     `check_receptors`, `_flex_block_reason`, `has_receptors`/`has_ligands`.
   - PyMOL `show_catalog_molecule` → `structure`.
   - The Apply spends ~8 s at 0 % before its first batch.
+
+## 2026-12-08: Preview & Run, checks during a job, cancel one step
+
+- Results' receptor table (a few receptors among 3.8M ligands) loaded the whole molecule table
+  into DuckDB: 16 s and 800 MB in P2. A molecule table whose role/usage/type equalities select
+  at most 100k rows now loads only those ids (`table_reads._scoped_ids`): first page 0.39 s,
+  307 MB. Entering Preview & Run: 17 s → 436 ms (left: `SmartTableView`'s first page is still
+  synchronous in infinite mode).
+- Flag bitsets (`has_3d`…) were rebuilt from a full scan after every chunk a job wrote (~2.5 s
+  per check, growing). `scope_ids._patched` now patches in the ids of the runs written since:
+  9–15 ms, equal to a rebuild (test).
+- The prep bar counts ligands (`items_*`) when the job reports them, not batches.
+- "0 prepared" while 3D runs is right: Prepare waits for the whole 3D job.
+- Cancel one step: ms_flow `Engine.cancel(job_id, keep_dependents=True)` releases the jobs
+  waiting for it, which then run on what it delivered. The Monitor's Cancel and the DS bar's
+  Cancel show a menu when something waits ("Cancel only …"). The deferred Prepare ligands
+  resolves `has_3d = True` ligands, sized for the whole scope.
+- Prepare receptors no longer waits for ligand jobs (`runtime._job_side`).
+- Left: name LIKE filters have no progress (`scope_ids.where` has no LIKE → SQL);
+  filter-as-selection / a persistent "marked" set (answer pending).
