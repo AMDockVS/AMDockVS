@@ -14,9 +14,14 @@ from amdockvs.io.formats import read_smiles_text
 
 
 def calculate_missing(project, batch, results, fields, rules, check, *, deferred_pains=None):
+    """``results``: the evaluation table (``id``, ``verdict``, ``known:<field>``); only its
+    undecided rows are calculated."""
+    from amdockvs.molecules.filtering import known_column
+
+    undecided = results.filter(pc.equal(results["verdict"], -1)).select(["id", *map(known_column, fields)])
     missing = {
-        mid: {field for field, available in zip(fields, known) if not available}
-        for mid, verdict, *known in results if verdict == -1
+        row["id"]: {field for field in fields if not row[known_column(field)]}
+        for row in undecided.to_pylist()
     }
     if not missing:
         return {}, {}

@@ -104,10 +104,10 @@ def _filter_scope(params: DescriptorJobParams):
     from ms_flow.table import all_of, col
 
     scope = MoleculeScope(filters=params.molecule_filters, source_set_id=params.molecule_set_id)
-    known = [property_available(field) for field in params.filter_properties]
-    where = scope_expr(scope, exclusion_reason_prefix=params.exclusion_reason_prefix) & ~all_of(known)
-    outputs = [col("stored_payload_id"), col("current_payload_id"), col("record"), col("format"), *known]
-    return scope, where, outputs
+    known = {f"has_{field}": property_available(field) for field in params.filter_properties}
+    where = scope_expr(scope, exclusion_reason_prefix=params.exclusion_reason_prefix) & ~all_of(known.values())
+    outputs = {name: col(name) for name in ("stored_payload_id", "current_payload_id", "record", "format")}
+    return scope, where, {**outputs, **known}
 
 
 def scope_spec(params: DescriptorJobParams) -> QuerySpec:
@@ -186,10 +186,8 @@ def _iter_descriptor_batches(project_db, params: DescriptorJobParams, places: bo
     fp_spec = {"radius": int(params.fp_radius), "nbits": int(params.fp_nbits)} if params.compute_fingerprints else None
     if params.filter_properties:
         scope, where, outputs = _filter_scope(params)
-        columns = ("id", "stored_payload_id", "current_payload_id", "record", "format",
-                   *(f"has_{field}" for field in params.filter_properties))
         batches = query_molecule_batches(project_db, scope, where, outputs, extra_columns=("record",))
-        source = (dict(zip(columns, row)) for _batch, rows in batches for row in rows)
+        source = (row for _batch, result in batches for row in result.to_pylist())
     else:
         source = strata_pages(project_db, scope_spec(params), page_size=batch_size)
     rows = with_structures(project_db, source, places=places)

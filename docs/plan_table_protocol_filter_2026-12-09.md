@@ -98,3 +98,8 @@ in ms_flow fed by `scan()` streams, never in AMDockVS. Script: /tmp/tpbench/j.py
 
   Next in this phase: rows still leave as Python tuples (`_evaluate`); outcome tables could stay Arrow.
   The PAINS bitset index (true-set per flag) comes with the declared indexes of phase 4.
+- Phase 2b (2026-12-09): evaluation results stay Arrow (`_evaluate` -> table of id + named outputs; counts with
+  `pc`, outcome tables joined by id, apply takes ids by filter). Outcome tables byte-identical to 2a.
+  Gate 1M: mixed 0.89 -> 0.68 s, n_atoms<30 0.93 -> 0.55 s (DuckDB was 1.27 / 1.41 s).
+- Mario 2026-12-09 on PAINS: the bool column stays (fast enough); phase 4 normalizes flag indexes as bitsets
+  for every such flag (a declared bool column keeps its true-set IdSet), not a PAINS special case.

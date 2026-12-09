@@ -22,24 +22,28 @@ PREPARED_SCHEMA = OUTCOME_SCHEMA.append(pa.field("graph", pa.binary()))
 
 
 def outcome_table(results, computed, deferred=None):
-    ids, verdicts, payloads, properties = [], [], [], []
-    graphs = []
-    for mid, verdict, *rest in results:
-        payload, values = computed.get(mid, (None, None))
-        graph = None
-        if deferred is not None and mid in deferred:
-            payload, graph = deferred[mid]
-            verdict = rest[-1] if rest else -2  # A row removed by the updated scope has no verdict.
-        if verdict != -1 or values is not None or graph is not None:
-            ids.append(mid)
-            verdicts.append(verdict)
-            payloads.append(payload)
-            properties.append(values)
-            if deferred is not None:
-                graphs.append(graph)
+    """The saved outcome of an evaluation table (``id``, ``verdict``, optional ``cheap``): the rows
+    that got a verdict or had properties calculated. ``computed``: ``{id: (payload, values)}``;
+    ``deferred``: ``{id: (payload, graph)}`` whose PAINS run later (their verdict is ``cheap``, -2
+    when the scope no longer holds them)."""
+    ids, verdict = results["id"], pc.cast(results["verdict"], pa.int8())
+    touched = sorted(computed.keys() | (deferred or {}).keys())
+    touched_ids = pa.array(touched, pa.int64())
+    if deferred:
+        cheap = (pc.cast(results["cheap"], pa.int8()) if "cheap" in results.column_names
+                 else pa.scalar(-2, pa.int8()))
+        verdict = pc.if_else(pc.is_in(ids, value_set=pa.array(list(deferred), pa.int64())), cheap, verdict)
+    keep = pc.or_(pc.not_equal(verdict, -1), pc.is_in(ids, value_set=touched_ids))
+    ids, verdict = ids.filter(keep), verdict.filter(keep)
+    # The few calculated rows join by id: payload, properties (and graph) are null elsewhere.
+    at = pc.index_in(ids, value_set=touched_ids)
+    payloads = [deferred[mid][0] if deferred and mid in deferred else computed[mid][0] for mid in touched]
+    properties = [computed[mid][1] if mid in computed else None for mid in touched]
+    columns = [ids, verdict, pa.array(payloads, pa.int64()).take(at), pa.array(properties, _PROPERTIES).take(at)]
     if deferred is not None:
-        return pa.Table.from_arrays([ids, verdicts, payloads, properties, graphs], schema=PREPARED_SCHEMA)
-    return pa.Table.from_arrays([ids, verdicts, payloads, properties], schema=OUTCOME_SCHEMA)
+        graphs = [deferred[mid][1] if mid in deferred else None for mid in touched]
+        return pa.Table.from_arrays([*columns, pa.array(graphs, pa.binary()).take(at)], schema=PREPARED_SCHEMA)
+    return pa.Table.from_arrays(columns, schema=OUTCOME_SCHEMA)
 
 
 def _current_payloads(batch):

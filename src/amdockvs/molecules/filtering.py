@@ -9,7 +9,7 @@ ms_flow too.
 from __future__ import annotations
 
 import operator
-from typing import Sequence
+from typing import Mapping
 
 import numpy as np
 from ms_flow.table import Expr, all_of, coalesce, col, if_else
@@ -170,14 +170,20 @@ def scope_conditions(scope, *, exclusion_reason_prefix: str = "") -> list[Strata
     return conds
 
 
+def known_column(field: str) -> str:
+    """The result column saying whether ``field`` is known."""
+    return f"known:{field}"
+
+
 def _evaluation(scope, criteria, exclusion_reason_prefix, property_fields, *, defer_pains=False):
-    """``(where, outputs)``: the rows to evaluate, and per row its verdict, whether each of
-    ``property_fields`` is known and, with ``defer_pains``, the verdict without the PAINS rules."""
+    """``(where, outputs)``: the rows to evaluate, and per row its ``verdict``, whether each of
+    ``property_fields`` is known and, with ``defer_pains``, the verdict without the PAINS rules (``cheap``)."""
     where = scope_expr(scope, exclusion_reason_prefix=exclusion_reason_prefix)
-    outputs = [as_verdict(rule_verdict(criteria)), *(property_available(name) for name in property_fields)]
+    outputs = {"verdict": as_verdict(rule_verdict(criteria)),
+               **{known_column(name): property_available(name) for name in property_fields}}
     if defer_pains:
         cheap = SmallMoleculeFilterCriteria(tuple(rule for rule in criteria.rules if rule.field != F.PAINS_MATCHES))
-        outputs.append(as_verdict(rule_verdict(cheap)))
+        outputs["cheap"] = as_verdict(rule_verdict(cheap))
     return where, outputs
 
 
@@ -212,37 +218,36 @@ def prepare_preview_scan(project_db, path, scope, criteria, *, exclusion_reason_
     from amdockvs.project.molecule_scan import prepare_scan
 
     _, where, outputs, structures = _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missing)
-    columns, options = _scan_projection(scope, (where, *outputs), structures)
+    columns, options = _scan_projection(scope, (where, *outputs.values()), structures)
     prepare_scan(project_db, path, columns, check=check, **options)
 
 
-def _evaluate(batch, where: Expr, outputs: Sequence[Expr]) -> list[tuple]:
-    """``(id, *outputs)`` per row of ``batch`` that ``where`` keeps."""
+def _evaluate(batch, where: Expr, outputs: Mapping[str, Expr]):
+    """An Arrow table: ``id`` and each output, for the rows of ``batch`` that ``where`` keeps."""
     import pyarrow as pa
 
     kept = batch.filter(where.mask(batch))
-    if not kept.num_rows:
-        return []
-    columns = [kept["id"].to_pylist()]
-    for expr in outputs:
+    columns = {"id": kept["id"]}
+    for name, expr in outputs.items():
         value = expr.evaluate(kept)
-        columns.append([value.as_py()] * kept.num_rows if isinstance(value, pa.Scalar) else value.to_pylist())
-    return list(zip(*columns))
+        columns[name] = pa.repeat(value, kept.num_rows) if isinstance(value, pa.Scalar) else value
+    return pa.table(columns)
 
 
 def query_molecule_batches(
-    project_db, scope, where: Expr, outputs: Sequence[Expr], *, extra_columns=(), selected=None,
+    project_db, scope, where: Expr, outputs: Mapping[str, Expr], *, extra_columns=(), selected=None,
     check=lambda: None, transform=None, sources=None, snapshot=None,
 ):
-    """``(batch, rows)`` per molecule batch of ``scope``: rows are ``(id, *outputs)`` for those
-    ``where`` keeps. ``transform(batch, rows)`` may return an updated batch, evaluated again."""
+    """``(batch, result)`` per molecule batch of ``scope``: ``result`` is an Arrow table of ``id``
+    and the named ``outputs`` for the rows ``where`` keeps. ``transform(batch, result)`` may return
+    an updated batch, evaluated again."""
     import json
 
     import pyarrow as pa
     import pyarrow.compute as pc
 
     from amdockvs.project.molecule_scan import molecule_scan
-    columns, scan_options = _scan_projection(scope, (where, *outputs), extra_columns)
+    columns, scan_options = _scan_projection(scope, (where, *outputs.values()), extra_columns)
     batch_shards = 8 if "record" in columns else 128
     # _molecule_batches derives Ro5 from these four columns when it is requested.
     shard_selected = None
@@ -307,6 +312,7 @@ def build_preview_part(
 ):
     """Evaluate the allotted input shards, returning the Arrow batches of one result shard."""
     import pyarrow as pa
+    import pyarrow.compute as pc
 
     from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, PREPARED_SCHEMA, outcome_table
     from amdockvs.molecules.filter_properties import calculate_missing, merge_values
@@ -331,14 +337,17 @@ def build_preview_part(
         project_db, scope, where, outputs, check=check, transform=calculate if fields else None,
         extra_columns=structures, sources=sources, snapshot=snapshot,
     ):
-        counts["scanned"] += len(result)
-        counts["matched"] += sum(row[1] == 1 for row in result)
-        counts["nonmatched"] += sum(row[1] == 0 for row in result)
+        verdicts = result["verdict"]
+        counts["scanned"] += result.num_rows
+        counts["matched"] += pc.sum(pc.equal(verdicts, 1)).as_py() or 0
+        counts["nonmatched"] += pc.sum(pc.equal(verdicts, 0)).as_py() or 0
         table = outcome_table(result, computed, deferred)
         # A descriptor rule in the scope can remove a row after its properties were computed.
-        extra = (computed.keys() | (deferred or {}).keys()) - {row[0] for row in result}
-        if extra:
-            tables.append(outcome_table(((mid, -1) for mid in sorted(extra)), computed, deferred))
+        touched = pa.array(sorted(computed.keys() | (deferred or {}).keys()), pa.int64())
+        extra = touched.filter(pc.invert(pc.is_in(touched, value_set=result["id"])))
+        if len(extra):
+            tables.append(outcome_table(pa.table({"id": extra, "verdict": pa.repeat(pa.scalar(-1, pa.int64()), len(extra))}),
+                                        computed, deferred))
         if table.num_rows:
             tables.append(table)
         visited += batch.num_rows
@@ -384,7 +393,6 @@ def apply_preview(
 ):
     """Use the approved IDs, rechecking those candidates against live state in one publication.
     ``progress(done)``: approved candidates rechecked so far, after each batch."""
-    import pyarrow as pa
     import pyarrow.compute as pc
     from ms_flow.strata import IdSet
 
@@ -405,7 +413,7 @@ def apply_preview(
                 selected=(index, approved), extra_columns=MOLECULE_STATE_SCHEMA.names, check=check,
                 transform=use_cached,
             ):
-                ids = pa.array([mid for mid, verdict in result if verdict == approved], type=pa.int64())
+                ids = result["id"].filter(pc.equal(result["verdict"], approved))
                 done += len(ids)
                 progress(done)
                 if len(ids):
