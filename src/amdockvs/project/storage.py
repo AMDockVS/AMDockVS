@@ -46,7 +46,6 @@ def configure_strata_storage(project_db) -> None:
             "complexes": "annotations/complexes",
             "ligand_activities": "annotations/activities",
             "fingerprint_records": "properties/fingerprints/index",
-            "ligand_preps": "preparation/ligands",
             "receptor_preps": "preparation/receptors",
             "screening_targets": "docking/targets",
             "docking_results": "docking/results",
@@ -224,10 +223,11 @@ def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> di
     if busy or not molecule_indexes_ready(project_db):
         return None
     MoleculeModelStore(project_db).prune_superseded()
-    from amdockvs.project.strata_store import DescriptorBlockStore, StrataMoleculeStore
+    from amdockvs.project.strata_store import DescriptorBlockStore, LigandPrepStore, StrataMoleculeStore
 
     deltas = compact_deltas(project_db)
-    for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups):
+    for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups,
+                  LigandPrepStore(project_db).groups):
         # ponytail: a fixed count of writes kept apart; a group is rewritten whole, so not after every small write.
         folded = table.repack([group for group in table.groups if table.deltas(group) > 8])
         deltas += [f"{table.name}:{group}" for group in folded]

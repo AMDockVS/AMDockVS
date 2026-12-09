@@ -73,6 +73,11 @@ def placed(reference) -> list:
     return [File(str(path)), *place]
 
 
+def placed_column(place, column: str) -> list:
+    """A `GroupedTable.places` entry as it travels (`placed`), naming the column `read_placed` reads."""
+    return [*placed(place), column]
+
+
 def with_places(project: Any, rows, id_key: str, key: str, *, kinds: bool = False, window: int = 512):
     """`rows` with `key` saying where the payload `row[id_key]` is (`placed`), not holding its
     bytes; with `kinds`, its format in `<key>_kind`. A row with no payload id passes as it is."""
@@ -98,9 +103,16 @@ def read_placed(items, key: str) -> list:
     places = {at: tuple(item[key]) for at, item in enumerate(items) if isinstance(item.get(key), (list, tuple))}
     if not places:
         return items
+    from ms_flow.core.data.groups import read_places
     from ms_flow.strata_payloads import read_references
 
-    found = read_references(places)
+    found = read_references({at: p for at, p in places.items() if len(p) != 4})
+    by_column: dict[str, dict] = {}
+    for at, place in places.items():
+        if len(place) == 4:  # (container, shard, row, column): a keyed column (`placed_column`)
+            by_column.setdefault(place[3], {})[at] = place[:3]
+    for column, these in by_column.items():
+        found.update(read_places(these, column))
     return [{**item, key: found[at]} if at in found else item for at, item in enumerate(items)]
 
 

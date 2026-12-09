@@ -71,7 +71,7 @@ def _prepared_ligand(tmp_path):
         name="lig", molecule_type="small_molecule", is_ligand=True, has_3d=True,
         stored_payload_id=current, current_payload_id=current,
     ))
-    strata_add(store, LigandPrep(molecule_id=int(ligand.id), family="ad4", payload_id=prepared))
+    strata_add(store, LigandPrep(molecule_id=int(ligand.id), family="ad4", prepared=True))
     return store, int(ligand.id), int(prepared)
 
 
@@ -161,7 +161,7 @@ def test_a_preparation_of_a_ligand_outside_the_run_is_left_alone(tmp_path):
             name="other", molecule_type="small_molecule",
             is_ligand=True, has_3d=True, stored_payload_id=stored_pid,
         ))
-        strata_add(store, LigandPrep(molecule_id=int(other.id), family="ad4", payload_id=None))
+        strata_add(store, LigandPrep(molecule_id=int(other.id), family="ad4"))
         other_id = int(other.id)
 
         _ligand_batches(store, ligand_filters={"id": ligand_id})

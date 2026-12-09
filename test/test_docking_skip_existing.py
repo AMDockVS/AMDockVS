@@ -45,7 +45,7 @@ def _project(tmp_path):
     strata_add(
         store,
         *(ReceptorPrep(receptor_molecule_id=row.id, rigid_payload_id=receptor_pid) for row in receptors),
-        *(LigandPrep(molecule_id=row.id, payload_id=ligand_pid) for row in ligands),
+        *(LigandPrep(molecule_id=row.id, prepared=True) for row in ligands),
         *(
             DockingResult(
                 receptor_molecule_id=receptors[0].id,

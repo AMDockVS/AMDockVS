@@ -392,10 +392,11 @@ FINGERPRINT_SCHEMA = pa.schema([
 RDKIT2D = "rdkit2d"
 logger = logging.getLogger(__name__)
 
-LIGAND_PREP_SCHEMA = pa.schema([
+LIGAND_FAMILIES = ("ad4",)  # the ligand preparation families (docking.preparation.profiles)
+LIGAND_PREP_SCHEMA = pa.schema([  # LigandPrepStore.table(): status only, never the bytes
     pa.field("molecule_id", pa.int64()),
     pa.field("family", pa.string()),
-    pa.field("payload_id", pa.int64()),
+    pa.field("prepared", pa.bool_()),
     pa.field("error", pa.string()),
 ])
 
@@ -2020,41 +2021,76 @@ class DescriptorBlockStore:
 # ---------------------------------------------------------------------------
 
 class LigandPrepStore:
+    """Ligand preparations keyed by molecule id: per family, a status group (`<family>_ok`,
+    `<family>_error`) and the prepared PDBQT in a group of its own (`<family>_pdbqt`), so a
+    status read never touches the bytes. The bytes live in the containers, not as payloads."""
+
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "ligand_preps",
-            schema=LIGAND_PREP_SCHEMA,
-            key=("molecule_id", "family"),
-            records_per_shard=256,
-        )
+        groups: dict[str, list] = {}
+        for family in LIGAND_FAMILIES:
+            groups[family] = [pa.field(f"{family}_ok", pa.bool_()), pa.field(f"{family}_error", pa.string())]
+            groups[f"{family}_pdbqt"] = [pa.field(f"{family}_pdbqt", pa.large_binary())]
+        # ponytail: span 1024 keeps a repacked PDBQT entry a few MB, as one ligand's read decodes it all
+        self.groups = GroupedTable(self.db, "ligand_preps", groups, folder="preparation/ligands", span=1024)
+
+    @staticmethod
+    def _family(family: Any) -> str:
+        family = str(family or "ad4")
+        if family not in LIGAND_FAMILIES:
+            raise ValueError(f"unknown ligand preparation family {family!r}")
+        return family
 
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        if not rows:
-            return 0
-        norm = [
-            {
-                "molecule_id": int(r["molecule_id"]),
-                "family": str(r.get("family") or "ad4"),
-                "payload_id": _opt_int(r.get("payload_id")),
-                "error": None if r.get("error") is None else str(r["error"]),
-            }
-            for r in rows
-        ]
-        return self.delta.upsert(norm)
+        """Rows ``{molecule_id, family, pdbqt (bytes/str, None when it failed), error}``; a
+        failure also clears the family's bytes."""
+        by_family: dict[str, list] = defaultdict(list)
+        for r in rows:
+            by_family[self._family(r.get("family"))].append(r)
+        for family, items in by_family.items():
+            ids = [int(r["molecule_id"]) for r in items]
+            pdbqt = [r.get("pdbqt") for r in items]
+            pdbqt = [p.encode() if isinstance(p, str) else p for p in pdbqt]
+            self.groups.write(family, {"id": ids, f"{family}_ok": [p is not None for p in pdbqt],
+                                       f"{family}_error": [None if r.get("error") is None else str(r["error"])
+                                                           for r in items]})
+            self.groups.write(f"{family}_pdbqt", {"id": ids, f"{family}_pdbqt": pdbqt})
+        return len(rows)
 
-    def delete(self, keys: Sequence[tuple[int, str]]) -> int:
-        return self.delta.delete([(int(m), str(f)) for m, f in keys]) if keys else 0
+    def _held(self, molecule_ids: Iterable[int], family: str) -> list[int]:
+        ids = np.array(sorted({int(m) for m in molecule_ids}), dtype=np.int64)
+        return ids[self.groups.presence(family).contains(ids)].tolist() if len(ids) else []
 
-    def delete_for_molecules(self, molecule_ids: Sequence[int], *, family: str | None = None) -> list[int]:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return []
-        rows = self.list(molecule_ids=list(mset), family=family)
-        pids = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
-        self.delete([(int(r["molecule_id"]), str(r["family"])) for r in rows])
-        return pids
+    def clear(self, molecule_ids: Iterable[int], *, family: str | None = None) -> int:
+        """Forget the preparations (status and bytes) of these molecules. How many had one."""
+        molecule_ids = list(molecule_ids)
+        n = 0
+        for fam in (LIGAND_FAMILIES if family is None else (self._family(family),)):
+            if ids := [row["molecule_id"] for row in self.list(molecule_ids=molecule_ids, family=fam)]:
+                self.groups.write(fam, {"id": ids, f"{fam}_ok": [None] * len(ids), f"{fam}_error": [None] * len(ids)})
+                self.groups.write(f"{fam}_pdbqt", {"id": ids, f"{fam}_pdbqt": [None] * len(ids)})
+                n += len(ids)
+        return n
+
+    def delete(self, molecule_ids: Iterable[int]) -> None:
+        """The molecules are gone (their ids never come back)."""
+        ids = list(molecule_ids)
+        if held := sorted({i for family in LIGAND_FAMILIES for i in self._held(ids, family)}):
+            self.groups.delete(held)
+
+    def table(self, *, molecule_ids: Sequence[int] | None = None,
+              families: Sequence[str] | None = None) -> pa.Table:
+        """``(molecule_id, family, prepared, error)``: a row per molecule and family it was prepared
+        (or failed) for."""
+        ids = None if molecule_ids is None else IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
+        parts = []
+        for family in (LIGAND_FAMILIES if families is None else [self._family(f) for f in families]):
+            t = self.groups.read([f"{family}_ok", f"{family}_error"], ids=ids)
+            t = t.filter(pc.is_valid(t[f"{family}_ok"]))
+            parts.append(pa.table({"molecule_id": t["id"], "family": pa.repeat(family, t.num_rows),
+                                   "prepared": t[f"{family}_ok"], "error": t[f"{family}_error"]},
+                                  schema=LIGAND_PREP_SCHEMA))
+        return pa.concat_tables(parts) if parts else LIGAND_PREP_SCHEMA.empty_table()
 
     def list(
         self,
@@ -2064,28 +2100,29 @@ class LigandPrepStore:
         family: str | None = None,
         families: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
         if molecule_id is not None:
-            flt["molecule_id"] = int(molecule_id)
-        elif molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if family is not None:
-            flt["family"] = str(family)
-        elif families is not None:
-            flt["family"] = list(families)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
+            molecule_ids = [molecule_id]
+        if molecule_ids is not None and not len(molecule_ids):
+            return []
+        return self.table(molecule_ids=molecule_ids,
+                          families=[family] if family is not None else families).to_pylist()
 
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+    def pdbqt(self, molecule_ids: Iterable[int], family: str = "ad4") -> dict[int, bytes]:
+        """The prepared PDBQT of each prepared molecule of ``molecule_ids``."""
+        family = self._family(family)
+        ids = IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
+        t = self.groups.read([f"{family}_pdbqt"], ids=ids)
+        return {i: b for i, b in zip(t["id"].to_pylist(), t[f"{family}_pdbqt"].to_pylist()) if b is not None}
+
+    def places(self, molecule_ids: Iterable[int], family: str = "ad4") -> dict[int, tuple]:
+        """Where each molecule's PDBQT is (`GroupedTable.places`): a worker reads it there."""
+        family = self._family(family)
+        return self.groups.places(f"{family}_pdbqt", IdSet.from_ids(sorted({int(m) for m in molecule_ids})))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> LigandPrep:
-        return LigandPrep(
-            molecule_id=int(row["molecule_id"]),
-            family=str(row["family"]),
-            payload_id=_opt_int(row.get("payload_id")),
-            error=row.get("error"),
-        )
+        return LigandPrep(molecule_id=int(row["molecule_id"]), family=str(row["family"]),
+                          prepared=bool(row.get("prepared")), error=row.get("error"))
 
 
 class ReceptorPrepStore:
@@ -2766,7 +2803,6 @@ RELATIONS = (
         ("molecule_models", "molecule_id"),
         ("molecule_representations", "molecule_id"),
         ("fingerprint_records", "molecule_id"),
-        ("ligand_preps", "molecule_id"),
         ("receptor_preps", "receptor_molecule_id"),
         ("qsar_predictions", "molecule_id"),
         ("docking_results", "receptor_molecule_id"),
@@ -2792,7 +2828,7 @@ RELATIONS = (
 # Computed from a molecule's structure: what `clear_derived` drops.
 DERIVED_COLLECTIONS = frozenset((
     "molecule_models", "molecule_representations", "fingerprint_records",
-    "ligand_preps", "receptor_preps", "qsar_predictions", "docking_results", "interaction_results",
+    "receptor_preps", "qsar_predictions", "docking_results", "interaction_results",
 ))
 
 # The payloads a store's rows own: released once the rows are gone.
@@ -2800,7 +2836,6 @@ PAYLOAD_COLUMNS = {
     "molecule_models": ("payload_id", "data_payload_id"),
     "molecule_representations": ("payload_id",),
     "fingerprint_records": ("payload_id",),
-    "ligand_preps": ("payload_id",),
     "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
     "docking_results": ("pose_payload_id", "ligand_payload_id"),
     "complexes": ("reference_receptor_payload_id", "reference_ligand_payload_id"),
@@ -2835,9 +2870,6 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
         if row.get("payload_id") is not None:
             refs.add(int(row["payload_id"]))
     for row in DescriptorBlockStore(store).list():
-        if row.get("payload_id") is not None:
-            refs.add(int(row["payload_id"]))
-    for row in LigandPrepStore(store).list():
         if row.get("payload_id") is not None:
             refs.add(int(row["payload_id"]))
     for row in ReceptorPrepStore(store).list():

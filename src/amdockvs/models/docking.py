@@ -124,21 +124,21 @@ class ReceptorPrep(SQLModel):
 
 
 class LigandPrep(SQLModel):
-    """Prepared ligand DTO backed by Strata ``ligand_preps`` DeltaCollection."""
+    """A ligand's preparation status for a family (`LigandPrepStore`; the PDBQT stays there)."""
 
     __tablename__ = TABLE_LIGAND_PREPS
 
     molecule_id: int = Field()
     family: str = Field(default="ad4")
-    payload_id: int | None = Field(default=None)
+    prepared: bool = Field(default=False)
     error: str | None = Field(default=None)
 
 
 def prep_table(role_type: str):
-    """`(model, molecule field name, prepared payload field name)` of a role's preparations."""
+    """`(model, molecule field name, field that is set when prepared)` of a role's preparations."""
     if str(role_type).strip().lower() == "receptor":
         return ReceptorPrep, "receptor_molecule_id", "rigid_payload_id"
-    return LigandPrep, "molecule_id", "payload_id"
+    return LigandPrep, "molecule_id", "prepared"
 
 
 # ---------------------------------------------------------------------------

@@ -119,9 +119,8 @@ def test_relation_subqueries_read_as_bitsets_match_duckdb(tmp_path, monkeypatch)
         strata_add(db, BindingSite(molecule_id=1, name="ok", is_active=True, **box),
                    BindingSite(molecule_id=5, name="flat", is_active=True, **{**box, "size_z": 0}),
                    BindingSite(molecule_id=6, name="off", is_active=False, **box))
-        strata_add(db, LigandPrep(molecule_id=7, family="vina", payload_id=11),
-                   LigandPrep(molecule_id=8, family="vina", error="boom"),
-                   LigandPrep(molecule_id=9, family="ad4", payload_id=12))
+        strata_add(db, LigandPrep(molecule_id=7, family="ad4", prepared=True),
+                   LigandPrep(molecule_id=8, family="ad4", error="boom"))
         strata_add(db, *(DockingRun(id=i, run_id=f"r{i}", engine=e) for i, e in ((1, "vina"), (2, "gnina"), (3, "vina"))))
         strata_add(db, *(DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=lig, docking_run_id=run,
                                              input_key=key, pose_rank=1)
@@ -129,8 +128,8 @@ def test_relation_subqueries_read_as_bitsets_match_duckdb(tmp_path, monkeypatch)
         specs = [
             QuerySpec(table="amd_ligand_activities", fields=("molecule_id",)),
             QuerySpec(table="amd_binding_sites", fields=("molecule_id",), filters={"is_active": True, **defined_box_filters()}),
-            prepared_molecules_spec(role_type="ligand", engine="vina"),
-            prepared_molecules_spec(role_type="ligand", engine="vina", is_ready=False),
+            prepared_molecules_spec(role_type="ligand", engine="ad4"),
+            prepared_molecules_spec(role_type="ligand", engine="ad4", is_ready=False),
             docked_ligands_spec(receptor_id=1, engine="vina"),
             docked_ligands_spec(receptor_id=1, engine="vina", except_run=1),
             docked_ligands_spec(receptor_id=1, engine="vina", input_keys=["a"]),

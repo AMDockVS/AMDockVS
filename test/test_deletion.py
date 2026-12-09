@@ -114,14 +114,14 @@ def _project(tmp_path):
     3 and 4 share one structure; a cached copy of every payload was opened once."""
     store = ProjectStore.open_at(tmp_path / "project.db")
     ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in
-           ("a", "a_edit", "model", "pae", "prepared", "shared", "alone", "frozen")}
+           ("a", "a_edit", "model", "pae", "shared", "alone", "frozen")}
     strata_add(
         store,
         MoleculeRecord(id=2, name="a", is_ligand=True, stored_payload_id=ids["a"], current_payload_id=ids["a_edit"]),
         MoleculeRecord(id=3, name="b", is_ligand=True, stored_payload_id=ids["shared"], current_payload_id=ids["alone"]),
         MoleculeRecord(id=4, name="c", is_ligand=True, stored_payload_id=ids["shared"], current_payload_id=ids["shared"]),
         MoleculeModel(molecule_id=2, payload_id=ids["model"], data_payload_id=ids["pae"]),
-        LigandPrep(molecule_id=2, payload_id=ids["prepared"]),
+        LigandPrep(molecule_id=2, prepared=True),
         FingerprintRecord(molecule_id=2, fp_type="morgan", fp_binary=b""),
         LigandActivity(molecule_id=2, activity_type="IC50", value=1.0),
         ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=2, purpose="redocking",
@@ -145,7 +145,7 @@ def test_clear_derived_keeps_the_compound_and_its_structure(tmp_path):
         assert LigandPrepStore(db).list() == []
         assert len(ActivityStore(db).list()) == 1   # describes the compound: stays
         for kept in (stored(), cached()):
-            assert not {"model", "pae", "prepared"} & kept          # what was computed from it went
+            assert not {"model", "pae"} & kept          # what was computed from it went
             assert {"a", "a_edit", "shared", "alone", "frozen"} <= kept  # the structure did not
     finally:
         ProjectStore.clear_cached_stores()
@@ -238,7 +238,9 @@ def test_a_failed_cascade_leaves_the_project_unchanged(tmp_path, monkeypatch):
         )
         assert after == before
         assert {p for p in tmp_path.rglob("*") if p.is_file()} - files <= {
-            p for p in tmp_path.rglob("*") if p.suffix in {".db-wal", ".db-shm"} or p.name.endswith(("-wal", "-shm"))
+            # A grouped table's writer lock stays by design (ms_flow I1): no data.
+            p for p in tmp_path.rglob("*")
+            if p.suffix in {".db-wal", ".db-shm", ".lock"} or p.name.endswith(("-wal", "-shm"))
         }
         assert delete_molecules(db, [2, 3]) == 2   # and the same call still works afterwards
     finally:

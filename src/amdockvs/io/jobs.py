@@ -59,7 +59,7 @@ IMPORT_GRAPH_HANDLER = strata_graph_handler(
         {
             "name": "ligand_preps",
             "model": LigandPrep,
-            "columns": ("molecule_id", "family", "payload_id"),
+            "columns": ("molecule_id", "family", "pdbqt"),
             "pk_field": "molecule_id",
         },
         {

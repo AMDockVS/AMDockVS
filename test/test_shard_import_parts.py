@@ -272,7 +272,7 @@ def test_an_imported_pdbqt_counts_as_prepared_and_keeps_its_file_name(make_runti
     db = rt.workspace.project_db
     (prep,) = LigandPrepStore(db).list()
     assert (prep["molecule_id"], prep["family"]) == (molecule.id, "ad4")
-    assert db.payloads.get(prep["payload_id"]) == Path(pdbqt).read_bytes()
+    assert prep["prepared"] and LigandPrepStore(db).pdbqt([molecule.id]) == {molecule.id: Path(pdbqt).read_bytes()}
     assert count_entity_rows(db, entity_kind="ligand", engine="ad4", filters={"prepared_engine": True}) == 1
 
 

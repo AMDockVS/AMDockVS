@@ -17,18 +17,19 @@ from amdockvs.core.vocab import (
 )
 
 
-def prep_row(*, role_type: str, molecule_id: int, family: str, payload_id: Any = None,
+def prep_row(*, role_type: str, molecule_id: int, family: str, prepared: Any = None,
              flex_payload_id: Any = None, binding_site_id: int = 0, error: str | None = None,
              warnings: str | None = None) -> dict[str, Any]:
-    """A `receptor_preps` or `ligand_preps` row. No `payload_id` = it failed, `error` says why.
+    """A `receptor_preps` or `ligand_preps` row. `prepared` is the prepared file: a payload for a
+    receptor, the PDBQT bytes for a ligand (`LigandPrepStore`). None = it failed, `error` says why.
     `warnings` (receptors only) is what a successful preparation could not put in the file.
     `binding_site_id` (receptors) is 0 for the plain rigid receptor, the site's id for a
     preparation that carved that site's flexible side chains out of it."""
     if role_type == "receptor":
-        return {"receptor_molecule_id": molecule_id, "family": family, "rigid_payload_id": payload_id,
+        return {"receptor_molecule_id": molecule_id, "family": family, "rigid_payload_id": prepared,
                 "flex_payload_id": flex_payload_id, "binding_site_id": int(binding_site_id or 0),
                 "error": error, "warnings": warnings}
-    return {"molecule_id": molecule_id, "family": family, "payload_id": payload_id, "error": error}
+    return {"molecule_id": molecule_id, "family": family, "pdbqt": prepared, "error": error}
 
 
 def interaction_rows(receptor_payload_id: Any, pose_payload_id: Any, interactions: list[dict]) -> list[dict[str, Any]]:

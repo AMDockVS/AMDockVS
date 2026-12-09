@@ -27,7 +27,7 @@ PREP_UPSERT = strata_graph_handler(
         {
             "name": "ligand_preps",
             "model": LigandPrep,
-            "columns": ["molecule_id", "family", "payload_id", "error"],
+            "columns": ["molecule_id", "family", "pdbqt", "error"],
             "pk_field": "molecule_id",
             "write_mode": "upsert",
             "conflict_keys": ["molecule_id", "family"],

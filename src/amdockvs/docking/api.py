@@ -247,7 +247,7 @@ class DockingAPI:
         else:
             parts = [
                 "id NOT IN (SELECT molecule_id FROM amd_ligand_preps "
-                "WHERE family = ? AND payload_id IS NOT NULL)"
+                "WHERE family = ? AND prepared)"
                 for _ in normalized_engines
             ]
         sql = parts[0] if len(parts) == 1 else " OR ".join(f"({p})" for p in parts)

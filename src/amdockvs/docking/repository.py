@@ -20,7 +20,7 @@ from amdockvs.core.constants import (
     TABLE_DOCKING_RUNS,
     TABLE_MOLECULES,
 )
-from amdockvs.core.payloads import molecule_payload_id, payload_store, with_places
+from amdockvs.core.payloads import molecule_payload_id, payload_store, placed_column, with_places
 from amdockvs.docking.preparation.state import docking_input_payload_id
 from amdockvs.binding_sites.repository import active_site, set_active
 from amdockvs.models import BindingSite, MoleculeRecord
@@ -77,22 +77,36 @@ def with_input_files(project_db, row: Mapping[str, Any], directory: str | Path) 
     }
 
 
-def with_input_bytes(project_db, rows: Iterable[Mapping[str, Any]]):
-    """Ligand rows carrying the bytes they dock with (`ligand`, None without a structure), read a
-    window at a time: what travels in the pair, so a ligand is never a file of the project."""
-    keyed = (
-        {**row, "input_payload_id": row.get("prepared_payload_id") or molecule_payload_id(row)}
-        for row in rows
-    )
-    return with_payloads(project_db, keyed, {"input_payload_id": "ligand"})
+def _ligand_inputs(project_db, rows, family: str, prepared, structures, window: int = 512):
+    """Ligand rows with `ligand` (what they dock with) from ``prepared(store, ids, family)`` for the
+    prepared ones, else ``structures(rows)`` from the structure payload; `input_payload_id` is the
+    structure payload either way (which ligand structure was docked)."""
+    from itertools import batched
+
+    store = LigandPrepStore(project_db)
+    for batch in batched(rows, window):
+        batch = [{**row, "input_payload_id": molecule_payload_id(row)} for row in batch]
+        found = prepared(store, [int(row["id"]) for row in batch], family)
+        rest = {int(row["id"]): row for row in structures([row for row in batch if int(row["id"]) not in found])}
+        yield from ({**row, "ligand": found[i]} if (i := int(row["id"])) in found else rest[i] for row in batch)
 
 
-def with_input_references(project_db, rows: Iterable[Mapping[str, Any]]):
-    """`with_input_bytes`, but `ligand` says where the bytes are (`core.payloads.with_places`): for
-    an executor that does not see this disk, where the containers travel whole and a worker reads
+def with_input_bytes(project_db, rows: Iterable[Mapping[str, Any]], family: str = "ad4"):
+    """Ligand rows carrying the bytes they dock with (`ligand`, None without a structure): the
+    family's PDBQT (`LigandPrepStore`), else the structure, read a window at a time. What travels
+    in the pair, so a ligand is never a file of the project."""
+    return _ligand_inputs(project_db, rows, family, LigandPrepStore.pdbqt,
+                          lambda rest: with_payloads(project_db, rest, {"input_payload_id": "ligand"}))
+
+
+def with_input_references(project_db, rows: Iterable[Mapping[str, Any]], family: str = "ad4"):
+    """`with_input_bytes`, but `ligand` says where the bytes are (`core.payloads.placed`): for an
+    executor that does not see this disk, where the containers travel whole and a worker reads
     its ligands there (`docking.tasks.dock_pairs`)."""
-    keyed = ({**row, "input_payload_id": row.get("prepared_payload_id") or molecule_payload_id(row)} for row in rows)
-    return with_places(project_db, keyed, "input_payload_id", "ligand")
+    return _ligand_inputs(
+        project_db, rows, family,
+        lambda store, ids, fam: {i: placed_column(place, f"{fam}_pdbqt") for i, place in store.places(ids, fam).items()},
+        lambda rest: with_places(project_db, rest, "input_payload_id", "ligand"))
 
 
 def project_db_path(project_db) -> Path:
@@ -128,7 +142,7 @@ def _augment_molecule_rows(
         return rows
     ids = sorted({int(row["id"]) for row in wanted})
     receptors = str(role_type).strip().lower() == "receptor"
-    states: dict[int, int | None] = {}  # molecule id -> the plain prepared payload
+    states: dict[int, Any] = {}  # molecule id -> the plain prepared payload (receptor) / True (ligand)
     # (molecule, site) -> (rigid, flex) of the preparation that carved that site's side chains out
     flex_preps: dict[tuple[int, int], tuple] = {}
     if receptors:
@@ -142,7 +156,7 @@ def _augment_molecule_rows(
                 states[molecule_id] = payload_id
     else:
         for prep in LigandPrepStore(project_db).list(molecule_ids=ids, family=str(engine)):
-            states[int(prep["molecule_id"])] = prep.get("payload_id")
+            states[int(prep["molecule_id"])] = True if prep.get("prepared") else None
 
     sites: dict[int, list[BindingSite]] = {}
     # Every active site: a receptor docks once per site, not once.
@@ -166,7 +180,8 @@ def _augment_molecule_rows(
         prepared_ready = prepared_id is not None
         row["prepared_engine"] = prepared_ready
         row[prepared_flag_key] = prepared_ready
-        row["prepared_payload_id"] = prepared_id
+        # A ligand's PDBQT is no payload: `with_input_bytes` reads it from the preparation container.
+        row["prepared_payload_id"] = prepared_id if receptors else None
         # One entry per active site: the box, and the inputs that site docks against (its own
         # flexible preparation when it has one, the plain rigid receptor otherwise).
         row["binding_sites"] = [

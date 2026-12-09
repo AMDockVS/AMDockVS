@@ -234,7 +234,8 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     if not ids:
         return 0
     removed = cascade_delete(project_db, MOLECULES, {"id": sorted(ids)}, only=DERIVED_COLLECTIONS)
-    DescriptorBlockStore(project_db).clear(ids)  # a GroupedTable, not a declared relation
+    DescriptorBlockStore(project_db).clear(ids)  # GroupedTables, not declared relations
+    LigandPrepStore(project_db).clear(ids)
     release(project_db, _released(removed))
     results = removed.get("docking_results")
     return 0 if results is None else results.num_rows
@@ -242,18 +243,9 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
 
 @transactional
 def clear_ligand_preparations(project_db, molecule_ids: Iterable[int]) -> int:
-    """Drop the ligands' docking preparations and release their payloads."""
+    """Drop the ligands' docking preparations (status and PDBQT). How many molecules had one."""
     ids = _ids(molecule_ids)
-    if not ids:
-        return 0
-    id_list = sorted(ids)
-    store = LigandPrepStore(project_db)
-    existing = store.list(molecule_ids=id_list)
-    if not existing:
-        return 0
-    held = store.delete_for_molecules(id_list)
-    release(project_db, held)
-    return len(existing)
+    return LigandPrepStore(project_db).clear(sorted(ids)) if ids else 0
 
 
 def discard_docking_results(project_db, molecule_ids: Iterable[int]) -> int:
@@ -322,6 +314,7 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     removed = cascade_delete(project_db, MOLECULES, {"id": id_list})
     MoleculeSetStore(project_db).remove_from_all(id_list)
     DescriptorBlockStore(project_db).delete(id_list)
+    LigandPrepStore(project_db).delete(id_list)
     mstore.delete(id_list)
     release(project_db, _ids(v for v in structures if v is not None) | _released(removed))
     candidates = _site_dirs(removed.get("binding_sites"))

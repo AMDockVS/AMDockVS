@@ -109,7 +109,9 @@ def strata_add(project_db, *items: Any) -> Any:
             for obj, rid in zip(group, ids):
                 obj.id = int(rid)
         elif cls is LigandPrep:
-            LigandPrepStore(project_db).upsert(rows)
+            # A seeded preparation that is ready carries a stand-in PDBQT.
+            LigandPrepStore(project_db).upsert([{**r, "pdbqt": b"REMARK seeded\n" if r.get("prepared") else None}
+                                                for r in rows])
         elif cls is ReceptorPrep:
             res = ReceptorPrepStore(project_db).upsert(rows)
             if isinstance(res, (list, tuple)):

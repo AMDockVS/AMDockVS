@@ -40,8 +40,12 @@ declares names and schemas.
 2. **Filter evaluation without DuckDB**: rules/scope → Expr; `query_molecule_batches` evaluates with
    `batch.filter(expr)` / `pc` on each batch; `_molecule_columns` regex and `StrataScope` leave Filter.
    Gate: same counts as today on t3 + 1M library preview time and RSS not worse.
-3. **Molecule view as an ms_flow layered source**: `_molecule_batches` composition (state overlay, role
-   overrides, marks, set members) moves to ms_flow; AMDockVS declares it. Filter stops calling the private method.
+3. **One container per data kind** (Mario 2026-12-09, replaces "molecule view as one layered source"): each kind
+   (prep per family, structures, representations, fingerprints per type, descriptors) keeps its own ms_flow
+   GroupedTable, never merged, so it is handled on its own (forcing prep drops only prep data). Bulk bytes are IPC
+   columns, not ms_payloads rows; workers read them by place (container, shard, row). Steps: 1 ms_flow
+   `places`/`read_places`; 2 ligand prep (`ligand_preps` → `preparation/ligands`, PDBQT inside); 3 structures;
+   4 representations, fingerprints, descriptors; 5 no ms_payloads in Strata mode + schema bump refusing old projects.
 4. **Indexes + order**: declared per column — value → IdSet for low-cardinality (reason, role, set), zone maps /
    sorted permutation for numeric; `top(order, n)`. Then the other `strata_query` consumers migrate one by one
    (docking results tables, results repository, qsar, diversity…); end = delete strata_query.py + duckdb dep.
@@ -69,6 +73,10 @@ Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays 
 
 - Phase 1 core: ms_flow `src/ms_flow/table.py` (Expr + scan) + `tests/test_table_expr.py` (17 pass, Arrow and
   SQLite agree row by row incl. nulls). Uncommitted on ms_flow feat/table-protocol.
+- Phases 2/2b: Filter evaluates in Arrow, PAINS flag, grouped-table appends (AMDockVS 2e3d726..206a954).
+- Phase 3 step 1: ms_flow `GroupedTable.places` + `read_places`, reads skip entries out of id range (f2bd5a9).
+- Phase 3 step 2: `LigandPrepStore` = GroupedTable per family (`ad4` status group + `ad4_pdbqt` bytes group);
+  no ms_payloads row per PDBQT; docking inputs read bytes locally or by place on workers.
 
 ## What DuckDB really does today (suite capture, 2026-12-09)
 

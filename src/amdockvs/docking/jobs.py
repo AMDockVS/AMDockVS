@@ -473,7 +473,7 @@ def iter_docking_batches(
                 protocol_hash=protocol_hash or None,
                 input_keys=input_keys.get((receptor_id, site_id), []),
             )
-        return (with_input_references if ligand_refs else with_input_bytes)(project_db, iter_entity_rows(
+        return (with_input_references if ligand_refs else with_input_bytes)(project_db, family=prep_engine, rows=iter_entity_rows(
             project_db,
             entity_kind="ligand",
             engine=prep_engine,
@@ -481,7 +481,7 @@ def iter_docking_batches(
             filters=normalized_ligand_filters,
             extra_filters=extra_filters,
             # Descriptors travel with the row: they are what feeds LLE/BEI/SEI in the worker.
-            fields=("id", "stored_payload_id", "current_payload_id", "prepared_payload_id",
+            fields=("id", "stored_payload_id", "current_payload_id",
                     "heavy_atom_count", "mw", "logp", "tpsa", "hbd", "hba"),
             order=("id",),
             batch_size=int(row_batch_size),
@@ -581,7 +581,7 @@ def iter_redocking_batches(
     directory = inputs_dir(project_db)
     molecule_rows = get_molecule_rows_by_ids(project_db, molecule_ids, engine=prep_engine)
     ligand_ids = {int(row.get("ligand_molecule_id") or 0) for row in complex_rows}
-    for row in with_input_bytes(project_db, [molecule_rows[i] for i in ligand_ids if i in molecule_rows]):
+    for row in with_input_bytes(project_db, [molecule_rows[i] for i in ligand_ids if i in molecule_rows], prep_engine):
         molecule_rows[int(row["id"])] = row
     store = payload_store(project_db)
     normalized_batch_size = max(1, int(batch_size))

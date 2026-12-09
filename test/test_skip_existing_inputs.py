@@ -29,6 +29,7 @@ from amdockvs.project.strata_store import (
     DockingResultStore,
     LigandPrepStore,
     ReceptorPrepStore,
+    StrataMoleculeStore,
 )
 
 from payload_seed import seed_payload
@@ -50,7 +51,7 @@ def _project(tmp_path):
     strata_add(
         store,
         ReceptorPrep(receptor_molecule_id=receptor.id, rigid_payload_id=receptor_pid),
-        *(LigandPrep(molecule_id=row.id, payload_id=ligand_pid) for row in ligands),
+        *(LigandPrep(molecule_id=row.id, prepared=True) for row in ligands),
         BindingSite(molecule_id=receptor.id, is_active=True, center_x=CENTER[0], center_y=CENTER[1],
                     center_z=CENTER[2], size_x=SIZE[0], size_y=SIZE[1], size_z=SIZE[2]),
     )
@@ -270,6 +271,8 @@ def test_the_result_records_the_ligand_structure_it_docked(tmp_path, monkeypatch
     _fake_engine(monkeypatch)
     store = _project(tmp_path)
     assert _dock(store, tmp_path, "r1") == N_LIGANDS
-    prepared = {int(prep["payload_id"]) for prep in LigandPrepStore(store).list()}
-    assert {row.ligand_payload_id for row in _results(store)} == prepared
+    # The structure payload, not the prepared PDBQT (that one lives in the preparation container).
+    assert {row.ligand_payload_id for row in _results(store)} == {
+        StrataMoleculeStore(store).get_record(int(prep["molecule_id"])).current_payload_id
+        for prep in LigandPrepStore(store).list()}
     store.dispose()

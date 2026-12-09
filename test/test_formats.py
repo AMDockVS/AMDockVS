@@ -104,10 +104,8 @@ def test_a_pdbqt_becomes_an_sdf_and_a_prepared_ad4_molecule():
         graph = build_import_graph_payload(rows)
         states = graph["ligand_preps"]
         assert graph["receptor_preps"] == [] and [s["family"] for s in states] == ["ad4"]
-        assert states[0]["payload_id"].data.startswith(b"REMARK")
-        # Its own copy in its own series: re-preparing must not release the original.
-        assert states[0]["payload_id"].series == "prepared"
-        assert states[0]["payload_id"] is not row["stored_payload_id"]
+        # Its own copy, as bytes for the preparation container: no payload of its own.
+        assert states[0]["pdbqt"].startswith(b"REMARK")
 
 
 def test_a_receptor_pdbqt_is_stored_as_mmcif():

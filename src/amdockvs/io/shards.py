@@ -563,16 +563,10 @@ class ShardImportWriter:
         does. Written as they commit, not held: a PDBQT library is all of them."""
         if not preps:
             return
-        from amdockvs.core.constants import SERIES_PREPARED
-        from amdockvs.core.payloads import structure_payload
-        from amdockvs.project.strata_sinks import _put_payloads
         from amdockvs.project.strata_store import LigandPrepStore
 
-        # ponytail: a replayed part stores its PDBQT again (the older payload becomes dead bytes)
-        rows = [{"molecule_id": p["molecule_id"], "family": p["family"],
-                 "payload_id": structure_payload(p["pdbqt"], "pdbqt", SERIES_PREPARED)} for p in preps]
-        _put_payloads(self._project_db, rows)
-        LigandPrepStore(self._project_db).upsert(rows)
+        LigandPrepStore(self._project_db).upsert(
+            [{"molecule_id": p["molecule_id"], "family": p["family"], "pdbqt": p["pdbqt"]} for p in preps])
 
     def handle(self, chunk_id: str, result: Any) -> None:
         self.write([result])

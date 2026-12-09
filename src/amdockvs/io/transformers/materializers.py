@@ -314,9 +314,10 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
             )
         for prep_spec in list(row.get("prep_specs") or []):
             prep_role = "receptor" if str(prep_spec.get("role_type") or role) == "receptor" else "ligand"
-            payload_key = "rigid_payload_id" if prep_role == "receptor" else "payload_id"
+            prepared = ({"rigid_payload_id": prep_spec.get("payload_id")} if prep_role == "receptor"
+                        else {"pdbqt": prep_spec.get("pdbqt")})
             preps[prep_role].append({"molecule_ref": molecule_ref, "family": str(prep_spec.get("family") or "ad4"),
-                                     payload_key: prep_spec.get("payload_id")})
+                                     **prepared})
         active_position = row.get("active_binding_site_position")
         for position, site_spec in enumerate(list(row.get("binding_site_specs") or [])):
             center = tuple(site_spec.get("center") or (None, None, None))

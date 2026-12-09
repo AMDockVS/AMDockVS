@@ -729,7 +729,7 @@ def test_tool_buttons_are_flat_and_keep_result_views_available(tmp_path, monkeyp
         project_db = runtime.workspace.project_db
         prepared = seed_payload(project_db, "REMARK\n", "pdbqt")
         ready = strata_add(project_db, MoleculeRecord(name="ready", is_ligand=True))
-        strata_add(project_db, LigandPrep(molecule_id=ready.id, payload_id=prepared))
+        strata_add(project_db, LigandPrep(molecule_id=ready.id, prepared=True))
         assert studio._unprepared_clause("ligand") is not None
         chip.clicked.emit()
         assert window.selection.get("ligand") is None and not chip.isVisible()
