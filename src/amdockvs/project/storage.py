@@ -228,8 +228,8 @@ def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> di
 
     deltas = compact_deltas(project_db)
     for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups):
-        # ponytail: a fixed run count; a group is rewritten whole, so not after every small write.
-        folded = table.repack([group for group in table.groups if len(table.runs(group)) > 8])
+        # ponytail: a fixed count of writes kept apart; a group is rewritten whole, so not after every small write.
+        folded = table.repack([group for group in table.groups if table.deltas(group) > 8])
         deltas += [f"{table.name}:{group}" for group in folded]
     report = store.check()
     released = len(report.unreferenced)

@@ -173,7 +173,7 @@ def test_idle_upkeep_compacts_delta_collections_of_many_small_writes(tmp_path):
             strata_update_molecule(store, mols[0].id, name=name)
         assert compact_if_idle(store, busy=True) is None
         assert "molecule_state:core" in compact_if_idle(store, busy=False)["deltas"]
-        assert len(StrataMoleculeStore(store).state.runs("core")) == 1
+        assert StrataMoleculeStore(store).state.deltas("core") == 0
         assert compact_if_idle(store, busy=False) is None
         assert strata_all_molecules(store)[0].name == "c"
     finally:

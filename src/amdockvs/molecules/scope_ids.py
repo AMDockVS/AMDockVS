@@ -189,21 +189,16 @@ def _flags_signature(store) -> tuple:
 
 
 def _patched(store, cached, signature) -> dict | None:
-    """The cached flag sets moved to ``signature`` by reading only the rows the state runs written
+    """The cached flag sets moved to ``signature`` by reading only the rows the state writes
     since wrote (a running job's chunks); None when anything else changed (a delete, a repack, a
     protocol, the containers): the caller rescans."""
     (old_version, old_files), sets = cached
-    new_version, new_files = signature
-    if old_files != new_files or not set(old_version) <= set(new_version):
+    _new_version, new_files = signature
+    if old_files != new_files:
         return None
-    added = set(new_version) - set(old_version)
-    runs = {run.id: run for group in store.state.groups for run in store.state.runs(group)}
-    if not added <= runs.keys():
+    written = store.state.written_since(old_version, FLAG_FIELDS)
+    if written is None:
         return None
-    written = IdSet()
-    for identifier in added:
-        if any(flag in runs[identifier].columns for flag in FLAG_FIELDS):
-            written = written | IdSet.read(runs[identifier].ids_path)
     if not written:
         return sets
     if len(written) > 500_000:
