@@ -239,6 +239,7 @@ MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("conformer_count", pa.int32()),
     *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
     pa.field("pains_matches_json", pa.string()),
+    pa.field("pains_any", pa.bool_()),
     pa.field("extra_data_json", pa.string()),
 ])
 
@@ -246,9 +247,9 @@ MOLECULE_STATE_SCHEMA = pa.schema([
 _DESCRIPTOR_NAMES = frozenset(name for name, _ in DESCRIPTOR_COLUMNS)
 STATE_GROUPS = {
     "core": [f for f in MOLECULE_STATE_SCHEMA if f.name != "id" and f.name not in _DESCRIPTOR_NAMES
-             and f.name not in ("pains_matches_json", "extra_data_json")],
+             and f.name not in ("pains_matches_json", "pains_any", "extra_data_json")],
     "descriptors": [f for f in MOLECULE_STATE_SCHEMA if f.name in _DESCRIPTOR_NAMES],
-    "pains": [MOLECULE_STATE_SCHEMA.field("pains_matches_json")],
+    "pains": [MOLECULE_STATE_SCHEMA.field("pains_matches_json"), MOLECULE_STATE_SCHEMA.field("pains_any")],
     "extras": [MOLECULE_STATE_SCHEMA.field("extra_data_json")],
 }
 STATE_GROUP_OF = {f.name: group for group, fields in STATE_GROUPS.items() for f in fields}
@@ -312,6 +313,7 @@ MOLECULE_TABLE_SCHEMA = pa.schema([
     *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
     pa.field("ro5_violations", pa.int32()),
     pa.field("pains_matches_json", pa.string()),
+    pa.field("pains_any", pa.bool_()),
     pa.field("extra_data_json", pa.string()),
     pa.field("smiles", pa.string()),
     pa.field("inchikey", pa.string()),
@@ -507,6 +509,17 @@ def _pains_to_json(value: Any) -> str | None:
     return json.dumps(list(value))
 
 
+def pains_any_column(pains_json):
+    """Whether each molecule has PAINS, from its matches JSON: null where they were never computed.
+    Filters read this flag, never the JSON."""
+    text = pc.utf8_trim_whitespace(pains_json)
+    return pc.if_else(pc.starts_with(text, "["), pc.not_equal(text, "[]"), pa.scalar(None, pa.bool_()))
+
+
+def _pains_any(pains_json: str | None) -> bool | None:
+    return pains_any_column(pa.array([pains_json], pa.string()))[0].as_py()
+
+
 def _pains_from_json(value: Any) -> list[str] | None:
     if value is None:
         return None
@@ -651,6 +664,7 @@ class StrataMoleculeStore:
                 "is_minimized": bool(rec.get("is_minimized", False)),
                 "conformer_count": int(rec.get("conformer_count") or 0),
                 "pains_matches_json": _pains_to_json(pains_val),
+                "pains_any": _pains_any(_pains_to_json(pains_val)),
                 "extra_data_json": _json_dump(extra_val, "{}"),
                 "smiles": str(rec.get("smiles") or ""),
                 "inchikey": str(rec.get("inchikey") or ""),
@@ -893,6 +907,7 @@ class StrataMoleculeStore:
                 "is_minimized": bool(merged.get("is_minimized", False)),
                 "conformer_count": int(merged.get("conformer_count") or 0),
                 "pains_matches_json": merged.get("pains_matches_json"),
+                "pains_any": _pains_any(merged.get("pains_matches_json")),
                 "extra_data_json": _json_dump(merged.get("extra_data_json"), "{}"),
             }
             for col_name_d, col_type in DESCRIPTOR_COLUMNS:
@@ -998,6 +1013,8 @@ class StrataMoleculeStore:
         marks = molecule_marks.Marks(self.db, marked) if marked else None
         if include_ro5:
             read_cols.extend(name for name in ("mw", "logp", "hbd", "hba") if name not in read_cols)
+        if "pains_any" in read_cols and "pains_matches_json" not in read_cols:
+            read_cols.append("pains_matches_json")  # rows written before the flag existed derive it
 
         if overlays is None:
             # Entity ids hide their project ids until read: those lookups need the whole state.
@@ -1134,6 +1151,8 @@ class StrataMoleculeStore:
                     keep = selected if keep is None else pc.and_(keep, selected)
                 if include_ro5:
                     data["ro5_violations"] = ro5_violations_column(data)
+                if "pains_any" in data:
+                    data["pains_any"] = pc.coalesce(data["pains_any"], pains_any_column(data["pains_matches_json"]))
                 table = pa.Table.from_arrays([data[field.name] for field in fields], schema=fields)
                 yield table if keep is None else table.filter(keep)
 

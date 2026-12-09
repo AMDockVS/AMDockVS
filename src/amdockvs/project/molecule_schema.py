@@ -73,6 +73,7 @@ MOLECULE_SCHEMA = pa.schema([
     pa.field("conformer_count", pa.int32()),
     *(pa.field(n, t) for n, t in DESCRIPTOR_COLUMNS),
     pa.field("pains_matches_json", pa.string()),
+    pa.field("pains_any", pa.bool_()),  # null: PAINS not computed
     pa.field("extra_data_json", pa.string()),
     pa.field("smiles", pa.string()),
     pa.field("inchikey", pa.string()),

@@ -1,0 +1,100 @@
+# Plan: ms_flow table protocol, Filter as first consumer (2026-12-09)
+
+Branches: AMDockVS `feat/filter-table-protocol` (from refactor/one-granular-mode + origin/main),
+ms_flow `feat/table-protocol` (from feat/workspace-request). Background: docs/revision_strata_2026-12-08.md.
+
+## Today (Filter)
+
+- `molecules/filtering.py`: rules and scope → SQL strings (`StrataScope`); projection found by regex over the
+  SQL (`strata_query._molecule_columns`); per batch, DuckDB runs
+  `SELECT id, verdict, availability... FROM amd_molecules WHERE scope` over the registered batch.
+- Batches come from `StrataMoleculeStore._molecule_batches` (private): library containers + state overlay
+  (GroupedTable / on-disk sorted overlay) + role overrides + marks + legacy entity ids + set members, with shard
+  pruning by `first_id/last_id` and bitsets (`scope_ids.narrowing`).
+- Verdict = 1 pass / 0 fail / -1 unknown: per rule `CASE WHEN known THEN pass END`, ANDed (false AND null = false).
+
+## Target API (ms_flow, domain-free)
+
+```python
+from ms_flow.table import col, lit, scan
+
+where = (col("mw") <= 500) & col("logp").is_valid()        # Expr tree
+where.columns          # {"mw", "logp"}  -> projection, no SQL regex
+where.to_arrow()       # pc.Expression   -> IPC backends (Kleene logic)
+where.to_sql()         # (sql, params)   -> sqlite backends
+verdict = all_of(rule.when(known) for ...)  # if_else(known, pass, null), and_kleene
+
+for batch in scan(source, columns, where=None, ids: IdSet | None = None, batch_rows=...):
+    ...  # RecordBatch, pruned by part id bounds / zone maps / ids before reading
+```
+
+`source` = a layered view, declared by the app: base parts (catalog files with id bounds) + keyed overlays
+(GroupedTable) + flag columns from IdSets (marks, roles, set membership). ms_flow composes it; the app only
+declares names and schemas.
+
+## Phases
+
+1. **ms_flow `table.py`**: Expr (col, lit, comparisons, &, |, ~, is_null/is_valid, isin, coalesce, if_else,
+   `.columns`, `.to_arrow()`, `.to_sql()`) + `scan()` over a minimal Source protocol (`parts()` with id
+   bounds, `read(part, columns)`). Tests: Expr ↔ Arrow ↔ SQLite give the same rows, incl. nulls.
+2. **Filter evaluation without DuckDB**: rules/scope → Expr; `query_molecule_batches` evaluates with
+   `batch.filter(expr)` / `pc` on each batch; `_molecule_columns` regex and `StrataScope` leave Filter.
+   Gate: same counts as today on t3 + 1M library preview time and RSS not worse.
+3. **Molecule view as an ms_flow layered source**: `_molecule_batches` composition (state overlay, role
+   overrides, marks, set members) moves to ms_flow; AMDockVS declares it. Filter stops calling the private method.
+4. **Indexes + order**: declared per column — value → IdSet for low-cardinality (reason, role, set), zone maps /
+   sorted permutation for numeric; `top(order, n)`. Then the other `strata_query` consumers migrate one by one
+   (docking results tables, results repository, qsar, diversity…); end = delete strata_query.py + duckdb dep.
+5. **SQLite backend** of the same protocol (`to_sql`) so `CollectionStore` modes share it.
+
+## Decisions (Mario 2026-12-09)
+
+- API approved.
+- PAINS: two pieces — a bitset flag for "has PAINS" (plus "PAINS known"), fast as marks, and an annotation
+  column with the matches. The predicate never parses JSON.
+- Expr travels to jobs pickled (plain data), no Substrait.
+
+## Engine choice, measured (1M rows, 5 numeric predicates, 1 thread)
+
+| batch rows | Arrow eager `pc` | Polars | Arrow `pc.Expression`/Acero | DuckDB register+SQL |
+|---|---|---|---|---|
+| 8 192 | **24 ms** | 54 ms | 100 ms | 286 ms |
+| 65 536 | **11 ms** | 15 ms | 48 ms | 95 ms |
+| 1 000 000 | **15 ms** | 17 ms | 57 ms | 21 ms |
+
+Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays off on whole tables
+(joins, group-by, spilling sort), which the scan does not need. Script: /tmp/tpbench/b.py.
+
+## Progress
+
+- Phase 1 core: ms_flow `src/ms_flow/table.py` (Expr + scan) + `tests/test_table_expr.py` (17 pass, Arrow and
+  SQLite agree row by row incl. nulls). Uncommitted on ms_flow feat/table-protocol.
+
+## What DuckDB really does today (suite capture, 2026-12-09)
+
+Full suite with every DuckDB `execute` logged: 1959 executions, 154 distinct SQL; 1152 are `CREATE VIEW` that
+only rename JSON columns. Each query first loads the whole referenced collections (`read_latest`). Kinds:
+
+| kind | where | Arrow / ms_flow way | measured (1M mol, 2M results) |
+|---|---|---|---|
+| semi-join `id IN (SELECT…)`, `EXISTS` | docking jobs, scope_ids, table_reads, results repo | `ids(where)` → IdSet ops | bitsets 0.1 ms vs DuckDB 33 ms |
+| lookup join (name, excluded, codes, runs) | qsar results/activities, results repo | dense-id `take` + marks bitset; codes/runs = small dicts | take 70 ms vs DuckDB 97 vs Arrow join 155 |
+| GROUP BY aggregates | results summaries, import batches, docked pairs | precompute at write (results are append-only), or group-by over `scan()` | DuckDB 46 ms vs Arrow 254 |
+| window (best pose per ligand) | list_ligand_result_summaries (2 calls) | best pose kept at write (summary shards already hold best score) | DuckDB 152 vs Arrow 459 |
+
+Conclusion: no feature needs DuckDB; it stayed because the SQLite-era SQL was ported as text. DuckDB is
+genuinely faster only for ad-hoc group-by / window over whole tables. If any remains after precomputing, it lives
+in ms_flow fed by `scan()` streams, never in AMDockVS. Script: /tmp/tpbench/j.py.
+
+- Phase 2 (2026-12-09): Filter evaluates `ms_flow.table` expressions (no DuckDB in molecules/filtering.py nor in
+  the QSAR filter-properties job); PAINS has a stored `pains_any` flag (null = not computed) in the containers
+  and the state "pains" group, derived from the JSON for rows written before it. Suite: same 2 pre-existing
+  failures. Gate on 1M ChEMBL (in-process preview, no compute), identical counts:
+
+  | criteria | old (DuckDB) | new (Arrow) |
+  |---|---|---|
+  | n_atoms<40, mw, hbd, PAINS (mostly unknown) | 1.27 s, 235 MB | 0.89 s, 214 MB |
+  | n_atoms<30 (all decided) | 1.41 s, 349 MB | 0.93 s, 327 MB |
+
+  Next in this phase: rows still leave as Python tuples (`_evaluate`); outcome tables could stay Arrow.
+  The PAINS bitset index (true-set per flag) comes with the declared indexes of phase 4.

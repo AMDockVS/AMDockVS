@@ -102,5 +102,5 @@ def test_the_db_filter_skips_rows_without_the_descriptors_a_rule_reads():
     from amdockvs.molecules.filtering import evaluable
 
     ro5 = active_small_molecule_criteria(ImportPrefilterPolicy(require_ro5=True), MoleculeType.SMALL_MOLECULE)
-    sql = " AND ".join(scope.sql for scope in evaluable(ro5))
-    assert '"logp" IS NOT NULL' in sql and '"hba" IS NOT NULL' in sql and "rotatable_bonds" not in sql
+    read = frozenset().union(*(known.columns for known in evaluable(ro5)))
+    assert {"logp", "hba"} <= read and "rotatable_bonds" not in read

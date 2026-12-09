@@ -102,6 +102,11 @@ def merge_values(batch, calculated):
             fillers.append(replacement)
         updates = pa.array(fillers, type=field.type)
         batch = batch.set_column(batch.schema.get_field_index(name), field, pc.coalesce(updates, batch[name]))
+    if changed and {"pains_any", "pains_matches_json"} <= set(batch.column_names):
+        from amdockvs.project.strata_store import pains_any_column
+
+        flag = pc.coalesce(batch["pains_any"], pains_any_column(batch["pains_matches_json"]))
+        batch = batch.set_column(batch.schema.get_field_index("pains_any"), "pains_any", flag)
     if changed and "ro5_violations" in batch.column_names:
         from amdockvs.project.strata_store import ro5_violations_column
 

@@ -32,7 +32,7 @@ from amdockvs.core.constants import (
 )
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.core.vocab import ReprType
-from amdockvs.molecules.filtering import property_available, query_molecule_batches, scope_conditions
+from amdockvs.molecules.filtering import property_available, query_molecule_batches, scope_expr
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.models import (
     DescriptorBlockRecord,
@@ -98,18 +98,16 @@ DESCRIPTOR_GRAPH_OUTPUT = strata_graph_handler(
 )
 
 
-def _filter_scope_spec(params: DescriptorJobParams) -> QuerySpec:
+def _filter_scope(params: DescriptorJobParams):
+    """``(scope, where, outputs)`` of a job that fills the filter properties its scope lacks: the
+    molecules missing any of them, with their structure and which ones they have."""
+    from ms_flow.table import all_of, col
+
     scope = MoleculeScope(filters=params.molecule_filters, source_set_id=params.molecule_set_id)
-    conditions = scope_conditions(scope, exclusion_reason_prefix=params.exclusion_reason_prefix)
-    properties = {field: property_available(field).sql for field in params.filter_properties}
-    known = " AND ".join(properties.values())
-    where = " AND ".join([*(condition.sql for condition in conditions), f"NOT ({known})"])
-    columns = ", ".join(f"({sql}) AS has_{field}" for field, sql in properties.items())
-    return QuerySpec(
-        query=f"SELECT id, stored_payload_id, current_payload_id, record, format, {columns} "
-              f"FROM {TABLE_MOLECULES} AS main WHERE {where}",
-        params=tuple(value for condition in conditions for value in condition.params),
-    )
+    known = [property_available(field) for field in params.filter_properties]
+    where = scope_expr(scope, exclusion_reason_prefix=params.exclusion_reason_prefix) & ~all_of(known)
+    outputs = [col("stored_payload_id"), col("current_payload_id"), col("record"), col("format"), *known]
+    return scope, where, outputs
 
 
 def scope_spec(params: DescriptorJobParams) -> QuerySpec:
@@ -121,7 +119,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     from disagreeing.
     """
     if params.filter_properties:
-        return _filter_scope_spec(params)
+        raise ValueError("a filter-properties scope is an expression (_filter_scope), not a QuerySpec")
     filters = dict(params.molecule_filters or {})
     limit = filters.pop("_limit", None)
 
@@ -146,7 +144,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
             table=TABLE_REPRESENTATIONS, fields=("molecule_id",), filters={"repr_type": IDENTITY_REPR[params.identity]}
         )
     elif params.only_missing and params.alerts:
-        resolved["pains_matches"] = "null"
+        resolved["pains_any__is_null"] = True
     elif params.only_missing:
         resolved["logp__is_null"] = True  # logP: the last a library import defers
 
@@ -186,16 +184,14 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
 def _iter_descriptor_batches(project_db, params: DescriptorJobParams, places: bool = False) -> Iterator[dict[str, Any]]:
     batch_size = max(1, int(params.batch_size))
     fp_spec = {"radius": int(params.fp_radius), "nbits": int(params.fp_nbits)} if params.compute_fingerprints else None
-    spec = scope_spec(params)
     if params.filter_properties:
-        scope = MoleculeScope(filters=params.molecule_filters, source_set_id=params.molecule_set_id)
-        sql, bind = spec.compile()
+        scope, where, outputs = _filter_scope(params)
         columns = ("id", "stored_payload_id", "current_payload_id", "record", "format",
                    *(f"has_{field}" for field in params.filter_properties))
-        batches = query_molecule_batches(project_db, scope, sql, bind, extra_columns=("record",))
+        batches = query_molecule_batches(project_db, scope, where, outputs, extra_columns=("record",))
         source = (dict(zip(columns, row)) for _batch, rows in batches for row in rows)
     else:
-        source = strata_pages(project_db, spec, page_size=batch_size)
+        source = strata_pages(project_db, scope_spec(params), page_size=batch_size)
     rows = with_structures(project_db, source, places=places)
     for batch in batched(rows, batch_size):
         items = []
