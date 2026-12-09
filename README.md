@@ -31,6 +31,8 @@ Valdés-Tresanco, M.S., Valdés-Tresanco, M.E., Valiente, P.A. and Moreno E.
 Vina and Autodock4**. _Biology Direct_, 2020 15, 12.
 [https://doi.org/10.1186/s13062-020-00267-2](https://doi.org/10.1186/s13062-020-00267-2)
 
+[![Citation Badge](https://img.shields.io/endpoint?color=22CDA8&url=https%3A%2F%2Fapi.juleskreuer.eu%2Fcitation-badge.php%3Fdoi%3D10.1186%2Fs13062-020-00267-2%26shield)](https://juleskreuer.eu/projects/citation-badge)
+
 <br clear="right">
 
 ## What you can do
@@ -47,11 +49,11 @@ Use the desktop interface for interactive work or the
 - **Run docking.** Use AutoDock Vina, QuickVina 2, gnina, AutoDock-GPU, or Uni-Dock
   through Docking Studio, with background job monitoring.
 - **Inspect your results.** Browse scores and poses, view complexes in PyMOL, and
-  explore protein–ligand contacts in 2D.
+  explore protein-ligand contacts in 2D.
 - **Work with activity data.** Train and evaluate QSAR models, then predict
   activities for other compounds.
 
-![Docking Studio with ranked poses and a selected protein–ligand complex in PyMOL](docs/images/AMDockVS_docking_studio_results.png)
+![Docking Studio with ranked poses and a selected protein-ligand complex in PyMOL](docs/images/AMDockVS_docking_studio_results.png)
 
 ## Get started
 
@@ -132,6 +134,33 @@ predictions, and applicability to new compounds.
 
 ![QSAR model analysis with training and test metrics and an observed-versus-predicted plot](docs/images/AMDockVS_QSAR_workflow_Analysis1.png)
 
+## Molecular artwork
+
+We thank **Dr. Francisco J. “Paco” Enguita** for sharing his molecular artwork
+with AMDockVS. A molecular biologist and artist, he leads the Laboratory of
+Genetics at the Lisbon School of Medicine, University of Lisbon. His
+illustrations draw on experimentally determined structures to show how proteins
+and small molecules interact.
+
+<p align="center">
+  <img src="src/amdockvs/ui/resources/images/1.webp" width="240" height="240" alt="A ball-and-stick model of PPSC-002 surrounded by ribbons of the BAF60A protein">
+  <br>
+  <em>BAF60A bound to PPSC-002. Illustration by Paco Enguita.</em>
+</p>
+
+**Works shared with AMDockVS**
+
+- [BAF60A (SMARCD1) bound to PPSC-002 (9PSR)](https://www.instagram.com/p/Db0sdrLiMBC/?img_index=1)
+- [Galectin-3 bound to a small-molecule inhibitor (8RRC)](https://www.instagram.com/paco.enguita/p/DFZfS0PIHsW/)
+- [SARS-CoV-2 main protease bound to bofutrelvir (8Y4E)](https://www.instagram.com/paco.enguita/p/DEkUnM-o5uX/)
+- [Flavin-dependent thymidylate synthase with FAD (8REN)](https://www.instagram.com/paco.enguita/p/DEUmoW5oPcD/)
+- [Designed apixaban-binding protein (8VFQ)](https://www.instagram.com/paco.enguita/p/DEHMPIvICMy/)
+- [Human PD-L1 bound to a small-molecule inhibitor (9ERY)](https://www.instagram.com/paco.enguita/p/C-AvD_GIYSA/?img_index=1)
+- [Mouse antibody bound to cocaine (1Q72)](https://www.instagram.com/paco.enguita/p/C7HIdlWoZjV/?img_index=3)
+
+Explore more of his work on [Instagram (@paco.enguita)](https://www.instagram.com/paco.enguita/) and [Behance](https://www.behance.net/fenguita).
+
 ## License
 
-Released under the [MIT License](https://github.com/AMDockVS/AMDockVS/blob/main/LICENSE).
+The AMDockVS software is released under the [MIT License](https://github.com/AMDockVS/AMDockVS/blob/main/LICENSE).
+The splash-screen illustrations are covered by [separate artwork terms](src/amdockvs/ui/resources/images/LICENSE.txt).
