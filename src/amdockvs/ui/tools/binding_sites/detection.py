@@ -28,13 +28,11 @@ from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.binding_sites.jobs import MISSING_STRUCTURE_HINT, missing_structure_message, p2rank_prediction_job
 from amdockvs.binding_sites.p2rank import B_FACTOR_CONSTANT, B_FACTOR_PREDICTED, B_FACTOR_VARIES
 from amdockvs.core.configuration import DEFAULT_P2RANK_PROFILE, app_config
-from amdockvs.core.payloads import molecule_payload_id, payload_store
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.widgets import help_button, set_widget_value
 from amdockvs.project.submitted import last_params, project_root, restoring
 from amdockvs.ui.tools.pymol_ribbon import (
     apply_receptor_atom_coloring,
-    fetch_structures,
     load_structure,
     set_pymol_scene_context,
 )
@@ -291,14 +289,15 @@ class BindingSitesWidget(QWidget):
             self.status_label.setText("PyMOL is not available in this session.")
             return
         focus = self._current_site() or sites[0]
-        store = payload_store(self.runtime)
+        molecules = self.runtime.molecules
         binding_sites = self.runtime.binding_sites
 
         def read() -> dict:
-            receptor_id = molecule_payload_id(binding_sites.get_receptor(int(focus.molecule_id)))
-            if not receptor_id:
+            receptor = binding_sites.get_receptor(int(focus.molecule_id))
+            data, kind = molecules.structure(receptor) if receptor is not None else (None, "")
+            if data is None:
                 raise FileNotFoundError(f"Receptor {focus.molecule_id} has no stored structure.")
-            return fetch_structures(store, {"receptor": receptor_id})
+            return {"receptor": (data, kind)}
 
         run_async(
             read,

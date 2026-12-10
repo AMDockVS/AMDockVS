@@ -1,11 +1,12 @@
 """The Build of ligand and receptor rows: each row brings its structure's bytes (`structure`, and
 its format in `structure_kind`) and the update hands the result back as a `Payload`, the
-molecule's new current structure. What was imported (`stored_payload_id`) is never touched.
+molecule's new current structure (`current_structure`). What was imported is never touched.
 """
 from __future__ import annotations
 
 import json
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -158,6 +159,7 @@ def transform_ligand_rows(
             continue
         try:
             model_rows: list[dict[str, Any]] = []
+            build = time.time_ns()  # the rows of this Build
 
             if writes_ensemble:
                 from rdkit import Chem
@@ -169,14 +171,14 @@ def transform_ligand_rows(
                     if current is None:
                         current = payload
                     model_rows.append(molecule_model_row(
-                        molecule_id=ligand_id, payload_id=payload, source=ModelSource.ETKDG,
+                        molecule_id=ligand_id, payload_id=payload, source=ModelSource.ETKDG, build=build,
                     ))
             else:
                 current = sdf_payload(result)
                 if last_name in {"generate_3d", "minimize"}:
                     model_rows.append(molecule_model_row(
                         molecule_id=ligand_id, payload_id=current,
-                        source=ModelSource.RDKIT,
+                        source=ModelSource.RDKIT, build=build,
                     ))
 
             state = {
@@ -196,7 +198,7 @@ def transform_ligand_rows(
                 "model_rows": model_rows,
             }
             if current is not None:
-                update["current_payload_id"] = current
+                update["current_structure"] = current
             updates.append(update)
         except Exception as exc:
             failed_rows.append({"entity_id": ligand_id, "error": str(exc)})
@@ -298,12 +300,12 @@ def transform_receptor_rows(
             {
                 "entity_id": receptor_id,
                 "extra_data": clean_metadata(row.get("extra_data")),
-                "current_payload_id": current,
+                "current_structure": current,
                 "state": state,
                 "model_rows": [
                     molecule_model_row(
                         molecule_id=receptor_id,
-                        payload_id=current,
+                        payload_id=current, build=time.time_ns(),
                         source={"fix": ModelSource.FIXED, "protonate": ModelSource.PROTONATED}.get(operation_name, ModelSource.MINIMIZED),
                     )
                 ],

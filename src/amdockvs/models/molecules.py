@@ -99,9 +99,9 @@ class MoleculeRecord(SQLModel, MolecularDescriptors):
     is_receptor: bool = Field(default=False)
     is_ligand: bool = Field(default=False)
 
-    # Payloads (Strata payload containers)
-    stored_payload_id: int | None = Field(default=None)
-    current_payload_id: int | None = Field(default=None)
+    # Structures (project.strata_store.StructureStore): which ones the molecule has
+    has_stored: bool = Field(default=False)
+    has_current: bool = Field(default=False)
     properties_payload_id: int | None = Field(default=None)
     # The imported structure when it is held inline (a library import): no payload behind it.
     format: str = Field(default="")
@@ -169,10 +169,8 @@ DEFERRED_INDEXES = {
     "idx_mol_role_scope": "(usage_class, is_ligand, excluded, molecule_type)",
     "idx_mol_receptor": "(usage_class) WHERE is_receptor=1",
     "idx_mol_receptor_id": "(id) WHERE is_receptor=1",  # no usage_class term
-    # PayloadStore.release/delete look a payload's referrers up by these (`col = id` implies
-    # NOT NULL, so a partial index serves it). current/properties are NULL on most rows.
-    "ix_molecules_stored_payload_id": "(stored_payload_id)",
-    "idx_mol_current_payload": "(current_payload_id) WHERE current_payload_id IS NOT NULL",
+    # PayloadStore.release/delete look a payload's referrers up by it (`col = id` implies
+    # NOT NULL, so a partial index serves it). It is NULL on most rows.
     "idx_mol_properties_payload": "(properties_payload_id) WHERE properties_payload_id IS NOT NULL",
 }
 # No query needs them: no lookup by InChIKey, `excluded` is covered by the partial indexes, a
@@ -184,6 +182,8 @@ RETIRED_INDEXES = (
     "ix_molecules_name",
     "ix_molecules_current_payload_id",
     "ix_molecules_properties_payload_id",
+    "ix_molecules_stored_payload_id",
+    "idx_mol_current_payload",
 )
 
 
@@ -263,5 +263,6 @@ class MoleculeModel(SQLModel):
     payload_id: int | None = Field(default=None)
     source: str = Field(default=ModelSource.IMPORTED)
     data_payload_id: int | None = Field(default=None)
+    build: int | None = Field(default=None)  # shared by the rows of one Build (`prune_superseded`)
 
     build_row = staticmethod(molecule_model_row)

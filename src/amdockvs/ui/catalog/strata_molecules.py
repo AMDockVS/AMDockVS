@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import copy
 from datetime import datetime
 from itertools import count
+from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QInputDialog, QMessageBox
@@ -11,7 +12,7 @@ from ms_components.ms_table import (
     AlignHint, ColumnDef, ColumnKind, FilterOperator, TableConfig, TableLoadMode, choices_from_class,
 )
 
-from amdockvs.core.payloads import molecule_payload_id
+from amdockvs.core.payloads import has_structure
 from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.io.batches import batch_field
 from amdockvs.models import MoleculeRecord
@@ -39,8 +40,6 @@ def molecule_table_config(columns, *, runtime=None, **options):
             *preview,
             ColumnDef("name", label="Name", width=220, sortable=True, filterable=True),
             *columns,
-            ColumnDef("current_payload_id", label="Current Payload", width=130, sortable=True, visible=False),
-            ColumnDef("stored_payload_id", label="Stored Payload", width=130, sortable=True, visible=False),
         ],
         load_mode=TableLoadMode.INFINITE, show_row_numbers=False, show_vertical_header=True,
         allow_row_resize=True, multi_select=True, embedded_controls=True, **options,
@@ -101,14 +100,14 @@ class _CatalogQuery(StrataQueryBuilder):
     def _attach_locations(self, rows: list[dict]) -> list[dict]:
         if self._config.column_by_field("container_id") is None:
             return rows
-        payloads = [molecule_payload_id(row["__raw__"]) for row in rows]
-        identifiers = [identifier for identifier in payloads if identifier]
-        if not identifiers:
+        held = [row["id"] for row in rows if has_structure(row["__raw__"])]
+        if not held:
             return rows
-        positions = table_reads.read(self._db, table_reads.payload_locations, identifiers)
-        for row, identifier in zip(rows, payloads):
-            if position := positions.get(identifier):
-                row["container_id"], row["shard_index"] = position
+        places = table_reads.read(self._db, table_reads.structure_places, held)
+        for row in rows:
+            if hit := places.get(row["id"]):
+                (path, shard, _row), _column, _kind = hit
+                row["container_id"], row["shard_index"] = Path(str(path)).name, shard
         return rows
 
     def _native_key(self):
@@ -296,8 +295,8 @@ class StrataMoleculeWidget(BoundTableWidget):
         if show_locations:
             position = next(i for i, column in enumerate(config.columns) if column.field == "source")
             config.columns[position:position] = [
-                ColumnDef("container_id", label="Container ID", width=120, align=AlignHint.RIGHT,
-                          kind=ColumnKind.INTEGER, sortable=False, searchable=False, filterable=False),
+                ColumnDef("container_id", label="Container", width=160,
+                          sortable=False, searchable=False, filterable=False),
                 ColumnDef("shard_index", label="Shard", width=80, align=AlignHint.RIGHT, kind=ColumnKind.INTEGER,
                           sortable=False, searchable=False, filterable=False),
             ]

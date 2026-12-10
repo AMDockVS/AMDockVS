@@ -50,7 +50,7 @@ def test_runtime_bound_2d_preview_reads_the_effective_setting(tmp_path, monkeypa
     from PySide6.QtWidgets import QApplication
 
     from amdockvs.ui.catalog.common import PREVIEW_READY, molecule_2d_preview_paint_for_runtime
-    from payload_seed import seed_payload
+    from strata_seed import seed_structure, strata_add, strata_all_molecules
 
     app = QApplication.instance() or QApplication(["amdockvs-preview-test"])
 
@@ -59,8 +59,9 @@ def test_runtime_bound_2d_preview_reads_the_effective_setting(tmp_path, monkeypa
     try:
         runtime.create_project(name="preview", folder=tmp_path / "preview", description="")
         store = runtime.workspace.project_db
-        payload_id = seed_payload(store, Chem.MolToMolBlock(Chem.MolFromSmiles("C" * 51)), kind="mol")
-        row = {"__raw__": MoleculeRecord(name="alkane", molecule_type="small_molecule", current_payload_id=payload_id)}
+        alkane = strata_add(store, MoleculeRecord(name="alkane", molecule_type="small_molecule"))
+        seed_structure(store, alkane.id, Chem.MolToMolBlock(Chem.MolFromSmiles("C" * 51)), "mol")
+        row = {"__raw__": strata_all_molecules(store)[0]}
         paint = molecule_2d_preview_paint_for_runtime(runtime)
         landed = []
         PREVIEW_READY.ready.connect(lambda: landed.append(1))

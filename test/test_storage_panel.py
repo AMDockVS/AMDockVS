@@ -78,7 +78,7 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
             seq_pid, = db.payloads.put(session, [Payload(b"MKV", "seq", "sequences")])
             session.commit()
         (molecule_id,) = StrataMoleculeStore(db).append_records(
-            [{"name": "receptor", "is_receptor": True, "stored_payload_id": payloads[0]}]
+            [{"name": "receptor", "is_receptor": True}]
         )
         MoleculeRepresentationStore(db).upsert(
             [{"molecule_id": molecule_id, "repr_type": ReprType.SEQUENCE_AA, "value": "", "payload_id": seq_pid}]

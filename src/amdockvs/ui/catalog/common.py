@@ -11,7 +11,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QWidget, QVBoxLayout
 
 from amdockvs.core.configuration import MAX_2D_PREVIEW_HEAVY_ATOMS_PATH
-from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store
+from amdockvs.core.payloads import has_structure, inline_structure
 from amdockvs.io.batches import batch_field
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.job_follower import JobFollower
@@ -128,21 +128,21 @@ class MoleculePreviews:
         if not supports_2d_depiction(row_data):
             return ""
         raw = _row_raw_object(row_data) or row_data
-        payload_id = molecule_payload_id(raw)
-        if not payload_id:  # held in the molecule row (`record`), read by id when it is not there
-            identity = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
-            data, kind = inline_structure(raw)
-            if data:
-                return self.paint_structure(("record", identity), (data, kind))
-            if identity is None:
-                return ""
-            from amdockvs.chemistry.structures import molecule_structure
+        get = raw.get if isinstance(raw, dict) else lambda key: getattr(raw, key, None)
+        identity = get("id")
+        if not has_structure(raw) and (inline := inline_structure(raw))[0]:
+            return self.paint_structure(("record", identity), inline)
+        if identity is None:
+            return ""
+        from amdockvs.chemistry.structures import molecule_structure
 
-            project = self._runtime.workspace.project_db
-            return self.paint_structure(("record", identity), lambda: molecule_structure(project, {"id": identity}))
-        return self.paint_structure(int(payload_id))
+        project = self._runtime.workspace.project_db
+        # ponytail: keyed by "has a current one": a second Build keeps the first one's drawing
+        # until the cache drops it; key by StructureStore.versions if that ever shows.
+        return self.paint_structure(("structure", identity, bool(get("has_current"))),
+                                    lambda: molecule_structure(project, raw))
 
-    def paint_structure(self, identity, structure: tuple[bytes, str] | None = None) -> str:
+    def paint_structure(self, identity, structure) -> str:
         max_heavy_atoms = self._runtime.amdock_configuration.get_value(MAX_2D_PREVIEW_HEAVY_ATOMS_PATH)
         theme = detect_preview_theme()
         key = (identity, theme, int(max_heavy_atoms))
@@ -151,11 +151,8 @@ class MoleculePreviews:
             return self._svgs[key]
         if key not in self._pending:
             self._pending.add(key)
-            store = payload_store(self._runtime) if structure is None else None
-
             def draw() -> str:
-                data, kind = (structure() if callable(structure) else structure if structure is not None else
-                              (store.get(identity), store.kinds([identity]).get(identity, "")))
+                data, kind = structure() if callable(structure) else structure
                 return _depict(data, kind, theme=theme, max_heavy_atoms=key[2])
 
             run_async(draw, lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""),

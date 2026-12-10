@@ -10,8 +10,8 @@ from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.preparation.tasks import build_operations, prepare_entities, prepare_ligands_chain
 
 from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY, batch_size_for
-from amdockvs.chemistry.structures import inline_records
-from amdockvs.core.payloads import far_from_disk, inline_structure, molecule_payload_id, payload_store, placed
+from amdockvs.chemistry.structures import with_structures
+from amdockvs.core.payloads import far_from_disk
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.docking.repository import iter_entity_rows, molecule_scope_spec
 from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
@@ -53,7 +53,7 @@ PREP_UPSERT = strata_graph_handler(
         {
             "name": "molecules",
             "model": MoleculeRecord,
-            "columns": ["id", "has_3d", "has_hs", "is_minimized", "conformer_count", "current_payload_id",
+            "columns": ["id", "has_3d", "has_hs", "is_minimized", "conformer_count", "current_structure",
                         *BASIC_DESCRIPTOR_FIELDS, "n_atoms"],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
@@ -98,7 +98,7 @@ def scope_spec(params: PreparationJobParams, *, entity_kind: str) -> QuerySpec:
         filters=unprepared_filters(
             params.ligand_filters if entity_kind == "ligand" else params.receptor_filters,
             entity_kind=entity_kind, engine=params.engine, force=bool(params.force)),
-        fields=("id", "stored_payload_id", "current_payload_id", "has_3d"),
+        fields=("id", "has_stored", "has_current", "has_3d"),
         order=("id",),
     )
 
@@ -130,7 +130,7 @@ def _rows_for_preparation(
         engine=engine,
         set_id=set_id,
         filters=unprepared_filters(filters, entity_kind=entity_kind, engine=engine, force=force),
-        fields=("id", "stored_payload_id", "current_payload_id", "has_3d", "has_hs", "prepared_payload_id"),
+        fields=("id", "has_stored", "has_current", "has_3d", "has_hs", "prepared_payload_id"),
         order=("id",),
         batch_size=batch_size,
     )
@@ -170,24 +170,9 @@ def _expand_receptor_sites(project_db, rows: list[dict[str, Any]], *, family: st
 
 
 def _with_structures(project_db, rows: list[dict[str, Any]], places: bool = False) -> list[dict[str, Any]]:
-    """Each row with the bytes it is prepared from (`structure`, `structure_kind`), read in disk
-    order; with `places`, where they are instead (`core.payloads.far_from_disk`)."""
-    for row in rows:
-        row["structure_payload_id"] = molecule_payload_id(row)
-    ids = {row["structure_payload_id"] for row in rows} - {None}
-    store = payload_store(project_db)
-    read = (lambda ids: {pid: placed(ref) for pid, ref in store.references(ids).items()}) if places else store.get_many
-    found, kinds = (read(ids), store.kinds(ids)) if ids else ({}, {})
-    inline = inline_records(project_db, [row["id"] for row in rows
-                                         if row["structure_payload_id"] is None and not row.get("record")])
-    for row in rows:
-        if row["structure_payload_id"] is None:
-            row["structure"], row["structure_kind"] = (inline_structure(row) if row.get("record")
-                                                       else inline.get(row["id"], (None, "")))
-            continue
-        row["structure"] = found.get(row["structure_payload_id"])
-        row["structure_kind"] = kinds.get(row["structure_payload_id"], "")
-    return rows
+    """Each row with the bytes it is prepared from (`structure`, `structure_kind`); with `places`,
+    where they are instead (`core.payloads.far_from_disk`)."""
+    return list(with_structures(project_db, rows, places=places))
 
 
 def _iter_preparation_batches(

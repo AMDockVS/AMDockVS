@@ -53,8 +53,10 @@ def sql_rows(workspace, sql, params, tables, scope=()):
                              molecule_ids=_scoped_ids(workspace.project_db, scope))
 
 
-def payload_locations(workspace, identifiers):
-    return workspace.project_db.payloads.locations(identifiers)
+def structure_places(workspace, molecule_ids):
+    from amdockvs.project.strata_store import StructureStore
+
+    return StructureStore(workspace.project_db).places(molecule_ids)
 
 
 # ponytail: one lock and 8 indexes; per-key locks if two tables opening at once ever waits too long.

@@ -30,6 +30,7 @@ def test_receptor_check_mark_follows_the_data_from_another_step(receptor_studio)
     wait_for_done(False)
     studio.hide()
     from amdockvs.project.strata_store import StrataMoleculeStore
+    from payload_seed import seed_payload
     from strata_seed import strata_add
 
     db = scene.runtime.workspace.project_db
@@ -39,7 +40,7 @@ def test_receptor_check_mark_follows_the_data_from_another_step(receptor_studio)
         ReceptorPrep(
             receptor_molecule_id=int(receptor.id),
             family="ad4",
-            rigid_payload_id=receptor.current_payload_id,
+            rigid_payload_id=seed_payload(db, "REMARK receptor\n", "pdbqt"),
         ),
     )
     studio.show()  # reopened on Preview & Run, without visiting Receptors

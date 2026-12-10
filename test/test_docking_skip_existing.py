@@ -15,7 +15,7 @@ from amdockvs.models.molecules import ImportBatch, MoleculeRecord
 from amdockvs.project.strata_store import DockingResultStore
 
 from payload_seed import seed_payload
-from strata_seed import strata_add, strata_update_molecule
+from strata_seed import seed_structure, strata_add, strata_update_molecule
 
 ENGINE = "vina"
 N_LIGANDS = 50
@@ -31,16 +31,19 @@ def _project(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
     proto = _protocol_hash()
     receptor_pid = seed_payload(store, "REMARK receptor\n", "pdbqt")
-    ligand_pid = seed_payload(store, "REMARK ligand\n", "pdbqt")
     receptors = [
-        MoleculeRecord(name=f"rec_{i}", is_receptor=True, has_3d=True, current_payload_id=receptor_pid)
+        MoleculeRecord(name=f"rec_{i}", is_receptor=True, has_3d=True)
         for i in range(N_RECEPTORS)
     ]
     ligands = [
-        MoleculeRecord(name=f"lig_{i}", is_ligand=True, current_payload_id=ligand_pid)
+        MoleculeRecord(name=f"lig_{i}", is_ligand=True)
         for i in range(N_LIGANDS)
     ]
     strata_add(store, *receptors, *ligands)
+    for row in receptors:
+        seed_structure(store, row.id, "REMARK receptor\n", "pdbqt")
+    for row in ligands:
+        seed_structure(store, row.id, "REMARK ligand\n", "pdbqt")
     run = docking_run_id(store, run_id="", engine=ENGINE, run_kind="screening", protocol={"hash": proto})
     strata_add(
         store,

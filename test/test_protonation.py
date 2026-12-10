@@ -28,14 +28,12 @@ def _seeded(tmp_path, original: str, current: str):
     from ms_flow.core.database.project import ProjectStore
 
     from amdockvs.models.molecules import MoleculeRecord
-    from payload_seed import seed_payload
-    from strata_seed import strata_add
+    from strata_seed import seed_structure, strata_add
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    stored = seed_payload(store, _molblock(original), "sdf")
-    now = seed_payload(store, _molblock(current), "sdf")
-    strata_add(store, MoleculeRecord(name="lig", is_ligand=True, molecule_type="small_molecule",
-                                     stored_payload_id=stored, current_payload_id=now))
+    lig = strata_add(store, MoleculeRecord(name="lig", is_ligand=True, molecule_type="small_molecule"))
+    seed_structure(store, lig.id, _molblock(original), slot="stored")
+    seed_structure(store, lig.id, _molblock(current))
     return store
 
 
@@ -43,7 +41,7 @@ def test_structure_source_selects_original_or_current(tmp_path):
     from amdockvs.chemistry.structures import mol_from_bytes, with_structures
 
     store = _seeded(tmp_path, "CC", "CCC")
-    rows = [{"id": 1, "stored_payload_id": 1, "current_payload_id": 2}]
+    rows = [{"id": 1, "has_stored": True, "has_current": True}]
 
     original, = with_structures(store, rows, original=True)
     current, = with_structures(store, rows)
@@ -70,7 +68,7 @@ def test_protonation_returns_a_new_payload_and_leaves_the_input_alone():
     )
 
     update = result["updates"][0]
-    promoted = update["current_payload_id"]
+    promoted = update["current_structure"]
     assert isinstance(promoted, Payload) and promoted.data != source
     assert source == _molblock("CCO")
     assert update["state"]["has_hs"] is True
@@ -78,15 +76,18 @@ def test_protonation_returns_a_new_payload_and_leaves_the_input_alone():
 
 
 def test_pkasso_gpu_is_requested_once_per_database_batch(tmp_path, monkeypatch):
-    from payload_seed import seed_payload
-
     from ms_flow.core.database.project import ProjectStore
+    from strata_seed import seed_structure, strata_add
+
+    from amdockvs.models.molecules import MoleculeRecord
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    structure = seed_payload(store, _molblock("CCO"), "sdf")
+    strata_add(store, [MoleculeRecord(name=f"lig{i}", is_ligand=True) for i in range(1, 6)])
+    for index in range(1, 6):
+        seed_structure(store, index, _molblock("CCO"))
 
     def _rows(_project_db, **_kwargs):
-        yield from ({"id": index, "current_payload_id": structure} for index in range(1, 6))
+        yield from ({"id": index, "has_current": True} for index in range(1, 6))
 
     # The feed reads through `iter_ligand_rows` (scope_spec + db_pages); what this test checks is
     # the chunking and the per-chunk GPU flag, so the source is swapped out, not the database.

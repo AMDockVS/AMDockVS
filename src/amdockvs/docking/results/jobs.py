@@ -17,7 +17,8 @@ from ms_flow.payloads import with_payloads
 
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.core.constants import AMDOCKVS_LOCAL_EXECUTORS
-from amdockvs.core.payloads import PAYLOAD_CACHE, molecule_payload_id, payload_file
+from amdockvs.chemistry.structures import structure_file
+from amdockvs.core.payloads import PAYLOAD_CACHE, payload_file
 from amdockvs.docking.repository import project_db_path
 from amdockvs.docking.results.repository import list_docking_result_rows
 from amdockvs.models import InteractionsResult
@@ -49,19 +50,21 @@ class DiagramJobParams(BaseModel):
 
 def _with_receptor_files(project_db, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Each row with `receptor_path`, the structure its pose was docked into (else the receptor's
-    own), written once to the project's payload cache: every pose of a receptor shares it."""
+    own), written once to the project's cache: every pose of a receptor shares it."""
     missing = {int(row["receptor_molecule_id"]) for row in rows
                if not row.get("receptor_payload_id")}
-    own: dict[int, int | None] = {}
+    own: dict[int, Any] = {}
     if missing:
         found = StrataMoleculeStore(project_db).get_many(list(missing))
-        own = {rid: molecule_payload_id(found.get(rid)) for rid in missing}
-    files: dict[int, Any] = {}
+        own = {rid: structure_file(project_db, found[rid]) for rid in missing if rid in found}
+    files: dict[Any, Any] = {}
     for row in rows:
-        payload_id = row.get("receptor_payload_id") or own.get(int(row["receptor_molecule_id"]))
-        if payload_id and payload_id not in files:
-            files[payload_id] = worker_file(payload_file(project_db, payload_id), cache=True)
-        row["receptor_path"], row["receptor_payload_id"] = files.get(payload_id, ""), payload_id
+        payload_id = row.get("receptor_payload_id")
+        key = payload_id or ("own", int(row["receptor_molecule_id"]))
+        if key not in files:
+            path = payload_file(project_db, payload_id) if payload_id else own.get(key[1])
+            files[key] = worker_file(path, cache=True) if path else ""
+        row["receptor_path"] = files[key]
     return rows
 
 

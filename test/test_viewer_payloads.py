@@ -48,7 +48,7 @@ def test_a_pose_and_its_receptor_reach_pymol_as_bytes(tmp_path, monkeypatch):
 
         def hit(pose):
             return SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=receptor,
-                                   pose_payload_id=pose, ligand_payload_id=None)
+                                   pose_payload_id=pose)
 
         def show(pose, count):
             viewer.load_hit(hit(pose), 1)
@@ -82,7 +82,7 @@ def test_a_redocked_complex_keeps_its_own_camera_not_the_last_complex_view(monke
         SimpleNamespace(pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None)))
     viewer._read = lambda wanted, then: then({k: b"x" for k, v in wanted.items() if v})
     viewer.load_hit(SimpleNamespace(run_kind="redocking", pose_payload_id=3, reference_ligand_payload_id=2,
-                                    ligand_payload_id=None, reference_receptor_payload_id=1,
+                                    reference_receptor_payload_id=1,
                                     receptor_payload_id=1), 1)
     # Every complex shares the object names, so a remembered view is another complex's camera.
     assert scenes and scenes[-1]["restore_view"] is False
@@ -102,43 +102,49 @@ def test_a_receptor_row_brings_its_active_site_box_with_it(monkeypatch):
         pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None), grid_dock=grid,
         runtime=SimpleNamespace(binding_sites=SimpleNamespace(active_site_id=lambda molecule_id: 9))))
     viewer._read = lambda wanted, then: then({k: b"x" for k, v in wanted.items() if v})
-    receptor = SimpleNamespace(id=4, is_receptor=True, is_ligand=False)
-    monkeypatch.setattr(molecular_viewer, "molecule_payload_id", lambda m: 5)
+    receptor = SimpleNamespace(id=4, is_receptor=True, is_ligand=False, has_current=True)
+    monkeypatch.setattr(molecular_viewer, "_molecule_ref", lambda runtime, m, original=False: ("molecule", m.id, original, None))
     viewer.show_molecule(receptor, "current")
     assert focused == [9]
 
 
-def test_a_structure_already_shown_is_not_read_again():
+def test_a_structure_already_shown_is_not_read_again(monkeypatch):
     """A repeat click on the same row keeps the scene; another payload under that name reloads."""
     pytest.importorskip("PySide6")
     from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
 
     cmd = _Cmd()
-    window = SimpleNamespace(pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None))
+    window = SimpleNamespace(pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None), runtime=None)
+    from amdockvs.ui.viewers import molecular_viewer
+
+    monkeypatch.setattr(molecular_viewer, "_molecule_ref", lambda runtime, m, original=False: ("molecule", m.id, original, None))
     viewer = MolecularViewerController(window)
     reads = []
     viewer._read = lambda ids, then: reads.append(ids)
-    molecule = SimpleNamespace(id=5, current_payload_id=11, stored_payload_id=10)
+    molecule = SimpleNamespace(id=5, has_current=True, has_stored=True)
 
     viewer._show_molecule(molecule, source="current", object_prefix="molecule", orient=True)
     assert len(reads) == 1  # nothing in the scene yet
     cmd.objects.append("molecule_5")
-    viewer._loaded["molecule_5"] = 11  # what the read's callback records once loaded
+    viewer._loaded["molecule_5"] = ("molecule", 5, False, None)  # what the read's callback records once loaded
     viewer._show_molecule(molecule, source="current", object_prefix="molecule", orient=True)
     assert len(reads) == 1
     viewer._show_molecule(molecule, source="stored", object_prefix="molecule", orient=True)
     assert len(reads) == 2  # same name, other structure
 
 
-def test_overlapping_catalog_reads_load_the_structure_once():
+def test_overlapping_catalog_reads_load_the_structure_once(monkeypatch):
+    from amdockvs.ui.viewers import molecular_viewer
     from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
+
+    monkeypatch.setattr(molecular_viewer, "_molecule_ref", lambda runtime, m, original=False: ("molecule", m.id, original, None))
 
     cmd = _Cmd()
     cmd.get_viewport = lambda: (400, 300)
-    viewer = MolecularViewerController(SimpleNamespace(pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None)))
+    viewer = MolecularViewerController(SimpleNamespace(pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None), runtime=None))
     pending = []
     viewer._read = lambda ids, then: pending.append(then)
-    molecule = SimpleNamespace(id=5, current_payload_id=11)
+    molecule = SimpleNamespace(id=5, has_current=True)
 
     viewer.show_molecule(molecule, "current")
     viewer.show_molecule(molecule, "current")

@@ -31,6 +31,7 @@ from sqlmodel import select
 
 from ms_flow.core.data import catalog, container
 from ms_flow.core.database import resolve_project_store
+from ms_flow.payloads import Payload, PayloadPart
 from ms_flow.strata_layout import for_project
 from ms_flow.strata import (
     SET_NULL,
@@ -229,8 +230,8 @@ MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("molecule_type", pa.string()),
     pa.field("usage_class", pa.string()),
     pa.field("import_batch_id", pa.int64()),
-    pa.field("stored_payload_id", pa.int64()),
-    pa.field("current_payload_id", pa.int64()),
+    pa.field("has_stored", pa.bool_()),
+    pa.field("has_current", pa.bool_()),
     pa.field("properties_payload_id", pa.int64()),
     pa.field("n_atoms", pa.int32()),
     pa.field("has_3d", pa.bool_()),
@@ -297,8 +298,8 @@ MOLECULE_TABLE_SCHEMA = pa.schema([
     pa.field("is_receptor", pa.bool_()),
     pa.field("is_reference", pa.bool_()),
     pa.field("format", pa.string()),
-    pa.field("stored_payload_id", pa.int64()),
-    pa.field("current_payload_id", pa.int64()),
+    pa.field("has_stored", pa.bool_()),
+    pa.field("has_current", pa.bool_()),
     pa.field("properties_payload_id", pa.int64()),
     pa.field("import_batch_id", pa.int64()),
     pa.field("source_index", pa.int64()),
@@ -327,6 +328,7 @@ MOLECULE_MODEL_SCHEMA = pa.schema([
     pa.field("payload_id", pa.int64()),
     pa.field("source", pa.string()),
     pa.field("data_payload_id", pa.int64()),
+    pa.field("build", pa.int64()),  # shared by the rows of one Build
 ])
 
 MOLECULE_REPR_SCHEMA = pa.schema([
@@ -443,7 +445,6 @@ DOCKING_RESULT_SCHEMA = pa.schema([
     pa.field("sei", pa.float64()),
     pa.field("pose_payload_id", pa.int64()),
     pa.field("receptor_payload_id", pa.int64()),
-    pa.field("ligand_payload_id", pa.int64()),
     pa.field("input_key", pa.string()),
     pa.field("error", pa.string()),
     pa.field("extra_json", pa.string()),
@@ -545,8 +546,8 @@ def _molecule_record_from_dict(row: Mapping[str, Any]) -> MoleculeRecord:
         source_index=int(row.get("source_index") or 0),
         is_receptor=bool(row.get("is_receptor", False)),
         is_ligand=bool(row.get("is_ligand", False)),
-        stored_payload_id=_opt_int(row.get("stored_payload_id")),
-        current_payload_id=_opt_int(row.get("current_payload_id")),
+        has_stored=bool(row.get("has_stored")),
+        has_current=bool(row.get("has_current")),
         properties_payload_id=_opt_int(row.get("properties_payload_id")),
         format=str(row.get("format") or ""),
         record=row.get("record") or None,
@@ -592,7 +593,7 @@ class StrataMoleculeStore:
 
     Base rows are immutable inside ``molecules:<type>`` containers with per-type shard sizing
     (small_molecule=256, peptide=64, protein=4, nucleotide=4, polymer=16). Mutable properties
-    (``current_payload_id``, descriptors, PAINS, ``extra_data``, soft-delete tombstones) live in
+    (``has_current``, descriptors, PAINS, ``extra_data``, soft-delete tombstones) live in
     the ``molecule_state`` GroupedTable (`STATE_GROUPS`); exclusions and sets are id bitsets.
     Per-molecule role overrides live in ``ms_flow.strata.set_role_overrides`` with O(1)
     container-level ``role_mask`` pruning.
@@ -654,8 +655,8 @@ class StrataMoleculeStore:
                 "role_mask": mask,
                 "format": str(rec.get("format") or ""),
                 "record": bytes(raw or b""),
-                "stored_payload_id": _opt_int(rec.get("stored_payload_id")),
-                "current_payload_id": _opt_int(rec.get("current_payload_id")),
+                "has_stored": rec.get("stored_structure") is not None,
+                "has_current": rec.get("current_structure") is not None,
                 "properties_payload_id": _opt_int(rec.get("properties_payload_id")),
                 "import_batch_id": batch_val,
                 "source_index": int(rec.get("source_index") or 0),
@@ -675,6 +676,9 @@ class StrataMoleculeStore:
                 row[col_name_d] = _opt_float(val) if pa.types.is_floating(col_type) else _opt_int(val)
             rows.append(row)
 
+        for slot in STRUCTURE_SLOTS:
+            StructureStore(self.db).write(slot, {mid: rec[f"{slot}_structure"] for rec, mid in zip(records, seq_ids)
+                                                 if rec.get(f"{slot}_structure") is not None})
         entity_ids = self._commit_part(rows, mtype=mtype, col_name=col_name, ver=ver, folder=folder,
                                        shard_size=shard_size, union_mask=union_mask,
                                        scope=int(import_batch_id) if import_batch_id else None)
@@ -854,7 +858,7 @@ class StrataMoleculeStore:
             return self._update(patches)
 
     def _update(self, patches: Sequence[Mapping[str, Any]]) -> int:
-        patches = self._route_marks(patches)
+        patches = self._route_structures(self._route_marks(patches))
         target_ids = {int(p["id"]) for p in patches if p.get("id") is not None}
         if not target_ids:
             return 0
@@ -899,8 +903,8 @@ class StrataMoleculeStore:
                 "molecule_type": str(merged.get("molecule_type") or MoleculeType.UNKNOWN),
                 "usage_class": str(merged.get("usage_class") or MoleculeUsageClass.GENERAL),
                 "import_batch_id": _opt_int(merged.get("import_batch_id")),
-                "stored_payload_id": _opt_int(merged.get("stored_payload_id")),
-                "current_payload_id": _opt_int(merged.get("current_payload_id")),
+                "has_stored": bool(merged.get("has_stored")),
+                "has_current": bool(merged.get("has_current")),
                 "properties_payload_id": _opt_int(merged.get("properties_payload_id")),
                 "n_atoms": int(merged.get("n_atoms") or 0),
                 "has_3d": bool(merged.get("has_3d", False)),
@@ -924,6 +928,26 @@ class StrataMoleculeStore:
         for group, rows in upserts.items():  # a whole group per row: its columns replace the base together
             self.state.write(group, pa.Table.from_pylist(rows, schema=self.state.schema_of(group)))
         return len(current_done)
+
+    def _route_structures(self, patches: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        """Patches whose ``<slot>_structure`` (bytes, or None to clear) went to the `StructureStore`,
+        left with the ``has_<slot>`` flag the molecule row keeps."""
+        writes: dict[str, dict[int, Any]] = defaultdict(dict)
+        out = []
+        for patch in patches:
+            keys = [slot for slot in STRUCTURE_SLOTS if f"{slot}_structure" in patch]
+            if not keys or patch.get("id") is None:
+                out.append(patch)
+                continue
+            patch = dict(patch)
+            for slot in keys:
+                value = patch.pop(f"{slot}_structure")
+                writes[slot][int(patch["id"])] = value
+                patch[f"has_{slot}"] = value is not None
+            out.append(patch)
+        for slot, structures in writes.items():
+            StructureStore(self.db).write(slot, structures)
+        return out
 
     def _route_marks(self, patches: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
         """Patches without ``excluded``/``exclusion_reason``/``in_set``: an exclusion becomes a cut
@@ -1314,35 +1338,26 @@ class MoleculeModelStore:
                 "payload_id": _opt_int(r.get("payload_id")),
                 "source": str(r.get("source") or ModelSource.IMPORTED),
                 "data_payload_id": _opt_int(r.get("data_payload_id")),
+                "build": _opt_int(r.get("build")),
             })
         self.delta.upsert(norm)
         return ids
 
     def prune_superseded(self) -> int:
         """Delete the Build rows a later Build replaced; returns how many. A molecule keeps its
-        original (imported, predicted, NMR) rows and its latest Build: the rows from the one its
-        current structure came from on (an ETKDG ensemble is one Build, current = its first
-        conformer). Their payloads then go with the next Repair, unless a docking result or a
-        complex still holds them. Run when idle: one read of the collection, not one per Build."""
-        rows = self.delta.read_latest(columns=["id", "molecule_id", "payload_id", "source"])
-        rows = rows.filter(pc.is_in(rows["source"], pa.array(sorted(ModelSource.BUILT))))
-        counts = rows.group_by("molecule_id").aggregate([("id", "count")])
-        twice = counts.filter(pc.greater(counts["id_count"], 1))["molecule_id"]
-        if not len(twice):
-            return 0
-        rows = rows.filter(pc.is_in(rows["molecule_id"], twice)).to_pylist()
-        current = {
-            int(r["id"]): r.get("current_payload_id")
-            for batch in StrataMoleculeStore(self.db)._molecule_batches(
-                include_excluded=True, ids={int(m) for m in twice.to_pylist()}, columns=("id", "current_payload_id"))
-            for r in batch.to_pylist()
-        }
-        anchor: dict[int, int] = {}
+        original (imported, predicted, NMR) rows and the rows of its latest Build (an ETKDG ensemble
+        is one Build: its rows share a `build` token). Their payloads then go with the next Repair,
+        unless a docking result or a complex still holds them. Run when idle: one read of the
+        collection, not one per Build."""
+        rows = self.delta.read_latest(columns=["id", "molecule_id", "source", "build"])
+        rows = rows.filter(pc.is_in(rows["source"], pa.array(sorted(ModelSource.BUILT)))).to_pylist()
+        latest: dict[int, int] = {}
         for r in rows:
-            if r["payload_id"] is not None and r["payload_id"] == current.get(r["molecule_id"]):
-                anchor[r["molecule_id"]] = min(r["id"], anchor.get(r["molecule_id"], r["id"]))
-        # ponytail: no anchor (current is the original again) = left alone, nothing says which Build is stale
-        stale = [r["id"] for r in rows if r["id"] < anchor.get(r["molecule_id"], -1)]
+            build = r["build"] if r["build"] is not None else r["id"]
+            latest[r["molecule_id"]] = max(build, latest.get(r["molecule_id"], build))
+        stale = [r["id"] for r in rows if (r["build"] if r["build"] is not None else r["id"]) < latest[r["molecule_id"]]]
+        if not stale:
+            return 0
         with self.db.publish():
             return self.delete(stale)
 
@@ -2020,6 +2035,87 @@ class DescriptorBlockStore:
 # LigandPrepStore, ReceptorPrepStore, ScreeningTargetStore
 # ---------------------------------------------------------------------------
 
+STRUCTURE_SLOTS = ("current", "stored")  # what a molecule is now, else what was imported
+
+
+class StructureStore:
+    """Molecule structures keyed by molecule id, outside the molecule containers: ``stored`` (what
+    was imported, when it is not the library's inline ``record``) and ``current`` (what a Build or
+    an edit made of it), each its bytes and format. The latest write wins; the molecule rows say
+    which a molecule has (``has_stored``, ``has_current``)."""
+
+    def __init__(self, project_db):
+        self.db = resolve_project_store(project_db)
+        self.groups = GroupedTable(
+            self.db, "molecule_structures",
+            {slot: [pa.field(slot, pa.large_binary()), pa.field(f"{slot}_kind", pa.string())] for slot in STRUCTURE_SLOTS},
+            folder="molecules/structures", span=1024)
+
+    def write(self, slot: str, structures: Mapping[int, Any]) -> None:
+        """``{molecule id: Payload | (bytes, kind) | None}`` as the ``slot`` structure; None clears it."""
+        if not structures:
+            return
+        ids = sorted(int(i) for i in structures)
+        pairs = [_structure_pair(structures[i]) for i in ids]
+        self.groups.write(slot, {"id": ids, slot: [p[0] for p in pairs], f"{slot}_kind": [p[1] for p in pairs]})
+
+    def read(self, molecule_ids: Iterable[int], slot: str | None = None) -> dict[int, tuple[bytes, str]]:
+        """``{id: (bytes, kind)}``: the ``slot`` structure, or (no slot) the current one, else the stored one."""
+        want = sorted({int(m) for m in molecule_ids})
+        out: dict[int, tuple[bytes, str]] = {}
+        for name in ((slot,) if slot else STRUCTURE_SLOTS):
+            rest = [i for i in want if i not in out]
+            if not rest:
+                break
+            t = self.groups.read([name, f"{name}_kind"], ids=IdSet.from_ids(rest))
+            for i, data, kind in zip(t["id"].to_pylist(), t[name].to_pylist(), t[f"{name}_kind"].to_pylist()):
+                if data is not None:
+                    out[i] = (data, kind or "")
+        return out
+
+    def places(self, molecule_ids: Iterable[int], slot: str | None = None) -> dict[int, tuple[tuple, str, str]]:
+        """``{id: (place, column, kind)}`` of what `read` would return, for a worker that reads the
+        container itself (`GroupedTable.places`, `core.payloads.placed_column`)."""
+        want = sorted({int(m) for m in molecule_ids})
+        out: dict[int, tuple[tuple, str, str]] = {}
+        for name in ((slot,) if slot else STRUCTURE_SLOTS):
+            rest = [i for i in want if i not in out]
+            if not rest:
+                break
+            ids = IdSet.from_ids(rest)
+            kinds = self.groups.read([f"{name}_kind"], ids=ids)
+            kinds = dict(zip(kinds["id"].to_pylist(), kinds[f"{name}_kind"].to_pylist()))
+            for i, place in self.groups.places(name, ids).items():
+                if kinds.get(i) is not None:
+                    out[i] = (place, name, kinds[i])
+        return out
+
+    def versions(self, molecule_ids: Iterable[int]) -> dict[int, int]:
+        """``{id: number}`` naming where the structure `read` returns was written: a later write
+        (or a repack) changes it, so a value calculated from the structure can say which it saw."""
+        import hashlib
+
+        return {i: int.from_bytes(hashlib.blake2b(repr(place).encode(), digest_size=8).digest(), "big", signed=True)
+                for i, (place, _, _) in self.places(molecule_ids).items()}
+
+    def delete(self, molecule_ids: Iterable[int]) -> None:
+        ids = np.array(sorted({int(m) for m in molecule_ids}), dtype=np.int64)
+        held = sorted({int(i) for slot in STRUCTURE_SLOTS for i in ids[self.groups.presence(slot).contains(ids)]})
+        if held:
+            self.groups.delete(held)
+
+
+def _structure_pair(value: Any) -> tuple[bytes | None, str | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, Payload):  # a worker's payload arrives compressed: its raw bytes
+        return value.raw(), str(value.kind or "")
+    if isinstance(value, PayloadPart):
+        return bytes(value.data), str(value.group.kind or "")
+    data, kind = value
+    return (data.encode() if isinstance(data, str) else bytes(data)), str(kind or "").lstrip(".").lower()
+
+
 class LigandPrepStore:
     """Ligand preparations keyed by molecule id: per family, a status group (`<family>_ok`,
     `<family>_error`) and the prepared PDBQT in a group of its own (`<family>_pdbqt`), so a
@@ -2331,7 +2427,6 @@ class DockingResultStore:
                 "sei": _opt_float(r.get("sei")),
                 "pose_payload_id": _opt_int(r.get("pose_payload_id")),
                 "receptor_payload_id": _opt_int(r.get("receptor_payload_id")),
-                "ligand_payload_id": _opt_int(r.get("ligand_payload_id")),
                 "input_key": str(r.get("input_key") or ""),
                 "error": None if r.get("error") is None else str(r["error"]),
                 "extra_json": None if extra_val is None else _json_dump(extra_val, "null"),
@@ -2410,7 +2505,6 @@ class DockingResultStore:
             sei=_opt_float(row.get("sei")),
             pose_payload_id=_opt_int(row.get("pose_payload_id")),
             receptor_payload_id=_opt_int(row.get("receptor_payload_id")),
-            ligand_payload_id=_opt_int(row.get("ligand_payload_id")),
             input_key=str(row.get("input_key") or ""),
             error=row.get("error"),
             extra=_json_load(row.get("extra_json"), None),
@@ -2837,7 +2931,7 @@ PAYLOAD_COLUMNS = {
     "molecule_representations": ("payload_id",),
     "fingerprint_records": ("payload_id",),
     "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
-    "docking_results": ("pose_payload_id", "ligand_payload_id"),
+    "docking_results": ("pose_payload_id",),
     "complexes": ("reference_receptor_payload_id", "reference_ligand_payload_id"),
 }
 
@@ -2849,7 +2943,7 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
         if conn.exec_driver_sql("SELECT 1 FROM ms_payloads LIMIT 1").first() is None:
             return set()
     refs: set[int] = set()
-    columns = ("stored_payload_id", "current_payload_id", "properties_payload_id")
+    columns = ("properties_payload_id",)
     for table in StrataMoleculeStore(store)._molecule_batches(include_excluded=True, columns=columns,
                                                               derive_ro5=False):
         # Arrow, not a dict per row: most rows share one payload per shard.
@@ -2877,7 +2971,7 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
             if row.get(k) is not None:
                 refs.add(int(row[k]))
     for row in DockingResultStore(store).list():
-        for k in ("pose_payload_id", "receptor_payload_id", "ligand_payload_id"):
+        for k in ("pose_payload_id", "receptor_payload_id"):
             if row.get(k) is not None:
                 refs.add(int(row[k]))
     for row in InteractionStore(store).list():

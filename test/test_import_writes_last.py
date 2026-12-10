@@ -60,7 +60,7 @@ def test_fragments_are_listed_not_written_and_the_row_carries_its_payloads(tmp_p
     fragments = row["extra_data"]["fragmentation"]["components"]
     assert len(fragments) == 2 and all(set(f) == {"fragment_index", "role", "smiles"} for f in fragments)
     assert "current_path" not in row and "stored_path" not in row
-    assert isinstance(row["stored_payload_id"], Payload) and row["stored_payload_id"].kind == "sdf"
-    assert isinstance(row["current_payload_id"], Payload) and row["current_payload_id"].kind == "sdf"
+    assert isinstance(row["stored_structure"], Payload) and row["stored_structure"].kind == "sdf"
+    assert isinstance(row["current_structure"], Payload) and row["current_structure"].kind == "sdf"
     assert not list((tmp_path / "data").rglob("*.sdf"))
     assert row["canonical_smiles"] is None and row["inchikey"] is None  # a library row: identity on demand

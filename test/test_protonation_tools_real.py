@@ -171,7 +171,7 @@ def test_a_receptor_protonation_method_runs_for_real_on_a_stored_receptor(method
         params={"method": method, "tool_command": command, "ph": 7.0},
     )
 
-    atoms, hydrogens, no_element = _pdb_counts(update["current_payload_id"].data.decode())
+    atoms, hydrogens, no_element = _pdb_counts(update["current_structure"].data.decode())
     assert hydrogens > heavy // 2, f"{method} added {hydrogens} hydrogens to {heavy} heavy atoms"
     assert atoms >= heavy + hydrogens - 10, f"{method} returned {atoms} atoms for {heavy} heavy ones"
     assert no_element == 0, f"{method} wrote {no_element} atoms with no element column"
@@ -191,7 +191,7 @@ def test_the_openmm_protein_tools_run_for_real_as_the_app_chains_them():
         [update] = transform_receptor_rows(
             operation=operation, rows=[{"id": 1, "structure": data, "structure_kind": kind}], params=params,
         )
-        return update["current_payload_id"].data.decode()
+        return update["current_structure"].data.decode()
 
     fixed = run("fix", _stored_receptor(), "cif")
     atoms, _hydrogens, no_element = _pdb_counts(fixed)

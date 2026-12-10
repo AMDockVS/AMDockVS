@@ -76,10 +76,9 @@ def test_only_the_pairs_docked_again_lose_their_older_rows(tmp_path):
         assert delete_docking_results(store, [by_hand]) == 1
         assert contacts() == stored() == cached() == [name for name in left if name != "qvina"]
 
-        # a pose that is also a molecule's structure (a promoted hit) outlives its result
-        strata_add(store, MoleculeRecord(name="hit", is_ligand=True, stored_payload_id=pose["protocol"]))
+        # a promoted hit holds a copy of its pose (`StructureStore`), so the pose goes with its result
         doomed = [result_id for result_id, name in results.items() if name == "protocol"]
         assert delete_docking_results(store, doomed) == 1
-        assert "protocol" in stored() and "protocol" in cached()
+        assert "protocol" not in stored() and "protocol" not in cached()
     finally:
         store.dispose()

@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping
 
-from amdockvs.core.payloads import molecule_payload_id
 
 
 def _decode_metadata(raw_metadata: str | None) -> dict[str, Any]:
@@ -27,10 +26,10 @@ def _encode_metadata(metadata: Mapping[str, Any] | None) -> str:
 
 
 def docking_input_payload_id(row: Mapping[str, Any]) -> int:
-    """What an engine docks: the prepared input, else the structure itself."""
-    payload_id = row.get("prepared_payload_id") or molecule_payload_id(row)
+    """What an engine docks of a receptor: its prepared input (a PDBQT import is one too)."""
+    payload_id = row.get("prepared_payload_id")
     if not payload_id:
-        raise ValueError(f"Molecule {row.get('id')} has no structure to dock.")
+        raise ValueError(f"Receptor {row.get('id')} is not prepared for docking.")
     return int(payload_id)
 
 

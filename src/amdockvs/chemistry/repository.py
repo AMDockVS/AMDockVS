@@ -12,7 +12,7 @@ from amdockvs.project.strata_store import MoleculeRepresentationStore
 
 
 _ROW_FIELDS = (
-    "id", "stored_payload_id", "current_payload_id", "extra_data", "has_3d",
+    "id", "has_stored", "has_current", "extra_data", "has_3d",
 )
 
 
@@ -28,7 +28,7 @@ def scope_spec(
     limit = scope_filters.pop("_limit", None)
     scope_filters.setdefault("excluded", False)
     resolved_filters: dict[str, Any] = (
-        {"stored_payload_id__is_not_null": True} if require_structure else {}
+        {"has_stored": True} if require_structure else {}
     )
     if "molecule_type" not in scope_filters:
         resolved_filters[role_flag] = True

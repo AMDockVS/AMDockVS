@@ -42,31 +42,31 @@ def _sdf_row(tmp_path, smiles: str) -> dict:
 
 def test_an_input_equal_to_the_current_form_is_one_payload_object(tmp_path):
     row = _sdf_row(tmp_path, "CCO")
-    assert row["current_payload_id"] is None  # NULL = the stored form
+    assert row["current_structure"] is None  # NULL = the stored form
     models = build_import_graph_payload([row])["molecule_models"]
-    assert models[0]["payload_id"] is row["stored_payload_id"]
+    assert models[0]["payload_id"] is row["stored_structure"]
 
 
 def test_a_changed_current_form_keeps_the_original_apart(tmp_path):
     row = _sdf_row(tmp_path, "CCO.[Na+]")
-    assert row["stored_payload_id"] is not row["current_payload_id"]
-    assert b"Na" in row["stored_payload_id"].data and b"Na" not in row["current_payload_id"].data
+    assert row["stored_structure"] is not row["current_structure"]
+    assert b"Na" in row["stored_structure"].data and b"Na" not in row["current_structure"].data
 
 
 def test_a_smiles_import_keeps_the_smiles_as_the_original(tmp_path):
     batch = _batch(tmp_path, "l.smi", "smiles", [{"source_index": 0, "raw": "CCO ethanol"}])
     batch["input_config"] = {}
     row = materialize_import_batch(batch)[0]
-    assert row["stored_payload_id"].kind == "smi" and row["stored_payload_id"].data == b"CCO"
-    assert row["current_payload_id"] is None  # D6: no coordinates, no second form
+    assert row["stored_structure"].kind == "smi" and row["stored_structure"].data == b"CCO"
+    assert row["current_structure"] is None  # D6: no coordinates, no second form
 
 
 def test_a_culled_smiles_keeps_its_current_form_as_smiles(tmp_path):
     batch = _batch(tmp_path, "l.smi", "smiles", [{"source_index": 0, "raw": "CCO.[Na+] salt"}])
     batch["input_config"] = {}
     row = materialize_import_batch(batch)[0]
-    assert row["stored_payload_id"].data == b"CCO.[Na+]"
-    assert row["current_payload_id"].kind == "smi" and row["current_payload_id"].data == b"CCO"
+    assert row["stored_structure"].data == b"CCO.[Na+]"
+    assert row["current_structure"].kind == "smi" and row["current_structure"].data == b"CCO"
 
 
 def test_a_receptor_import_lands_in_the_receptors_and_references_series(tmp_path):
@@ -87,17 +87,17 @@ def test_a_receptor_import_lands_in_the_receptors_and_references_series(tmp_path
     )
     receptor, ligand = list(_materialize_structure_rows(batch=batch, entries=[]))
 
-    assert receptor["stored_payload_id"].series == receptor["current_payload_id"].series == "receptors"
-    assert receptor["stored_payload_id"].data == source.read_bytes()  # the input as-is
-    assert ligand["current_payload_id"] is None
-    assert ligand["stored_payload_id"].series == "molecules"
+    assert receptor["stored_structure"].series == receptor["current_structure"].series == "receptors"
+    assert receptor["stored_structure"].data == source.read_bytes()  # the input as-is
+    assert ligand["current_structure"] is None
+    assert ligand["stored_structure"].series == "molecules"
     spec = ligand["complex_spec"]
     assert spec["reference_receptor_payload_id"].series == spec["reference_ligand_payload_id"].series == "references"
     graph = build_import_graph_payload([receptor, ligand])
     assert graph["complexes"][0]["reference_ligand_payload_id"] is spec["reference_ligand_payload_id"]
 
 
-def test_persisted_equal_forms_store_no_current_id(tmp_path):
+def test_persisted_equal_forms_store_no_current_structure(tmp_path):
     from amdockvs.project.storage import configure_strata_storage
     from strata_seed import strata_all_molecules
 
@@ -107,14 +107,14 @@ def test_persisted_equal_forms_store_no_current_id(tmp_path):
         configure_strata_storage(store)
         IMPORT_GRAPH_OUTPUT({}, {"project_db": store}).write([graph])
         (molecule,) = strata_all_molecules(store)
-        assert molecule.stored_payload_id is not None and molecule.current_payload_id is None
+        assert molecule.has_stored and not molecule.has_current
     finally:
         ProjectStore.clear_cached_stores()
 
 
 def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monkeypatch):
     from amdockvs.project.storage import configure_strata_storage
-    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore
+    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore, StructureStore
 
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
     configure_strata_storage(store)
@@ -139,8 +139,7 @@ def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monk
         (molecule,) = list(StrataMoleculeStore(store).iter_records())
         (model,) = MoleculeModelStore(store).list()
         assert model["molecule_id"] == molecule.id
-        assert model["payload_id"] == molecule.stored_payload_id
-        assert store.payloads.get(model["payload_id"])
+        assert store.payloads.get(model["payload_id"]) == StructureStore(store).read([molecule.id], "stored")[molecule.id][0]
     finally:
         store.disconnect()
 
@@ -164,7 +163,7 @@ def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
             raise OSError("unreadable collection")
 
         with monkeypatch.context() as fault:
-            fault.setattr(StrataMoleculeStore, "iter_molecules", unreadable)
+            fault.setattr(StrataMoleculeStore, "_molecule_batches", unreadable)
             with pytest.raises(OSError, match="unreadable collection"):
                 store.payloads.check()
             report.unreferenced.append(pid)  # a stale diagnosis must also be safe

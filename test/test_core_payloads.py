@@ -1,45 +1,57 @@
-"""Structures go in as Strata payloads and come back with their format across project reopens."""
+"""Molecule structures live in their own container (`StructureStore`) and come back with their
+format across project reopens."""
 import sqlite3
 
-from ms_flow.core.database.project import ProjectStore
-
-from amdockvs.core.payloads import molecule_payload_id, read_structure
+from amdockvs.chemistry.structures import molecule_structure
 from amdockvs.models.molecules import MoleculeRecord
-from amdockvs.project.storage import configure_strata_storage
-from payload_seed import seed_payload
-from strata_seed import strata_add, strata_all_molecules
+from amdockvs.project.strata_store import StructureStore
+from strata_seed import seed_structure, strata_add, strata_all_molecules
+
+SDF = "mol\n\n\nM  END\n$$$$\n"
 
 
-def test_a_molecule_reads_back_its_current_structure_and_format(tmp_path):
-    store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
-    try:
-        configure_strata_storage(store)
-        stored = seed_payload(store, "CCO\n", "smi")
-        current = seed_payload(store, "mol\n\n\nM  END\n$$$$\n", ".SDF")
-        strata_add(
-            store,
-            MoleculeRecord(name="lig", stored_payload_id=stored, current_payload_id=current),
-            MoleculeRecord(name="raw", stored_payload_id=stored),
-        )
-        rows = strata_all_molecules(store)
-        assert [molecule_payload_id(r) for r in rows] == [current, stored]
-        assert read_structure(store, current) == ("mol\n\n\nM  END\n$$$$\n", "sdf")
-        assert read_structure(store, stored) == ("CCO\n", "smi")
-    finally:
-        ProjectStore.clear_cached_stores()
-
-
-def test_strata_project_stores_structures_as_payloads_without_molecule_path_table(tmp_path, monkeypatch):
+def test_structure_store_writes_reads_versions_and_deletes(tmp_path, monkeypatch):
     from amdockvs.runtime import AMDockVSRuntime
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     runtime = AMDockVSRuntime()
     try:
-        summary = runtime.create_project(name="strata-payloads", folder=tmp_path / "proj")
+        runtime.create_project(name="structures", folder=tmp_path / "proj")
         db = runtime.workspace.project_db
-        stored = seed_payload(db, "CCO\n", "smi")
-        current = seed_payload(db, "mol\n\n\nM  END\n$$$$\n", ".SDF")
-        strata_add(db, MoleculeRecord(name="lig", stored_payload_id=stored, current_payload_id=current))
+        lig, raw = strata_add(db, MoleculeRecord(name="lig"), MoleculeRecord(name="raw"))
+        seed_structure(db, lig.id, "CCO\n", "smi", slot="stored")
+        seed_structure(db, lig.id, SDF, "sdf")
+        seed_structure(db, raw.id, "CCO\n", "smi", slot="stored")
+        lig, raw = strata_all_molecules(db)
+        assert (lig.has_stored, lig.has_current, raw.has_stored, raw.has_current) == (True, True, True, False)
+        assert molecule_structure(db, lig) == (SDF.encode(), "sdf")
+        assert molecule_structure(db, lig, original=True) == (b"CCO\n", "smi")
+        assert molecule_structure(db, raw) == (b"CCO\n", "smi")
+
+        store = StructureStore(db)
+        before = store.versions([lig.id, raw.id])
+        assert set(before) == {lig.id, raw.id}
+        seed_structure(db, lig.id, SDF.replace("mol", "edited"), "sdf")
+        after = store.versions([lig.id, raw.id])
+        assert after[lig.id] != before[lig.id] and after[raw.id] == before[raw.id]
+
+        store.delete([raw.id])
+        assert raw.id not in store.read([raw.id]) and raw.id not in store.versions([raw.id])
+    finally:
+        runtime.shutdown()
+
+
+def test_structures_survive_a_reopen_without_a_molecule_path_table(tmp_path, monkeypatch):
+    from amdockvs.runtime import AMDockVSRuntime
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    runtime = AMDockVSRuntime()
+    try:
+        summary = runtime.create_project(name="strata-structures", folder=tmp_path / "proj")
+        db = runtime.workspace.project_db
+        lig = strata_add(db, MoleculeRecord(name="lig"))
+        seed_structure(db, lig.id, "CCO\n", "smi", slot="stored")
+        seed_structure(db, lig.id, SDF, "sdf")
         db_path = db.db_path
         runtime.close_project()
 
@@ -51,10 +63,8 @@ def test_strata_project_stores_structures_as_payloads_without_molecule_path_tabl
 
         runtime.open_project(summary.id)
         reopened = runtime.workspace.project_db
-        rows = strata_all_molecules(reopened)
-        assert len(rows) == 1
-        assert molecule_payload_id(rows[0]) == current
-        assert read_structure(reopened, current) == ("mol\n\n\nM  END\n$$$$\n", "sdf")
-        assert read_structure(reopened, stored) == ("CCO\n", "smi")
+        (row,) = strata_all_molecules(reopened)
+        assert molecule_structure(reopened, row) == (SDF.encode(), "sdf")
+        assert molecule_structure(reopened, row, original=True) == (b"CCO\n", "smi")
     finally:
         runtime.shutdown()

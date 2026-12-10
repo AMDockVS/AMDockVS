@@ -13,7 +13,7 @@ from ms_components.ms_pymol import clear_scene, frame, is_additive, prepare_scen
 from ms_components.ms_table import TableInteraction
 from ms_components.ms_table.table_model import COLUMN_DEF_ROLE
 
-from amdockvs.core.payloads import molecule_payload_id, payload_store
+from amdockvs.core.payloads import has_structure, payload_store
 from amdockvs.project.summaries import DockingHitSummary
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.tools.pymol_ribbon import (
@@ -48,6 +48,37 @@ def _swaps_pose(table) -> bool:
     prop = getattr(table, "property", None)
     return bool(prop(SWAPS_POSE)) if callable(prop) else False
 
+
+
+def _molecule_ref(runtime, molecule, *, original: bool = False):
+    """A molecule's structure as `_read` takes it: ("molecule", id, original, version), the
+    version saying which write it is (`StructureStore.versions`), so an edit or a Build reloads.
+    None for one whose structure is its inline record (read by `molecules.structure`)."""
+    if molecule is None or getattr(molecule, "id", None) is None or not has_structure(molecule):
+        return None
+    mid = int(molecule.id)
+    original = bool(original and getattr(molecule, "has_stored", False))  # none kept: its working form
+    return "molecule", mid, original, runtime.molecules.structure_version(mid)
+
+
+def _pose_ref(hit):
+    """A hit's pose, else its ligand as it was given (a failed docking has no pose)."""
+    return hit.pose_payload_id or ("molecule", hit.ligand_id, False, None)
+
+
+def _fetch(runtime, refs: dict) -> dict:
+    """{name: (bytes, kind)} of `refs`: payload ids, or molecules (`_molecule_ref`), read whichever
+    form they hold. Blocking: off the GUI thread."""
+    payloads = {name: int(ref) for name, ref in refs.items() if not isinstance(ref, tuple)}
+    found = fetch_structures(payload_store(runtime), payloads) if payloads else {}
+    for name, ref in refs.items():
+        if isinstance(ref, tuple) and ref[1] is not None:
+            # Both flags: the read falls back to the inline record when the store holds nothing.
+            data, kind = runtime.molecules.structure({"id": ref[1], "has_stored": True, "has_current": True},
+                                                     original=ref[2])
+            if data is not None:
+                found[name] = (data, kind)
+    return found
 
 class MolecularViewerController(QObject):
     catalog_molecule_shown = Signal(object)
@@ -142,15 +173,16 @@ class MolecularViewerController(QObject):
                 _log.warning("PyMOL could not clear its scene: %s", error)
 
     def _read(self, wanted: dict, then) -> None:
-        """`then({name: (bytes, kind)})` for the payload ids in `wanted` that are set."""
-        ids = {name: int(payload_id) for name, payload_id in wanted.items() if payload_id}
-        if not ids:
+        """`then({name: (bytes, kind)})` for what `wanted` names and is set: payload ids, or
+        molecules (`_molecule_ref`)."""
+        refs = {name: ref for name, ref in wanted.items() if ref}
+        if not refs:
             if not is_additive(self.w.pymol_dock):
                 self._request += 1
             then({})
             return
-        store = payload_store(self.w.runtime)
-        self._later(lambda: fetch_structures(store, ids), then)
+        runtime = self.w.runtime
+        self._later(lambda: _fetch(runtime, refs), then)
 
     # -- grid box ------------------------------------------------------------------
 
@@ -187,12 +219,13 @@ class MolecularViewerController(QObject):
         self.w.aux.show_catalog_selection_details("receptor", receptor)
         if self.w.pymol_dock is None:  # headless / PyMOL failed to load: details panel is enough
             return
-        if self._already_shown(self._receptor_pymol_name(receptor), molecule_payload_id(receptor)):
+        ref = _molecule_ref(self.w.runtime, receptor)
+        if self._already_shown(self._receptor_pymol_name(receptor), ref):
             self._show_receptor(receptor, {})  # loaded already: only the box and its camera
             return
-        self._read({"receptor": molecule_payload_id(receptor)}, lambda found: self._show_receptor(receptor, found))
+        self._read({"receptor": ref}, lambda found: self._show_receptor(receptor, found, ref))
 
-    def _show_receptor(self, receptor, found: dict) -> None:
+    def _show_receptor(self, receptor, found: dict, ref=None) -> None:
         cmd = self.w.pymol_dock.cmd
         name = self._receptor_pymol_name(receptor)
         if "receptor" in found:
@@ -200,7 +233,7 @@ class MolecularViewerController(QObject):
                 self.w.pymol_dock.show()
                 prepare_scene(self.w.pymol_dock, name)
                 load_structure(cmd, found["receptor"], name)
-                self._loaded[name] = molecule_payload_id(receptor)
+                self._loaded[name] = ref
                 apply_receptor_atom_coloring(cmd, name)
                 cmd.zoom("all", 3)
                 cmd.orient(name)
@@ -297,7 +330,7 @@ class MolecularViewerController(QObject):
             # screen and made each added pose cost more than the last.
             if hit.receptor_payload_id:
                 receptor += f"_payload_{hit.receptor_payload_id}"
-            ligand += f"_{hit.receptor_id}_pose_{hit.pose_payload_id or hit.ligand_payload_id}"
+            ligand += f"_{hit.receptor_id}_pose_{hit.pose_payload_id or f'input{hit.ligand_id}'}"
         return receptor, ligand
 
     def shows_hit(self, hit: DockingHitSummary) -> bool:
@@ -306,7 +339,7 @@ class MolecularViewerController(QObject):
         cmd = getattr(self.w.pymol_dock, "cmd", None)
         receptor_obj, ligand_obj = self._pose_objects(hit)
         return (cmd is not None and self._holds(cmd, receptor_obj) and self._holds(cmd, ligand_obj)
-                and self._loaded.get(ligand_obj) == (hit.pose_payload_id or hit.ligand_payload_id))
+                and self._loaded.get(ligand_obj) == _pose_ref(hit))
 
     def _on_pose(self, hit: DockingHitSummary, draw) -> None:
         cmd = getattr(self.w.pymol_dock, "cmd", None)
@@ -338,7 +371,7 @@ class MolecularViewerController(QObject):
         if dock is None or getattr(dock, "cmd", None) is None:
             return
         if str(getattr(hit, "run_kind", "") or "").strip().lower() == "redocking" and (
-            hit.pose_payload_id or hit.reference_ligand_payload_id or hit.ligand_payload_id
+            hit.pose_payload_id or hit.reference_ligand_payload_id or hit.ligand_id
         ):
             self._load_redocking_hit(dock, hit)
             return
@@ -395,9 +428,9 @@ class MolecularViewerController(QObject):
         # remembering what we loaded: switching tabs runs cmd.delete("all") (sync_to_active_view),
         # and a cached "receptor N is already loaded" flag then hides the receptor for the rest of
         # the session.
-        wanted = {"pose": hit.pose_payload_id or hit.ligand_payload_id}  # else the undocked input
+        wanted = {"pose": _pose_ref(hit)}  # else the undocked input
         if with_receptor or not self._holds(cmd, receptor_obj):
-            wanted["receptor"] = hit.receptor_payload_id
+            wanted["receptor"] = hit.receptor_payload_id or ("molecule", hit.receptor_id, False, None)
         # In a shared scene, remove_hit withdraws the ticket: a read that lands after its row
         # left the selection (a fast drag) must not bring the pose back.
         ticket = object()
@@ -412,7 +445,7 @@ class MolecularViewerController(QObject):
                 dock.show()
                 swapped = False
                 if not self._holds(cmd, receptor_obj):
-                    if "receptor" not in found and hit.receptor_payload_id and not with_receptor:
+                    if "receptor" not in found and not with_receptor:
                         # Cleared while the pose was being read: ask again, receptor included.
                         self._load_docked_hit(dock, hit, with_receptor=True)
                         return
@@ -474,7 +507,7 @@ class MolecularViewerController(QObject):
         )
         wanted = {
             "pose": hit.pose_payload_id,
-            "reference_ligand": hit.reference_ligand_payload_id or hit.ligand_payload_id,
+            "reference_ligand": hit.reference_ligand_payload_id or ("molecule", hit.ligand_id, True, None),
             "reference_receptor": hit.reference_receptor_payload_id,
             "receptor": hit.receptor_payload_id,
         }
@@ -482,7 +515,7 @@ class MolecularViewerController(QObject):
         def show(found: dict) -> None:
             try:
                 dock.show()
-                suffix = (f"_{hit.pose_payload_id or hit.reference_ligand_payload_id or hit.ligand_payload_id}"
+                suffix = (f"_{hit.pose_payload_id or hit.reference_ligand_payload_id or f'input{hit.ligand_id}'}"
                           if is_additive(dock) else "")
                 reference_receptor_obj = f"redock_reference_receptor{suffix}"
                 docking_receptor_obj = f"redock_docking_receptor{suffix}"
@@ -644,12 +677,10 @@ class MolecularViewerController(QObject):
             return False
         return self._loaded.get(object_name) == payload_id and object_name in enabled
 
-    @staticmethod
-    def _structure_id(molecule, source: str) -> int | None:
-        """The payload a molecule shows for `source`: "stored" is the input as imported when the
-        molecule kept it, anything else its working form."""
-        stored = getattr(molecule, "stored_payload_id", None)
-        return (stored or molecule_payload_id(molecule)) if source == "stored" else molecule_payload_id(molecule)
+    def _structure_id(self, molecule, source: str):
+        """What a molecule shows for `source` (`_molecule_ref`): "stored" is the input as imported
+        when the molecule kept it, anything else its working form."""
+        return _molecule_ref(self.w.runtime, molecule, original=source == "stored")
 
     def _show_molecule(
         self,
@@ -662,7 +693,7 @@ class MolecularViewerController(QObject):
         payload_id: int | None = None,
         structure: tuple[bytes, str] | None = None,
     ) -> None:
-        if structure is None and not payload_id and molecule_payload_id(molecule) is None:
+        if structure is None and not payload_id and not has_structure(molecule):
             data, kind = self.w.runtime.molecules.structure(molecule)  # its inline record
             structure = (data, kind) if data else None
         identity = ((getattr(molecule, "preview_key", None) or ("record", getattr(molecule, "id", None)))
@@ -786,15 +817,15 @@ class MolecularViewerController(QObject):
                 except Exception:
                     pass
 
-        self._read({"receptor": molecule_payload_id(molecule)}, show)
+        self._read({"receptor": _molecule_ref(self.w.runtime, molecule)}, show)
 
     def show_complex(self, pair) -> bool:
         """Start showing a pair; True when PyMOL took the request (it draws once the bytes are read)."""
         dock = self.w.pymol_dock
         if dock is None or getattr(dock, "cmd", None) is None:
             return False
-        molecules = self.w.runtime.molecules
-        store = payload_store(self.w.runtime)
+        runtime = self.w.runtime
+        molecules = runtime.molecules
         pair_id = int(getattr(pair, "id", 0) or 0)
 
         def work():
@@ -803,12 +834,11 @@ class MolecularViewerController(QObject):
             receptor = molecules.get(int(getattr(pair, "receptor_molecule_id", 0) or 0))
             wanted = {
                 "receptor": getattr(pair, "reference_receptor_payload_id", None)
-                or (molecule_payload_id(receptor) if receptor is not None else None),
+                or (("molecule", int(receptor.id), False, None) if receptor is not None else None),
                 "ligand": getattr(pair, "reference_ligand_payload_id", None)
-                or (self._structure_id(ligand, "stored") if ligand is not None else None),
+                or (("molecule", int(ligand.id), True, None) if ligand is not None else None),
             }
-            ids = {name: int(payload_id) for name, payload_id in wanted.items() if payload_id}
-            return (fetch_structures(store, ids) if ids else {}), receptor
+            return _fetch(runtime, {name: ref for name, ref in wanted.items() if ref}), receptor
 
         def show(result) -> None:
             found, receptor = result

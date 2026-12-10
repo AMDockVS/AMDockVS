@@ -30,8 +30,9 @@ def receptor_studio(tmp_path, monkeypatch):
     try:
         runtime.create_project(name="receptor_3d", folder=tmp_path / "project", description="")
         store = runtime.workspace.project_db
-        payload = seed_payload(store, "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n", "pdb")
-        from strata_seed import strata_add
+        pdb = "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n"
+        payload = seed_payload(store, pdb, "pdb")  # what a preparation holds
+        from strata_seed import seed_structure, strata_add
 
         rows = strata_add(
             store,
@@ -41,12 +42,12 @@ def receptor_studio(tmp_path, monkeypatch):
                     molecule_type="protein",
                     is_receptor=True,
                     has_3d=has_3d,
-                    current_payload_id=payload if has_3d else None,
                 )
                 for name, has_3d in [("structured", True), ("sequence", False), ("outside scope", False)]
             ],
         )
         ids = [row.id for row in rows]
+        seed_structure(store, ids[0], pdb, "pdb")
         strata_add(
             store,
             BindingSite(
@@ -76,7 +77,7 @@ def receptor_studio(tmp_path, monkeypatch):
         monkeypatch.setattr(runtime.docking, "_submit_preparation_job", submit)
         monkeypatch.setattr(studio, "_follow_prep", lambda *args, **kwargs: followed.append(args))
         yield SimpleNamespace(app=app, runtime=runtime, window=window, studio=studio,
-                              ids=ids, submitted=submitted, followed=followed)
+                              ids=ids, submitted=submitted, followed=followed, pdb=pdb, payload=payload)
     finally:
         if window is not None:
             window.close()
@@ -188,7 +189,7 @@ def test_prepared_receptors_stay_selectable_until_their_box_is_ready(receptor_st
         ReceptorPrep(
             receptor_molecule_id=int(receptor.id),
             family="ad4",
-            rigid_payload_id=receptor.current_payload_id,
+            rigid_payload_id=scene.payload,
         ),
     )
     bs_store = BindingSiteStore(store)
@@ -223,7 +224,7 @@ def test_box_activation_updates_the_visible_grid_count_without_changing_selectio
             scene.app.processEvents()
             if f"{count} with grid" in scene.studio.receptor_bar.detail.text():
                 return
-            QTest.qWait(10)
+            time.sleep(0.01)  # qWait keeps the GIL: the refresh worker would starve
         pytest.fail(f"Stale box count: {scene.studio.receptor_bar.detail.text()}")
 
     wait_for_grid_count(1)

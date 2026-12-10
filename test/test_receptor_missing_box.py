@@ -8,7 +8,7 @@ from amdockvs.project.strata_query import strata_pages as db_pages
 from amdockvs.docking.preparation.jobs import scope_spec
 from amdockvs.models import BindingSite, MoleculeRecord, ReceptorPrep
 from amdockvs.ui.tools.binding_sites.box import GridBoxSettingDockWidget
-from strata_seed import strata_add
+from strata_seed import seed_structure, strata_add
 from test_receptor_missing_3d import _answer_dialog, _settle, receptor_studio  # noqa: F401 - shared fixture
 
 
@@ -16,7 +16,6 @@ from test_receptor_missing_3d import _answer_dialog, _settle, receptor_studio  #
 def box_scene(receptor_studio, monkeypatch):
     scene = receptor_studio
     store = scene.runtime.workspace.project_db
-    payload = scene.runtime.molecules.get(scene.ids[0]).current_payload_id
     rows = strata_add(
         store,
         [
@@ -25,11 +24,12 @@ def box_scene(receptor_studio, monkeypatch):
                 molecule_type="protein",
                 is_receptor=True,
                 has_3d=True,
-                current_payload_id=payload,
             )
             for name in ("no box", "inactive box", "undefined box", "outside scope")
         ],
     )
+    for row in rows:
+        seed_structure(store, row.id, scene.pdb, "pdb")
     scene.no_box, scene.inactive, scene.undefined, scene.outside = [row.id for row in rows]
     strata_add(
         store,
@@ -53,7 +53,7 @@ def box_scene(receptor_studio, monkeypatch):
 
 
 def _mark_prepared(scene):
-    payload = scene.runtime.molecules.get(scene.ids[0]).current_payload_id
+    payload = scene.payload
     strata_add(
         scene.runtime.workspace.project_db,
         [

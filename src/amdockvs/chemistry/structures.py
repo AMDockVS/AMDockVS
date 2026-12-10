@@ -1,17 +1,20 @@
-"""A molecule's structure between its payload bytes and an RDKit Mol.
+"""A molecule's structure between its bytes and an RDKit Mol.
 
-A task gets the bytes from its job's `with_payloads` source; a reader outside a job asks the
-project's store. A molecule with no payload holds its imported structure inline (`record`, in
-`format`): that is what it is until something writes it a payload. Either way the format is the payload's kind, and `io.formats.read_mol` stays the
-one reader: the bytes reach it as a scratch file that is gone when it returns.
+The bytes live in the `StructureStore` (``stored``: what was imported, ``current``: what a Build or
+an edit made), or inline in the molecule's `record` (a library import) until something writes it
+a current one. A task gets them from `with_structures`; a reader outside a job asks
+`molecule_structure`. `io.formats.read_mol` stays the one reader: the bytes reach it as a
+scratch file that is gone when it returns.
 """
 from __future__ import annotations
 
 from itertools import batched
+from pathlib import Path
+from uuid import uuid4
 from typing import Any, Iterable
 
 from amdockvs.core.constants import SERIES_MOLECULES
-from amdockvs.core.payloads import inline_structure, molecule_payload_id, payload_store, structure_payload, with_places
+from amdockvs.core.payloads import inline_structure, placed_column, structure_payload
 
 
 def mol_from_bytes(data: bytes | str | None, kind: str | None, **options: Any):
@@ -27,17 +30,21 @@ def mol_from_bytes(data: bytes | str | None, kind: str | None, **options: Any):
         return read_mol(path, **options)
 
 
-def molecule_structure(project: Any, row: Any) -> tuple[bytes | None, str]:
-    """`(bytes, kind)` a molecule row (record or mapping) is now: its payload, else its inline
-    `record` (read by id when the row was selected without it)."""
-    payload_id = molecule_payload_id(row)
-    if payload_id is not None:
-        store = payload_store(project)
-        return store.get(payload_id), store.kinds([payload_id]).get(payload_id, "")
-    data, kind = inline_structure(row)
+def molecule_structure(project: Any, row: Any, *, original: bool = False) -> tuple[bytes | None, str]:
+    """`(bytes, kind)` a molecule row (record or mapping) is now: its current structure, else the
+    stored one (`StructureStore`), else its inline `record` (read by id when the row was selected
+    without it). With `original`, what was imported."""
     get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
-    if data is None and get("id") is not None:
-        data, kind = inline_records(project, [int(get("id"))]).get(int(get("id")), (None, ""))
+    mid = get("id")
+    if mid is not None and (get("has_stored") or (get("has_current") and not original)):
+        from amdockvs.project.strata_store import StructureStore
+
+        found = StructureStore(project).read([int(mid)], "stored" if original and get("has_stored") else None)
+        if int(mid) in found:
+            return found[int(mid)]
+    data, kind = inline_structure(row)
+    if data is None and mid is not None:
+        data, kind = inline_records(project, [int(mid)]).get(int(mid), (None, ""))
     return data, kind
 
 
@@ -49,21 +56,12 @@ def molecule_mol(project: Any, row: Any, **options: Any):
 def with_structures(project: Any, rows: Iterable[dict], *, original: bool = False, places: bool = False):
     """A job's rows carrying the bytes they work on: `structure` and its format, `structure_kind`.
 
-    The current structure, or with `original` the imported one. Rows are read a window at a time in
-    disk order (`ms_flow.payloads.with_payloads`), so a task never sees a path. With `places` (an
-    executor that does not see this disk, `core.payloads.far_from_disk`) `structure` says where the
-    bytes are instead, and the task reads them there (`core.payloads.read_placed`).
+    The current structure, or with `original` the imported one, read a window at a time from the
+    `StructureStore` (or the molecule's inline `record`), so a task never sees a path. With
+    `places` (an executor that does not see this disk, `core.payloads.far_from_disk`) `structure`
+    says where the bytes are instead, and the task reads them there (`core.payloads.read_placed`).
     """
-    from ms_flow.payloads import with_payloads
-
-    def choose(source: Iterable[dict]):
-        for row in source:
-            imported = row.get("stored_payload_id") or row.get("current_payload_id")
-            yield {**row, "structure_payload_id": imported if original else molecule_payload_id(row)}
-
-    if places:
-        return _Inline(project, with_places(project, choose(rows), "structure_payload_id", "structure", kinds=True))
-    return _Inline(project, with_payloads(project, choose(rows), {"structure_payload_id": "structure"}, kinds=True))
+    return _Inline(project, rows, original=original, places=places)
 
 
 def inline_records(project: Any, ids) -> dict[int, tuple[bytes | None, str]]:
@@ -76,10 +74,10 @@ def inline_records(project: Any, ids) -> dict[int, tuple[bytes | None, str]]:
 
 
 class _Inline:
-    """`with_payloads` rows, a row with no payload given its inline `record` as its structure."""
+    """Rows given their structure (`with_structures`); what the engine asks of a source passes through."""
 
-    def __init__(self, project, rows) -> None:
-        self._project, self._rows = project, rows
+    def __init__(self, project, rows, *, original: bool = False, places: bool = False) -> None:
+        self._project, self._rows, self._original, self._places = project, rows, original, places
 
     def __getattr__(self, name: str):
         if name in ("open", "remaining", "reads"):  # what the engine asks of a source, passed through
@@ -87,17 +85,57 @@ class _Inline:
         raise AttributeError(name)
 
     def __iter__(self):
-        # A row selected without its `record` column reads it here, 256 rows at a time.
+        from amdockvs.project.strata_store import StructureStore
+
+        store = StructureStore(self._project)
         for rows in batched(self._rows, 256):
-            missing = [row["id"] for row in rows if row.get("structure") is None and not row.get("record")
+            rows = [dict(row) for row in rows]
+            stored = [row["id"] for row in rows if row.get("has_stored")]
+            current = [] if self._original else [row["id"] for row in rows if row.get("has_current")]
+            slot = "stored" if self._original else None
+            held = sorted({*stored, *current})
+            found = {}
+            if held and self._places:
+                found = {i: (placed_column(place, column), kind)
+                         for i, (place, column, kind) in store.places(held, slot).items()}
+            elif held:
+                found = store.read(held, slot)
+            # A row selected without its `record` column reads it here.
+            missing = [row["id"] for row in rows if row.get("id") not in found and not row.get("record")
                        and row.get("id") is not None]
             records = inline_records(self._project, missing) if missing else {}
             for row in rows:
-                if row.get("structure") is None:
-                    found = inline_structure(row) if row.get("record") else records.get(row.get("id"))
-                    if found and found[0] is not None:
-                        row["structure"], row["structure_kind"] = found
+                hit = found.get(row.get("id"))
+                if hit is None:
+                    hit = inline_structure(row) if row.get("record") else records.get(row.get("id"))
+                if hit and hit[0] is not None:
+                    row["structure"], row["structure_kind"] = hit
                 yield row
+
+
+STRUCTURE_CACHE = Path("cache") / "structures"
+
+
+def structure_file(project: Any, row: Any) -> Path | None:
+    """A molecule's structure (`molecule_structure`) as `<project>/cache/structures/<id>-<digest>.<kind>`,
+    for a reader that only takes paths (PyMOL, fpocket, ms_contactmap). Named by its content, so a
+    later Build writes a new file and a cached path is never stale; its stem is also a change key."""
+    import hashlib
+
+    from ms_flow.core.database import resolve_project_store
+
+    data, kind = molecule_structure(project, row)
+    if data is None:
+        return None
+    get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
+    digest = hashlib.sha1(data).hexdigest()[:12]
+    path = Path(resolve_project_store(project).db_path).parent / STRUCTURE_CACHE / f"{get('id')}-{digest}.{kind or 'pdb'}"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + f".{uuid4().hex}.tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    return path
 
 
 def sdf_payload(mol, *, conf_id: int = -1, series: str = SERIES_MOLECULES):
@@ -107,4 +145,5 @@ def sdf_payload(mol, *, conf_id: int = -1, series: str = SERIES_MOLECULES):
     return structure_payload(Chem.MolToMolBlock(mol, confId=conf_id) + "$$$$\n", "sdf", series)
 
 
-__all__ = ["inline_records", "mol_from_bytes", "molecule_mol", "molecule_structure", "sdf_payload", "with_structures"]
+__all__ = ["STRUCTURE_CACHE", "inline_records", "mol_from_bytes", "molecule_mol", "molecule_structure", "sdf_payload",
+           "structure_file", "with_structures"]

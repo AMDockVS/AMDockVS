@@ -38,13 +38,17 @@ from amdockvs.project.strata_store import (
 )
 
 
+# A molecule's structures go to the `StructureStore` with the molecule write, not to ms_payloads.
+STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure"})
+
+
 def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
     """Replace inline ``Payload`` / ``PayloadPart`` values with stored ``ms_payloads.id``s."""
     found = [
         (row, key)
         for row in rows
         for key, value in row.items()
-        if isinstance(value, (Payload, PayloadPart))
+        if isinstance(value, (Payload, PayloadPart)) and key not in STRUCTURE_KEYS
     ]
     if not found:
         return

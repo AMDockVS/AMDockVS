@@ -106,7 +106,7 @@ def _filter_scope(params: DescriptorJobParams):
     scope = MoleculeScope(filters=params.molecule_filters, source_set_id=params.molecule_set_id)
     known = {f"has_{field}": property_available(field) for field in params.filter_properties}
     where = scope_expr(scope, exclusion_reason_prefix=params.exclusion_reason_prefix) & ~all_of(known.values())
-    outputs = {name: col(name) for name in ("stored_payload_id", "current_payload_id", "record", "format")}
+    outputs = {name: col(name) for name in ("has_stored", "has_current", "record", "format")}
     return scope, where, {**outputs, **known}
 
 
@@ -175,7 +175,7 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
 
     return QuerySpec(
         table=TABLE_MOLECULES,
-        fields=("id", "stored_payload_id", "current_payload_id"),
+        fields=("id", "has_stored", "has_current"),
         filters=resolved,
         limit=None if limit is None else int(limit),
     )

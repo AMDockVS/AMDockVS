@@ -262,10 +262,9 @@ def _hit_select_sql(*, score_expr: str = "r.score", extra: str = "") -> str:
         "CASE WHEN r.score IS NULL THEN 'failed' ELSE 'completed' END AS status, "
         "COALESCE(r.error, '') AS error, "
         "r.pose_payload_id AS pose_payload_id, "
-        "COALESCE(l.current_payload_id, l.stored_payload_id) AS ligand_payload_id, "
-        "COALESCE(r.receptor_payload_id, rec.current_payload_id, rec.stored_payload_id) AS receptor_payload_id, "
-        "COALESCE(c.reference_ligand_payload_id, l.stored_payload_id) AS reference_ligand_payload_id, "
-        "COALESCE(c.reference_receptor_payload_id, rec.current_payload_id, rec.stored_payload_id) AS reference_receptor_payload_id, "
+        "r.receptor_payload_id AS receptor_payload_id, "
+        "c.reference_ligand_payload_id AS reference_ligand_payload_id, "
+        "c.reference_receptor_payload_id AS reference_receptor_payload_id, "
         "r.pose_rank AS pose_rank, "
         "r.extra AS metadata_json, "
         "dr.created_at AS created_at "
@@ -424,7 +423,6 @@ def _hit_summary(project_db, row: dict[str, Any]) -> DockingHitSummary:
         status=str(row.get("status") or ""),
         error=str(row.get("error") or ""),
         pose_payload_id=row.get("pose_payload_id"),
-        ligand_payload_id=row.get("ligand_payload_id"),
         receptor_payload_id=row.get("receptor_payload_id"),
         reference_ligand_payload_id=row.get("reference_ligand_payload_id"),
         reference_receptor_payload_id=row.get("reference_receptor_payload_id"),
@@ -603,8 +601,7 @@ def list_offtarget_rows(
             "r.score AS score, "
             "r.ligand_efficiency AS ligand_efficiency, "
             "r.pose_payload_id AS pose_payload_id, "
-            "COALESCE(r.receptor_payload_id, rec.current_payload_id, rec.stored_payload_id) AS receptor_payload_id, "
-            "COALESCE(l.current_payload_id, l.stored_payload_id) AS ligand_payload_id "
+            "r.receptor_payload_id AS receptor_payload_id "
             f"FROM {TABLE_DOCKING_RESULTS} r "
             f"LEFT JOIN {TABLE_MOLECULES} l ON l.id = r.ligand_molecule_id "
             f"LEFT JOIN {TABLE_MOLECULES} rec ON rec.id = r.receptor_molecule_id "
@@ -626,7 +623,6 @@ def list_offtarget_rows(
             ),
             "pose_payload_id": row.get("pose_payload_id"),
             "receptor_payload_id": row.get("receptor_payload_id"),
-            "ligand_payload_id": row.get("ligand_payload_id"),
         }
         for row in rows
     ]

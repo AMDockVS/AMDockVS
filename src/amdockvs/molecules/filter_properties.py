@@ -9,7 +9,8 @@ import pyarrow.compute as pc
 from amdockvs.chemistry.descriptors import calculate_filter_properties
 from amdockvs.chemistry.filtering import SmallMoleculeFilterField as F, SmallMoleculeFilterValues, ro5_violations
 from amdockvs.chemistry.structures import mol_from_bytes, with_structures
-from amdockvs.core.payloads import molecule_payload_id
+from amdockvs.core.payloads import has_structure
+from amdockvs.molecules.filter_index import structure_versions
 from amdockvs.io.formats import read_smiles_text
 
 
@@ -25,12 +26,14 @@ def calculate_missing(project, batch, results, fields, rules, check, *, deferred
     }
     if not missing:
         return {}, {}
-    columns = ["id", "record", "format", "current_payload_id", "stored_payload_id",
+    columns = ["id", "record", "format", "has_current", "has_stored",
                *(field for field in fields if field != F.PAINS_MATCHES)]
-    rows = batch.select(columns).filter(pc.is_in(batch["id"], value_set=pa.array(list(missing)))).to_pylist()
+    rows = batch.select(columns).filter(pc.is_in(batch["id"], value_set=pa.array(list(missing))))
+    versions = structure_versions(project, rows)
+    rows = rows.to_pylist()
     calculated = {}
     records = {}
-    source = (row for row in rows if row["record"] or molecule_payload_id(row))
+    source = (row for row in rows if row["record"] or has_structure(row))
     for i, row in enumerate(with_structures(project, source)):
         if i % 128 == 0:
             check()
@@ -47,12 +50,13 @@ def calculate_missing(project, batch, results, fields, rules, check, *, deferred
         if mol is None:
             continue
         mid = row["id"]
+        row["version"] = versions.get(mid)
         values = _calculate_until_failure(mol, row, missing[mid], rules, deferred_pains)
         if "pains_matches" in values:
             values["pains_matches_json"] = json.dumps(values.pop("pains_matches"))
         if values:
             calculated[mid] = values
-            records[mid] = (molecule_payload_id(row), values)
+            records[mid] = (versions.get(mid), values)
     return calculated, records
 
 
@@ -63,7 +67,7 @@ def _calculate_until_failure(mol, row, missing, rules, deferred_pains=None):
         if not unavailable:
             continue  # Rules with all inputs already present passed in the initial SQL evaluation.
         if deferred_pains is not None and rule.field == F.PAINS_MATCHES:
-            deferred_pains[row["id"]] = (molecule_payload_id(row), mol.ToBinary())
+            deferred_pains[row["id"]] = (row.get("version"), mol.ToBinary())
             break  # PAINS is last by cost.
         if needed := unavailable.difference(values):
             try:

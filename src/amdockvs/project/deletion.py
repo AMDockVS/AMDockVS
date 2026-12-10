@@ -33,6 +33,7 @@ from amdockvs.project.strata_store import (
     DescriptorBlockStore,
     DockingResultStore,
     LigandPrepStore,
+    StructureStore,
     MoleculeSetStore,
     StrataMoleculeStore,
 )
@@ -304,19 +305,17 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     if not present:
         return 0
     id_list = sorted(present)
-    structures: set[int] = set()
-    for row in mstore.iter_molecules(
-        include_excluded=True,
-        columns=("id", "stored_payload_id", "current_payload_id", "properties_payload_id"),
-    ):
+    properties: set[int] = set()
+    for row in mstore.iter_molecules(include_excluded=True, columns=("id", "properties_payload_id")):
         if int(row["id"]) in present:
-            structures.update((row.get("stored_payload_id"), row.get("current_payload_id"), row.get("properties_payload_id")))
+            properties.add(row.get("properties_payload_id"))
     removed = cascade_delete(project_db, MOLECULES, {"id": id_list})
     MoleculeSetStore(project_db).remove_from_all(id_list)
     DescriptorBlockStore(project_db).delete(id_list)
     LigandPrepStore(project_db).delete(id_list)
+    StructureStore(project_db).delete(id_list)
     mstore.delete(id_list)
-    release(project_db, _ids(v for v in structures if v is not None) | _released(removed))
+    release(project_db, _ids(v for v in properties if v is not None) | _released(removed))
     candidates = _site_dirs(removed.get("binding_sites"))
     if candidates:
         after_commit(project_db, lambda: _drop_unreferenced_predictions(project_db, candidates))

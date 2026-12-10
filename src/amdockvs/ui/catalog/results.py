@@ -1021,7 +1021,6 @@ class DockingResultsWidget(QWidget):
             "run_kind": hit.run_kind,
             "ligand_id": hit.ligand_id,
             "receptor_id": hit.receptor_id,
-            "ligand_payload_id": hit.ligand_payload_id,
             "receptor_payload_id": hit.receptor_payload_id,
             "pose_payload_id": hit.pose_payload_id,
             "created_at": None if hit.created_at is None else str(hit.created_at),

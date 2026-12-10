@@ -81,7 +81,7 @@ def _transport_docking_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     return chunk
 
 
-_RECEPTOR_FIELDS = ("id", "stored_payload_id", "current_payload_id", "metadata_json",
+_RECEPTOR_FIELDS = ("id", "has_stored", "has_current", "metadata_json",
                     "prepared_payload_id", "flex_payload_id", "grid_engine_payload", "binding_sites")
 
 
@@ -481,7 +481,7 @@ def iter_docking_batches(
             filters=normalized_ligand_filters,
             extra_filters=extra_filters,
             # Descriptors travel with the row: they are what feeds LLE/BEI/SEI in the worker.
-            fields=("id", "stored_payload_id", "current_payload_id",
+            fields=("id", "has_stored", "has_current",
                     "heavy_atom_count", "mw", "logp", "tpsa", "hbd", "hba"),
             order=("id",),
             batch_size=int(row_batch_size),

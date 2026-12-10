@@ -48,7 +48,7 @@ def test_each_row_keeps_the_pose_of_its_rank_and_no_file_survives(monkeypatch, t
 def test_the_interaction_job_reads_the_pose_bytes_and_the_receptor_it_was_docked_into(tmp_path, monkeypatch):
     from ms_flow.core.database.project import ProjectStore
     from payload_seed import seed_payload
-    from strata_seed import strata_add
+    from strata_seed import seed_structure, strata_add
 
     from amdockvs.core.constants import SERIES_POSES
     from amdockvs.docking.results.jobs import InteractionJobSpec
@@ -56,12 +56,12 @@ def test_the_interaction_job_reads_the_pose_bytes_and_the_receptor_it_was_docked
     from amdockvs.models.molecules import MoleculeRecord
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    source = seed_payload(store, "ATOM source\n", "pdb")
     docked = seed_payload(store, "ATOM prepared\n", "pdbqt")
     pose = seed_payload(store, MOL.format(n=1), "sdf", SERIES_POSES)
-    receptor = MoleculeRecord(name="r", is_receptor=True, current_payload_id=source)
+    receptor = MoleculeRecord(name="r", is_receptor=True)
     ligand = MoleculeRecord(name="l", is_ligand=True)
     strata_add(store, receptor, ligand, DockingRun(id=1, engine="vina"))
+    seed_structure(store, receptor.id, "ATOM source\n", "pdb")
     strata_add(
         store,
         DockingResult(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id, docking_run_id=1,

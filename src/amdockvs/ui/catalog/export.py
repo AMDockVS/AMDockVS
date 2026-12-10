@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-from amdockvs.core.payloads import molecule_payload_id, payload_store
+from amdockvs.core.payloads import payload_store
 from amdockvs.io.export import export_poses_sdf, export_structures
 from amdockvs.ui.common.async_query import run_async
 
@@ -65,17 +65,17 @@ def export_pose_files(parent, runtime, objects) -> None:
 
 def export_molecules(parent, runtime, objects) -> None:
     """The selected molecules' structures (ligands, receptors) as a ZIP of files in their format."""
-    items = []
-    for molecule in objects or ():
-        inline = None if molecule_payload_id(molecule) else runtime.molecules.structure(molecule)
-        if source := (getattr(molecule, "structure", None) or molecule_payload_id(molecule)
-                      or (inline if inline and inline[0] else None)):
-            items.append((molecule.name, source))
-    if not items:
+    molecules = [m for m in objects or () if getattr(m, "structure", None) or getattr(m, "id", None) is not None]
+    if not molecules:
         QMessageBox.information(parent, "Export structures", "Select at least one molecule to export.")
         return
-    _export(parent, runtime, "Export structures", "structures.zip", "ZIP (*.zip)",
-            lambda store, path: export_structures(store, items, path))
+
+    def work(store, path):
+        # ponytail: one structure read per molecule; read by StructureStore batch if big exports drag.
+        items = [(m.name, getattr(m, "structure", None) or runtime.molecules.structure(m)) for m in molecules]
+        return export_structures(store, [(name, s) for name, s in items if s and s[0]], path)
+
+    _export(parent, runtime, "Export structures", "structures.zip", "ZIP (*.zip)", work)
 
 
 __all__ = ["export_molecules", "export_pose_files", "export_poses"]

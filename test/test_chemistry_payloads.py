@@ -47,7 +47,7 @@ def test_prediction_task_returns_payloads_and_keeps_the_stored_structure(monkeyp
 
     out = chemistry_tasks.receptor_prediction_task(
         {
-            "row": {"id": 7, "stored_payload_id": 11},
+            "row": {"id": 7, "has_stored": True},
             "sequence": "",
             "structure": PDB,
             "structure_kind": "pdb",
@@ -57,10 +57,10 @@ def test_prediction_task_returns_payloads_and_keeps_the_stored_structure(monkeyp
 
     molecule, = out["molecules"]
     assert sequence_seen["p"] == PDB  # the sequence was read from a temp copy of the stored bytes
-    assert molecule["stored_payload_id"] == 11  # an existing canonical structure is not replaced
-    assert isinstance(molecule["current_payload_id"], Payload)
+    assert "stored_structure" not in molecule  # an existing canonical structure is not replaced
+    assert isinstance(molecule["current_structure"], Payload)
     model, = out["molecule_models"]
-    assert model["payload_id"] is molecule["current_payload_id"]
+    assert model["payload_id"] is molecule["current_structure"]
     assert model["data_payload_id"].kind == "json"
 
 
@@ -100,7 +100,7 @@ def test_pdb2pqr_receptor_row_comes_back_as_the_pdb_payload(monkeypatch):
         params={"method": "pdb2pqr"},
     )
 
-    current = update["current_payload_id"]
+    current = update["current_structure"]
     assert (current.data, current.kind, current.series) == (b"PROTONATED PDB\n", "pdb", SERIES_RECEPTORS)
     assert update["model_rows"][0]["payload_id"] is current
     assert touched and not any(path.exists() for path in touched)

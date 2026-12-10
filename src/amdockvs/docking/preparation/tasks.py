@@ -147,8 +147,8 @@ def built_ligands(payload: dict):
 def prepared_entities(payload: dict, previous: dict):
     """`prepare_entities` on what `built_ligands` left: a built ligand from its new structure,
     one it could not build left out (it is excluded already)."""
-    built = {int(row["id"]): row["current_payload_id"] for row in previous.get("molecules") or ()
-             if row.get("current_payload_id") is not None}
+    built = {int(row["id"]): row["current_structure"] for row in previous.get("molecules") or ()
+             if row.get("current_structure") is not None}
     failed = {int(row["id"]) for row in previous.get("molecule_failures") or ()}
     if built or failed:
         payload = {**payload, "rows": [

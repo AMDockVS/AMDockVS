@@ -77,6 +77,12 @@ Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays 
 - Phase 3 step 1: ms_flow `GroupedTable.places` + `read_places`, reads skip entries out of id range (f2bd5a9).
 - Phase 3 step 2: `LigandPrepStore` = GroupedTable per family (`ad4` status group + `ad4_pdbqt` bytes group);
   no ms_payloads row per PDBQT; docking inputs read bytes locally or by place on workers.
+- Phase 3 step 3: `StructureStore` = GroupedTable `molecule_structures` (`current` / `stored` slots, bytes +
+  kind); molecule rows keep only `has_stored` / `has_current`. `stored_payload_id` / `current_payload_id` /
+  `structure_payload_id` / the result's `ligand_payload_id` are gone; viewer refs are `("molecule", id,
+  original, version)`; cofactor / Zn caches key by the content-named `structure_file`. Imported models still
+  hold their bytes as payloads (step 5 makes them files). UI tests that poll with `QTest.qWait` starve worker
+  threads (it keeps the GIL): poll with `time.sleep`.
 
 ## What DuckDB really does today (suite capture, 2026-12-09)
 

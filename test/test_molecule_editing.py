@@ -72,27 +72,32 @@ if __name__ == "__main__":
 
 
 def _project(tmp_path, monkeypatch):
-    """A one-ligand project (real ProjectStore, structure in its volumes) with an activity."""
+    """A one-ligand project (real ProjectStore, structure in `StructureStore`) with an activity."""
     from types import SimpleNamespace
 
     from ms_flow.core.database.project import ProjectStore
-    from payload_seed import seed_payload
-    from strata_seed import strata_add
+    from strata_seed import seed_structure, strata_add
 
     from amdockvs.models import LigandActivity, MoleculeRecord
     from amdockvs.molecules.api import MoleculeAPI
 
     db = ProjectStore.open_at(tmp_path / "project.db")
-    imported = seed_payload(db, Chem.MolToMolBlock(_phenol_3d()).encode(), "sdf")
-    mol = strata_add(
-        db,
-        MoleculeRecord(name="phenol", is_ligand=True, molecule_type="small_molecule",
-                       stored_payload_id=imported, current_payload_id=imported),
-    )
+    imported = Chem.MolToMolBlock(_phenol_3d()).encode()
+    mol = strata_add(db, MoleculeRecord(name="phenol", is_ligand=True, molecule_type="small_molecule"))
     assert mol.id == 1
+    seed_structure(db, mol.id, imported, slot="stored")
+    seed_structure(db, mol.id, imported)
     strata_add(db, LigandActivity(molecule_id=mol.id, value=5.0))
     runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=db), _require_active_project=lambda: None)
     return MoleculeAPI(runtime), Chem.MolToMolBlock(_flat(Chem.AddHs(Chem.MolFromSmiles("c1ccccc1N")))), imported
+
+
+def _slots(api, molecule_id):
+    """(stored, current) bytes of a molecule (`StructureStore`), None for an empty slot."""
+    from amdockvs.project.strata_store import StructureStore
+
+    store = StructureStore(api.runtime.workspace.project_db)
+    return tuple(store.read([molecule_id], slot).get(molecule_id, (None,))[0] for slot in ("stored", "current"))
 
 
 def _smiles_of(api, molecule_id):
@@ -104,18 +109,19 @@ def test_edit_a_copy_leaves_the_molecule_and_its_activity(tmp_path, monkeypatch)
     assert api.dependents(1) == {"activities": 1}
     new_id = api.edit(1, drawn, copy=True)
     assert new_id != 1
-    assert api.get(1).current_payload_id == imported and api.dependents(1) == {"activities": 1}
+    assert _slots(api, 1) == (imported, imported) and api.dependents(1) == {"activities": 1}
     copy = api.get(new_id)
     assert copy.name == "phenol (edited)" and api.dependents(new_id) == {}
-    assert copy.stored_payload_id == copy.current_payload_id != imported
+    stored, current = _slots(api, new_id)
+    assert stored != imported and current is None  # the copy is born with the edit as its import
     assert _smiles_of(api, new_id) == "Nc1ccccc1" and _smiles_of(api, 1) == "Oc1ccccc1"
 
 
 def test_replacing_drops_the_activity_and_keeps_the_original(tmp_path, monkeypatch):
     api, drawn, imported = _project(tmp_path, monkeypatch)
     assert api.edit(1, drawn) == 1
-    edited = api.get(1)
-    assert edited.stored_payload_id == imported and edited.current_payload_id != imported
+    stored, current = _slots(api, 1)
+    assert stored == imported and current != imported
     assert api.dependents(1) == {}
     assert _smiles_of(api, 1) == "Nc1ccccc1"
 
@@ -144,27 +150,23 @@ def test_edit_clears_results_only_when_replacing(tmp_path, monkeypatch, copy):
     assert (edited_id != 1) is copy
     assert len(DockingResultStore(db).list()) == int(copy)
     assert len(FingerprintStore(db).list()) == int(copy)
-    assert api.get(1).stored_payload_id == imported
+    assert _slots(api, 1)[0] == imported
     assert api.dependents(1) == ({"activities": 1, "docking results": 1} if copy else {})
 
 
-def test_editing_again_releases_the_earlier_edit_but_never_the_import(tmp_path, monkeypatch):
-    from amdockvs.core.payloads import payload_store
-
+def test_editing_again_replaces_the_earlier_edit_but_never_the_import(tmp_path, monkeypatch):
     api, drawn, imported = _project(tmp_path, monkeypatch)
     api.edit(1, drawn)
-    first = api.get(1).current_payload_id
+    first = _slots(api, 1)[1]
     other = Chem.MolToMolBlock(_flat(Chem.AddHs(Chem.MolFromSmiles("c1ccccc1Cl"))))
     api.edit(1, other)
 
-    store = payload_store(api.runtime.workspace.project_db)
-    assert api.get(1).current_payload_id not in (first, imported)
-    assert set(store.kinds([first, imported])) == {imported}  # the first edit's bytes are gone
+    stored, current = _slots(api, 1)
+    assert stored == imported and current not in (first, imported)
     assert _smiles_of(api, 1) == "Clc1ccccc1"
 
 
 def test_select_fragment_cuts_it_from_the_original_and_keeps_the_activity(tmp_path, monkeypatch):
-    from payload_seed import seed_payload
     from strata_seed import strata_update_molecule
 
     from amdockvs.molecules.fragments import ligand_fragments
@@ -173,17 +175,18 @@ def test_select_fragment_cuts_it_from_the_original_and_keeps_the_activity(tmp_pa
     api, _drawn, imported = _project(tmp_path, monkeypatch)
     db = api.runtime.workspace.project_db
     salt = Chem.AddHs(Chem.MolFromSmiles("Oc1ccccc1.CC(=O)O"))
-    salted = seed_payload(db, Chem.MolToMolBlock(salt).encode(), "sdf")
+    salted = Chem.MolToMolBlock(salt).encode()
     fragmentation, _mols = ligand_fragments(salt)
     strata_update_molecule(
-        db, 1, stored_payload_id=salted, current_payload_id=salted,
+        db, 1, stored_structure=(salted, "sdf"), current_structure=(salted, "sdf"),
         extra_data={"fragmentation": fragmentation},
     )
 
     other = next(c for c in fragmentation["components"] if c["fragment_index"] != fragmentation["selected_fragment_index"])
     row = api.select_fragment(1, other["fragment_index"])
 
-    assert row.stored_payload_id == salted and row.current_payload_id != salted
+    stored, current = _slots(api, 1)
+    assert stored == salted and current != salted
     smiles = MoleculeRepresentationStore(db).list(molecule_id=1, repr_type="smiles_canonical")[0]["value"]
     assert smiles == other["smiles"] == "CC(=O)O"
     assert row.extra_data["fragmentation"]["selected_fragment_index"] == other["fragment_index"]

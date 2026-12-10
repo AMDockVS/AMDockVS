@@ -17,7 +17,7 @@ from amdockvs.ui.catalog.receptors import ReceptorWidget
 from amdockvs.ui.shell.job_feedback import JobFeedbackController
 from amdockvs.ui.shell.view_coordinator import ViewCoordinator
 from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
-from payload_seed import seed_payload
+from amdockvs.ui.viewers.molecular_viewer import _molecule_ref
 
 
 PDB = (
@@ -85,16 +85,11 @@ def catalog_scene(request, tmp_path, monkeypatch):
             assert pymol.cmd.count_atoms() == 0
 
             def predict():
-                payload = seed_payload(runtime.workspace.project_db, PDB, "pdb")
-                strata_update_molecule(
-                    runtime.workspace.project_db,
-                    selected.id,
-                    current_payload_id=payload,
-                    has_3d=True,
-                )
+                strata_update_molecule(runtime.workspace.project_db, selected.id,
+                                       current_structure=(PDB.encode(), "pdb"), has_3d=True)
                 feedback._running_jobs.add("prediction")  # seen running in this session
                 feedback.on_job_finished("prediction", "completed")
-                return payload
+                return _molecule_ref(runtime, runtime.molecules.get(selected.id))  # what the viewer loads
 
             try:
                 yield app, window, view, selected.id, predict
@@ -110,11 +105,11 @@ def catalog_scene(request, tmp_path, monkeypatch):
 
 def test_completed_prediction_shows_selected_sequence_without_switching_tabs(catalog_scene):
     app, window, view, molecule_id, predict = catalog_scene
-    payload = predict()
+    predict()
     _wait(app, lambda: window.pymol_dock.cmd.count_atoms() == 3)
     selected = view.table.get_selected_object()
     assert selected.id == molecule_id
-    assert selected.current_payload_id == payload
+    assert selected.has_current
     prefix = "receptor" if isinstance(view, ReceptorWidget) else "molecule"
     assert window.pymol_dock.cmd.get_names("objects") == [f"{prefix}_{molecule_id}"]
 

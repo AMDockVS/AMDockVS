@@ -38,7 +38,7 @@ CHEMISTRY_GRAPH_HANDLER = strata_graph_handler(
                 "has_hs",
                 "is_minimized",
                 "conformer_count",
-                "current_payload_id",
+                "current_structure",
                 *BASIC_DESCRIPTOR_FIELDS,
                 "n_atoms",
             ],
@@ -262,7 +262,7 @@ class ReceptorPredictionJobParams(BaseModel):
     receptor_filters: dict[str, Any] = Field(default_factory=dict)
 
 
-# Like CHEMISTRY_GRAPH_HANDLER, plus stored_payload_id: a sequence-only protein's first model is its
+# Like CHEMISTRY_GRAPH_HANDLER, plus stored_structure: a sequence-only protein's first model is its
 # canonical structure, so the prediction fills both. extra_data is left untouched.
 PREDICTION_GRAPH_HANDLER = strata_graph_handler(
     nodes=(
@@ -270,7 +270,7 @@ PREDICTION_GRAPH_HANDLER = strata_graph_handler(
             "name": "molecules",
             "model": MoleculeRecord,
             "columns": [
-                "id", "stored_payload_id", "current_payload_id",
+                "id", "stored_structure", "current_structure",
                 "has_3d", "has_hs", "is_minimized", "conformer_count",
             ],
             "write_mode": "upsert",
@@ -282,7 +282,7 @@ PREDICTION_GRAPH_HANDLER = strata_graph_handler(
 PREDICTION_GRAPH_OUTPUT = PREDICTION_GRAPH_HANDLER
 
 _PREDICTION_FIELDS = (
-    "id", "source_index", "stored_payload_id", "current_payload_id", "has_3d",
+    "id", "source_index", "has_stored", "has_current", "has_3d",
 )
 
 

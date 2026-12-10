@@ -50,29 +50,20 @@ def test_molecule_state_metadata_reports_3d_molecule_with_explicit_hydrogens():
 
 
 def _prepared_ligand(tmp_path):
-    """A project with one ligand that is prepared for docking, and the payload its prep holds."""
+    """A project with one ligand that is prepared for docking."""
     from ms_flow.core.database import ProjectStore
-    from strata_seed import strata_add
+    from strata_seed import seed_structure, strata_add
 
-    from amdockvs.core.payloads import payload_store, structure_payload
-    from amdockvs.core.constants import SERIES_MOLECULES
     from amdockvs.models import LigandPrep, MoleculeRecord
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    payloads = payload_store(store)
-    with store.get_session() as session:
-        current, prepared = payloads.put(session, [
-            structure_payload("built\n$$$$\n", ".sdf", SERIES_MOLECULES),
-            structure_payload("REMARK prepared\n", ".pdbqt", SERIES_MOLECULES),
-        ])
-        session.commit()
     # As an import leaves it: the structure it came with, and the one it docks from now.
     ligand = strata_add(store, MoleculeRecord(
-        name="lig", molecule_type="small_molecule", is_ligand=True, has_3d=True,
-        stored_payload_id=current, current_payload_id=current,
-    ))
+        name="lig", molecule_type="small_molecule", is_ligand=True, has_3d=True))
+    seed_structure(store, ligand.id, "built\n$$$$\n", slot="stored")
+    seed_structure(store, ligand.id, "built\n$$$$\n")
     strata_add(store, LigandPrep(molecule_id=int(ligand.id), family="ad4", prepared=True))
-    return store, int(ligand.id), int(prepared)
+    return store, int(ligand.id)
 
 
 def _ligand_batches(store, **params):
@@ -94,7 +85,7 @@ def test_building_a_ligand_again_invalidates_its_docking_preparation(tmp_path):
 
     from amdockvs.project.strata_store import LigandPrepStore, StrataMoleculeStore
 
-    store, ligand_id, _prepared_payload = _prepared_ligand(tmp_path)
+    store, ligand_id = _prepared_ligand(tmp_path)
     try:
         assert LigandPrepStore(store).list()
 
@@ -103,7 +94,7 @@ def test_building_a_ligand_again_invalidates_its_docking_preparation(tmp_path):
         assert [int(row["id"]) for batch in batches for row in batch["rows"]] == [ligand_id]
         assert LigandPrepStore(store).list() == []
         # The ligand itself, and the structure it now docks from, are untouched.
-        assert StrataMoleculeStore(store).get_record(ligand_id).current_payload_id is not None
+        assert StrataMoleculeStore(store).get_record(ligand_id).has_current
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -120,7 +111,7 @@ def test_a_scope_that_the_run_itself_changes_still_invalidates_its_ligands(tmp_p
     from amdockvs.chemistry.jobs import invalidate_ligand_preparations
     from amdockvs.project.strata_store import LigandPrepStore
 
-    store, ligand_id, _prepared_payload = _prepared_ligand(tmp_path)
+    store, ligand_id = _prepared_ligand(tmp_path)
     try:
         batches = list(ligand_batches_for_unminimized(store))
         assert [int(row["id"]) for batch in batches for row in batch["rows"]] == [ligand_id]
@@ -149,18 +140,16 @@ def test_a_preparation_of_a_ligand_outside_the_run_is_left_alone(tmp_path):
     """Only the run's own scope: a set of one ligand does not invalidate the others."""
     pytest.importorskip("rdkit")
     from ms_flow.core.database import ProjectStore
-    from strata_seed import strata_add
+    from strata_seed import seed_structure, strata_add
 
     from amdockvs.models import LigandPrep, MoleculeRecord
     from amdockvs.project.strata_store import LigandPrepStore, StrataMoleculeStore
 
-    store, ligand_id, _payload = _prepared_ligand(tmp_path)
+    store, ligand_id = _prepared_ligand(tmp_path)
     try:
-        stored_pid = StrataMoleculeStore(store).get_record(ligand_id).stored_payload_id
         other = strata_add(store, MoleculeRecord(
-            name="other", molecule_type="small_molecule",
-            is_ligand=True, has_3d=True, stored_payload_id=stored_pid,
-        ))
+            name="other", molecule_type="small_molecule", is_ligand=True, has_3d=True))
+        seed_structure(store, other.id, "built\n$$$$\n", slot="stored")
         strata_add(store, LigandPrep(molecule_id=int(other.id), family="ad4"))
         other_id = int(other.id)
 
@@ -207,7 +196,7 @@ def test_a_structural_change_discards_the_ligands_docking_results(tmp_path):
 
     from amdockvs.project.strata_store import DockingResultStore
 
-    store, ligand_id, _prepared = _prepared_ligand(tmp_path)
+    store, ligand_id = _prepared_ligand(tmp_path)
     try:
         assert _docking_result(store, ligand_id) == 1
         handed = [int(row["id"]) for b in _ligand_batches(store, operation="minimize") for row in b["rows"]]

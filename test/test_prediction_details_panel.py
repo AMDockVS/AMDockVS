@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from amdockvs.models import MoleculeModel, MoleculeRecord
 from amdockvs.ui.main_window import AMDockVSMainWindow
 from amdockvs.ui.view_ids import BUILD_ID, MOLECULES_VIEW_ID, RECEPTOR_VIEW_ID
+from amdockvs.ui.viewers.molecular_viewer import _molecule_ref
 from payload_seed import seed_payload
 from test_catalog_structure_refresh import PDB, _wait
 
@@ -30,19 +31,18 @@ def prediction_scene(tmp_path, monkeypatch):
     try:
         runtime.create_project(name="prediction_details", folder=tmp_path / "project", description="")
         store = runtime.workspace.project_db
-        old_payload = seed_payload(store, PDB, "pdb")
-        from strata_seed import strata_add, strata_update_molecule
+        from strata_seed import seed_structure, strata_add, strata_update_molecule
 
         sequence = MoleculeRecord(name="sequence", molecule_type="protein", is_receptor=True)
         existing = MoleculeRecord(
             name="existing",
             molecule_type="protein",
             is_receptor=True,
-            current_payload_id=old_payload,
             has_3d=True,
         )
         strata_add(store, sequence, existing)
         sequence_id, existing_id = sequence.id, existing.id
+        seed_structure(store, existing_id, PDB, "pdb")
         window = AMDockVSMainWindow(runtime=runtime)
         window.resize(1600, 1000)
         window.show()
@@ -69,14 +69,14 @@ def prediction_scene(tmp_path, monkeypatch):
             assert not window.central_widget.aux_widget.isVisible()
 
             def complete(status="completed", *, model=True):
-                payload = None
                 if model:
-                    payload = seed_payload(store, PDB, "pdb")
-                    strata_update_molecule(store, sequence_id, current_payload_id=payload, has_3d=True)
-                    strata_add(store, MoleculeModel(molecule_id=sequence_id, payload_id=payload, source="esmfold"))
+                    strata_update_molecule(store, sequence_id, current_structure=(PDB.encode(), "pdb"), has_3d=True)
+                    strata_add(store, MoleculeModel(molecule_id=sequence_id, payload_id=seed_payload(store, PDB, "pdb"),
+                                                    source="esmfold"))
                 window.job_submitted.emit("Prediction", "prediction")  # what runtime.submit_job tells the window
                 window.monitor_bridge.job_finished.emit("prediction", status)
-                return payload
+                # what the viewer loads for it
+                return _molecule_ref(runtime, runtime.molecules.get(sequence_id)) if model else None
 
             try:
                 yield SimpleNamespace(app=app, window=window, build=build, view=view, complete=complete,
@@ -138,11 +138,13 @@ def test_current_and_stored_buttons_replace_the_same_receptor_with_the_requested
     scene = prediction_scene
     scene.window.open_or_focus_view(RECEPTOR_VIEW_ID)
     scene.app.processEvents()
-    current = scene.complete()
+    scene.complete()
     _wait(scene.app, lambda: scene.window.central_widget.aux_widget.isVisible())
     store = scene.runtime.workspace.project_db
-    stored = seed_payload(store, PDB.replace("   0.000   0.000   0.000", "   9.000   0.000   0.000"), "pdb")
-    strata_update_molecule(store, scene.sequence_id, stored_payload_id=stored)
+    moved = PDB.replace("   0.000   0.000   0.000", "   9.000   0.000   0.000")
+    strata_update_molecule(store, scene.sequence_id, stored_structure=(moved.encode(), "pdb"))
+    molecule = scene.runtime.molecules.get(scene.sequence_id)
+    stored, current = (_molecule_ref(scene.runtime, molecule, original=flag) for flag in (True, False))
     scene.window.aux.show_catalog_selection_details("receptor", scene.runtime.molecules.get(scene.sequence_id))
     details = scene.window.aux.views[scene.window.aux.AUX_DETAILS]
     cmd, viewer = scene.window.pymol_dock.cmd, scene.window.viewer

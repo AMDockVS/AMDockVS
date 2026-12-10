@@ -142,7 +142,6 @@ def build_docking_pair(
         "ligand_descriptors": _ligand_descriptors_from_row(ligand_row),
         "receptor_path": receptor_row["input_path"],
         "receptor_payload_id": receptor_row.get("input_payload_id"),
-        "ligand_payload_id": ligand_row.get("input_payload_id"),
         "flex_receptor_path": receptor_row.get("flex_path") or "",
         "reference_ligand_path": reference_ligand_path or "",
         "reference_receptor_path": reference_receptor_path or "",
@@ -171,7 +170,6 @@ def build_failed_docking_pair(
         "receptor_id": int(receptor_row.get("id") or 0),
         "binding_site_id": int(receptor_row.get("binding_site_id") or 0) or None,
         "invalid_reason": str(reason or "Invalid docking pair."),
-        "ligand_payload_id": ligand_row.get("input_payload_id"),
         "input_key": str(input_key or ""),
     }
 

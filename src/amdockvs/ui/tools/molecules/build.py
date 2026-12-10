@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 from amdockvs.chemistry.protonation import gpu_check_failed
 from amdockvs.core.user_env import is_remembered, remember_env_var, shell_profile
-from amdockvs.core.payloads import molecule_payload_id
+from amdockvs.ui.viewers.molecular_viewer import _molecule_ref
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.failures import recover_with, show_failures
 from amdockvs.ui.common.job_follower import JobFollower
@@ -1126,7 +1126,7 @@ class MoleculeBuildWidget(QWidget):
                 prediction_inputs = {}
                 if kind == "predict_receptors":
                     prediction_inputs = {
-                        int(row.id): molecule_payload_id(row)
+                        int(row.id): _molecule_ref(self.runtime, row)
                         for row in self.runtime.molecules.stream(cfg["receptors"])
                         if cfg["force"] or not row.has_3d
                     }
@@ -1172,14 +1172,14 @@ class MoleculeBuildWidget(QWidget):
             self._prediction_inputs.clear()
             return
         molecule_id = int(molecule.id)
-        payload_id = molecule_payload_id(molecule)
-        if molecule_id not in self._prediction_inputs or payload_id == self._prediction_inputs[molecule_id]:
+        ref = _molecule_ref(self.runtime, molecule)
+        if molecule_id not in self._prediction_inputs or ref == self._prediction_inputs[molecule_id]:
             return
         window = self.window()
         aux, viewer = window.aux, window.viewer
         if aux.occupant != aux.AUX_DETAILS:
             return
-        if not any(viewer._already_shown(f"{prefix}_{molecule_id}", payload_id)
+        if not any(viewer._already_shown(f"{prefix}_{molecule_id}", ref)
                    for prefix in ("receptor", "molecule")):
             return
         self._prediction_inputs.clear()  # One reveal per prediction, even if the user closes it again.

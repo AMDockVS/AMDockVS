@@ -8,7 +8,6 @@ from ms_flow.core.database.project import ProjectStore
 
 from amdockvs.docking.preparation import jobs as preparation_jobs
 from amdockvs.docking.preparation.jobs import PreparationJobParams, _iter_preparation_batches
-from payload_seed import seed_payload
 
 
 @pytest.fixture
@@ -16,20 +15,19 @@ def store(tmp_path):
     return ProjectStore.open_at(tmp_path / "project.db")
 
 
-def _fake_rows(pulled: list[int], total: int, structure: int, asked: list[dict]):
+def _fake_rows(pulled: list[int], total: int, asked: list[dict]):
     def iter_entity_rows(project_db, **kwargs):
         asked.append(dict(kwargs.get("filters") or {}))
         for i in range(1, total + 1):
             pulled.append(i)
-            yield {"id": i, "current_payload_id": structure}
+            yield {"id": i, "record": b"CCO\n", "format": "smi"}  # imported inline: no structure container
     return iter_entity_rows
 
 
 def _batches(monkeypatch, store, *, total, batch_size, force=False, asked=None):
     pulled: list[int] = []
-    structure = seed_payload(store, "CCO\n", "smi")
     monkeypatch.setattr(preparation_jobs, "iter_entity_rows",
-                        _fake_rows(pulled, total, structure, asked if asked is not None else []))
+                        _fake_rows(pulled, total, asked if asked is not None else []))
     chunks = _iter_preparation_batches(
         project_db=store,
         entity_kind="ligand",
@@ -80,9 +78,9 @@ def test_a_ligand_is_prepared_from_its_bytes_and_a_pdbqt_is_not_copied():
     mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
     AllChem.EmbedMolecule(mol, randomSeed=1)
     rows = [
-        {"id": 1, "structure": Chem.MolToMolBlock(mol).encode(), "structure_kind": "sdf", "structure_payload_id": 10},
-        {"id": 2, "structure": b"REMARK\n", "structure_kind": "pdbqt", "structure_payload_id": 20},
-        {"id": 3, "structure": None, "structure_kind": "", "structure_payload_id": None},
+        {"id": 1, "structure": Chem.MolToMolBlock(mol).encode(), "structure_kind": "sdf"},
+        {"id": 2, "structure": b"REMARK\n", "structure_kind": "pdbqt"},
+        {"id": 3, "structure": None, "structure_kind": ""},
     ]
     out = prepare_entities({"entity_kind": "ligand", "rows": rows})
     states = {row["molecule_id"]: row for row in out["ligand_preps"]}

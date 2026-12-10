@@ -529,17 +529,18 @@ def test_the_job_marks_predicted_receptors_with_one_query_for_the_whole_run(tmp_
     from payload_seed import seed_payload
 
     project_store = ProjectStore.open_at(tmp_path / "project.db")
-    predicted = seed_payload(project_store, _as_cif(_pdb(88.5, 42.0)), "cif")
-    imported = seed_payload(project_store, _pdb(23.45, 77.0), "pdb")
+    from strata_seed import seed_structure
+
+    predicted = _as_cif(_pdb(88.5, 42.0))
     strata_add(
         project_store,
-        MoleculeRecord(id=1, name="predicted", is_receptor=True, has_3d=True,
-                       stored_payload_id=predicted),
-        MoleculeRecord(id=2, name="experimental", is_receptor=True, has_3d=True,
-                       stored_payload_id=imported),
+        MoleculeRecord(id=1, name="predicted", is_receptor=True, has_3d=True),
+        MoleculeRecord(id=2, name="experimental", is_receptor=True, has_3d=True),
         # A repaired copy is still a prediction: its B-factors are pLDDT or OpenMM's zeros.
-        MoleculeModel(molecule_id=1, payload_id=predicted, source="alphafold_db"),
+        MoleculeModel(molecule_id=1, payload_id=seed_payload(project_store, predicted, "cif"), source="alphafold_db"),
     )
+    seed_structure(project_store, 1, predicted, "cif", slot="stored")
+    seed_structure(project_store, 2, _pdb(23.45, 77.0), "pdb", slot="stored")
 
     queries = []
     real_pages = jobs.strata_pages
@@ -635,19 +636,14 @@ def _submitting_pocket_api(project_store: ProjectStore, tmp_path, monkeypatch) -
 
 def test_prediction_submits_fixed_batches_and_resolves_auto_at_the_destination(tmp_path, monkeypatch):
     from amdockvs.binding_sites.jobs import p2rank_prediction_job
-    from payload_seed import seed_payload
+    from strata_seed import seed_structure
 
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
-        payload_id = seed_payload(store, _pdb(23.45, 77.0), "pdb")
-        strata_add(
-            store,
-            [
-                MoleculeRecord(id=i, name=f"receptor {i}", is_receptor=True, has_3d=True,
-                               stored_payload_id=payload_id)
-                for i in range(1, 17)
-            ],
-        )
+        strata_add(store, [MoleculeRecord(id=i, name=f"receptor {i}", is_receptor=True, has_3d=True)
+                           for i in range(1, 17)])
+        for i in range(1, 17):
+            seed_structure(store, i, _pdb(23.45, 77.0), "pdb", slot="stored")
         api, submitted = _submitting_pocket_api(store, tmp_path, monkeypatch)
         api.predict(receptor_ids=list(range(1, 17)), batch_size=10)
         request, = submitted

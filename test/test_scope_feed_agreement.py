@@ -8,8 +8,7 @@ Each tool exposes ONE function (`scope_spec`); counting and iterating are ms_flo
 from pathlib import Path
 
 from ms_flow.core.database.project import ProjectStore
-from payload_seed import seed_payload
-from strata_seed import strata_add
+from strata_seed import seed_structure, strata_add
 
 from amdockvs.binding_sites.jobs import P2RankPredictionParams
 from amdockvs.binding_sites.jobs import scope_spec as pockets_scope_spec
@@ -25,13 +24,12 @@ from amdockvs.qsar.jobs import scope_spec as qsar_scope_spec
 
 def _project(tmp_path, *, ligands=5, receptors=2):
     store = ProjectStore.open_at(tmp_path / "project.db")
-    structure = seed_payload(store, "mol\n\n\nM  END\n", "sdf")
-    strata_add(
+    added = strata_add(
         store,
         *[
             MoleculeRecord(
                 name=f"lig_{i}", is_ligand=True, source_index=i,
-                stored_payload_id=structure, has_3d=True,
+                has_3d=True,
                 excluded=(i == 0),  # one excluded: the scope has to discount it
             )
             for i in range(ligands)
@@ -39,11 +37,13 @@ def _project(tmp_path, *, ligands=5, receptors=2):
         *[
             MoleculeRecord(
                 name=f"rec_{i}", is_receptor=True,
-                stored_payload_id=structure, has_3d=True,
+                has_3d=True,
             )
             for i in range(receptors)
         ],
     )
+    for molecule in added if isinstance(added, list) else [added]:
+        seed_structure(store, molecule.id, "mol\n\n\nM  END\n", "sdf", slot="stored")
     return store
 
 

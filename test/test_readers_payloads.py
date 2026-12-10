@@ -4,13 +4,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from ms_flow.core.database.project import ProjectStore
-from payload_seed import seed_payload
 from rdkit import Chem
 
 from amdockvs.models import MoleculeRecord
 from amdockvs.project.storage import configure_strata_storage
 from amdockvs.project.strata_store import StrataMoleculeStore
-from strata_seed import strata_add
+from strata_seed import seed_structure, strata_add
 
 PDB = (
     b"ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00  0.00           N\nEND\n"
@@ -24,16 +23,15 @@ def _molblock(smiles: str) -> bytes:
 def _project(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
     configure_strata_storage(store)
-    stored = seed_payload(store, _molblock("CCO"), "sdf")
-    current = seed_payload(store, _molblock("CCC"), "sdf")
-    receptor = seed_payload(store, PDB, "pdb")
     strata_add(
         store,
-        MoleculeRecord(id=1, name="lig", is_ligand=True, molecule_type="small_molecule",
-                       stored_payload_id=stored, current_payload_id=current),
+        MoleculeRecord(id=1, name="lig", is_ligand=True, molecule_type="small_molecule"),
         MoleculeRecord(id=2, name="no structure", is_ligand=True, molecule_type="small_molecule"),
-        MoleculeRecord(id=3, name="rec", is_receptor=True, has_3d=True, stored_payload_id=receptor),
+        MoleculeRecord(id=3, name="rec", is_receptor=True, has_3d=True),
     )
+    seed_structure(store, 1, _molblock("CCO"), "sdf", slot="stored")
+    seed_structure(store, 1, _molblock("CCC"), "sdf")
+    seed_structure(store, 3, PDB, "pdb", slot="stored")
     return store
 
 

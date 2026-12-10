@@ -7,7 +7,6 @@ from contextlib import closing, contextmanager
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from amdockvs.core.payloads import molecule_payload_id
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.project.ipc_scan import ShardLookup
 from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA
@@ -46,17 +45,22 @@ def outcome_table(results, computed, deferred=None):
     return pa.Table.from_arrays(columns, schema=OUTCOME_SCHEMA)
 
 
-def _current_payloads(batch):
-    return dict(zip(batch["id"].to_pylist(), map(molecule_payload_id,
-                                               batch.select(["current_payload_id", "stored_payload_id"]).to_pylist())))
+def structure_versions(project, batch):
+    """``{id: StructureStore.versions}`` of a molecule batch; None for an inline record (it never changes)."""
+    from amdockvs.project.strata_store import StructureStore
+
+    flags = pc.or_kleene(pc.fill_null(batch["has_stored"], False), pc.fill_null(batch["has_current"], False))
+    held = batch["id"].filter(flags).to_pylist()
+    versions = StructureStore(project).versions(held) if held else {}
+    return {mid: versions.get(mid) for mid in batch["id"].to_pylist()}
 
 
-def calculated_values(rows, batch):
+def calculated_values(rows, batch, project):
     """``{id: computed values}`` of outcome ``rows`` whose structure is still the one in ``batch``."""
     rows = rows.filter(pc.is_valid(rows["properties"]))
     if not rows.num_rows:
         return {}
-    current = _current_payloads(batch)
+    current = structure_versions(project, batch)
     return {mid: {name: value for name, value in values.items() if value is not None}
             for mid, payload, values in zip(*(rows[name].to_pylist() for name in ("id", "payload", "properties")))
             if mid in current and current[mid] == payload}
@@ -68,8 +72,8 @@ class _IPCPreview(ShardLookup):
         keep = pc.is_valid(rows["properties"]) if verdict is None else pc.equal(rows["verdict"], verdict)
         return rows["id"].filter(keep)
 
-    def calculated(self, batch):
-        return calculated_values(self.lookup(batch["id"]), batch)
+    def calculated(self, batch, project):
+        return calculated_values(self.lookup(batch["id"]), batch, project)
 
 
 class _LegacyPreview:
@@ -87,8 +91,8 @@ class _LegacyPreview:
                                (json.dumps(ids.to_pylist()),))
         return pa.array([mid for mid, in rows], type=pa.int64())
 
-    def calculated(self, batch):
-        current = _current_payloads(batch)
+    def calculated(self, batch, project):
+        current = structure_versions(project, batch)
         return {mid: json.loads(values) for mid, payload, values in self.db.execute(
             "SELECT computed.id, computed.payload, computed.properties FROM json_each(?)"
             " JOIN computed ON computed.id=value", (json.dumps(list(current)),),

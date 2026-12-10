@@ -200,7 +200,6 @@ class DockingHitSummary(BaseModel):
     error: str = ""
     pose_rank: int = 1
     pose_payload_id: Optional[int] = None
-    ligand_payload_id: Optional[int] = None
     receptor_payload_id: Optional[int] = None
     reference_ligand_payload_id: Optional[int] = None
     reference_receptor_payload_id: Optional[int] = None

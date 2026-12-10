@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from ms_flow.payloads import with_payloads
 from ms_flow.query import QuerySpec
 
 from amdockvs.core.constants import (
@@ -20,7 +19,8 @@ from amdockvs.core.constants import (
     TABLE_DOCKING_RUNS,
     TABLE_MOLECULES,
 )
-from amdockvs.core.payloads import molecule_payload_id, payload_store, placed_column, with_places
+from amdockvs.chemistry.structures import with_structures
+from amdockvs.core.payloads import payload_store, placed_column
 from amdockvs.docking.preparation.state import docking_input_payload_id
 from amdockvs.binding_sites.repository import active_site, set_active
 from amdockvs.models import BindingSite, MoleculeRecord
@@ -79,13 +79,11 @@ def with_input_files(project_db, row: Mapping[str, Any], directory: str | Path) 
 
 def _ligand_inputs(project_db, rows, family: str, prepared, structures, window: int = 512):
     """Ligand rows with `ligand` (what they dock with) from ``prepared(store, ids, family)`` for the
-    prepared ones, else ``structures(rows)`` from the structure payload; `input_payload_id` is the
-    structure payload either way (which ligand structure was docked)."""
+    prepared ones, else ``structures(rows)`` from the molecule's structure (`with_structures`)."""
     from itertools import batched
 
     store = LigandPrepStore(project_db)
     for batch in batched(rows, window):
-        batch = [{**row, "input_payload_id": molecule_payload_id(row)} for row in batch]
         found = prepared(store, [int(row["id"]) for row in batch], family)
         rest = {int(row["id"]): row for row in structures([row for row in batch if int(row["id"]) not in found])}
         yield from ({**row, "ligand": found[i]} if (i := int(row["id"])) in found else rest[i] for row in batch)
@@ -96,7 +94,7 @@ def with_input_bytes(project_db, rows: Iterable[Mapping[str, Any]], family: str 
     family's PDBQT (`LigandPrepStore`), else the structure, read a window at a time. What travels
     in the pair, so a ligand is never a file of the project."""
     return _ligand_inputs(project_db, rows, family, LigandPrepStore.pdbqt,
-                          lambda rest: with_payloads(project_db, rest, {"input_payload_id": "ligand"}))
+                          lambda rest: _as_ligand(with_structures(project_db, rest)))
 
 
 def with_input_references(project_db, rows: Iterable[Mapping[str, Any]], family: str = "ad4"):
@@ -106,7 +104,13 @@ def with_input_references(project_db, rows: Iterable[Mapping[str, Any]], family:
     return _ligand_inputs(
         project_db, rows, family,
         lambda store, ids, fam: {i: placed_column(place, f"{fam}_pdbqt") for i, place in store.places(ids, fam).items()},
-        lambda rest: with_places(project_db, rest, "input_payload_id", "ligand"))
+        lambda rest: _as_ligand(with_structures(project_db, rest, places=True)))
+
+
+def _as_ligand(rows):
+    """`with_structures` rows with their `structure` as the `ligand` a pair docks (None without one)."""
+    for row in rows:
+        yield {**row, "ligand": row.pop("structure", None)}
 
 
 def project_db_path(project_db) -> Path:
@@ -457,7 +461,7 @@ def iter_entity_rows(
     set_id: int | None = None,
     filters: Mapping[str, Any] | None = None,
     extra_filters: Mapping[str, Any] | None = None,
-    fields: tuple[str, ...] = ("id", "stored_payload_id", "current_payload_id", "metadata_json"),
+    fields: tuple[str, ...] = ("id", "has_stored", "has_current", "metadata_json"),
     order: tuple[str, ...] = ("id",),
     batch_size: int = 1000,
 ) -> Iterator[dict[str, Any]]:
@@ -476,8 +480,8 @@ def iter_entity_rows(
         dict.fromkeys(
             (
                 "id",
-                "stored_payload_id",
-                "current_payload_id",
+                "has_stored",
+                "has_current",
                 "extra_data",
                 *[field for field in requested_fields if field in model_fields],
             )
@@ -535,7 +539,7 @@ def list_entity_rows(
     engine: str = "ad4",
     set_id: int | None = None,
     filters: Mapping[str, Any] | None = None,
-    fields: tuple[str, ...] = ("id", "stored_payload_id", "current_payload_id", "metadata_json"),
+    fields: tuple[str, ...] = ("id", "has_stored", "has_current", "metadata_json"),
     order: tuple[str, ...] = ("id",),
 ) -> list[dict[str, Any]]:
     return list(

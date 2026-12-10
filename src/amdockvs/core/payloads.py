@@ -26,10 +26,11 @@ def series_for(role: str | None) -> str:
     return SERIES_RECEPTORS if str(role or "").strip().lower() == "receptor" else SERIES_MOLECULES
 
 
-def molecule_payload_id(row: Mapping[str, Any] | Any) -> int | None:
-    """The structure a molecule is now: its current form, else what was imported."""
+def has_structure(row: Mapping[str, Any] | Any) -> bool:
+    """Whether a molecule row has a structure in the `StructureStore` (current or stored); else
+    it is its inline `record`, if any (`chemistry.structures.molecule_structure` reads either)."""
     get = row.get if isinstance(row, Mapping) else lambda key: getattr(row, key, None)
-    return get("current_payload_id") or get("stored_payload_id") or None
+    return bool(get("has_current") or get("has_stored"))
 
 
 _INLINE_KIND = {"smiles": "smi"}  # a stored format -> the kind (file suffix) a reader knows it by
@@ -137,5 +138,5 @@ def read_structure(project: Any, payload_id: int) -> tuple[str, str]:
     return store.get(payload_id).decode(), store.kinds([payload_id]).get(payload_id, "")
 
 
-__all__ = ["PAYLOAD_CACHE", "far_from_disk", "inline_structure", "molecule_payload_id", "payload_file", "payload_store",
+__all__ = ["PAYLOAD_CACHE", "far_from_disk", "inline_structure", "has_structure", "payload_file", "payload_store",
            "placed", "read_placed", "read_structure", "series_for", "structure_payload", "with_places"]

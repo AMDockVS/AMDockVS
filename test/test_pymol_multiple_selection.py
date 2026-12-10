@@ -30,14 +30,15 @@ def viewer_scene(monkeypatch):
                                scene_context=bar.scene_context, set_scene_context=context,
                                register_preset=bar.register_preset)
         window = QWidget()
-        window.pymol_dock, window.grid_dock = dock, None
+        window.pymol_dock, window.grid_dock, window.runtime = dock, None, None
         viewer = window.viewer = molecular_viewer.MolecularViewerController(window)
-        monkeypatch.setattr(molecular_viewer, "molecule_payload_id", lambda m: m.id)
+        monkeypatch.setattr(molecular_viewer, "_molecule_ref", lambda runtime, m, original=False: ("molecule", m.id, original, None))
 
         def read(wanted, then):
             then({name: ((f"HETATM    1  C1  LIG A   1    {number:8.3f}   0.000   0.000"
                           "  1.00  0.00           C\nEND\n").encode(), "pdb")
-                  for name, number in wanted.items() if number})
+                  for name, ref in wanted.items() if ref
+                  for number in [ref[1] if isinstance(ref, tuple) else ref]})
 
         viewer._read = read
         yield viewer, window, cmd
@@ -70,7 +71,7 @@ def test_shift_click_accumulates_only_within_the_current_table(viewer_scene, mon
             host)
         table._model.load_data([
             {"id": offset + row, "__raw__": SimpleNamespace(
-                id=offset + row, is_receptor=False, is_ligand=True)} for row in range(4)
+                id=offset + row, is_receptor=False, is_ligand=True, has_current=True)} for row in range(4)
         ], 4, 1)
         table.row_clicked.connect(lambda obj: viewer.show_molecule(obj, "current"))
         layout.addWidget(table)
@@ -107,7 +108,7 @@ def test_multiple_pose_selections_keep_their_own_structures_and_contact_targets(
     viewer, window, cmd = viewer_scene
     table = object()
     hits = [SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=7,
-                            pose_payload_id=p, ligand_payload_id=None) for p in (11, 12)]
+                            pose_payload_id=p) for p in (11, 12)]
     for hit in hits:
         viewer.select_table_row(table, additive=True)
         viewer.load_hit(hit)
@@ -250,7 +251,7 @@ def test_redocking_clicks_replace_or_accumulate_even_when_reselecting_a_row(view
     page._pose_rank = lambda hit: 1
     page._rows = [SimpleNamespace(
         run_kind="redocking", pose_payload_id=pose, reference_ligand_payload_id=8,
-        ligand_payload_id=None, reference_receptor_payload_id=7, receptor_payload_id=7)
+        reference_receptor_payload_id=7, receptor_payload_id=7)
         for pose in (11, 12)]
     page.results_table.setRowCount(2)
     for row in range(2):
@@ -282,7 +283,7 @@ def test_multiple_redocking_results_keep_names_and_details_replace_the_scene(vie
         viewer.select_table_row(table, additive=True)
         viewer.load_hit(SimpleNamespace(
             run_kind="redocking", pose_payload_id=pose, reference_ligand_payload_id=8,
-            ligand_payload_id=None, reference_receptor_payload_id=7, receptor_payload_id=7))
+            reference_receptor_payload_id=7, receptor_payload_id=7))
     for pose in (11, 12):
         assert {f"redock_reference_receptor_{pose}", f"redock_reference_ligand_{pose}",
                 f"redock_docked_pose_{pose}"} <= set(cmd.get_names("objects"))
@@ -297,7 +298,7 @@ def test_reselecting_a_structure_keeps_its_existing_comparison_panel(viewer_scen
 
     def show(number):
         viewer.select_table_row(table, additive=True)
-        viewer.show_molecule(SimpleNamespace(id=number, is_ligand=True, is_receptor=False), "current")
+        viewer.show_molecule(SimpleNamespace(id=number, is_ligand=True, is_receptor=False, has_current=True), "current")
 
     show(1)
     show(2)
@@ -326,7 +327,7 @@ def test_a_repeat_click_on_the_shown_pose_reloads_nothing(viewer_scene, monkeypa
     reads, read = [], viewer._read
     viewer._read = lambda wanted, then: (reads.append(dict(wanted)), read(wanted, then))
     hits = [SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=7,
-                            pose_payload_id=p, ligand_payload_id=None) for p in (11, 12)]
+                            pose_payload_id=p) for p in (11, 12)]
     table = project_table(
         SimpleNamespace(workspace=SimpleNamespace(project_db=object())),
         TableConfig(model_class=MoleculeRecord, columns=[ColumnDef("id")], show_row_numbers=False),
@@ -362,7 +363,7 @@ def test_selected_ligands_share_the_scene_and_leave_it_when_deselected(viewer_sc
     monkeypatch.setattr(SmartTableView, "refresh", lambda self: None)
     monkeypatch.setattr(results, "run_async", lambda work, done, on_error=None, **_: done(work()))
     hits = {rid: SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=7, result_id=rid,
-                                 pose_payload_id=100 + rid, ligand_payload_id=None, pose_rank=1)
+                                 pose_payload_id=100 + rid, pose_rank=1)
             for rid in (1, 2, 3)}
     page = results.DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=object()),
@@ -423,7 +424,7 @@ def test_a_pose_table_swaps_the_pose_and_keeps_the_receptor_and_camera(viewer_sc
     table = QWidget()
     table.setProperty(molecular_viewer.SWAPS_POSE, True)
     hits = [SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=7,
-                            pose_payload_id=p, ligand_payload_id=None) for p in (11, 12, 13)]
+                            pose_payload_id=p) for p in (11, 12, 13)]
     viewer.select_table_row(table)
     viewer.load_hit(hits[0])
     cmd.turn("y", 45)
@@ -448,7 +449,7 @@ def _atom(x: float, *, resn: str = "LIG", name: str = "C1", record: str = "HETAT
 
 def _shared_receptor_hit(pose: int, *, receptor: int = 7, payload: int | None = 7):
     return SimpleNamespace(run_kind="screening", receptor_id=receptor, receptor_payload_id=payload,
-                           pose_payload_id=pose, ligand_payload_id=None)
+                           pose_payload_id=pose)
 
 
 def test_poses_read_together_share_one_receptor_whatever_order_their_reads_finish(viewer_scene):
@@ -484,7 +485,7 @@ def test_poses_keep_one_receptor_object_per_receptor_payload(viewer_scene):
         viewer.load_hit(hit)
     receptors = {viewer._pose_objects(hit)[0] for hit in hits}
     assert receptors == {"receptor_7_payload_7", "receptor_8_payload_8", "receptor_7_payload_70", "receptor_9"}
-    assert set(cmd.get_names("objects")) == (receptors - {"receptor_9"}) | {
+    assert set(cmd.get_names("objects")) == receptors | {
         viewer._pose_objects(hit)[1] for hit in hits}
 
 
@@ -578,7 +579,7 @@ def test_a_large_selection_shows_the_first_rows_in_table_order_and_the_clicked_o
     messages = []
     window.statusBar = lambda: SimpleNamespace(showMessage=lambda text, _ms: messages.append(text))
     hits = {rid: SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=7, result_id=rid,
-                                 pose_payload_id=100 + rid, ligand_payload_id=None, pose_rank=1)
+                                 pose_payload_id=100 + rid, pose_rank=1)
             for rid in range(1, 7)}
     page = results.DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=object()),
@@ -627,7 +628,7 @@ def test_growing_or_shrinking_a_selection_only_loads_or_removes_the_rows_that_ch
     monkeypatch.setattr(results, "run_async", lambda work, done, on_error=None, **_: pending.append((work, done)))
     fetched, loads = [], []
     hits = {rid: SimpleNamespace(run_kind="screening", receptor_id=7, receptor_payload_id=7, result_id=rid,
-                                 pose_payload_id=100 + rid, ligand_payload_id=None, pose_rank=1)
+                                 pose_payload_id=100 + rid, pose_rank=1)
             for rid in range(1, 7)}
     page = results.DockingResultsWidget(runtime=SimpleNamespace(
         workspace=SimpleNamespace(project_db=object()),

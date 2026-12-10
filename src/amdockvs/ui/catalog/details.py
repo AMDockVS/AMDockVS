@@ -116,8 +116,8 @@ class CatalogDetailsView(QWidget):
         self._add_section(
             "Structures",
             {
-                "Stored payload": molecule.stored_payload_id,
-                "Current payload": molecule.current_payload_id,
+                "Imported structure kept": bool(molecule.has_stored),
+                "Built or edited": bool(molecule.has_current),
                 "Import batch": molecule.import_batch_id,
             },
         )
@@ -192,9 +192,9 @@ class CatalogDetailsView(QWidget):
             },
         )
         if receptor is not None:
-            self._add_section("Processed Receptor", {"Name": receptor.name, "Current payload": receptor.current_payload_id})
+            self._add_section("Processed Receptor", {"Name": receptor.name, "Built or edited": bool(receptor.has_current)})
         if ligand is not None:
-            self._add_section("Reference Ligand", {"Name": ligand.name, "Stored payload": ligand.stored_payload_id})
+            self._add_section("Reference Ligand", {"Name": ligand.name, "Imported structure kept": bool(ligand.has_stored)})
         if activity is not None:
             self._add_section("Activity", {"Value": activity.value, "Type": activity.activity_type, "Unit": activity.unit})
         metadata_text = str(pair.metadata_json or "").strip() or "{}"

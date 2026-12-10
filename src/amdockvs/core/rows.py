@@ -79,8 +79,8 @@ def molecule_row(
         molecule_type: str,
         n_atoms: int,
         import_batch_id: int | None = None,
-        current_payload_id: Any = None,
-        stored_payload_id: Any = None,
+        current_structure: Any = None,
+        stored_structure: Any = None,
         extra_data: dict | None = None,
         usage_class: str = MoleculeUsageClass.GENERAL,
 ) -> dict[str, Any]:
@@ -94,8 +94,8 @@ def molecule_row(
         "source_index": max(0, source_index),
         # A sequence-only protein has no structure yet: both stay None until a model is predicted.
         # stored only when the input differs from the current form (D11).
-        "stored_payload_id": stored_payload_id,
-        "current_payload_id": current_payload_id,
+        "stored_structure": stored_structure,
+        "current_structure": current_structure,
         "n_atoms": max(0, n_atoms),
         "inchikey": None,
         "canonical_smiles": None,
@@ -120,12 +120,15 @@ def molecule_model_row(
         payload_id: Any,
         source: str = ModelSource.IMPORTED,
         data_payload_id: Any = None,
+        build: int | None = None,
 ) -> dict[str, Any]:
+    """``build``: a token the rows of one Build share (`MoleculeModelStore.prune_superseded`)."""
     return {
         "molecule_id": molecule_id,
         "payload_id": payload_id,
         "source": source,
         "data_payload_id": data_payload_id,
+        "build": build,
     }
 
 

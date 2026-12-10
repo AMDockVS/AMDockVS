@@ -105,15 +105,14 @@ def test_api_lists_the_receptors_the_method_hides(monkeypatch, tmp_path):
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="p", folder=tmp_path / "p", description="")
-    from payload_seed import seed_payload
+    from strata_seed import seed_structure, strata_add
 
-    from strata_seed import strata_add
-
-    rec = seed_payload(runtime.workspace.project_db, _receptor(tmp_path).read_text(), "pdb")
+    rec = _receptor(tmp_path).read_text()
     ids = {}
     db = runtime.workspace.project_db
     for name, (center, size) in {"zinc": ZINC_BOX, "plain": EMPTY_BOX, "nobox": (None, None)}.items():
-        row = strata_add(db, MoleculeRecord(name=name, is_receptor=True, current_payload_id=rec))
+        row = strata_add(db, MoleculeRecord(name=name, is_receptor=True))
+        seed_structure(db, row.id, rec, "pdb")
         if center is not None:
             strata_add(
                 db,

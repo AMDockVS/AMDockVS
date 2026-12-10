@@ -69,5 +69,7 @@ def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path
     path, = (project / "data/molecules/structures/receptors/v1/0000").glob("*.arrows")
     assert max(row["n_records"] for row in read_index(path)[1]) <= 4
     assert not list((project / "volumes").glob("*.vol"))
-    stored = [m.stored_payload_id for m in strata_all_molecules(db) if m.is_receptor]
-    assert all(data == RICH_PDB.encode() for data in db.payloads.get_many(stored).values())
+    from amdockvs.project.strata_store import StructureStore
+
+    stored = StructureStore(db).read([m.id for m in strata_all_molecules(db) if m.is_receptor], "stored")
+    assert len(stored) == 2 and all(data == RICH_PDB.encode() for data, _ in stored.values())

@@ -227,7 +227,7 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
         molecule_ref = f"molecule::{source_file}::{source_index}" + (f"::{variant}" if variant else "")
         role = str(row.get("primary_role") or "").strip().lower()
         metadata_map = metadata_map_from_row(row)
-        structure = row.get("current_payload_id") or row.get("stored_payload_id")
+        structure = row.get("current_structure") or row.get("stored_structure")
         if bool(row.get("has_3d")) and structure is not None:
             molecule_models.append(
                 {
@@ -243,8 +243,8 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
             "source_index": source_index,
             "is_receptor": role == "receptor",
             "is_ligand": role == "ligand",
-            "stored_payload_id": row.get("stored_payload_id"),
-            "current_payload_id": row.get("current_payload_id"),
+            "stored_structure": row.get("stored_structure"),
+            "current_structure": row.get("current_structure"),
             "properties_payload_id": row.get("properties_payload_id"),
             "n_atoms": int(row.get("n_atoms") or 0),
             **{field: row.get(field) for field in BASIC_DESCRIPTOR_FIELDS},

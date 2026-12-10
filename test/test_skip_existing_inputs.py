@@ -27,13 +27,11 @@ from amdockvs.project.strata_store import (
     DOCKING_RESULT_SCHEMA,
     BindingSiteStore,
     DockingResultStore,
-    LigandPrepStore,
     ReceptorPrepStore,
-    StrataMoleculeStore,
 )
 
 from payload_seed import seed_payload
-from strata_seed import strata_add, strata_all_molecules
+from strata_seed import seed_structure, strata_add, strata_all_molecules
 
 N_LIGANDS = 6
 CENTER = (1.0, 2.0, 3.0)
@@ -43,11 +41,13 @@ SIZE = (20.0, 20.0, 20.0)
 def _project(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db")
     receptor_pid = seed_payload(store, "REMARK receptor\n", "pdbqt")
-    ligand_pid = seed_payload(store, "REMARK ligand\n", "pdbqt")
-    receptor = MoleculeRecord(name="rec", is_receptor=True, has_3d=True, current_payload_id=receptor_pid)
-    ligands = [MoleculeRecord(name=f"lig_{i}", is_ligand=True, current_payload_id=ligand_pid)
+    receptor = MoleculeRecord(name="rec", is_receptor=True, has_3d=True)
+    ligands = [MoleculeRecord(name=f"lig_{i}", is_ligand=True)
                for i in range(N_LIGANDS)]
     strata_add(store, receptor, *ligands)
+    seed_structure(store, receptor.id, "REMARK receptor\n", "pdbqt")
+    for row in ligands:
+        seed_structure(store, row.id, "REMARK ligand\n", "pdbqt")
     strata_add(
         store,
         ReceptorPrep(receptor_molecule_id=receptor.id, rigid_payload_id=receptor_pid),
@@ -262,17 +262,4 @@ def test_a_sites_own_spacing_is_what_both_the_run_and_the_preview_key_by(tmp_pat
     receptor = _results(store)[0].receptor_molecule_id
     assert api.count_docked_pairs(engine="vina", receptor_ids=[receptor], program="vina") == N_LIGANDS
     assert _counted(store) == 0  # nothing left pending
-    store.dispose()
-
-
-def test_the_result_records_the_ligand_structure_it_docked(tmp_path, monkeypatch):
-    """A rebuilt ligand is not redocked by comparing payloads — a structural change discards its
-    results instead (`discard_docking_results`). The column is what the pose points back to."""
-    _fake_engine(monkeypatch)
-    store = _project(tmp_path)
-    assert _dock(store, tmp_path, "r1") == N_LIGANDS
-    # The structure payload, not the prepared PDBQT (that one lives in the preparation container).
-    assert {row.ligand_payload_id for row in _results(store)} == {
-        StrataMoleculeStore(store).get_record(int(prep["molecule_id"])).current_payload_id
-        for prep in LigandPrepStore(store).list()}
     store.dispose()

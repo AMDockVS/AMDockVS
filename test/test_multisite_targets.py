@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ms_flow.core.database.project import ProjectStore
 from payload_seed import seed_payload
-from strata_seed import strata_add
+from strata_seed import seed_structure, strata_add
 
 from amdockvs.binding_sites.repository import active_sites
 from amdockvs.docking.pairs import site_targets
@@ -19,11 +19,12 @@ def _box(**extra) -> dict:
 def _project(tmp_path):
     """Two receptors: one with two active sites (the second one flexible) and one plain rigid."""
     store = ProjectStore.open_at(tmp_path / "project.db")
-    structure, pdbqt, flex, plain = [seed_payload(store, f"REMARK {name}\n", "pdbqt")
-                                     for name in ("structure", "rigid", "flex", "plain")]
-    many = MoleculeRecord(name="two sites", is_receptor=True, has_3d=True, current_payload_id=structure)
-    rigid = MoleculeRecord(name="no site", is_receptor=True, has_3d=True, current_payload_id=structure)
+    pdbqt, flex, plain = [seed_payload(store, f"REMARK {name}\n", "pdbqt") for name in ("rigid", "flex", "plain")]
+    many = MoleculeRecord(name="two sites", is_receptor=True, has_3d=True)
+    rigid = MoleculeRecord(name="no site", is_receptor=True, has_3d=True)
     strata_add(store, many, rigid)
+    for row in (many, rigid):
+        seed_structure(store, row.id, "REMARK structure\n", "pdbqt")
     first = BindingSite(molecule_id=many.id, name="P1", is_active=True, **_box())
     second = BindingSite(molecule_id=many.id, name="", is_active=True,
                          flex_residues=["A:TYR:100"], **_box(center_x=9.0))

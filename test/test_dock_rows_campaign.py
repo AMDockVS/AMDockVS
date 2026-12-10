@@ -16,7 +16,7 @@ def _chunks(receptor: File, out: Dir, refs: dict[int, tuple] | None = None) -> l
     refs = refs or {}
 
     def pair(ligand_id, receptor_id):
-        return {"ligand_id": ligand_id, "receptor_id": receptor_id, "ligand_payload_id": ligand_id,
+        return {"ligand_id": ligand_id, "receptor_id": receptor_id,
                 "ligand": placed(refs.get(ligand_id, ("/nowhere/c.arrows", 1, 0, 0, 0, 0))),
                 "receptor_path": receptor, "box_center": [1.0, 2.0, 3.0], "num_modes": 9,
                 "ligand_descriptors": {"mw": float(ligand_id)}}
@@ -48,12 +48,7 @@ def test_rows_travel_as_references_and_read_the_same_bytes_there(tmp_path, monke
     receptor.write_text("RECEPTOR")
 
     def chunks():
-        made = _chunks(File(str(receptor)), Dir(str(tmp_path / "out")), {n: refs[pid] for n, pid in ids.items()})
-        for chunk in made:  # each pair names its payload, as `with_input_references` does
-            for pair in chunk["pairs"]:
-                if "invalid_reason" not in pair:
-                    pair["ligand_payload_id"] = ids[pair["ligand_id"]]
-        return made
+        return _chunks(File(str(receptor)), Dir(str(tmp_path / "out")), {n: refs[pid] for n, pid in ids.items()})
 
     manifest = campaign.pack_rows(chunks(), tmp_path / "transport", cpu=2)
     assert campaign.pack_rows(chunks(), tmp_path / "transport", cpu=2) == manifest  # found again
@@ -154,12 +149,16 @@ def test_structures_sent_as_places_read_the_same_bytes_as_inline_ones(tmp_path):
     from amdockvs.chemistry.structures import with_structures
     from amdockvs.core.payloads import read_placed
     from amdockvs.project.storage import configure_strata_storage
-    from payload_seed import seed_payload
+    from amdockvs.models import MoleculeRecord
+    from strata_seed import seed_structure, strata_add
 
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
     try:
         configure_strata_storage(store)
-        rows = [{"id": n, "current_payload_id": seed_payload(store, f"MOL {n}\n", "sdf")} for n in (1, 2)]
+        molecules = strata_add(store, [MoleculeRecord(name=f"m{n}", is_ligand=True) for n in (1, 2)])
+        for molecule in molecules:
+            seed_structure(store, molecule.id, f"MOL {molecule.id}\n", "sdf")
+        rows = [{"id": molecule.id, "has_current": True} for molecule in molecules]
         inline = list(with_structures(store, [dict(row) for row in rows]))
         placed = list(with_structures(store, [dict(row) for row in rows], places=True))
     finally:

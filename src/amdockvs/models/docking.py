@@ -182,7 +182,6 @@ class DockingResult(SQLModel, DockingScore, DockingMetrics):
     receptor_payload_id: int | None = Field(default=None)
     # The ligand structure that was docked: a Build gives the molecule a new one, and the
     # result is then stale even when `input_key` (receptor + box) still matches.
-    ligand_payload_id: int | None = Field(default=None)
     input_key: str = Field(default="")
 
     error: str | None = Field(default=None)

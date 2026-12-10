@@ -23,7 +23,7 @@ from amdockvs.core.vocab import ModelSource
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.models import BindingSite
 from amdockvs.core.paths import set_default_project_root
-from amdockvs.core.payloads import molecule_payload_id, payload_file
+from amdockvs.chemistry.structures import structure_file
 from amdockvs.binding_sites.p2rank import P2RANK_PROFILES, P2RANK_VERSION
 from amdockvs.project.strata_query import strata_pages
 from amdockvs.project.strata_sinks import strata_table_handler
@@ -125,7 +125,7 @@ def scope_spec(params: P2RankPredictionParams) -> QuerySpec:
         filters["id__in"] = [int(value) for value in params.receptor_ids]
     return QuerySpec(
         table=TABLE_MOLECULES,
-        fields=("id", "name", "stored_payload_id", "current_payload_id", "extra_data"),
+        fields=("id", "name", "has_stored", "has_current", "extra_data"),
         filters=filters,
         order=("id",),
     )
@@ -244,8 +244,7 @@ def p2rank_prediction_job(params: dict, config: dict | None = None) -> Iterator[
         receptor_id = int(receptor.get("id") or 0)
         if receptor_id not in recalculate_ids:
             continue
-        payload_id = molecule_payload_id(receptor)
-        receptor_path = payload_file(project_db, payload_id)  # P2Rank only reads paths
+        receptor_path = structure_file(project_db, receptor)  # P2Rank only reads paths
         if receptor_path is None:
             raise ValueError(f"Receptor {receptor_id} has no structure.")
         emitted = True

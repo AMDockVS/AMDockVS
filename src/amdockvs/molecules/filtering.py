@@ -210,7 +210,7 @@ def _scan_projection(scope, exprs, extra_columns=()):
 def _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missing, *, defer_pains=False):
     fields = criteria.required_properties() if compute_missing else ()
     where, outputs = _evaluation(scope, criteria, exclusion_reason_prefix, fields, defer_pains=defer_pains)
-    structures = ("record", "format", "stored_payload_id", "current_payload_id") if fields else ()
+    structures = ("record", "format", "has_stored", "has_current") if fields else ()
     return fields, where, outputs, structures
 
 
@@ -375,7 +375,7 @@ def persist_outcome_properties(project_db, outcomes):
     with store.db.publish():
         for batch in store._molecule_batches(ids=set(outcomes["id"].to_pylist()), include_excluded=True,
                                              columns=MOLECULE_STATE_SCHEMA.names, derive_ro5=False):
-            calculated = calculated_values(outcomes, batch)
+            calculated = calculated_values(outcomes, batch, project_db)
             batch, changed = merge_values(batch, calculated)
             if changed:
                 ids = pa.array(sorted(changed), type=pa.int64())
@@ -404,7 +404,7 @@ def apply_preview(
     store = StrataMoleculeStore(project_db)
     with open_preview_index(path, verdict=approved) as index, store.db.publish():
         def use_cached(batch, _result):
-            return merge_values(batch, index.calculated(batch))[0]
+            return merge_values(batch, index.calculated(batch, project_db))[0]
 
         def changes():
             done = 0

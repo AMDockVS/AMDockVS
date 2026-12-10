@@ -164,3 +164,9 @@ def strata_all_molecules(project_db, *, include_excluded: bool = True) -> list[M
     recs = list(StrataMoleculeStore(project_db).iter_records(include_excluded=include_excluded))
     recs.sort(key=lambda m: int(m.id or 0))
     return recs
+
+
+def seed_structure(project_db, molecule_id: int, data: bytes | str, kind: str = "sdf", *, slot: str = "current") -> None:
+    """Give a seeded molecule its ``slot`` structure (`StructureStore`), as an import or a Build writes it."""
+    raw = data.encode() if isinstance(data, str) else bytes(data)
+    strata_update_molecule(project_db, molecule_id, **{f"{slot}_structure": (raw, kind)})

@@ -3,7 +3,7 @@ deleting a complex removes its results but keeps the molecules."""
 from ms_flow.core.database.project import ProjectStore
 from ms_flow.strata import orphans
 from payload_seed import seed_payload
-from strata_seed import strata_add, strata_all_molecules
+from strata_seed import seed_structure, strata_add, strata_all_molecules
 
 from amdockvs.core.payloads import PAYLOAD_CACHE
 from amdockvs.project.deletion import clear_derived, delete_complexes, delete_molecules
@@ -16,6 +16,7 @@ from amdockvs.project.strata_store import (
     LigandPrepStore,
     MoleculeModelStore,
     StrataMoleculeStore,
+    StructureStore,
 )
 from amdockvs.models import (
     ComplexRecord,
@@ -110,16 +111,15 @@ def test_delete_receptor_cleans_only_unshared_reference_ligands(tmp_path):
 
 
 def _project(tmp_path):
-    """Two ligands: 2 owns a stored and an edited structure, a model, a preparation and a fingerprint;
-    3 and 4 share one structure; a cached copy of every payload was opened once."""
+    """Three ligands with structures (`StructureStore`); 2 also owns a model, a preparation and a
+    fingerprint and is the reference of a complex; a cached copy of every payload was opened once."""
     store = ProjectStore.open_at(tmp_path / "project.db")
-    ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in
-           ("a", "a_edit", "model", "pae", "shared", "alone", "frozen")}
+    ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in ("model", "pae", "frozen")}
     strata_add(
         store,
-        MoleculeRecord(id=2, name="a", is_ligand=True, stored_payload_id=ids["a"], current_payload_id=ids["a_edit"]),
-        MoleculeRecord(id=3, name="b", is_ligand=True, stored_payload_id=ids["shared"], current_payload_id=ids["alone"]),
-        MoleculeRecord(id=4, name="c", is_ligand=True, stored_payload_id=ids["shared"], current_payload_id=ids["shared"]),
+        MoleculeRecord(id=2, name="a", is_ligand=True),
+        MoleculeRecord(id=3, name="b", is_ligand=True),
+        MoleculeRecord(id=4, name="c", is_ligand=True),
         MoleculeModel(molecule_id=2, payload_id=ids["model"], data_payload_id=ids["pae"]),
         LigandPrep(molecule_id=2, prepared=True),
         FingerprintRecord(molecule_id=2, fp_type="morgan", fp_binary=b""),
@@ -127,6 +127,8 @@ def _project(tmp_path):
         ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=2, purpose="redocking",
                       reference_ligand_payload_id=ids["frozen"]),
     )
+    for mid, slot, text in ((2, "stored", "a"), (2, "current", "a_edit"), (3, "stored", "b"), (4, "stored", "c")):
+        seed_structure(store, mid, text, slot=slot)
     cache = tmp_path / PAYLOAD_CACHE
     cache.mkdir(parents=True)
     for pid in ids.values():
@@ -146,7 +148,8 @@ def test_clear_derived_keeps_the_compound_and_its_structure(tmp_path):
         assert len(ActivityStore(db).list()) == 1   # describes the compound: stays
         for kept in (stored(), cached()):
             assert not {"model", "pae"} & kept          # what was computed from it went
-            assert {"a", "a_edit", "shared", "alone", "frozen"} <= kept  # the structure did not
+            assert "frozen" in kept
+        assert set(StructureStore(db).read([2], "stored")) == set(StructureStore(db).read([2], "current")) == {2}
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -157,9 +160,10 @@ def test_delete_molecule_releases_only_its_own_payloads(tmp_path):
         assert delete_molecules(db, [2, 3]) == 2
         assert ActivityStore(db).list() == []
         assert ComplexStore(db).list() == []
-        assert stored() == cached() == {"shared"}   # molecule 4 still holds it
-        delete_molecules(db, [4])
         assert stored() == cached() == set()
+        assert set(StructureStore(db).read([2, 3, 4])) == {4}
+        delete_molecules(db, [4])
+        assert StructureStore(db).read([4]) == {}
         assert db.payloads.check().clean
     finally:
         ProjectStore.clear_cached_stores()
@@ -168,14 +172,14 @@ def test_delete_molecule_releases_only_its_own_payloads(tmp_path):
 def test_a_payload_a_result_still_holds_survives_the_molecule(tmp_path):
     db, stored, _ = _project(tmp_path)
     try:
-        pose = StrataMoleculeStore(db).get_record(3).current_payload_id
+        pose = seed_payload(db, "pose\n", "sdf")
         strata_add(
             db,
             DockingRun(id=1, engine="vina"),
             DockingResultRecord(receptor_molecule_id=4, ligand_molecule_id=4, docking_run_id=1, pose_payload_id=pose),
         )
         delete_molecules(db, [3])
-        assert "alone" in stored()   # the other molecule's result still shows it
+        assert set(db.payloads.kinds([pose])) == {pose}   # the other molecule's result still shows it
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -214,7 +218,7 @@ def test_a_failed_cascade_leaves_the_project_unchanged(tmp_path, monkeypatch):
             {m.id for m in strata_all_molecules(db)},
             len(ComplexStore(db).list()), len(ActivityStore(db).list()),
             len(MoleculeModelStore(db).list()), len(LigandPrepStore(db).list()),
-            stored(), cached(),
+            stored(), cached(), StructureStore(db).read([2, 3, 4]),
         )
         files = {p for p in tmp_path.rglob("*") if p.is_file()}
 
@@ -234,7 +238,7 @@ def test_a_failed_cascade_leaves_the_project_unchanged(tmp_path, monkeypatch):
             {m.id for m in strata_all_molecules(db)},
             len(ComplexStore(db).list()), len(ActivityStore(db).list()),
             len(MoleculeModelStore(db).list()), len(LigandPrepStore(db).list()),
-            stored(), cached(),
+            stored(), cached(), StructureStore(db).read([2, 3, 4]),
         )
         assert after == before
         assert {p for p in tmp_path.rglob("*") if p.is_file()} - files <= {
@@ -258,14 +262,13 @@ def test_a_new_build_retires_the_previous_build_versions(tmp_path):
                ("original", "fixed", "protonated", "conf1", "conf2", "docked")}
         strata_add(
             store,
-            MoleculeRecord(id=1, name="rec", is_receptor=True, stored_payload_id=ids["original"],
-                           current_payload_id=ids["conf1"]),
+            MoleculeRecord(id=1, name="rec", is_receptor=True),
             MoleculeModel(molecule_id=1, payload_id=ids["original"], source="imported"),
             MoleculeModel(molecule_id=1, payload_id=ids["fixed"], source="fixed"),
             MoleculeModel(molecule_id=1, payload_id=ids["protonated"], source="protonated"),
             MoleculeModel(molecule_id=1, payload_id=ids["docked"], source="minimized"),
-            MoleculeModel(molecule_id=1, payload_id=ids["conf1"], source="etkdg"),
-            MoleculeModel(molecule_id=1, payload_id=ids["conf2"], source="etkdg"),
+            MoleculeModel(molecule_id=1, payload_id=ids["conf1"], source="etkdg", build=7),
+            MoleculeModel(molecule_id=1, payload_id=ids["conf2"], source="etkdg", build=7),
             DockingRun(id=1, engine="vina"),
             DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=1, docking_run_id=1,
                                 receptor_payload_id=ids["docked"]),

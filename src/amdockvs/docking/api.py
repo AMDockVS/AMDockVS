@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
-from ms_flow.payloads import scratch_file
 from ms_flow.selection import Selection
 
 import amdockvs.docking.results.repository as results_repo
@@ -81,7 +80,7 @@ from amdockvs.molecules import scope_ids
 from amdockvs.molecules.scopes import MoleculeScope, is_molecule_scope, scope_payload
 from amdockvs.binding_sites.repository import active_sites, site_payload
 from amdockvs.docking.residues import residues_in_box
-from amdockvs.core.payloads import molecule_payload_id, read_structure
+from amdockvs.chemistry.structures import structure_file
 from amdockvs.io.formats import as_pdb
 from amdockvs.molecules.api import ensure_molecule_set_ref
 from amdockvs.models import MoleculeRecord
@@ -614,12 +613,11 @@ class DockingAPI:
     def _receptor_as_pdb(self, receptor):
         """The receptor's stored structure as a PDB file for the block, or None when it has none.
         The source structure is read, not the prepared one: preparation keeps its metals."""
-        payload_id = molecule_payload_id(receptor)
-        if payload_id is None:
+        path = structure_file(self.runtime.workspace.project_db, receptor)
+        if path is None:
             yield None
             return
-        text, kind = read_structure(self.runtime.workspace.project_db, payload_id)
-        with scratch_file(text.encode(), f".{kind}") as path, as_pdb(path) as readable:
+        with as_pdb(path) as readable:
             yield readable
 
     def method_misfit_receptor_ids(self, *, method: str) -> list[int]:
@@ -647,20 +645,19 @@ class DockingAPI:
 
     def _receptor_zinc_atoms(self, project_db, receptor):
         """The Zn atoms of a receptor's source structure, or None when it has none. Read once
-        per payload: payload ids are never reused, so what was read is never stale."""
+        per structure: its cached file is named by its content, so what was read is never stale."""
         from amdockvs.docking.methods import zinc_atoms
 
-        payload_id = molecule_payload_id(receptor)
-        if payload_id is None:
+        path = structure_file(project_db, receptor)
+        if path is None:
             return None
-        key = (str(project_db.db_path), int(payload_id))
+        key = str(path)
         cache = self.__dict__.setdefault("_zinc_by_payload", {})
         if key not in cache:
-            text, kind = read_structure(project_db, payload_id)
-            if "zn" not in text.lower():
+            if b"zn" not in path.read_bytes().lower():
                 cache[key] = ()  # no Zn anywhere: skip the PDB rendering, the cost of this check
             else:
-                with scratch_file(text.encode(), f".{kind}") as path, as_pdb(path) as readable:
+                with as_pdb(path) as readable:
                     cache[key] = zinc_atoms(readable)  # mmCIF too: the Zn check reads PDB columns
         return cache[key]
 
@@ -708,17 +705,16 @@ class DockingAPI:
 
     def _receptor_cofactor_codes(self, project_db, receptor) -> tuple[str, ...]:
         """`cofactor_codes` of a receptor's stored structure. Read once per payload, as
-        `_receptor_zinc_atoms` is: payload ids are never reused."""
+        `_receptor_zinc_atoms` is."""
         from amdockvs.docking.preparation.entities import cofactor_codes
 
-        payload_id = molecule_payload_id(receptor)
-        if payload_id is None:
+        path = structure_file(project_db, receptor)
+        if path is None:
             return ()
-        key = (str(project_db.db_path), int(payload_id))
+        key = str(path)
         cache = self.__dict__.setdefault("_cofactors_by_payload", {})
         if key not in cache:
-            text, kind = read_structure(project_db, payload_id)
-            cache[key] = cofactor_codes(text, kind)
+            cache[key] = cofactor_codes(path.read_text(errors="replace"), path.suffix.lstrip("."))
         return cache[key]
 
     def check_required(
