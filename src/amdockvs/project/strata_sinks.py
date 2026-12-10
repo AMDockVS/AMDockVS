@@ -42,8 +42,27 @@ from amdockvs.project.strata_store import (
 STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure"})
 
 
+def _write_files(project_db, rows: Iterable[dict[str, Any]]) -> None:
+    """Write each ``ProjectFile`` value under the project root; the row keeps its relative path."""
+    from amdockvs.core.payloads import ProjectFile
+    from amdockvs.project.deletion import _project_root
+
+    for row in rows:
+        for key, value in row.items():
+            if isinstance(value, ProjectFile):
+                path = _project_root(project_db) / value.path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                part = path.with_name(path.name + ".part")
+                part.write_bytes(value.data)
+                part.replace(path)
+                row[key] = value.path
+
+
 def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
-    """Replace inline ``Payload`` / ``PayloadPart`` values with stored ``ms_payloads.id``s."""
+    """Replace inline ``Payload`` / ``PayloadPart`` values with stored ``ms_payloads.id``s (and
+    ``ProjectFile`` values with their written path)."""
+    rows = list(rows)
+    _write_files(project_db, rows)
     found = [
         (row, key)
         for row in rows

@@ -664,6 +664,14 @@ def save_model(path: str | Path, model: FittedModel) -> Path:
     return artifact
 
 
+def model_file(identity: str | None = None) -> str:
+    """Where a model's file goes, relative to the project root (`RESOURCE_QSAR_MODELS`): named by
+    its training identity, so training it again rewrites the same file."""
+    from uuid import uuid4
+
+    return f"models/{identity or uuid4().hex}.joblib"
+
+
 def model_bytes(model: FittedModel) -> bytes:
     from io import BytesIO
 

@@ -91,7 +91,6 @@ class QSARModel(SQLModel, table=True):
     cv_mcc: float | None       = Field(default=None)
 
     model_path: str = Field(default="")
-    model_payload_id: int | None = Field(default=None, foreign_key=f"{TABLE_PAYLOADS}.id", index=True)
     output_collection_id: int | None = Field(default=None, foreign_key=f"{TABLE_COLLECTIONS}.id", index=True)
     metrics: dict     = Field(default_factory=dict, sa_type=JSON)
 

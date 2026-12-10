@@ -10,7 +10,7 @@ from typing import Any
 from amdockvs.chemistry.descriptors import calculate_alert_rows, calculate_descriptor_rows
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.core.jobs import task
-from amdockvs.core.payloads import read_placed, structure_payload
+from amdockvs.core.payloads import ProjectFile, read_placed
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS, PredictionValues
 from amdockvs.io.rows import identity_representations
 
@@ -147,7 +147,7 @@ def train_model_task(payload: dict) -> dict:
     """Fit one model from the design matrix of the job and return its serialized state."""
     import numpy as np
 
-    from amdockvs.qsar.modeling import model_bytes
+    from amdockvs.qsar.modeling import model_bytes, model_file
     from amdockvs.qsar.training import train_on_arrays
 
     data = np.load(str(payload["data_path"]), allow_pickle=False)
@@ -163,7 +163,7 @@ def train_model_task(payload: dict) -> dict:
         fitted.ad_fp_radius, fitted.ad_fp_nbits = int(data["ad_radius"]), int(data["ad_nbits"])
     ref = f"model::{spec['identity']}"
     return {
-        "qsar_models": [{**record, "model_payload_id": structure_payload(model_bytes(fitted), "joblib", "qsar_models"),
+        "qsar_models": [{**record, "model_path": ProjectFile(model_file(spec["identity"]), model_bytes(fitted)),
                          "$ref": ref}],
         "qsar_model_members": [{**member, "model_ref": ref} for member in members],
     }

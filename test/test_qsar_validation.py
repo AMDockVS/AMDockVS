@@ -343,7 +343,7 @@ def test_trained_and_external_models_record_their_feature_type(qsar_runtime, sou
     model = runtime.qsar.train(endpoint="regression", algorithm="ridge", feature_source=source)
     assert model.feature_type == expected
     assert model.metrics["feature_kind"] == source
-    assert model.model_payload_id and not model.model_path
+    assert model.model_path.startswith("models/") and runtime.qsar._model_file(model).is_file()
     path = runtime.qsar._model_file(model)
     external = runtime.qsar.load_external_model(path=path, name=f"external_{source}")
     assert external.feature_type == expected

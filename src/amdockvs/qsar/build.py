@@ -16,7 +16,6 @@ import numpy as np
 
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.core.normalize import PathLike
-from amdockvs.core.payloads import payload_store, structure_payload
 from amdockvs.core.vocab import ReprType
 from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
@@ -282,10 +281,12 @@ class BuildMixin:
         raise ValueError("The training job finished without storing the model.")
 
     def _store_artifact(self, session, record: QSARModelRecord, fitted) -> QSARModelRecord:
-        (record.model_payload_id,) = payload_store(self.runtime).put(
-            session, [structure_payload(model_bytes(fitted), "joblib", "qsar_models")],
-        )
-        record.model_path = ""
+        from amdockvs.qsar.modeling import model_file
+
+        record.model_path = model_file(record.metrics.get("identity") if record.metrics else None)
+        path = self._project_root() / record.model_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(model_bytes(fitted))
         session.add(record)
         session.commit()
         session.refresh(record)
@@ -335,7 +336,7 @@ class BuildMixin:
             record = session.get(QSARModelRecord, model_id)
             if record is None:
                 raise ValueError(f"Unknown QSAR model id: {model_id}")
-            row = record.model_dump(exclude={"id", "model_path", "model_payload_id", "created_at"})
+            row = record.model_dump(exclude={"id", "model_path", "created_at"})
         members = QSARModelMemberStore(db).list_records(model_id=model_id)
         member_ids = [int(m.molecule_id) for m in members]
         keys: dict[int, str | None] = (

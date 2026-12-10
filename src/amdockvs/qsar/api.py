@@ -17,7 +17,6 @@ import numpy as np
 
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_QSAR_MODELS
-from amdockvs.core.payloads import payload_file
 from amdockvs.core.vocab import ReprType
 from amdockvs.models import MoleculeRecord, QSARModelRecord
 from amdockvs.project.strata_query import strata_query_rows
@@ -210,8 +209,6 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
         return record, fitted
 
     def _model_file(self, record: QSARModelRecord) -> Path:
-        if record.model_payload_id:
-            return payload_file(self.runtime, record.model_payload_id)
         return self._project_root() / record.model_path
 
     def _ligand_mol(self, session, rec):

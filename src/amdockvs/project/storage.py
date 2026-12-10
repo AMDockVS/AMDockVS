@@ -69,7 +69,6 @@ def configure_strata_storage(project_db) -> None:
             "poses": ("docking/poses", 64, 4 * mib),
             "aux": ("assets/models", 16, 4 * mib),
             "properties": ("properties/imported", 32, 4 * mib),
-            "qsar_models": ("qsar/models", 8, 4 * mib),
         },
         directory="data",
     )

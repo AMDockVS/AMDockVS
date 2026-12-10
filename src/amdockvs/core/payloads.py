@@ -15,6 +15,16 @@ from ms_flow.payloads import Payload
 from amdockvs.core.constants import SERIES_MOLECULES, SERIES_RECEPTORS
 
 
+class ProjectFile:
+    """Bytes a worker made for a file of the project, at ``path`` (relative to the project root):
+    the sink writes them there and the row keeps the path."""
+
+    __slots__ = ("path", "data")
+
+    def __init__(self, path: str, data: bytes):
+        self.path, self.data = str(path), bytes(data)
+
+
 def structure_payload(data: bytes | str, kind: str, series: str = SERIES_MOLECULES) -> Payload:
     """Bytes (or text) of one structure in format `kind` ("sdf", ".PDB"...), as a sink stores them."""
     return Payload(data.encode() if isinstance(data, str) else bytes(data), kind=kind.lstrip(".").lower(),
