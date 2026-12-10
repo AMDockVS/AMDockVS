@@ -17,6 +17,8 @@ from amdockvs.core.constants import (
     DEFAULT_VINA_COMMAND,
 )
 from amdockvs.docking.repository import (
+    unboxed_expr,
+    unprepared_expr,
     count_entity_rows,
     top_ligands_spec,
     entity_ids,
@@ -250,7 +252,8 @@ class DockingAPI:
                 for _ in normalized_engines
             ]
         sql = parts[0] if len(parts) == 1 else " OR ".join(f"({p})" for p in parts)
-        return StrataScope(sql=sql, params=normalized_engines, not_in_all=prepared)
+        return StrataScope(sql=sql, params=normalized_engines, not_in_all=prepared,
+                           expr=unprepared_expr(role, normalized_engines))
 
     def receptor_setup_clause(self, *, engines: list[str] | tuple[str, ...]):
         """SmartTable clause for receptors needing preparation or an active search box."""
@@ -261,7 +264,8 @@ class DockingAPI:
             "id NOT IN (SELECT bs.molecule_id FROM amd_binding_sites AS bs "
             f"WHERE bs.is_active = TRUE AND {defined_box_sql('bs')})"
         )
-        return StrataScope(sql=f"({unprepared.sql}) OR ({no_box})", params=unprepared.params)
+        return StrataScope(sql=f"({unprepared.sql}) OR ({no_box})", params=unprepared.params,
+                           expr=unprepared.expr | unboxed_expr())
 
     def delete_results(self, result_ids: list[int] | tuple[int, ...], *, with_siblings: bool = False) -> int:
         """Delete results, their interactions and files. `with_siblings`: every pose of the same

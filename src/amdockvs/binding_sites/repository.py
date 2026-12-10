@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from ms_flow.table import Expr, coalesce, col, concat, if_else, lookup
+
 from amdockvs.core.constants import TABLE_BINDING_SITES
 from amdockvs.models import BindingSite
-from amdockvs.project.strata_query import StrataExpr
 from amdockvs.project.strata_store import BindingSiteStore
 
 
@@ -71,15 +72,12 @@ def site_payload(site: BindingSite | None) -> dict[str, Any] | None:
     }
 
 
-def site_name_expr(model=None) -> StrataExpr:
-    """The name of the site a row points at, as a correlated DuckDB subquery for SmartTableView."""
-    return StrataExpr(
-        sql=(
-            "(SELECT COALESCE(NULLIF(bs.name, ''), 'BS ' || CAST(bs.id AS VARCHAR)) "
-            "FROM amd_binding_sites AS bs WHERE bs.id = main.binding_site_id LIMIT 1)"
-        ),
-        tables=(TABLE_BINDING_SITES,),
-    )
+def site_name_expr(model=None) -> Expr:
+    """The name of the site a row points at (``binding_site_id``), ``BS <id>`` for an unnamed one."""
+    site = col("binding_site_id")
+    name = lookup(site, TABLE_BINDING_SITES, "id", "name")
+    return if_else(lookup(site, TABLE_BINDING_SITES, "id", "id").is_valid(),
+                   coalesce(if_else(name != "", name), concat("BS ", site)))
 
 
 __all__ = ["active_site", "active_sites", "set_active", "set_site_active", "site_name_expr",

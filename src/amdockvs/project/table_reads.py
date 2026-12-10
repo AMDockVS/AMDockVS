@@ -53,6 +53,24 @@ def sql_rows(workspace, sql, params, tables, scope=()):
                              molecule_ids=_scoped_ids(workspace.project_db, scope))
 
 
+def plan_rows(workspace, table, plan):
+    from amdockvs.project.strata_query import plan_rows
+
+    return plan_rows(workspace.project_db, table, **plan)
+
+
+def plan_ids(workspace, table, plan):
+    from amdockvs.project.strata_query import plan_rows
+
+    return plan_rows(workspace.project_db, table, **plan, ids_only=True)
+
+
+def plan_count(workspace, table, where):
+    from amdockvs.project.strata_query import plan_count
+
+    return plan_count(workspace.project_db, table, where)
+
+
 def structure_places(workspace, molecule_ids):
     from amdockvs.project.strata_store import StructureStore
 

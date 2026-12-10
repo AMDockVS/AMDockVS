@@ -1,0 +1,187 @@
+"""The table builder answers the same over Arrow (table expressions) as over DuckDB (SQL)."""
+import pytest
+from ms_components.ms_table.table_config import ColumnDef, FilterOperator, FilterSpec, SortSpec, TableConfig
+from ms_flow.core.database import ProjectStore
+from ms_flow.table import col, concat, lookup
+from strata_seed import strata_add
+
+from amdockvs.models import MoleculeRecord
+from amdockvs.project.strata_query import StrataScope
+from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
+
+CASES = [
+    dict(filters=[], sorts=[]),
+    dict(filters=[FilterSpec("mw", FilterOperator.GT, 300.0)], sorts=[SortSpec("mw", descending=True)]),
+    dict(filters=[FilterSpec("logp", FilterOperator.NOT_NULL, None)], sorts=[SortSpec("logp")]),
+    dict(filters=[FilterSpec("name", FilterOperator.ILIKE, "%M1%")], sorts=[SortSpec("name")]),
+    dict(filters=[FilterSpec("id", FilterOperator.IN, [2, 5, 9, 40])], sorts=[SortSpec("logp", descending=True)]),
+    dict(filters=[FilterSpec("id", FilterOperator.NOT_IN, [1, 2, 3])], sorts=[SortSpec("logp")], search="m1"),
+    dict(filters=[], sorts=[SortSpec("logp")], scope=StrataScope.from_ids(range(3, 30, 2))),
+]
+
+
+def _ids(rows):
+    return [row["__raw__"].id for row in rows]
+
+
+def _walk(builder):
+    """Every page by offset, then every page by cursor."""
+    by_offset, page = [], 0
+    while True:
+        rows, more = builder.fetch_window_at(page)
+        by_offset += _ids(rows)
+        page += 1
+        if not more:
+            break
+    by_cursor, cursor = [], None
+    while True:
+        rows, more = builder.fetch_window_after(cursor)
+        by_cursor += _ids(rows)
+        if not more:
+            break
+        cursor = builder.cursor_of(rows[-1])
+    return builder.count(), builder.all_ids(), by_offset, by_cursor
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_arrow_plan_reads_what_sql_reads(tmp_path, monkeypatch, case):
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(db, [MoleculeRecord(name=f"m{i}" if i % 5 else "", mw=100.0 + 37 * (i % 11),
+                                       logp=None if i % 4 == 0 else float(i % 7)) for i in range(1, 41)])
+        config = TableConfig(model_class=MoleculeRecord, page_size=7,
+                             columns=[ColumnDef("name"), ColumnDef("mw"), ColumnDef("logp")])
+        answers = []
+        for arrow in (True, False):
+            builder = StrataQueryBuilder(db, config)
+            builder.set_filters(case["filters"]).set_sort(case["sorts"])
+            if case.get("search"):
+                builder.set_search(case["search"], ["name", "mw"])
+            if case.get("scope"):
+                builder.set_external_clause("scope", case["scope"])
+            assert builder._arrow_ready()
+            if not arrow:
+                monkeypatch.setattr(StrataQueryBuilder, "_arrow_ready", lambda self: False)
+            answers.append(_walk(builder))
+            monkeypatch.undo()
+        assert answers[0] == answers[1]
+        assert answers[0][0] == len(answers[0][2]) == len(answers[0][3])
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
+def test_expression_columns_filter_sort_and_show(tmp_path):
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        mols = strata_add(db, [MoleculeRecord(name=name, mw=mw) for name, mw in
+                               (("b", 300.0), ("", 120.0), ("a", 250.0))])
+        label = concat("#", col("id").as_string())
+        config = TableConfig(model_class=MoleculeRecord, page_size=10, columns=[
+            ColumnDef("label", expr=label),
+            ColumnDef("same_name", expr=lookup(col("id"), "amd_molecules", "id", "name")),
+            ColumnDef("heavy", expr=col("mw") * 2),
+        ])
+        builder = StrataQueryBuilder(db, config).set_sort([SortSpec("heavy", descending=True)])
+        builder.set_filters([FilterSpec("heavy", FilterOperator.GT, 400.0)])
+        rows, more = builder.fetch_window_at(0)
+        assert not more and builder.count() == 2
+        assert [(r["label"], r["same_name"], r["heavy"]) for r in rows] == [
+            (f"#{mols[0].id}", "b", 600.0), (f"#{mols[2].id}", "a", 500.0)]
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
+def _rows(db, config, filters=None):
+    builder = StrataQueryBuilder(db, config)
+    if filters is not None:
+        builder.set_filters(filters)
+    assert builder._arrow_ready()
+    rows, more = builder.fetch_window_at(0)
+    assert not more and builder.count() == len(rows)
+    return rows
+
+
+def test_docking_result_tables(tmp_path):
+    from amdockvs.docking.results import tables
+    from amdockvs.models import BindingSite, DockingResult, DockingRun
+    from amdockvs.screening.campaign import plan_targets
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        r1, r2, _r3 = strata_add(db, [MoleculeRecord(name=f"r{i}", is_receptor=True) for i in (1, 2, 3)])
+        l4, l5, l6 = strata_add(db, [MoleculeRecord(name=n, is_ligand=True) for n in ("l4", "", "l6")])
+        unnamed, pocket = strata_add(db, BindingSite(molecule_id=r1.id), BindingSite(molecule_id=r1.id, name="pocket"))
+        vina, redock, gnina = strata_add(
+            db,
+            DockingRun(run_id="a", engine="vina", protocol_hash="h", protocol_label="Vina"),
+            DockingRun(run_id="b", engine="vina", run_kind="redocking", protocol_hash="h"),
+            DockingRun(run_id="c", engine="gnina", protocol_hash="x", protocol_label="Gnina"),
+        )
+
+        def pose(receptor, ligand, run, score, rank=1, site=None):
+            return DockingResult(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id,
+                                 docking_run_id=run.id, score=score, pose_rank=rank, binding_site_id=site)
+
+        strata_add(db, pose(r1, l4, vina, -9.0, site=unnamed.id), pose(r1, l4, vina, -8.0, 2, pocket.id),
+                   pose(r1, l5, vina, -7.0), pose(r1, l6, vina, None), pose(r1, l4, redock, -12.0),
+                   pose(r2, l4, vina, -6.0), pose(r2, l5, vina, -8.0), pose(r1, l6, gnina, None))
+        plan_targets(db, docking_run_id=vina.id, receptors=[{"receptor_id": r2.id, "ligands_done": 0}],
+                     ligands_total=3, engine="vina")
+
+        def receptors(protocol_hash):
+            rows = _rows(db, tables.results_receptor_config(protocol_hash))
+            return {r["name"]: (r["ligands"], r["progress"], r["scored"], r["per_program"]) for r in rows}
+
+        # r3 has neither results nor a plan; r1 has no plan, so every docked ligand is its total.
+        assert receptors("") == {"r1": (3, 3, 2, None), "r2": (3, 2, 2, "Vina\t2\t3")}
+        assert receptors("x") == {"r1": (1, 1, 2, None), "r2": (1, 0, 2, None)}
+
+        rows = _rows(db, tables.results_ligand_config(), [
+            FilterSpec("receptor_molecule_id", FilterOperator.EQ, r1.id),
+            FilterSpec("pose_rank", FilterOperator.EQ, 1),
+            FilterSpec("run_kind", FilterOperator.NEQ, "redocking")])
+        assert [(r["ligand_name"], r["score"], r["pose_count"], r["protocol_label"]) for r in rows] == [
+            ("l4", "-9.00", 2, "Vina"), (f"#{l5.id}", "-7.00", 1, "Vina"), ("l6", None, 1, "Vina"),
+            ("l6", None, 1, "Gnina")]
+
+        rows = _rows(db, tables.results_pose_config(), [
+            FilterSpec("receptor_molecule_id", FilterOperator.EQ, r1.id),
+            FilterSpec("ligand_molecule_id", FilterOperator.EQ, l4.id),
+            FilterSpec("run_kind", FilterOperator.NEQ, "redocking")])
+        assert [(r["pose_rank"], r["binding_site"]) for r in rows] == [(1, f"BS {unnamed.id}"), (2, "pocket")]
+
+        config = tables.offtarget_config(target=(r1.id, "r1"), off_targets=[(r2.id, "r2")], ranks={},
+                                         protocol_hash="h")
+        rows = _rows(db, config)
+        assert [(r["ligand_name"], r["target_score"], r[f"ddg_{r2.id}"]) for r in rows] == [
+            ("l4", -9.0, 3.0), (f"#{l5.id}", -7.0, -1.0)]
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
+def test_scopes_that_look_tables_up(tmp_path):
+    """A set scope and the no-box clause read their tables where the page is read."""
+    from amdockvs.docking.repository import unboxed_expr
+    from amdockvs.models import BindingSite
+    from amdockvs.molecules.filtering import scope_expr
+    from amdockvs.molecules.scopes import MoleculeScope
+    from amdockvs.project.sets import create_snapshot_set
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        mols = strata_add(db, [MoleculeRecord(name=f"m{i}") for i in range(6)])
+        ref = create_snapshot_set(db, entity_kind="molecule", name="s", entity_ids=[mols[1].id, mols[4].id])
+        strata_add(db, BindingSite(molecule_id=mols[2].id, is_active=True, center_x=0, center_y=0, center_z=0,
+                                   size_x=20, size_y=20, size_z=20),
+                   BindingSite(molecule_id=mols[3].id, is_active=False, center_x=0, center_y=0, center_z=0,
+                               size_x=20, size_y=20, size_z=20))
+        config = TableConfig(model_class=MoleculeRecord, page_size=10, columns=[ColumnDef("name")])
+
+        def names(expr):
+            builder = StrataQueryBuilder(db, config).set_external_clause("x", StrataScope("1 = 0", expr=expr))
+            return [r["name"] for r in builder.fetch_window_at(0)[0]]
+
+        assert names(scope_expr(MoleculeScope(source_set_id=ref.id), set_lookup=True)) == ["m1", "m4"]
+        assert names(unboxed_expr()) == ["m0", "m1", "m3", "m4", "m5"]
+    finally:
+        ProjectStore.clear_cached_stores()

@@ -588,16 +588,12 @@ class DiversityAPI:
         db = self.runtime.workspace.project_db
         frame = snapshots.read(db, str(cluster_run_id), columns=["molecule_id", "cluster_id", "is_centroid"])
         if frame is None or len(frame) == 0:
-            return StrataScope(sql="1 = 0")
+            return StrataScope.from_ids(())
         if cluster_id is None:
             sub = frame.loc[frame["is_centroid"].astype(bool), "molecule_id"]
         else:
             sub = frame.loc[frame["cluster_id"] == int(cluster_id), "molecule_id"]
-        ids = [int(v) for v in sub.tolist()]
-        if not ids:
-            return StrataScope(sql="1 = 0")
-        placeholders = ", ".join(str(int(i)) for i in sorted(set(ids)))
-        return StrataScope(sql=f"main.id IN ({placeholders})")
+        return StrataScope.from_ids(sub.to_numpy())
 
     def exclude_non_representatives(self, cluster_run_id: str) -> int:
         """Mark every non-representative of a run as excluded (the flag Filter uses; reversible).

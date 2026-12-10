@@ -285,7 +285,9 @@ class MoleculeAPI:
         out = conditions[0]
         for nxt in conditions[1:]:
             out = out & nxt
-        return out
+        expr = filter_sql.scope_expr(as_molecule_scope(scope), exclusion_reason_prefix=exclusion_reason_prefix,
+                                     set_lookup=True)
+        return replace(out, expr=expr)
 
     def evaluate_filter(
         self,

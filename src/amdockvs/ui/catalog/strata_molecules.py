@@ -139,7 +139,7 @@ class _CatalogQuery(StrataQueryBuilder):
                        for v in (value if isinstance(value, tuple) else (value,))):
                 return None  # a subquery, an expression: SQL
             filters[key] = value
-        if any(col.field not in {"source", "format"} or col.expr != batch_field(MoleculeRecord, col.field)
+        if any(col.field not in {"source", "format"} or repr(col.expr) != repr(batch_field(MoleculeRecord, col.field))
                for col in self._expr_columns()):
             return None
         drops = tuple(tuple(clause.not_in_all) for clause in clauses)

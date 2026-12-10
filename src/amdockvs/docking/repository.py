@@ -10,10 +10,14 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from ms_flow.query import QuerySpec
+import pyarrow as pa
+import pyarrow.compute as pc
+from ms_flow.query import QuerySpec, filters_expr
+from ms_flow.table import Expr, any_of, col, lookup
 
 from amdockvs.core.constants import (
     RESOURCE_DOCKING_RESULTS,
+    TABLE_BINDING_SITES,
     TABLE_COMPLEXES,
     TABLE_DOCKING_RESULTS,
     TABLE_DOCKING_RUNS,
@@ -24,7 +28,7 @@ from amdockvs.core.payloads import payload_store, placed_column
 from amdockvs.docking.preparation.state import docking_input_payload_id
 from amdockvs.binding_sites.repository import active_site, set_active
 from amdockvs.models import BindingSite, MoleculeRecord
-from amdockvs.models.docking import box_error
+from amdockvs.models.docking import box_error, defined_box_filters
 from amdockvs.models.molecules import sanitize_molecule_extra_data
 from amdockvs.project.sets import (
     list_complex_set_ids,
@@ -32,7 +36,7 @@ from amdockvs.project.sets import (
     molecule_set_spec,
     prepared_molecules_spec,
 )
-from amdockvs.project.strata_query import strata_count, strata_pages, strata_rows
+from amdockvs.project.strata_query import arrow_table, derived, strata_count, strata_pages, strata_rows
 from amdockvs.project.strata_store import (
     BindingSiteStore,
     LigandPrepStore,
@@ -667,3 +671,32 @@ def list_receptor_ids_in_set(project_db, *, receptor_set_id: int) -> list[int]:
     return list_molecule_set_ids(project_db, int(receptor_set_id))
 
 
+
+
+# -- Tables the preparation views look up (see `strata_query.derived`) ---------------------------
+
+def prepared_ids_table(project_db, role_type: str, engine: str) -> pa.Table:
+    """The molecules of ``role_type`` prepared for ``engine``'s family, from their bitset."""
+    from amdockvs.molecules.scope_ids import relation_ids
+
+    ids = relation_ids(project_db, prepared_molecules_spec(role_type=role_type, engine=engine))
+    return pa.table({"id": pa.array(ids.ids(), pa.int64())})
+
+
+def boxed_receptors_table(project_db) -> pa.Table:
+    """The molecules with an active binding site whose box is defined."""
+    sites = arrow_table(project_db, TABLE_BINDING_SITES)
+    if not sites.num_rows:
+        return pa.table({"id": pa.array([], pa.int64())})
+    boxed = sites.filter(filters_expr({"is_active": True, **defined_box_filters()}).mask(sites))
+    return pa.table({"id": pc.cast(pc.unique(boxed["molecule_id"]), pa.int64())})
+
+
+def unprepared_expr(role_type: str, engines) -> Expr:
+    """Molecules not ready for at least one of ``engines``."""
+    return any_of(~lookup(col("id"), derived(prepared_ids_table, role_type, engine), "id", "id").is_valid()
+                  for engine in engines)
+
+
+def unboxed_expr() -> Expr:
+    return ~lookup(col("id"), derived(boxed_receptors_table), "id", "id").is_valid()

@@ -12,7 +12,7 @@ import operator
 from typing import Mapping
 
 import numpy as np
-from ms_flow.table import Expr, all_of, coalesce, col, if_else
+from ms_flow.table import Expr, all_of, coalesce, col, if_else, lookup
 
 from amdockvs.chemistry.descriptors import DEFERRED_DESCRIPTOR_FIELDS
 from amdockvs.chemistry.filtering import (
@@ -23,7 +23,7 @@ from amdockvs.chemistry.filtering import (
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models.molecules import MoleculeRecord
 from amdockvs.project import molecule_marks
-from amdockvs.project.strata_query import StrataScope
+from amdockvs.project.strata_query import StrataScope, derived
 from amdockvs.molecules.scopes import MoleculeScope
 
 _NUMERIC_OPS = {OP.LT: operator.lt, OP.LTE: operator.le, OP.GT: operator.gt, OP.GTE: operator.ge, OP.EQ: operator.eq}
@@ -88,11 +88,22 @@ def as_verdict(value: Expr) -> Expr:
     return coalesce(if_else(value, 1, if_else(~value, 0)), -1)
 
 
-def scope_expr(scope, *, exclusion_reason_prefix: str = "") -> Expr:
-    """MoleculeScope as an expression over the molecule table (and ``SET_MEMBER`` for a set scope)."""
+def set_members_table(project_db, set_id: str):
+    """The molecules of one set (``id``), for :func:`scope_expr`'s lookup."""
+    import pyarrow as pa
+
+    from amdockvs.project.strata_store import MoleculeSetStore
+
+    return pa.table({"id": pa.array(MoleculeSetStore(project_db).members(int(set_id)), pa.int64())})
+
+
+def scope_expr(scope, *, exclusion_reason_prefix: str = "", set_lookup: bool = False) -> Expr:
+    """MoleculeScope as an expression over the molecule table. A set scope reads ``SET_MEMBER``,
+    or with ``set_lookup`` looks the set's members up (a table view, which has no such column)."""
     conds: list[Expr] = []
-    if getattr(scope, "source_set_id", None) is not None:
-        conds.append(col(SET_MEMBER))
+    if (set_id := getattr(scope, "source_set_id", None)) is not None:
+        conds.append(lookup(col("id"), derived(set_members_table, int(set_id)), "id", "id").is_valid()
+                     if set_lookup else col(SET_MEMBER))
     for key, value in dict(getattr(scope, "filters", None) or {}).items():
         field, _, op = str(key).partition("__")
         op = op or "eq"

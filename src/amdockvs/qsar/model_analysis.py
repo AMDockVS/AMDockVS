@@ -5,13 +5,17 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from sqlalchemy import func
+from ms_flow.table import Expr, coalesce, col, lookup
 from sqlmodel import select
 
 from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
-from amdockvs.project.strata_query import StrataExpr, StrataScope
+from amdockvs.core.constants import TABLE_QSAR_MODEL_MEMBERS
+from amdockvs.project.strata_query import StrataScope, arrow_table, derived
 from amdockvs.project.strata_store import (
     QSARModelMemberStore,
     QSARPredictionStore,
@@ -35,51 +39,39 @@ def model_scores():
     return func.coalesce(model.test_r2, model.test_mcc), func.coalesce(model.q2, model.test_roc_auc)
 
 
-def member_columns(model_id: int, subset: str) -> dict[str, StrataExpr]:
-    """{role, observed, predicted}: what one model recorded about each molecule, as correlated
-    subqueries on a molecules table. Under 'cv' the prediction is the out-of-fold one."""
-    mid = int(model_id)
+def members_table(project_db, model_id: str) -> pa.Table:
+    """What one model recorded about each of its molecules (``amd_qsar_model_members`` rows)."""
+    members = arrow_table(project_db, TABLE_QSAR_MODEL_MEMBERS)
+    if not members.num_rows:
+        return pa.table({"molecule_id": pa.array([], pa.int64())})
+    return members.filter(pc.equal(members["model_id"], int(model_id)))
 
-    def value(col: str) -> StrataExpr:
-        return StrataExpr(
-            sql=(
-                f"(SELECT qm.{col} FROM amd_qsar_model_members qm "
-                "WHERE qm.model_id = ? AND qm.molecule_id = main.id LIMIT 1)"
-            ),
-            params=(mid,),
-            tables=("amd_qsar_model_members",),
-        )
 
+def _member(model_id: int, column: str) -> Expr:
+    return lookup(col("id"), derived(members_table, int(model_id)), "molecule_id", column)
+
+
+def member_columns(model_id: int, subset: str) -> dict[str, Expr]:
+    """{role, observed, predicted}: what one model recorded about each molecule, looked up from
+    a molecules table. Under 'cv' the prediction is the out-of-fold one."""
     predicted = "oof_predicted" if subset == "cv" else "predicted"
-    return {"role": value("role"), "observed": value("observed"), "predicted": value(predicted)}
+    return {"role": _member(model_id, "role"), "observed": _member(model_id, "observed"),
+            "predicted": _member(model_id, predicted)}
 
 
 def member_scope(model_id: int, subset: str) -> StrataScope:
     """The molecules of one model in ``subset`` (see ``ModelAnalysisMixin.model_members``)."""
     mid = int(model_id)
+    members = "main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm WHERE qm.model_id = ?"
+    tables = (TABLE_QSAR_MODEL_MEMBERS,)
+    role = _member(mid, "role")
     if subset in {"train", "test"}:
-        return StrataScope(
-            sql=(
-                "main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm "
-                "WHERE qm.model_id = ? AND qm.role = ?)"
-            ),
-            params=(mid, str(subset)),
-            tables=("amd_qsar_model_members",),
-        )
+        return StrataScope(f"{members} AND qm.role = ?)", (mid, str(subset)), tables,
+                           expr=coalesce(role == str(subset), False))
     if subset == "cv":
-        return StrataScope(
-            sql=(
-                "main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm "
-                "WHERE qm.model_id = ? AND qm.role = 'train' AND qm.oof_predicted IS NOT NULL)"
-            ),
-            params=(mid,),
-            tables=("amd_qsar_model_members",),
-        )
-    return StrataScope(
-        sql="main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm WHERE qm.model_id = ?)",
-        params=(mid,),
-        tables=("amd_qsar_model_members",),
-    )
+        return StrataScope(f"{members} AND qm.role = 'train' AND qm.oof_predicted IS NOT NULL)", (mid,), tables,
+                           expr=coalesce((role == "train") & _member(mid, "oof_predicted").is_valid(), False))
+    return StrataScope(f"{members})", (mid,), tables, expr=_member(mid, "molecule_id").is_valid())
 
 
 class ModelAnalysisMixin:

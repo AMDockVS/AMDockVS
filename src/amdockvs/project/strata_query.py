@@ -16,11 +16,13 @@ The ``SmartTableView`` query builder on top of it is ``ui.catalog.strata_query_b
 from __future__ import annotations
 
 import contextlib
+import importlib
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from ms_flow import table as table_protocol
@@ -111,12 +113,16 @@ class StrataScope:
     # The same predicate as bitsets, for readers that skip SQL: the ids every one of these
     # relation specs selects are out. Empty: the SQL is the only form. `&` and `|` drop it.
     not_in_all: tuple[Any, ...] = field(default=(), compare=False)
+    # The same predicate as a table expression (`ms_flow.table.Expr`) over the main table: with
+    # it the tables read Arrow, without DuckDB. None: SQL only. `&` / `|` keep it when both have it.
+    expr: Any = field(default=None, compare=False)
 
     def __and__(self, other: "StrataScope") -> "StrataScope":
         return StrataScope(
             f"(({self.sql}) AND ({other.sql}))",
             (*self.params, *other.params),
             tuple(dict.fromkeys((*self.tables, *other.tables))),
+            expr=None if self.expr is None or other.expr is None else self.expr & other.expr,
         )
 
     def __or__(self, other: "StrataScope") -> "StrataScope":
@@ -124,15 +130,18 @@ class StrataScope:
             f"(({self.sql}) OR ({other.sql}))",
             (*self.params, *other.params),
             tuple(dict.fromkeys((*self.tables, *other.tables))),
+            expr=None if self.expr is None or other.expr is None else self.expr | other.expr,
         )
 
     @classmethod
     def from_ids(cls, ids: Iterable[int], *, column: str = "main.id") -> "StrataScope":
-        vals = sorted({int(x) for x in ids if x is not None})
+        idset = ids if isinstance(ids, IdSet) else IdSet.from_ids([x for x in ids if x is not None])
+        vals = idset.ids().tolist()
         if not vals:
-            return cls("1 = 0")
+            return cls("1 = 0", expr=table_protocol.lit(False))
         placeholders = ", ".join("?" for _ in vals)
-        return cls(f"{column} IN ({placeholders})", tuple(vals))
+        return cls(f"{column} IN ({placeholders})", tuple(vals),
+                   expr=table_protocol.col(column.split(".")[-1]).in_ids(idset))
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +604,116 @@ def _subquery_values(project_db, spec: QuerySpec):
         if int(ids.min()) >= 0 and is_dense(ids):
             return IdSet.from_ids(ids)
     return values.to_pylist()
+
+
+# -- Table plans: what a UI table shows, read over Arrow ------------------------------------------
+
+def derived(build, *args) -> str:
+    """The name expressions :func:`ms_flow.table.lookup` a table by that ``build(project_db,
+    *args)`` makes per read (an aggregate the main rows look up). The name carries the function's
+    import path, so the engine's process resolves it without the view's module imported; ``args``
+    are text, ``:`` not allowed."""
+    return ":".join((f"{build.__module__}.{build.__qualname__}", *map(str, args)))
+
+
+def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
+                ids: Iterable[int] | None = None) -> pa.Table:
+    """A table by name (Strata, control or :func:`derived`) with its view aliases. ``columns``/
+    ``ids``: for ``amd_molecules`` only these (None: all); other tables are read whole."""
+    path, *args = name.split(":")
+    if path.startswith("amdockvs."):  # derived: only this package's functions are ever imported
+        module, _, function = path.rpartition(".")
+        return getattr(importlib.import_module(module), function)(project_db, *args)
+    if name == "amd_molecules" and ids is not None:
+        aliases = _VIEW_ALIASES[name]
+        wanted = None if columns is None else [
+            *(n for n in MOLECULE_TABLE_SCHEMA.names if n in set(columns)),
+            *(src for alias, (src, _fill) in aliases.items() if alias in set(columns))]
+        return _with_aliases(name, StrataMoleculeStore(project_db).table(
+            include_excluded=True, columns=wanted, ids={int(i) for i in ids}))
+    tables = list(_arrow_tables(project_db, name, None if columns is None else set(columns)))
+    if not tables:
+        return MOLECULE_TABLE_SCHEMA.empty_table() if name == "amd_molecules" else pa.table({})
+    return pa.concat_tables(tables, promote_options="default")
+
+
+def _walk(expr):
+    yield expr
+    for arg in expr.args:
+        if isinstance(arg, table_protocol.Expr):
+            yield from _walk(arg)
+
+
+def _lookups(project_db, exprs, base: pa.Table) -> dict[str, pa.Table]:
+    """The tables the lookups of ``exprs`` read; molecules only for the keys ``base`` holds."""
+    wanted: dict[str, set[str]] = {}
+    keys: dict[str, list] = {}
+    for expr in exprs:
+        for node in _walk(expr):
+            if node.op == "lookup":
+                name, key_col, value_col = node.args[1:]
+                wanted.setdefault(name, set()).update((key_col, value_col))
+                keys.setdefault(name, []).append(node.args[0])
+    loaded: dict[str, pa.Table] = {}
+    for name, columns in wanted.items():
+        if name == "amd_molecules":
+            # ponytail: a key that is itself a lookup is not narrowed by; molecules keyed by base only
+            ids = {int(i) for key in keys[name] if not key.tables
+                   for i in pc.unique(_array(key.evaluate(base))).drop_null().to_pylist()}
+            loaded[name] = arrow_table(project_db, name, columns, ids=ids)
+        else:
+            loaded[name] = arrow_table(project_db, name)
+    return loaded
+
+
+def _array(value):
+    return value if not isinstance(value, pa.Scalar) else pa.array([value.as_py()])
+
+
+def plan_count(project_db, table: str, where=None, columns: Iterable[str] = ()) -> int:
+    return _plan_frame(project_db, table, where, (), set(columns))[0].num_rows
+
+
+def _plan_frame(project_db, table, where, order, need):
+    exprs = [e for e in (where, *(e for e, _ in order)) if e is not None]
+    columns = set(need).union(*(e.columns for e in exprs))
+    base = arrow_table(project_db, table, (columns or {"id"}) if table == "amd_molecules" else None)
+    lookups = _lookups(project_db, exprs, base)
+    if where is not None and base.num_rows:
+        base = base.filter(where.mask(base, lookups))
+    return base, lookups
+
+
+def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = None,
+              columns: Mapping[str, Any] | None = None, offset: int = 0, limit: int | None = None,
+              after=None, need: Iterable[str] = (), ids_only: bool = False) -> list:
+    """The rows of ``table`` matching ``where`` (an ``Expr``), sorted by ``order`` (``(Expr,
+    direction)`` pairs), from ``offset`` or from the first row ``after`` (an ``Expr``) holds, at
+    most ``limit``: every stored column plus each of ``columns`` (``{name: Expr}``) evaluated on
+    the page only. ``need``: columns ``after`` or ``pk`` read. ``ids_only``: the page's ``pk``
+    values, no row read."""
+    frame, lookups = _plan_frame(project_db, table, where, order,
+                                 {*need, *((pk,) if pk else ()), *(after.columns if after is not None else ())})
+    if order and frame.num_rows:
+        frame = frame.take(table_protocol.sort_indices(frame, order, lookups))
+    if after is not None:
+        hits = np.flatnonzero(after.mask(frame, lookups).to_numpy(zero_copy_only=False))
+        offset = int(hits[0]) if len(hits) else frame.num_rows
+    page = frame.slice(int(offset), limit)
+    if ids_only:
+        return page[pk].to_pylist()
+    if table == "amd_molecules" and page.num_rows:  # the frame holds only what it filtered and sorted
+        full = arrow_table(project_db, table, None, ids=page["id"].to_pylist())
+        page = full.take(pc.index_in(page["id"], value_set=full["id"]))
+    columns = dict(columns or {})
+    if columns and page.num_rows:
+        page_lookups = _lookups(project_db, columns.values(), page)
+        values = {name: expr.evaluate(page, page_lookups) for name, expr in columns.items()}
+        for name, value in values.items():  # a column may show something else under a stored name
+            value = pa.repeat(value, page.num_rows) if isinstance(value, pa.Scalar) else value
+            at = page.schema.get_field_index(name)
+            page = page.set_column(at, name, value) if at >= 0 else page.append_column(name, value)
+    return page.to_pylist()
 
 
 # ponytail: by-id reads up to this many rows; a larger scope still scans (a job's work, not a check's).

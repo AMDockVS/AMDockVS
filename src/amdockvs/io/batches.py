@@ -236,17 +236,14 @@ def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool)
 
 
 def batch_field(model, name: str):
-    """A column of the row's import batch, as a StrataExpr (for Strata models) or a correlated
-    SQLAlchemy scalar subquery (for SQLite CatalogFile).
+    """A column of the row's import batch, as a table expression (for Strata models) or a
+    correlated SQLAlchemy scalar subquery (for SQLite CatalogFile).
     """
     if model is not CatalogFile:
-        from amdockvs.project.strata_query import StrataExpr
+        from ms_flow.table import col, lookup
 
-        col_name = "source" if name == "source" else "format"
-        return StrataExpr(
-            f"(SELECT b.{col_name} FROM amd_import_batches b WHERE b.id = main.import_batch_id LIMIT 1)",
-            tables=("amd_import_batches",),
-        )
+        return lookup(col("import_batch_id"), "amd_import_batches", "id",
+                      "source" if name == "source" else "format")
     scopes = model.scopes
     listed = scopes + literal(",")
     first = cast(func.substr(listed, 1, func.instr(listed, ",") - 1), String)
