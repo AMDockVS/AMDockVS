@@ -30,7 +30,6 @@ SERIES_RECEPTORS = "receptors"  # receptor structures, stored + current, and the
 SERIES_PREPARED = "prepared"  # engine inputs (PDBQT), re-made when the structure changes
 SERIES_POSES = "poses"  # docking poses (SDF)
 SERIES_REFERENCES = "references"  # frozen complex references, never rewritten
-SERIES_AUX = "aux"  # sidecars (ESMFold PAE)
 SERIES_PROPERTIES = "properties"  # imported SDF tags, one Arrow stream per import batch
 TABLE_MOLECULE_REPRESENTATIONS = "amd_molecule_representations"
 TABLE_MOLECULE_MODELS = "amd_molecule_models"

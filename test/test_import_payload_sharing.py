@@ -44,7 +44,7 @@ def test_an_input_equal_to_the_current_form_is_one_payload_object(tmp_path):
     row = _sdf_row(tmp_path, "CCO")
     assert row["current_structure"] is None  # NULL = the stored form
     models = build_import_graph_payload([row])["molecule_models"]
-    assert models[0]["payload_id"] is row["stored_structure"]
+    assert models[0]["slot"] == "stored" and "structure" not in models[0]  # the model is that structure
 
 
 def test_a_changed_current_form_keeps_the_original_apart(tmp_path):
@@ -139,14 +139,14 @@ def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monk
         (molecule,) = list(StrataMoleculeStore(store).iter_records())
         (model,) = MoleculeModelStore(store).list()
         assert model["molecule_id"] == molecule.id
-        assert store.payloads.get(model["payload_id"]) == StructureStore(store).read([molecule.id], "stored")[molecule.id][0]
+        assert MoleculeModelStore(store).structure(model["id"]) == StructureStore(store).read([molecule.id], "stored")[molecule.id]
     finally:
         store.disconnect()
 
 
 def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
     from amdockvs.project.storage import configure_strata_storage
-    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore
+    from amdockvs.project.strata_store import ComplexStore, StrataMoleculeStore
     from ms_flow.payloads import Payload, PayloadStore
 
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
@@ -155,7 +155,8 @@ def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
         with store.get_session() as session:
             (pid,) = store.payloads.put(session, [Payload(b"keep this")])
             session.commit()
-        MoleculeModelStore(store).upsert([{"molecule_id": 1, "payload_id": pid}])
+        ComplexStore(store).upsert([{"receptor_molecule_id": 1, "ligand_molecule_id": 2,
+                                     "reference_receptor_payload_id": pid}])
         report = store.payloads.check()
         assert pid not in report.unreferenced
 

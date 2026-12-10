@@ -168,16 +168,18 @@ def transform_ligand_rows(
                 group = PayloadGroup(kind="sdf", series=SERIES_MOLECULES)  # the ensemble compresses as one
                 for conformer in result.GetConformers():
                     payload = group.add(Chem.MolToMolBlock(result, confId=conformer.GetId()).encode() + b"$$$$\n")
-                    if current is None:
+                    first = current is None
+                    if first:
                         current = payload
-                    model_rows.append(molecule_model_row(
-                        molecule_id=ligand_id, payload_id=payload, source=ModelSource.ETKDG, build=build,
+                    model_rows.append(molecule_model_row(  # the first conformer is the current structure
+                        molecule_id=ligand_id, **({"slot": "current"} if first else {"structure": payload}),
+                        source=ModelSource.ETKDG, build=build,
                     ))
             else:
                 current = sdf_payload(result)
                 if last_name in {"generate_3d", "minimize"}:
                     model_rows.append(molecule_model_row(
-                        molecule_id=ligand_id, payload_id=current,
+                        molecule_id=ligand_id, slot="current",
                         source=ModelSource.RDKIT, build=build,
                     ))
 
@@ -305,7 +307,7 @@ def transform_receptor_rows(
                 "model_rows": [
                     molecule_model_row(
                         molecule_id=receptor_id,
-                        payload_id=current, build=time.time_ns(),
+                        slot="current", build=time.time_ns(),
                         source={"fix": ModelSource.FIXED, "protonate": ModelSource.PROTONATED}.get(operation_name, ModelSource.MINIMIZED),
                     )
                 ],

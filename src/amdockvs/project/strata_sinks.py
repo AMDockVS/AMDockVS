@@ -38,8 +38,8 @@ from amdockvs.project.strata_store import (
 )
 
 
-# A molecule's structures go to the `StructureStore` with the molecule write, not to ms_payloads.
-STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure"})
+# A molecule's structures (and a model's own) go to their stores as bytes, not to ms_payloads.
+STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure", "structure"})
 
 
 def _write_files(project_db, rows: Iterable[dict[str, Any]]) -> None:

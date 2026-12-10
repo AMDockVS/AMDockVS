@@ -11,7 +11,7 @@ from ms_flow.payloads import scratch_file
 
 from amdockvs.chemistry.service import transform_ligand_rows, transform_receptor_rows
 from amdockvs.chemistry.tools.esmfold import predict_structure, sequence_from_structure
-from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS, SERIES_AUX, SERIES_RECEPTORS
+from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS, SERIES_RECEPTORS
 from amdockvs.core.jobs import task
 from amdockvs.core.payloads import read_placed, structure_payload
 from amdockvs.core.rows import molecule_model_row
@@ -136,9 +136,11 @@ def receptor_prediction_task(payload: dict, progress_cb=None):
         "molecule_models": [
             molecule_model_row(
                 molecule_id=receptor_id,
-                payload_id=current,
+                # The first prediction is the stored structure; a later one keeps its own bytes,
+                # as the next edit or Build replaces the current one.
+                **({"structure": current} if row.get("has_stored") else {"slot": "stored"}),
                 source=ModelSource.ESMFOLD,
-                data_payload_id=structure_payload(json.dumps({**metrics, "pae": pae}), "json", SERIES_AUX),
+                data=json.dumps({**metrics, "pae": pae}),
             )
         ],
     }

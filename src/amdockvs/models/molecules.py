@@ -259,9 +259,9 @@ class MoleculeModel(SQLModel):
 
     id: int | None = Field(default=None)
     molecule_id: int = Field()
-    payload_id: int | None = Field(default=None)
     source: str = Field(default=ModelSource.IMPORTED)
-    data_payload_id: int | None = Field(default=None)
     build: int | None = Field(default=None)  # shared by the rows of one Build (`prune_superseded`)
+    slot: str | None = Field(default=None)  # the molecule structure it is; None: bytes of its own
+    kind: str | None = Field(default=None)  # the format of its own bytes
 
     build_row = staticmethod(molecule_model_row)

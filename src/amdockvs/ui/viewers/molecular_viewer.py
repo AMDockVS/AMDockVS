@@ -72,7 +72,11 @@ def _fetch(runtime, refs: dict) -> dict:
     payloads = {name: int(ref) for name, ref in refs.items() if not isinstance(ref, tuple)}
     found = fetch_structures(payload_store(runtime), payloads) if payloads else {}
     for name, ref in refs.items():
-        if isinstance(ref, tuple) and ref[1] is not None:
+        if isinstance(ref, tuple) and ref[0] == "model":
+            data, kind = runtime.molecules.model_structure(ref[1])
+            if data is not None:
+                found[name] = (data, kind)
+        elif isinstance(ref, tuple) and ref[1] is not None:
             # Both flags: the read falls back to the inline record when the store holds nothing.
             data, kind = runtime.molecules.structure({"id": ref[1], "has_stored": True, "has_current": True},
                                                      original=ref[2])
@@ -642,11 +646,12 @@ class MolecularViewerController(QObject):
             orient=True,
         )
 
-    def show_plddt(self, molecule, payload_id: int | None = None) -> None:
+    def show_plddt(self, molecule, model_id: int | None = None) -> None:
         if molecule is None:
             return
         prefix = self._displayed_molecule_prefix(molecule)
-        self._show_molecule(molecule, source="current", object_prefix=prefix, orient=True, payload_id=payload_id,
+        ref = ("model", int(model_id)) if model_id is not None else None
+        self._show_molecule(molecule, source="current", object_prefix=prefix, orient=True, ref=ref,
                             then=lambda row: self._color_plddt(row, object_prefix=prefix))
 
     def _displayed_molecule_prefix(self, molecule) -> str:
@@ -690,15 +695,15 @@ class MolecularViewerController(QObject):
         object_prefix: str,
         orient: bool,
         then=None,
-        payload_id: int | None = None,
+        ref=None,  # a structure ref (`_fetch`); default the molecule's
         structure: tuple[bytes, str] | None = None,
     ) -> None:
-        if structure is None and not payload_id and not has_structure(molecule):
+        if structure is None and not ref and not has_structure(molecule):
             data, kind = self.w.runtime.molecules.structure(molecule)  # its inline record
             structure = (data, kind) if data else None
         identity = ((getattr(molecule, "preview_key", None) or ("record", getattr(molecule, "id", None)))
                     if structure is not None
-                    else payload_id or self._structure_id(molecule, str(source or "").strip().lower()))
+                    else ref or self._structure_id(molecule, str(source or "").strip().lower()))
         if not identity:
             log = _log.warning if getattr(molecule, "has_3d", False) else _log.debug
             log("Molecule %s has no %s structure stored", getattr(molecule, "id", None), source)

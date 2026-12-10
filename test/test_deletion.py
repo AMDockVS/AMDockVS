@@ -25,7 +25,6 @@ from amdockvs.models import (
     LigandPrep,
     FingerprintRecord,
     LigandActivity,
-    MoleculeModel,
     MoleculeRecord,
 )
 
@@ -114,19 +113,19 @@ def _project(tmp_path):
     """Three ligands with structures (`StructureStore`); 2 also owns a model, a preparation and a
     fingerprint and is the reference of a complex; a cached copy of every payload was opened once."""
     store = ProjectStore.open_at(tmp_path / "project.db")
-    ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in ("model", "pae", "frozen")}
+    ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in ("frozen",)}
     strata_add(
         store,
         MoleculeRecord(id=2, name="a", is_ligand=True),
         MoleculeRecord(id=3, name="b", is_ligand=True),
         MoleculeRecord(id=4, name="c", is_ligand=True),
-        MoleculeModel(molecule_id=2, payload_id=ids["model"], data_payload_id=ids["pae"]),
         LigandPrep(molecule_id=2, prepared=True),
         FingerprintRecord(molecule_id=2, fp_type="morgan", fp_binary=b""),
         LigandActivity(molecule_id=2, activity_type="IC50", value=1.0),
         ComplexRecord(receptor_molecule_id=3, ligand_molecule_id=2, purpose="redocking",
                       reference_ligand_payload_id=ids["frozen"]),
     )
+    MoleculeModelStore(store).upsert([{"molecule_id": 2, "structure": ("model\n", "sdf"), "data": "{}"}])
     for mid, slot, text in ((2, "stored", "a"), (2, "current", "a_edit"), (3, "stored", "b"), (4, "stored", "c")):
         seed_structure(store, mid, text, slot=slot)
     cache = tmp_path / PAYLOAD_CACHE
@@ -143,11 +142,11 @@ def test_clear_derived_keeps_the_compound_and_its_structure(tmp_path):
     try:
         clear_derived(db, [2])
         assert MoleculeModelStore(db).list() == []
+        assert not MoleculeModelStore(db).bytes.ids()  # its bytes went with it
         assert FingerprintStore(db).list() == []
         assert LigandPrepStore(db).list() == []
         assert len(ActivityStore(db).list()) == 1   # describes the compound: stays
         for kept in (stored(), cached()):
-            assert not {"model", "pae"} & kept          # what was computed from it went
             assert "frozen" in kept
         assert set(StructureStore(db).read([2], "stored")) == set(StructureStore(db).read([2], "current")) == {2}
     finally:
@@ -258,28 +257,28 @@ def test_a_new_build_retires_the_previous_build_versions(tmp_path):
 
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
-        ids = {name: seed_payload(store, f"{name}\n", "sdf") for name in
-               ("original", "fixed", "protonated", "conf1", "conf2", "docked")}
+        docked = seed_payload(store, "docked\n", "sdf")
         strata_add(
             store,
             MoleculeRecord(id=1, name="rec", is_receptor=True),
-            MoleculeModel(molecule_id=1, payload_id=ids["original"], source="imported"),
-            MoleculeModel(molecule_id=1, payload_id=ids["fixed"], source="fixed"),
-            MoleculeModel(molecule_id=1, payload_id=ids["protonated"], source="protonated"),
-            MoleculeModel(molecule_id=1, payload_id=ids["docked"], source="minimized"),
-            MoleculeModel(molecule_id=1, payload_id=ids["conf1"], source="etkdg", build=7),
-            MoleculeModel(molecule_id=1, payload_id=ids["conf2"], source="etkdg", build=7),
             DockingRun(id=1, engine="vina"),
             DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=1, docking_run_id=1,
-                                receptor_payload_id=ids["docked"]),
+                                receptor_payload_id=docked),
         )
-        assert MoleculeModelStore(store).prune_superseded() == 3
-        kept = {r["payload_id"] for r in MoleculeModelStore(store).list(molecule_id=1)}
+        models = MoleculeModelStore(store)
+        names = ("original", "fixed", "protonated", "docked", "conf1", "conf2")
+        sources = ("imported", "fixed", "protonated", "minimized", "etkdg", "etkdg")
+        ids = dict(zip(names, models.upsert([
+            {"molecule_id": 1, "structure": (f"{name}\n", "sdf"), "source": source,
+             "build": 7 if name.startswith("conf") else None} for name, source in zip(names, sources)])))
+        assert models.prune_superseded() == 3
+        kept = {r["id"] for r in models.list(molecule_id=1)}
         assert kept == {ids["original"], ids["conf1"], ids["conf2"]}
-        assert MoleculeModelStore(store).prune_superseded() == 0
+        assert models.prune_superseded() == 0
+        assert models.structure(ids["conf2"]) == (b"conf2\n", "sdf")
+        assert set(models.bytes.ids().ids().tolist()) == kept  # a pruned model's bytes went
         repair_if_idle(store, busy=False)
-        alive = set(store.payloads.kinds(ids.values()))
-        assert alive == {ids["original"], ids["conf1"], ids["conf2"], ids["docked"]}
+        assert set(store.payloads.kinds([docked])) == {docked}  # a docking result still holds it
     finally:
         ProjectStore.clear_cached_stores()
 

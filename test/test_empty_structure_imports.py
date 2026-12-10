@@ -55,7 +55,6 @@ def test_a_file_with_no_atoms_is_not_a_molecule(runtime, tmp_path, name, role, k
 
 
 def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path):
-    from ms_flow.core.data.container import read_index
     from strata_seed import strata_all_molecules
 
     good_a, bad, good_b = tmp_path / "a.pdb", tmp_path / "invalid.pdb", tmp_path / "b.pdb"
@@ -66,8 +65,8 @@ def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path
     assert sorted(rows) == [("a", 4), ("b", 4)]
     db = runtime.workspace.project_db
     project = runtime.active_context.path
-    path, = (project / "data/molecules/structures/receptors/v1/0000").glob("*.arrows")
-    assert max(row["n_records"] for row in read_index(path)[1]) <= 4
+    # The imported model is the stored structure: nothing goes to the payload store.
+    assert not list((project / "data/molecules/structures/receptors").rglob("*.arrows"))
     assert not list((project / "volumes").glob("*.vol"))
     from amdockvs.project.strata_store import StructureStore
 

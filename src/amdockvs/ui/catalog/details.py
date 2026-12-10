@@ -127,14 +127,13 @@ class CatalogDetailsView(QWidget):
             model = details.current_model
             self._add_section(
                 "Model",
-                {"Model": model.id, "Source": model.source, "Payload": model.payload_id,
-                 **dict(details.current_model_data or {})},
+                {"Model": model.id, "Source": model.source, **dict(details.current_model_data or {})},
             )
         if self._plddt_model is not None and self._plddt_model is not self._current_model:
             self._add_section(
                 "ESMFold prediction",
                 {"Model": self._plddt_model.id, "Source": self._plddt_model.source,
-                 "Payload": self._plddt_model.payload_id, **dict(details.plddt_model_data or {})},
+                 **dict(details.plddt_model_data or {})},
             )
         if binding_sites:
             section = QTreeWidgetItem(["Binding Sites", str(len(binding_sites))])
@@ -276,7 +275,7 @@ class CatalogDetailsView(QWidget):
         self.show_primary_button.setEnabled(primary_enabled)
         self.show_secondary_button.setEnabled(secondary_enabled)
         self.show_binding_site_button.setEnabled(binding_enabled)
-        predicted = self._current_kind == "molecule" and bool(getattr(self._plddt_model, "payload_id", None))
+        predicted = self._current_kind == "molecule" and getattr(self._plddt_model, "id", None) is not None
         historical = predicted and self._plddt_model is not self._current_model
         self.show_plddt_button.setText("Color prediction by pLDDT" if historical else "Color by pLDDT")
         self.show_plddt_button.setToolTip(
@@ -288,7 +287,7 @@ class CatalogDetailsView(QWidget):
 
     def _emit_plddt_action(self) -> None:
         if self._current_kind == "molecule" and self._current_molecule is not None and self._plddt_model is not None:
-            self.show_plddt_requested.emit(self._current_molecule, int(self._plddt_model.payload_id))
+            self.show_plddt_requested.emit(self._current_molecule, int(self._plddt_model.id))
 
     def _emit_primary_action(self) -> None:
         if self._current_kind == "molecule" and self._current_molecule is not None:

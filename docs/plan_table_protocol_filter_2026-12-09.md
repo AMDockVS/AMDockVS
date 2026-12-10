@@ -88,6 +88,13 @@ Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays 
   `fingerprints.<type>.<nbits>.<radius>` (found through the catalog), bits as a column; descriptors were already
   a GroupedTable. Both left the declared relations: `deletion` clears them on a structure change and deletes
   them with the molecule. Payload series `sequences` / `fingerprints` / `descriptors` are gone.
+- Phase 3 step 5a: QSAR models are files of the project (`models/<identity>.joblib`, `ProjectFile` written by
+  the sink); `model_payload_id` is gone.
+- Phase 3 step 5b: molecule models = delta `molecule_models` (metadata: source, build, `slot`, `kind`; the delta
+  caches its live rows whole, so no bytes there) + GroupedTable `model_bytes` keyed by model id (`structure`,
+  `data` = the ESMFold metrics/PAE JSON). A model that is the molecule's structure holds no bytes: `slot`
+  "stored" (imports, a first prediction; never rewritten) or "current" (a Build, replaced by the next Build).
+  Viewer ref `("model", id)`; `deletion` drops the bytes of cascaded model rows. Payload series `aux` is gone.
 
 ## What DuckDB really does today (suite capture, 2026-12-09)
 

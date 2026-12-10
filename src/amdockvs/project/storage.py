@@ -67,7 +67,6 @@ def configure_strata_storage(project_db) -> None:
             "references": ("molecules/structures/references", 4, 2 * mib),
             "prepared": ("preparation/structures", 64, 4 * mib),
             "poses": ("docking/poses", 64, 4 * mib),
-            "aux": ("assets/models", 16, 4 * mib),
             "properties": ("properties/imported", 32, 4 * mib),
         },
         directory="data",
@@ -223,7 +222,8 @@ def compact_if_idle(project_db, *, busy: bool, min_dead: float = MIN_DEAD) -> di
 
     deltas = compact_deltas(project_db)
     for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups,
-                  LigandPrepStore(project_db).groups, StructureStore(project_db).groups):
+                  LigandPrepStore(project_db).groups, StructureStore(project_db).groups,
+                  MoleculeModelStore(project_db).bytes):
         # ponytail: a fixed count of writes kept apart; a group is rewritten whole, so not after every small write.
         folded = table.repack([group for group in table.groups if table.deltas(group) > 8])
         deltas += [f"{table.name}:{group}" for group in folded]

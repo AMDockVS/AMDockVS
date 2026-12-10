@@ -35,6 +35,7 @@ from amdockvs.project.strata_store import (
     MoleculeRepresentationStore,
     DockingResultStore,
     LigandPrepStore,
+    MoleculeModelStore,
     StructureStore,
     MoleculeSetStore,
     StrataMoleculeStore,
@@ -52,6 +53,13 @@ def _released(removed: dict[str, pa.Table]) -> set[int]:
         for column in PAYLOAD_COLUMNS.get(name, ()):
             held.update(table[column].drop_null().to_pylist())
     return _ids(held)
+
+
+def _drop_model_bytes(project_db, removed: dict[str, pa.Table]) -> None:
+    """Model bytes live outside the delta the cascade went through (`MoleculeModelStore.bytes`)."""
+    models = removed.get("molecule_models")
+    if models is not None and models.num_rows:
+        MoleculeModelStore(project_db).drop_bytes(models["id"].to_pylist())
 
 
 def _site_dirs(rows: pa.Table | None) -> set[Path]:
@@ -241,6 +249,7 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     LigandPrepStore(project_db).clear(ids)
     MoleculeRepresentationStore(project_db).clear(ids)
     FingerprintStore(project_db).clear(ids)
+    _drop_model_bytes(project_db, removed)
     release(project_db, _released(removed))
     results = removed.get("docking_results")
     return 0 if results is None else results.num_rows
@@ -320,6 +329,7 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     MoleculeRepresentationStore(project_db).delete(id_list)
     FingerprintStore(project_db).delete(id_list)
     StructureStore(project_db).delete(id_list)
+    _drop_model_bytes(project_db, removed)
     mstore.delete(id_list)
     release(project_db, _ids(v for v in properties if v is not None) | _released(removed))
     candidates = _site_dirs(removed.get("binding_sites"))
@@ -375,7 +385,9 @@ def repair_row_orphans(project_db, found: dict[tuple[str, str], list] | None = N
     declared = {(rel.child, rel.column): rel for rel in relations(project_db)}
     for key, values in found.items():
         rel = declared[key]
-        release(project_db, _released(cascade_delete(project_db, rel.parent, {rel.parent_column: values})))
+        removed = cascade_delete(project_db, rel.parent, {rel.parent_column: values})
+        _drop_model_bytes(project_db, removed)
+        release(project_db, _released(removed))
     return sum(len(values) for values in found.values())
 
 

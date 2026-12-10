@@ -90,7 +90,7 @@ def test_multi_step_rows_return_one_payload_and_report_the_folded_state():
         # One pass, one structure per ligand — not one per step — and the model is that structure.
         current = update["current_structure"]
         assert isinstance(current, Payload) and (current.kind, current.series) == ("sdf", "molecules")
-        assert update["model_rows"][0]["payload_id"] is current
+        assert update["model_rows"][0]["slot"] == "current"
         assert Chem.MolFromMolBlock(current.data.decode(), removeHs=False).GetNumConformers() == 1
 
 
@@ -147,9 +147,11 @@ def test_minimize_after_conformers_still_writes_the_ensemble():
     update, = result["updates"]
     assert len(update["model_rows"]) == update["state"]["conformer_count"] > 1
     assert update["state"]["is_minimized"] is True
-    # Every conformer is its own payload and the first one is the molecule's current structure.
-    assert len({id(row["payload_id"]) for row in update["model_rows"]}) == len(update["model_rows"])
-    assert update["current_structure"] is update["model_rows"][0]["payload_id"]
+    # The first conformer is the molecule's current structure; every other one keeps its own bytes.
+    first, *others = update["model_rows"]
+    assert first["slot"] == "current" and first["structure"] is None
+    assert len({id(row["structure"]) for row in others}) == len(others)
+    assert update["current_structure"] not in [row["structure"] for row in others]
 
 
 def _is_3d(payload) -> bool:

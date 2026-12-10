@@ -17,7 +17,7 @@ from amdockvs.models.molecules import (
     molecule_indexes_ready,
 )
 from amdockvs.project.deletion import delete_molecules
-from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore
+from amdockvs.project.strata_store import ComplexStore, MoleculeModelStore, StrataMoleculeStore
 from amdockvs.project.storage import (
     check_storage,
     compact_if_idle,
@@ -34,16 +34,18 @@ def _project(tmp_path):
     ensure_molecule_indexes(store)  # safe no-op in Strata-only mode
     mols = [MoleculeRecord(name=f"m{i}", is_ligand=True) for i in range(12)]
     strata_add(store, mols)
-    # Models are what a molecule still keeps as payloads (its structures have their own container).
-    MoleculeModelStore(store).upsert([
-        {"molecule_id": m.id, "payload_id": seed_payload(store, Random(i).randbytes(300))}  # incompressible
+    # Complex references are what a molecule still keeps as payloads (the rest has its own containers).
+    ComplexStore(store).upsert([
+        {"receptor_molecule_id": m.id, "ligand_molecule_id": m.id,
+         "reference_ligand_payload_id": seed_payload(store, Random(i).randbytes(300))}  # incompressible
         for i, m in enumerate(mols)
     ])
     return store, mols
 
 
-def _model_bytes(store, molecule_id):
-    return [store.payloads.get(row["payload_id"]) for row in MoleculeModelStore(store).list(molecule_id=molecule_id)]
+def _held_bytes(store, molecule_id):
+    return [store.payloads.get(row["reference_ligand_payload_id"])
+            for row in ComplexStore(store).list() if row["ligand_molecule_id"] == molecule_id]
 
 
 def test_compaction_waits_for_the_jobs_and_keeps_what_is_left_readable(tmp_path):
@@ -56,7 +58,7 @@ def test_compaction_waits_for_the_jobs_and_keeps_what_is_left_readable(tmp_path)
         assert compact_if_idle(store, busy=False) is None  # nothing left to gain
         kept = strata_all_molecules(store)
         assert [row.name for row in kept] == ["m2", "m5", "m8", "m11"]
-        assert [_model_bytes(store, row.id) for row in kept] == [[Random(i).randbytes(300)] for i in (2, 5, 8, 11)]
+        assert [_held_bytes(store, row.id) for row in kept] == [[Random(i).randbytes(300)] for i in (2, 5, 8, 11)]
         assert payload_store(store).check(full=True).clean
     finally:
         ProjectStore.clear_cached_stores()
@@ -71,19 +73,18 @@ def test_a_volume_that_is_mostly_alive_is_left_alone(tmp_path):
         ProjectStore.clear_cached_stores()
 
 
-def test_a_replaced_model_is_released_once_the_jobs_end(tmp_path):
+def test_a_replaced_model_goes_once_the_jobs_end(tmp_path):
     store, mols = _project(tmp_path)
     try:
-        built, rebuilt = seed_payload(store, "built"), seed_payload(store, "rebuilt")
-        for build, payload in enumerate((built, rebuilt), 1):  # two Builds: the second replaces the first
-            MoleculeModelStore(store).upsert([{"molecule_id": mols[0].id, "payload_id": payload,
-                                               "source": "protonated", "build": build}])
+        models = MoleculeModelStore(store)
+        built, rebuilt = models.upsert([  # two Builds: the second replaces the first
+            {"molecule_id": mols[0].id, "structure": (text, "pdb"), "source": "protonated", "build": build}
+            for build, text in enumerate(("built", "rebuilt"), 1)])
         assert compact_if_idle(store, busy=True) is None  # a running job's model has no row yet
-        assert compact_if_idle(store, busy=False)["released"] == 1
+        compact_if_idle(store, busy=False)
         assert check_storage(store)[0] == "info"
-        assert sorted(_model_bytes(store, mols[0].id)) == sorted([b"rebuilt", Random(0).randbytes(300)])
-        with pytest.raises(Exception):
-            store.payloads.get(built)
+        assert [row["id"] for row in models.list(molecule_id=mols[0].id)] == [rebuilt]
+        assert models.structure(rebuilt) == (b"rebuilt", "pdb") and models.structure(built) == (None, "")
     finally:
         ProjectStore.clear_cached_stores()
 

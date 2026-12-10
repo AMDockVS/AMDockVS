@@ -326,10 +326,11 @@ _CONTAINER_ONLY = frozenset(MOLECULE_SCHEMA.names) - frozenset(MOLECULE_TABLE_SC
 MOLECULE_MODEL_SCHEMA = pa.schema([
     pa.field("id", pa.int64()),
     pa.field("molecule_id", pa.int64()),
-    pa.field("payload_id", pa.int64()),
     pa.field("source", pa.string()),
-    pa.field("data_payload_id", pa.int64()),
     pa.field("build", pa.int64()),  # shared by the rows of one Build
+    # The molecule structure the model is ("stored" / "current"), else its bytes are its own.
+    pa.field("slot", pa.string()),
+    pa.field("kind", pa.string()),
 ])
 
 MOLECULE_REPR_SCHEMA = pa.schema([
@@ -1309,6 +1310,11 @@ class StrataMoleculeStore:
 # ---------------------------------------------------------------------------
 
 class MoleculeModelStore:
+    """A molecule's models (imported, predicted, built conformers): the rows in a delta, their bytes
+    in a GroupedTable keyed by model id (the delta's live rows are cached whole). A model that is
+    the molecule's own structure holds no bytes: ``slot`` names it (``stored`` never changes;
+    ``current`` only for a Build, which the next Build replaces)."""
+
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
         self.delta = DeltaCollection(
@@ -1318,36 +1324,53 @@ class MoleculeModelStore:
             key=("id",),
             records_per_shard=256,
         )
+        # `data`: what came with the model (an ESMFold run: its metrics and PAE, JSON).
+        self.bytes = GroupedTable(self.db, "model_bytes", {
+            "structure": [pa.field("structure", pa.large_binary())],
+            "data": [pa.field("data", pa.large_binary())],
+        }, folder="molecules/models", span=1024)
 
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Rows: ``molecule_id``, ``source``, ``build``, and either ``slot`` or ``structure``
+        (Payload | PayloadPart | (bytes, kind)), plus an optional ``data`` (Payload | bytes | str)."""
         if not rows:
             return []
         need = sum(1 for r in rows if r.get("id") is None)
         nid = next_ids(self.db, "molecule_models", need) if need else 0
         ids: list[int] = []
         norm = []
+        held: dict[str, dict[int, bytes]] = {"structure": {}, "data": {}}
         for r in rows:
             rid = int(r["id"]) if r.get("id") is not None else nid
             if r.get("id") is None:
                 nid += 1
             ids.append(rid)
+            data, kind = _structure_pair(r.get("structure"))
+            aux = r.get("data")
+            aux = aux.raw() if isinstance(aux, Payload) else aux.encode() if isinstance(aux, str) else aux
+            for group, value in (("structure", data), ("data", aux)):
+                if value is not None:
+                    held[group][rid] = bytes(value)
             norm.append({
                 "id": rid,
                 "molecule_id": int(r["molecule_id"]),
-                "payload_id": _opt_int(r.get("payload_id")),
                 "source": str(r.get("source") or ModelSource.IMPORTED),
-                "data_payload_id": _opt_int(r.get("data_payload_id")),
                 "build": _opt_int(r.get("build")),
+                "slot": None if data is not None else (r.get("slot") or None),
+                "kind": kind if data is not None else None,
             })
+        for group, values in held.items():
+            if values:
+                order = sorted(values)
+                self.bytes.write(group, {"id": order, group: [values[i] for i in order]})
         self.delta.upsert(norm)
         return ids
 
     def prune_superseded(self) -> int:
         """Delete the Build rows a later Build replaced; returns how many. A molecule keeps its
         original (imported, predicted, NMR) rows and the rows of its latest Build (an ETKDG ensemble
-        is one Build: its rows share a `build` token). Their payloads then go with the next Repair,
-        unless a docking result or a complex still holds them. Run when idle: one read of the
-        collection, not one per Build."""
+        is one Build: its rows share a `build` token). Run when idle: one read of the collection,
+        not one per Build."""
         rows = self.delta.read_latest(columns=["id", "molecule_id", "source", "build"])
         rows = rows.filter(pc.is_in(rows["source"], pa.array(sorted(ModelSource.BUILT)))).to_pylist()
         latest: dict[int, int] = {}
@@ -1361,7 +1384,17 @@ class MoleculeModelStore:
             return self.delete(stale)
 
     def delete(self, ids: Sequence[int]) -> int:
-        return self.delta.delete([(int(i),) for i in ids]) if ids else 0
+        if not ids:
+            return 0
+        self.drop_bytes(ids)
+        return self.delta.delete([(int(i),) for i in sorted({int(i) for i in ids})])
+
+    def drop_bytes(self, ids: Iterable[int]) -> None:
+        """The bytes of models whose rows are gone (`delete`, or a cascade over the delta)."""
+        arr = np.array(sorted({int(i) for i in ids}), dtype=np.int64)
+        held = sorted({int(i) for g in ("structure", "data") for i in arr[self.bytes.presence(g).contains(arr)]})
+        if held:
+            self.bytes.delete(held)
 
     def list(
         self,
@@ -1379,6 +1412,27 @@ class MoleculeModelStore:
             flt["source"] = list(sources)
         return self.delta.read_latest(filters=flt or None).to_pylist()
 
+    def _bytes(self, group: str, model_id: int) -> bytes | None:
+        t = self.bytes.read([group], ids=IdSet.from_ids([int(model_id)]))
+        return t[group][0].as_py() if t.num_rows else None
+
+    def structure(self, model_id: int) -> tuple[bytes | None, str]:
+        """The model's bytes and format, the molecule's when the model is its structure."""
+        rows = self.delta.read_latest(filters={"id": int(model_id)}).to_pylist()
+        if not rows:
+            return None, ""
+        row = rows[0]
+        if row["slot"]:
+            return StructureStore(self.db).read([row["molecule_id"]], row["slot"]).get(int(row["molecule_id"]), (None, ""))
+        return self._bytes("structure", model_id), row["kind"] or ""
+
+    def data(self, model_id: int) -> bytes | None:
+        return self._bytes("data", model_id)
+
+    def has_data(self, model_ids: Iterable[int]) -> set[int]:
+        arr = np.array(sorted({int(i) for i in model_ids}), dtype=np.int64)
+        return {int(i) for i in arr[self.bytes.presence("data").contains(arr)]}
+
     def table(self) -> pa.Table:
         return self.delta.read_latest()
 
@@ -1387,9 +1441,10 @@ class MoleculeModelStore:
         return MoleculeModel(
             id=_opt_int(row.get("id")),
             molecule_id=int(row["molecule_id"]),
-            payload_id=_opt_int(row.get("payload_id")),
             source=str(row.get("source") or ModelSource.IMPORTED),
-            data_payload_id=_opt_int(row.get("data_payload_id")),
+            build=_opt_int(row.get("build")),
+            slot=row.get("slot"),
+            kind=row.get("kind"),
         )
 
 
@@ -2967,7 +3022,6 @@ DERIVED_COLLECTIONS = frozenset((
 
 # The payloads a store's rows own: released once the rows are gone.
 PAYLOAD_COLUMNS = {
-    "molecule_models": ("payload_id", "data_payload_id"),
     "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
     "docking_results": ("pose_payload_id",),
     "complexes": ("reference_receptor_payload_id", "reference_ligand_payload_id"),
@@ -2987,10 +3041,6 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
         # Arrow, not a dict per row: most rows share one payload per shard.
         for k in columns:
             refs.update(pc.unique(table[k].drop_null()).to_pylist())
-    for row in MoleculeModelStore(store).list():
-        for k in ("payload_id", "data_payload_id"):
-            if row.get(k) is not None:
-                refs.add(int(row[k]))
     for row in ComplexStore(store).list():
         for k in ("reference_receptor_payload_id", "reference_ligand_payload_id"):
             if row.get(k) is not None:

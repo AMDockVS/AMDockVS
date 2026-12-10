@@ -216,18 +216,17 @@ class MoleculeAPI:
         plddt_model = current_model
         if current_model is None or current_model.source != ModelSource.ESMFOLD:
             plddt_model = next(
-                (m for m in models if m.source == ModelSource.ESMFOLD and m.payload_id is not None),
+                (m for m in models if m.source == ModelSource.ESMFOLD),
                 None,
             )
 
         def model_data(model):
-            if model is None or model.data_payload_id is None:
+            raw = None if model is None else MoleculeModelStore(project_db).data(int(model.id))
+            if raw is None:
                 return None
             import json
 
-            from amdockvs.core.payloads import read_structure
-
-            data = json.loads(read_structure(project_db, model.data_payload_id)[0])
+            data = json.loads(raw)
             data.pop("pae", None)
             return data
 
@@ -454,6 +453,10 @@ class MoleculeAPI:
         from amdockvs.chemistry.structures import molecule_structure
 
         return molecule_structure(self.runtime.workspace.project_db, molecule, original=original)
+
+    def model_structure(self, model_id: int) -> tuple[bytes | None, str]:
+        """A model's structure (`MoleculeModelStore.structure`): bytes and format."""
+        return MoleculeModelStore(self.runtime.workspace.project_db).structure(int(model_id))
 
     def structure_version(self, molecule_id: int):
         """Which write the molecule's structure is (`StructureStore.versions`); None if none stored."""

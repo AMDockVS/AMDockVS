@@ -16,7 +16,6 @@ from amdockvs.models import MoleculeModel, MoleculeRecord
 from amdockvs.ui.main_window import AMDockVSMainWindow
 from amdockvs.ui.view_ids import BUILD_ID, MOLECULES_VIEW_ID, RECEPTOR_VIEW_ID
 from amdockvs.ui.viewers.molecular_viewer import _molecule_ref
-from payload_seed import seed_payload
 from test_catalog_structure_refresh import PDB, _wait
 
 
@@ -71,8 +70,7 @@ def prediction_scene(tmp_path, monkeypatch):
             def complete(status="completed", *, model=True):
                 if model:
                     strata_update_molecule(store, sequence_id, current_structure=(PDB.encode(), "pdb"), has_3d=True)
-                    strata_add(store, MoleculeModel(molecule_id=sequence_id, payload_id=seed_payload(store, PDB, "pdb"),
-                                                    source="esmfold"))
+                    strata_add(store, MoleculeModel(molecule_id=sequence_id, slot="current", source="esmfold"))
                 window.job_submitted.emit("Prediction", "prediction")  # what runtime.submit_job tells the window
                 window.monitor_bridge.job_finished.emit("prediction", status)
                 # what the viewer loads for it

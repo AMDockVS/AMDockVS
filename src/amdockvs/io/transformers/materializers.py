@@ -227,12 +227,14 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
         molecule_ref = f"molecule::{source_file}::{source_index}" + (f"::{variant}" if variant else "")
         role = str(row.get("primary_role") or "").strip().lower()
         metadata_map = metadata_map_from_row(row)
-        structure = row.get("current_structure") or row.get("stored_structure")
-        if bool(row.get("has_3d")) and structure is not None:
+        if bool(row.get("has_3d")) and (row.get("current_structure") or row.get("stored_structure")) is not None:
+            # The imported model is the stored structure, unless the import changed it (a kept
+            # fragment): then its own bytes, as the next Build replaces the current one.
+            current = row.get("current_structure")
             molecule_models.append(
                 {
                     "molecule_ref": molecule_ref,
-                    "payload_id": structure,
+                    **({"slot": "stored"} if current is None else {"structure": current}),
                     "source": row.get("model_source") or ModelSource.IMPORTED,
                 }
             )

@@ -1,6 +1,8 @@
 """Chemistry reads the bytes of the row and hands back Payloads: no path in, no path out."""
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 from ms_flow.payloads import Payload
@@ -60,8 +62,8 @@ def test_prediction_task_returns_payloads_and_keeps_the_stored_structure(monkeyp
     assert "stored_structure" not in molecule  # an existing canonical structure is not replaced
     assert isinstance(molecule["current_structure"], Payload)
     model, = out["molecule_models"]
-    assert model["payload_id"] is molecule["current_structure"]
-    assert model["data_payload_id"].kind == "json"
+    assert model["structure"] is molecule["current_structure"]  # no Build: its own bytes, kept
+    assert json.loads(model["data"]) == {"ptm": 0.5, "pae": [[0.0]]}
 
 
 def test_pdb2pqr_receptor_row_comes_back_as_the_pdb_payload(monkeypatch):
@@ -102,5 +104,5 @@ def test_pdb2pqr_receptor_row_comes_back_as_the_pdb_payload(monkeypatch):
 
     current = update["current_structure"]
     assert (current.data, current.kind, current.series) == (b"PROTONATED PDB\n", "pdb", SERIES_RECEPTORS)
-    assert update["model_rows"][0]["payload_id"] is current
+    assert update["model_rows"][0]["slot"] == "current"  # the Build's model is the current structure
     assert touched and not any(path.exists() for path in touched)

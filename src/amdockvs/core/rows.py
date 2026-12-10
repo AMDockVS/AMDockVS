@@ -117,17 +117,21 @@ def molecule_row(
 def molecule_model_row(
         *,
         molecule_id: int,
-        payload_id: Any,
+        structure: Any = None,
+        slot: str | None = None,
         source: str = ModelSource.IMPORTED,
-        data_payload_id: Any = None,
+        data: Any = None,
         build: int | None = None,
 ) -> dict[str, Any]:
-    """``build``: a token the rows of one Build share (`MoleculeModelStore.prune_superseded`)."""
+    """A model with its own ``structure`` bytes, or the molecule structure ``slot`` it is
+    ("stored", or "current" for a Build). ``build``: a token the rows of one Build share
+    (`MoleculeModelStore.prune_superseded`)."""
     return {
         "molecule_id": molecule_id,
-        "payload_id": payload_id,
+        "structure": structure,
+        "slot": slot,
         "source": source,
-        "data_payload_id": data_payload_id,
+        "data": data,
         "build": build,
     }
 

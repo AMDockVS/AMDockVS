@@ -526,7 +526,6 @@ def test_the_job_marks_predicted_receptors_with_one_query_for_the_whole_run(tmp_
     """
     from amdockvs.binding_sites import jobs
     from amdockvs.models import MoleculeModel
-    from payload_seed import seed_payload
 
     project_store = ProjectStore.open_at(tmp_path / "project.db")
     from strata_seed import seed_structure
@@ -537,7 +536,7 @@ def test_the_job_marks_predicted_receptors_with_one_query_for_the_whole_run(tmp_
         MoleculeRecord(id=1, name="predicted", is_receptor=True, has_3d=True),
         MoleculeRecord(id=2, name="experimental", is_receptor=True, has_3d=True),
         # A repaired copy is still a prediction: its B-factors are pLDDT or OpenMM's zeros.
-        MoleculeModel(molecule_id=1, payload_id=seed_payload(project_store, predicted, "cif"), source="alphafold_db"),
+        MoleculeModel(molecule_id=1, slot="stored", source="alphafold_db"),
     )
     seed_structure(project_store, 1, predicted, "cif", slot="stored")
     seed_structure(project_store, 2, _pdb(23.45, 77.0), "pdb", slot="stored")
