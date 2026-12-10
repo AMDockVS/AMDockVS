@@ -150,7 +150,8 @@ class UniDockSettings(BaseModel):
         title="Starting pairs per task",
         description=(
             "Tasks start at this many pairs and grow, in whole multiples of Pairs per task, while "
-            "bigger ones dock more pairs a second. 0 keeps every task at Pairs per task."
+            "bigger ones dock more pairs a second. 0 turns sizing off: every task is exactly Pairs "
+            "per task, so raise that to fix the size."
         ),
     )
 
