@@ -65,7 +65,7 @@ IMPORT_GRAPH_HANDLER = strata_graph_handler(
         {
             "name": "molecule_representations",
             "model": MoleculeRepresentation,
-            "columns": ("molecule_id", "repr_type", "value", "payload_id"),
+            "columns": ("molecule_id", "repr_type", "value"),
             "pk_field": "molecule_id",
         },
     ),

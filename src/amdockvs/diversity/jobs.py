@@ -26,7 +26,6 @@ from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
     TABLE_ACTIVITIES,
-    TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
 )
 from amdockvs.models.descriptors import FingerprintType
@@ -105,29 +104,13 @@ def activity_values(project_db, endpoint: str) -> dict[int, float]:
 
 
 def stored_fingerprints_for_ids(project_db, molecule_ids: list[int], *, radius: int, nbits: int) -> dict[int, bytes]:
-    """Stored fingerprints for a bounded id list (chunked ``molecule_id__in`` — no full-table scan).
+    """Stored fingerprints of a bounded id list (read by id from their container: no full scan).
     Used by the interactive preview so it stays cheap even when the library has millions of rows."""
-    ids = [int(i) for i in molecule_ids]
-    out: dict[int, bytes] = {}
-    for start in range(0, len(ids), 900):
-        chunk = ids[start:start + 900]
-        rows = strata_rows(
-            project_db,
-            TABLE_FINGERPRINTS,
-            fields=("molecule_id", "fp_binary", "payload_id"),
-            filters={
-                "fp_type": _fp_type_for_radius(radius),
-                "nbits": int(nbits),
-                "radius": int(radius),
-                "molecule_id__in": chunk,
-            },
-        )
-        payload_ids = [row["payload_id"] for row in rows if row["payload_id"] is not None]
-        payloads = project_db.payloads.get_many(payload_ids) if payload_ids else {}
-        for row in rows:
-            if data := payloads.get(row["payload_id"], row["fp_binary"]):
-                out[int(row["molecule_id"])] = data
-    return out
+    from amdockvs.project.strata_store import FingerprintStore
+
+    t = FingerprintStore(project_db).table(molecule_ids=[int(i) for i in molecule_ids],
+                                           fp_type=_fp_type_for_radius(radius), nbits=int(nbits), radius=int(radius))
+    return {int(m): b for m, b in zip(t["molecule_id"].to_pylist(), t["fp_binary"].to_pylist()) if b}
 
 
 def fingerprints_for_rows(project_db, rows: list[dict[str, Any]], *, radius: int, nbits: int) -> list[tuple[int, bytes]]:

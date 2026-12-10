@@ -5,20 +5,12 @@ correlation heatmap) and the train job's feed, which runs without the runtime.
 """
 from __future__ import annotations
 
-from itertools import batched
 
 import numpy as np
 from ms_flow.core.database import resolve_project_store
 
 from amdockvs.models.descriptors import FingerprintType
 from amdockvs.project.strata_store import DescriptorBlockStore, FingerprintStore
-
-
-def _with_features(rows, project_db):
-    for group in batched(rows, 256):
-        ids = [row.payload_id for row in group if row.payload_id is not None]
-        payloads = project_db.payloads.get_many(ids) if ids else {}
-        yield from ((row, payloads.get(row.payload_id)) for row in group)
 
 
 def _resolve_db(session_or_db, project_db):
@@ -32,17 +24,9 @@ def fingerprint_matrix(session, ids, *, radius: int, nbits: int, project_db=None
     id_list = None if ids is None else [int(i) for i in ids]
     if id_list is not None and not id_list:
         return {}
-    raw_rows = FingerprintStore(db).list(
-        molecule_ids=id_list,
-        fp_type=fp_type,
-        nbits=int(nbits),
-        radius=int(radius),
-    )
-    records = [FingerprintStore.to_record(r) for r in raw_rows]
-    return {
-        int(rec.molecule_id): np.frombuffer(raw if raw is not None else rec.fp_binary, dtype=np.uint8) - ord("0")
-        for rec, raw in _with_features(records, db)
-    }
+    t = FingerprintStore(db).table(molecule_ids=id_list, fp_type=fp_type, nbits=int(nbits), radius=int(radius))
+    return {int(mid): np.frombuffer(bits, dtype=np.uint8) - ord("0")
+            for mid, bits in zip(t["molecule_id"].to_pylist(), t["fp_binary"].to_pylist())}
 
 
 def rdkit2d_blocks(session, ids, *, project_db=None) -> dict[int, dict[str, float]]:

@@ -146,7 +146,7 @@ def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monk
 
 def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
     from amdockvs.project.storage import configure_strata_storage
-    from amdockvs.project.strata_store import MoleculeRepresentationStore, StrataMoleculeStore
+    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore
     from ms_flow.payloads import Payload, PayloadStore
 
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
@@ -155,7 +155,7 @@ def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
         with store.get_session() as session:
             (pid,) = store.payloads.put(session, [Payload(b"keep this")])
             session.commit()
-        MoleculeRepresentationStore(store).upsert([{"molecule_id": 1, "repr_type": "aux", "payload_id": pid}])
+        MoleculeModelStore(store).upsert([{"molecule_id": 1, "payload_id": pid}])
         report = store.payloads.check()
         assert pid not in report.unreferenced
 

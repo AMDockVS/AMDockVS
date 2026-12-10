@@ -212,8 +212,7 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
                 "fp_type": row["fp_type"],
                 "nbits": int(row["fp_nbits"]),
                 "radius": int(row["fp_radius"]),
-                "fp_binary": b"",
-                "payload_id": structure_payload(row["fp_binary"], "bits", "fingerprints"),
+                "fp_binary": row["fp_binary"],
             })
         if row.get("rdkit2d"):
             blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": row["rdkit2d"],

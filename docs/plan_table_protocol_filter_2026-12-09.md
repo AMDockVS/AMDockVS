@@ -83,6 +83,11 @@ Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays 
   original, version)`; cofactor / Zn caches key by the content-named `structure_file`. Imported models still
   hold their bytes as payloads (step 5 makes them files). UI tests that poll with `QTest.qWait` starve worker
   threads (it keeps the GIL): poll with `time.sleep`.
+- Phase 3 step 4: representations = GroupedTable `representations` (a string group per repr type; the protein
+  sequence is the value, no longer a payload); fingerprints = one GroupedTable per kind
+  `fingerprints.<type>.<nbits>.<radius>` (found through the catalog), bits as a column; descriptors were already
+  a GroupedTable. Both left the declared relations: `deletion` clears them on a structure change and deletes
+  them with the molecule. Payload series `sequences` / `fingerprints` / `descriptors` are gone.
 
 ## What DuckDB really does today (suite capture, 2026-12-09)
 

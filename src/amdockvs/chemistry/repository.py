@@ -82,14 +82,7 @@ def sequences_by_molecule_ids(project_db, molecule_ids: Sequence[int]) -> dict[i
     rows = MoleculeRepresentationStore(project_db).list(
         molecule_ids=normalized_ids, repr_type=ReprType.SEQUENCE_AA
     )
-    identifiers = [int(r["payload_id"]) for r in rows if r.get("payload_id") is not None]
-    payloads = project_db.payloads.get_many(identifiers) if identifiers else {}
-    return {
-        int(r["molecule_id"]): payloads[int(r["payload_id"])].decode()
-        if r.get("payload_id") is not None
-        else str(r.get("value") or "")
-        for r in rows
-    }
+    return {int(r["molecule_id"]): str(r.get("value") or "") for r in rows}
 
 
 __all__ = [

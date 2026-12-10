@@ -81,7 +81,7 @@ DESCRIPTOR_GRAPH_OUTPUT = strata_graph_handler(
         {
             "name": "fingerprints",
             "model": FingerprintRecord,
-            "columns": ["molecule_id", "fp_type", "nbits", "radius", "fp_binary", "payload_id"],
+            "columns": ["molecule_id", "fp_type", "nbits", "radius", "fp_binary"],
             "write_mode": "upsert",
             "conflict_keys": ["molecule_id", "fp_type", "nbits", "radius"],
             "validate_model": False,

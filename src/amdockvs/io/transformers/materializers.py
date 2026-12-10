@@ -263,8 +263,7 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
         molecules.append(molecule_payload)
         if str(row.get("sequence_aa") or ""):
             molecule_representations.append(
-                {"molecule_ref": molecule_ref, "repr_type": ReprType.SEQUENCE_AA, "value": "",
-                 "payload_id": structure_payload(str(row["sequence_aa"]), "sequence", "sequences")}
+                {"molecule_ref": molecule_ref, "repr_type": ReprType.SEQUENCE_AA, "value": str(row["sequence_aa"])}
             )
         molecule_representations.extend(identity_representations(row, molecule_ref=molecule_ref))
         # One 'activity_spec' (single-endpoint / redocking-complex path) plus any 'activity_specs'

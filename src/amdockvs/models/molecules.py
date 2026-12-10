@@ -234,7 +234,6 @@ class MoleculeRepresentation(SQLModel):
     molecule_id: int = Field()
     repr_type: str = Field()
     value: str = Field(default="")
-    payload_id: int | None = Field(default=None)
 
     @classmethod
     def build_rows(

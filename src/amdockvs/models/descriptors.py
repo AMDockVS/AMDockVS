@@ -38,5 +38,4 @@ class FingerprintRecord(SQLModel):
     radius: int | None = Field(default=None)
 
     fp_binary: bytes = Field(default=b"")
-    payload_id: int | None = Field(default=None)
 

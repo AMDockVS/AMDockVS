@@ -53,6 +53,7 @@ from ms_flow.strata import (
 )
 
 from amdockvs.core.vocab import (
+    CODES,
     BindingSiteSource,
     ComplexPurpose,
     ModelSource,
@@ -335,7 +336,6 @@ MOLECULE_REPR_SCHEMA = pa.schema([
     pa.field("molecule_id", pa.int64()),
     pa.field("repr_type", pa.string()),
     pa.field("value", pa.string()),
-    pa.field("payload_id", pa.int64()),
 ])
 
 BINDING_SITE_SCHEMA = pa.schema([
@@ -388,7 +388,6 @@ FINGERPRINT_SCHEMA = pa.schema([
     pa.field("radius", pa.int32()),
     pa.field("radius_key", pa.int32()),
     pa.field("fp_binary", pa.binary()),
-    pa.field("payload_id", pa.int64()),
 ])
 
 RDKIT2D = "rdkit2d"
@@ -1394,33 +1393,62 @@ class MoleculeModelStore:
         )
 
 
+REPR_TYPES = tuple(sorted(CODES["repr_type"]))
+
+
 class MoleculeRepresentationStore:
+    """1-D representations (SMILES, InChIKey, sequences...) keyed by molecule id, a group (one
+    string column) per type, so a type is written, cleared and read on its own. Rows keep the
+    ``{molecule_id, repr_type, value}`` shape for the readers."""
+
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "molecule_representations",
-            schema=MOLECULE_REPR_SCHEMA,
-            key=("molecule_id", "repr_type"),
-            records_per_shard=256,
-        )
+        self.groups = GroupedTable(self.db, "representations", {t: [pa.field(t, pa.large_string())] for t in REPR_TYPES},
+                                   folder="molecules/representations")
+
+    @staticmethod
+    def _type(repr_type: Any) -> str:
+        if str(repr_type) not in REPR_TYPES:
+            raise ValueError(f"unknown representation type {repr_type!r}")
+        return str(repr_type)
 
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        if not rows:
-            return 0
-        norm = [
-            {
-                "molecule_id": int(r["molecule_id"]),
-                "repr_type": str(r["repr_type"]),
-                "value": str(r.get("value") or ""),
-                "payload_id": _opt_int(r.get("payload_id")),
-            }
-            for r in rows
-        ]
-        return self.delta.upsert(norm)
+        by_type: dict[str, dict[int, str]] = defaultdict(dict)
+        for r in rows:
+            by_type[self._type(r["repr_type"])][int(r["molecule_id"])] = str(r.get("value") or "")
+        for t, values in by_type.items():
+            ids = sorted(values)
+            self.groups.write(t, {"id": ids, t: [values[i] for i in ids]})
+        return len(rows)
 
-    def delete(self, keys: Sequence[tuple[int, str]]) -> int:
-        return self.delta.delete([(int(m), str(rt)) for m, rt in keys]) if keys else 0
+    def _held(self, molecule_ids: Iterable[int], repr_type: str) -> list[int]:
+        ids = np.array(sorted({int(m) for m in molecule_ids}), dtype=np.int64)
+        return ids[self.groups.presence(repr_type).contains(ids)].tolist() if len(ids) else []
+
+    def clear(self, molecule_ids: Iterable[int]) -> None:
+        """The structure changed: every representation of these molecules is unknown again."""
+        molecule_ids = list(molecule_ids)
+        for t in REPR_TYPES:
+            if ids := self._held(molecule_ids, t):
+                self.groups.write(t, {"id": ids, t: [None] * len(ids)})
+
+    def delete(self, molecule_ids: Iterable[int]) -> None:
+        """The molecules are gone (their ids never come back)."""
+        molecule_ids = list(molecule_ids)
+        if held := sorted({i for t in REPR_TYPES for i in self._held(molecule_ids, t)}):
+            self.groups.delete(held)
+
+    def table(self, *, molecule_ids: Sequence[int] | None = None,
+              repr_types: Sequence[str] | None = None) -> pa.Table:
+        """``(molecule_id, repr_type, value)``: a row per molecule and type it has."""
+        ids = None if molecule_ids is None else IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
+        parts = []
+        for t in (REPR_TYPES if repr_types is None else [self._type(r) for r in repr_types]):
+            got = self.groups.read([t], ids=ids)
+            got = got.filter(pc.is_valid(got[t]))
+            parts.append(pa.table({"molecule_id": got["id"], "repr_type": pa.repeat(t, got.num_rows),
+                                   "value": got[t].cast(pa.string())}, schema=MOLECULE_REPR_SCHEMA))
+        return pa.concat_tables(parts) if parts else MOLECULE_REPR_SCHEMA.empty_table()
 
     def list(
         self,
@@ -1430,28 +1458,17 @@ class MoleculeRepresentationStore:
         repr_type: str | None = None,
         repr_types: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
         if molecule_id is not None:
-            flt["molecule_id"] = int(molecule_id)
-        elif molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if repr_type is not None:
-            flt["repr_type"] = str(repr_type)
-        elif repr_types is not None:
-            flt["repr_type"] = list(repr_types)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+            molecule_ids = [molecule_id]
+        if molecule_ids is not None and not len(molecule_ids):
+            return []
+        return self.table(molecule_ids=molecule_ids,
+                          repr_types=[repr_type] if repr_type is not None else repr_types).to_pylist()
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> MoleculeRepresentation:
-        return MoleculeRepresentation(
-            molecule_id=int(row["molecule_id"]),
-            repr_type=str(row["repr_type"]),
-            value=str(row.get("value") or ""),
-            payload_id=_opt_int(row.get("payload_id")),
-        )
+        return MoleculeRepresentation(molecule_id=int(row["molecule_id"]), repr_type=str(row["repr_type"]),
+                                      value=str(row.get("value") or ""))
 
 
 # ---------------------------------------------------------------------------
@@ -1894,56 +1911,81 @@ class ActivityStore:
 # ---------------------------------------------------------------------------
 
 class FingerprintStore:
+    """Fingerprints keyed by molecule id, one container per kind (type, bits, radius): a kind is
+    computed, cleared and dropped on its own. Containers are found through the catalog."""
+
+    PREFIX = "fingerprints."
+
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "fingerprint_records",
-            schema=FINGERPRINT_SCHEMA,
-            key=("molecule_id", "fp_type", "nbits", "radius_key"),
-            records_per_shard=256,
-        )
+
+    def _table(self, fp_type: str, nbits: int, radius_key: int) -> GroupedTable:
+        return GroupedTable(self.db, f"{self.PREFIX}{fp_type}.{int(nbits)}.{int(radius_key)}",
+                            {"bits": [pa.field("fp_binary", pa.large_binary())]},
+                            folder=f"properties/fingerprints/{fp_type}_{int(nbits)}_r{int(radius_key)}")
+
+    def kinds(self) -> list[tuple[str, int, int]]:
+        """``(fp_type, nbits, radius_key)`` of every fingerprint kind the project holds."""
+        from ms_flow.core.data.groups import DOMAIN
+
+        found = set()
+        for row in catalog.list_collections(self.db, domain=DOMAIN):
+            name = str(row["name"]).split(":", 1)[0]
+            if name.startswith(self.PREFIX):
+                fp_type, nbits, radius_key = name[len(self.PREFIX):].rsplit(".", 2)
+                found.add((fp_type, int(nbits), int(radius_key)))
+        return sorted(found)
 
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        if not rows:
-            return 0
-        norm = []
+        by_kind: dict[tuple, dict[int, bytes]] = defaultdict(dict)
         for r in rows:
             rad = _opt_int(r.get("radius"))
-            raw = r.get("fp_binary", b"")
-            norm.append({
-                "molecule_id": int(r["molecule_id"]),
-                "fp_type": str(r["fp_type"]),
-                "nbits": int(r.get("nbits") or 2048),
-                "radius": rad,
-                "radius_key": -1 if rad is None else rad,
-                "fp_binary": bytes(raw or b""),
-                "payload_id": _opt_int(r.get("payload_id")),
-            })
-        return self.delta.upsert(norm)
+            kind = (str(r["fp_type"]), int(r.get("nbits") or 2048), -1 if rad is None else rad)
+            by_kind[kind][int(r["molecule_id"])] = bytes(r.get("fp_binary") or b"")
+        for kind, bits in by_kind.items():
+            ids = sorted(bits)
+            self._table(*kind).write("bits", {"id": ids, "fp_binary": [bits[i] for i in ids]})
+        return len(rows)
 
-    def list(
-        self,
-        *,
-        molecule_ids: Sequence[int] | None = None,
-        fp_type: str | None = None,
-        nbits: int | None = None,
-        radius: int | None = None,
-        filter_radius: bool = False,
-    ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if fp_type is not None:
-            flt["fp_type"] = str(fp_type)
-        if nbits is not None:
-            flt["nbits"] = int(nbits)
-        if filter_radius or radius is not None:
-            flt["radius_key"] = -1 if radius is None else int(radius)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
+    def _each_held(self, molecule_ids: Iterable[int]):
+        ids = np.array(sorted({int(m) for m in molecule_ids}), dtype=np.int64)
+        for kind in self.kinds() if len(ids) else ():
+            groups = self._table(*kind)
+            if held := ids[groups.presence("bits").contains(ids)].tolist():
+                yield groups, held
 
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+    def clear(self, molecule_ids: Iterable[int]) -> None:
+        """The structure changed: the fingerprints stop counting until computed again."""
+        for groups, held in self._each_held(molecule_ids):
+            groups.write("bits", {"id": held, "fp_binary": [None] * len(held)})
+
+    def delete(self, molecule_ids: Iterable[int]) -> None:
+        """The molecules are gone (their ids never come back)."""
+        for groups, held in self._each_held(molecule_ids):
+            groups.delete(held)
+
+    def table(self, *, molecule_ids: Sequence[int] | None = None, fp_type: str | None = None,
+              nbits: int | None = None, radius: int | None = None, filter_radius: bool = False) -> pa.Table:
+        ids = None if molecule_ids is None else IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
+        parts = []
+        for t, n, rk in self.kinds():
+            if (fp_type is not None and t != fp_type) or (nbits is not None and n != int(nbits)) or (
+                    (filter_radius or radius is not None) and rk != (-1 if radius is None else int(radius))):
+                continue
+            got = self._table(t, n, rk).read(["fp_binary"], ids=ids)
+            got = got.filter(pc.is_valid(got["fp_binary"]))
+            k = got.num_rows
+            parts.append(pa.table({
+                "molecule_id": got["id"], "fp_type": pa.repeat(t, k), "nbits": pa.repeat(pa.scalar(n, pa.int32()), k),
+                "radius": pa.nulls(k, pa.int32()) if rk < 0 else pa.repeat(pa.scalar(rk, pa.int32()), k),
+                "radius_key": pa.repeat(pa.scalar(rk, pa.int32()), k),
+                "fp_binary": got["fp_binary"].cast(pa.binary())}, schema=FINGERPRINT_SCHEMA))
+        return pa.concat_tables(parts) if parts else FINGERPRINT_SCHEMA.empty_table()
+
+    def list(self, *, molecule_ids: Sequence[int] | None = None, **kind: Any) -> list[dict[str, Any]]:
+        if molecule_ids is not None and not len(molecule_ids):
+            return []
+        return self.table(molecule_ids=molecule_ids, **kind).to_pylist()
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> FingerprintRecord:
@@ -1953,7 +1995,6 @@ class FingerprintStore:
             nbits=int(row["nbits"]),
             radius=_opt_int(row.get("radius")),
             fp_binary=bytes(row.get("fp_binary") or b""),
-            payload_id=_opt_int(row.get("payload_id")),
         )
 
 
@@ -2895,8 +2936,6 @@ MOLECULES = "molecules"  # the parent AMDockVS deletes itself (molecule_state to
 RELATIONS = (
     *(Relation(child, column, MOLECULES) for child, column in (
         ("molecule_models", "molecule_id"),
-        ("molecule_representations", "molecule_id"),
-        ("fingerprint_records", "molecule_id"),
         ("receptor_preps", "receptor_molecule_id"),
         ("qsar_predictions", "molecule_id"),
         ("docking_results", "receptor_molecule_id"),
@@ -2917,19 +2956,18 @@ RELATIONS = (
     Relation("complexes", "activity_id", "ligand_activities", "id", SET_NULL),
 )
 # Kept out of the relations, being no collections: molecule set members (sidecars, cleared by
-# `MoleculeSetStore.remove_from_all`) and P2Rank folders (files, `deletion._drop_unreferenced_predictions`).
+# `MoleculeSetStore.remove_from_all`), P2Rank folders (files, `deletion._drop_unreferenced_predictions`)
+# and the GroupedTables keyed by molecule id (structures, representations, fingerprints, descriptors,
+# ligand preps: `deletion` clears or deletes them).
 
 # Computed from a molecule's structure: what `clear_derived` drops.
 DERIVED_COLLECTIONS = frozenset((
-    "molecule_models", "molecule_representations", "fingerprint_records",
-    "receptor_preps", "qsar_predictions", "docking_results", "interaction_results",
+    "molecule_models", "receptor_preps", "qsar_predictions", "docking_results", "interaction_results",
 ))
 
 # The payloads a store's rows own: released once the rows are gone.
 PAYLOAD_COLUMNS = {
     "molecule_models": ("payload_id", "data_payload_id"),
-    "molecule_representations": ("payload_id",),
-    "fingerprint_records": ("payload_id",),
     "receptor_preps": ("rigid_payload_id", "flex_payload_id"),
     "docking_results": ("pose_payload_id",),
     "complexes": ("reference_receptor_payload_id", "reference_ligand_payload_id"),
@@ -2953,19 +2991,10 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
         for k in ("payload_id", "data_payload_id"):
             if row.get(k) is not None:
                 refs.add(int(row[k]))
-    for row in MoleculeRepresentationStore(store).list():
-        if row.get("payload_id") is not None:
-            refs.add(int(row["payload_id"]))
     for row in ComplexStore(store).list():
         for k in ("reference_receptor_payload_id", "reference_ligand_payload_id"):
             if row.get(k) is not None:
                 refs.add(int(row[k]))
-    for row in FingerprintStore(store).list():
-        if row.get("payload_id") is not None:
-            refs.add(int(row["payload_id"]))
-    for row in DescriptorBlockStore(store).list():
-        if row.get("payload_id") is not None:
-            refs.add(int(row["payload_id"]))
     for row in ReceptorPrepStore(store).list():
         for k in ("rigid_payload_id", "flex_payload_id"):
             if row.get(k) is not None:

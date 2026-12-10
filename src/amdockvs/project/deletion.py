@@ -31,6 +31,8 @@ from amdockvs.project.strata_store import (
     BindingSiteStore,
     ComplexStore,
     DescriptorBlockStore,
+    FingerprintStore,
+    MoleculeRepresentationStore,
     DockingResultStore,
     LigandPrepStore,
     StructureStore,
@@ -237,6 +239,8 @@ def clear_derived(project_db, molecule_ids: Iterable[int]) -> int:
     removed = cascade_delete(project_db, MOLECULES, {"id": sorted(ids)}, only=DERIVED_COLLECTIONS)
     DescriptorBlockStore(project_db).clear(ids)  # GroupedTables, not declared relations
     LigandPrepStore(project_db).clear(ids)
+    MoleculeRepresentationStore(project_db).clear(ids)
+    FingerprintStore(project_db).clear(ids)
     release(project_db, _released(removed))
     results = removed.get("docking_results")
     return 0 if results is None else results.num_rows
@@ -313,6 +317,8 @@ def delete_molecules(project_db, molecule_ids: Iterable[int]) -> int:
     MoleculeSetStore(project_db).remove_from_all(id_list)
     DescriptorBlockStore(project_db).delete(id_list)
     LigandPrepStore(project_db).delete(id_list)
+    MoleculeRepresentationStore(project_db).delete(id_list)
+    FingerprintStore(project_db).delete(id_list)
     StructureStore(project_db).delete(id_list)
     mstore.delete(id_list)
     release(project_db, _ids(v for v in properties if v is not None) | _released(removed))
