@@ -482,7 +482,14 @@ class AMDockVSMainWindow(QMainWindow):
 
             start_interface_tour(self)
 
+        def report_problem():
+            from amdockvs.ui.shell.report import open_report
+
+            latest = next((n.details for n in reversed(self.jobs.notifications) if n.level == "error"), "")
+            open_report(self, latest)
+
         help_menu.addAction("Guided tour…", guided_tour)
+        help_menu.addAction("Report a problem…", report_problem)
         help_menu.addAction(load_icon("web.svg"), "Web Site",
                             lambda: QDesktopServices.openUrl(QUrl(self._WEB_URL)))
         help_menu.addAction(load_icon("doc.svg"), "Documentation",
