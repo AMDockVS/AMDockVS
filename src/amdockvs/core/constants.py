@@ -23,7 +23,6 @@ TABLE_CODES = "amd_codes"
 TABLE_COLLECTIONS = "ms_collections"
 TABLE_MOLECULES = "amd_molecules"
 TABLE_IMPORT_BATCHES = "amd_import_batches"
-TABLE_PAYLOADS = "ms_payloads"  # ms_flow's; app columns `<role>_payload_id` reference it
 # Payload series: blobs with the same lifetime share a container (`BlobStore`).
 SERIES_MOLECULES = "molecules"  # ligand structures, stored + current, and their models
 SERIES_RECEPTORS = "receptors"  # receptor structures, stored + current, and their models

@@ -7,7 +7,6 @@ from sqlmodel import SQLModel, Field
 from amdockvs.models.codes import code_field
 
 from amdockvs.core.constants import (
-    TABLE_PAYLOADS,
     TABLE_BINDING_SITES,
     TABLE_COMPLEXES,
     TABLE_LIGAND_ACTIVITIES,

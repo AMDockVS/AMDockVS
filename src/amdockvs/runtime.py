@@ -351,7 +351,11 @@ class AMDockVSRuntime(AppRuntime):
         from amdockvs.project.storage import open_strata_storage
 
         self._check_qsar_models_schema()
-        open_strata_storage(self.workspace.project_db)
+        try:
+            open_strata_storage(self.workspace.project_db)
+        except ValueError:
+            self.close_project()
+            raise
         ensure_codes(self.workspace.project_db)
         # the tables of this project read where the engine runs
         table_reads.readers[resolve_project_store(self.workspace.project_db)] = weakref.WeakMethod(self.read)

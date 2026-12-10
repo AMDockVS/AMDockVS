@@ -207,3 +207,20 @@ def test_rdkit2d_block_is_columns_cleared_and_deleted_with_the_molecule(tmp_path
         assert "RDKit" in caplog.text and blocks.table()["molecule_id"].to_pylist() == [a]
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_a_project_of_an_older_layout_is_refused_and_a_new_one_takes_the_current(tmp_path):
+    from amdockvs.project.storage import open_strata_storage
+
+    store = ProjectStore.open_at(tmp_path / "new" / "project.db", storage_mode="strata")
+    old = ProjectStore.open_at(tmp_path / "old" / "project.db", storage_mode="strata")
+    try:
+        open_strata_storage(store)
+        seed_payload(store, "kept")
+        open_strata_storage(store)  # reopened: its layout is the current one
+        (tmp_path / "old" / "data").mkdir()
+        (tmp_path / "old" / "data" / "part.arrows").write_bytes(b"")  # data with no layout mark
+        with pytest.raises(ValueError, match="re-import"):
+            open_strata_storage(old)
+    finally:
+        ProjectStore.clear_cached_stores()

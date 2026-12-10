@@ -53,8 +53,22 @@ def configure_strata_storage(project_db) -> None:
     )
 
 
+LAYOUT = "blobs-1"  # bump when stored data changes shape; older projects are re-made, never migrated
+
+
 def open_strata_storage(project_db) -> None:
-    """Ensure Strata storage configuration is registered for ``project_db`` (no migrations)."""
+    """Register the Strata collections of ``project_db``; a project made by an older layout is refused
+    (no migrations: the user re-imports it). A project with no data yet takes the current layout."""
+    from ms_flow.core.database import resolve_project_store
+
+    store = resolve_project_store(project_db)
+    with store.engine.begin() as conn:
+        layout = conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key='amdockvs.layout'").scalar()
+        if layout != LAYOUT:
+            if layout is not None or next(Path(store.db_path).parent.rglob("*.arrows"), None):
+                raise ValueError("This project was made by an older AMDockVS and its data is stored another way. "
+                                 "Create a new project and re-import its molecules.")
+            conn.exec_driver_sql("INSERT INTO ms_project_meta (key, value) VALUES ('amdockvs.layout', ?)", (LAYOUT,))
     configure_strata_storage(project_db)
 
 

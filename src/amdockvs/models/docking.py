@@ -13,7 +13,6 @@ from amdockvs.core.record_fields import DockingMetrics, DockingScore
 from amdockvs.core.rows import binding_site_row, interaction_rows
 from amdockvs.core.constants import (
     MIN_BOX_EDGE,
-    TABLE_PAYLOADS,
     TABLE_BINDING_SITES,
     TABLE_COLLECTIONS,
     TABLE_DOCKING_RESULTS,

@@ -7,7 +7,6 @@ from amdockvs.core.constants import (
     TABLE_DESCRIPTOR_BLOCKS,
     TABLE_FINGERPRINTS,
     TABLE_MOLECULES,
-    TABLE_PAYLOADS,
 )
 # Centralised vocabulary - re-exported so existing imports keep working.
 from amdockvs.core.vocab import FingerprintType

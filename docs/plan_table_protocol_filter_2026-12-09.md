@@ -100,6 +100,8 @@ Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays 
   counter, so every `*_payload_id` column keeps its meaning. A blob lives while a row holds it
   (`referenced_strata_payload_ids`); `release` / `collect` delete the rest, idle upkeep only. Places for
   remote hosts are `(path, shard, row, "data")`. The storage panel counts Strata files and unreferenced blobs.
+- Layout mark: `ms_project_meta['amdockvs.layout']` (`storage.LAYOUT`). A project with no data takes it on open;
+  one with containers and no (or another) mark is refused with "re-import" — no migrations.
 
 ## What DuckDB really does today (suite capture, 2026-12-09)
 

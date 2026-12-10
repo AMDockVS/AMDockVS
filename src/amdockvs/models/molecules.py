@@ -16,7 +16,6 @@ from amdockvs.core.constants import (
     TABLE_MOLECULE_MODELS,
     TABLE_MOLECULE_REPRESENTATIONS,
     TABLE_MOLECULES,
-    TABLE_PAYLOADS,
 )
 from amdockvs.core.rows import molecule_model_row, molecule_row, sanitize_molecule_extra_data
 from amdockvs.core.record_fields import MolecularDescriptors
