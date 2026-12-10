@@ -23,6 +23,8 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
+from ms_flow import table as table_protocol
+from ms_flow.core.data.idset import IdSet, is_dense
 from ms_flow.core.database import resolve_project_store
 from ms_flow.query import QuerySpec
 
@@ -448,8 +450,9 @@ def strata_rows(
     )
     if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
         return list(rows)
-    sql, bind = spec.compile()
-    return strata_query_rows(project_db, sql, bind)
+    if spec.table:
+        return _spec_table(project_db, spec).to_pylist()
+    return strata_query_rows(project_db, spec.query, spec.params)
 
 
 def strata_count(
@@ -466,9 +469,10 @@ def strata_count(
     spec = _as_spec(
         table, filters=filters, limit=limit, offset=offset, query=query, params=params,
     )
-    if spec.table and spec.limit is None and not spec.offset:
-        # A count loads only the columns its filters name: `*` would load every column (records too).
-        spec = replace(spec, fields=("id",) if spec.table == "amd_molecules" else spec.fields, order=())
+    if spec.table:
+        if spec.limit is None and not spec.offset:
+            return sum(t.num_rows for t in _filtered(project_db, spec, ("id",)))  # reads only what it filters
+        return _spec_table(project_db, spec).num_rows
     sql, bind = spec.compile()
     count_sql = f"SELECT COUNT(*) FROM ({sql}) AS _strata_cnt"
     return int(strata_query_scalar(project_db, count_sql, bind, default=0) or 0)
@@ -485,11 +489,112 @@ def strata_pages(
     if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
         yield from rows
         return
+    if spec.table:
+        stream = ((_spec_table(project_db, spec),) if spec.order or spec.limit is not None or spec.offset
+                  else _filtered(project_db, spec, spec.fields))
+        for table in stream:
+            for batch in table.to_batches(max_chunksize=max(1, int(page_size))):
+                yield from batch.to_pylist()
+        return
     sql, params = spec.compile()
     with open_strata_duckdb(project_db, sql=sql) as con:
         rows = con.execute(sql, _normalize_params(params)).fetch_record_batch(max(1, int(page_size)))
         for batch in rows:
             yield from batch.to_pylist()
+
+
+# -- QuerySpec over Arrow: filters as table expressions, subqueries as bitsets ------------------
+
+# The columns the DuckDB views added: alias -> (stored column, fill for a null).
+_VIEW_ALIASES: dict[str, dict[str, tuple[str, Any]]] = {
+    "amd_molecules": {"pains_matches": ("pains_matches_json", "null"), "extra_data": ("extra_data_json", None)},
+    "amd_binding_sites": {"flex_residues": ("flex_residues_json", None), "extra_data": ("extra_data_json", None)},
+    "amd_complexes": {"metadata": ("metadata_json", None)},
+    "amd_screening_targets": {"receptor_molecule_id": ("receptor_entity_id", None)},
+    "amd_docking_results": {"extra": ("extra_json", None)},
+    "amd_interaction_results": {"geometry": ("geometry_json", None)},
+}
+
+
+def _with_aliases(table_name: str, table: pa.Table) -> pa.Table:
+    for alias, (src, fill) in _VIEW_ALIASES.get(table_name, {}).items():
+        if src in table.schema.names and alias not in table.schema.names:
+            table = table.append_column(alias, table[src] if fill is None else pc.fill_null(table[src], fill))
+    return table
+
+
+def _arrow_tables(project_db, table_name: str, columns: set[str] | None) -> Iterator[pa.Table]:
+    """``table_name`` as a stream of Arrow tables with its view aliases. ``columns``: at least
+    these (None: all); only ``amd_molecules`` reads less, one shard batch at a time."""
+    if table_name == "amd_molecules":
+        aliases = _VIEW_ALIASES[table_name]
+        wanted = None if columns is None else [
+            *(n for n in MOLECULE_TABLE_SCHEMA.names if n in columns),
+            *(src for alias, (src, _fill) in aliases.items() if alias in columns)] or ["id"]
+        for batch in StrataMoleculeStore(project_db).reader(columns=wanted):
+            yield _with_aliases(table_name, pa.Table.from_batches([batch]))
+    elif table_name in STRATA_TABLES:
+        yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name)[0])
+    elif table_name in SQLITE_CONTROL_TABLES:
+        yield _load_sqlite_control_table(project_db, table_name)
+    else:
+        raise KeyError(f"Unknown table '{table_name}'.")
+
+
+def _order(spec: QuerySpec) -> list[tuple[str, str]]:
+    return [(o[1:], "descending") if o.startswith("-") else (o, "ascending") for o in spec.order]
+
+
+def _filtered(project_db, spec: QuerySpec, fields: Sequence[str]) -> Iterator[pa.Table]:
+    """The tables of ``spec.table`` whose rows match ``spec.filters``, holding at least ``fields``,
+    the filtered and the ordered columns (all of them when ``fields`` is empty)."""
+    from ms_flow.core.database.sqlite_utils import converting_types
+    from ms_flow.query import filters_expr
+
+    where = filters_expr(spec.filters, types=converting_types(spec.table),
+                         subquery=lambda sub: _subquery_values(project_db, sub))
+    columns = None if not fields else {*fields, *(where.columns if where is not None else ()),
+                                       *(name for name, _ in _order(spec))}
+    for table in _arrow_tables(project_db, spec.table, columns):
+        if where is not None and table.num_rows:
+            table = table.filter(where.mask(table))
+        if table.num_rows:
+            yield table
+
+
+def _spec_table(project_db, spec: QuerySpec) -> pa.Table:
+    """The rows ``spec`` selects (its fields, all columns when none), ordered and paged as SQLite
+    would (nulls first ascending, last descending; ties in stored order)."""
+    fields = list(dict.fromkeys(spec.fields))
+    stream, order = _filtered(project_db, spec, fields), _order(spec)
+    stop = None if spec.limit is None else spec.offset + spec.limit
+    if order and stop is not None:
+        out = table_protocol.top(stream, order, stop)
+    else:
+        tables = []
+        for table in stream:
+            tables.append(table)
+            if not order and stop is not None and sum(t.num_rows for t in tables) >= stop:
+                break
+        out = pa.concat_tables(tables, promote_options="default") if tables else None
+        if out is not None and order:
+            out = out.take(table_protocol.sort_indices(out, order))
+    if out is None:
+        return pa.table({name: pa.array([], pa.null()) for name in fields})
+    out = out.slice(spec.offset, spec.limit)
+    return out.select(fields) if fields else out
+
+
+def _subquery_values(project_db, spec: QuerySpec):
+    """The non-null values of a one-field subquery: a bitset when they are ids that fit one."""
+    if len(spec.fields) != 1:
+        raise ValueError("Subquery filters require a spec projecting exactly one field.")
+    values = _spec_table(project_db, spec).column(0).drop_null()
+    if pa.types.is_integer(values.type) and len(values):
+        ids = values.to_numpy()
+        if int(ids.min()) >= 0 and is_dense(ids):
+            return IdSet.from_ids(ids)
+    return values.to_pylist()
 
 
 # ponytail: by-id reads up to this many rows; a larger scope still scans (a job's work, not a check's).

@@ -42,11 +42,13 @@ def relation_ids(project_db, spec) -> IdSet:
         return read_entity_set_bits(project_db, f"set:{int(spec.filters['set_id'])}")
     try:
         column = relation_values(project_db, spec)
-    except Unsupported:  # raw SQL (a GROUP BY Top-N), an alias column: DuckDB, one projected column
-        from amdockvs.project.strata_query import strata_query_table
+    except Unsupported:  # order/limit, the molecules table, an alias column: the Arrow QuerySpec engine
+        from amdockvs.project.strata_query import _spec_table, strata_query_table
 
-        sql, params = spec.compile()
-        column = strata_query_table(project_db, sql, params).column(0)
+        if spec.query:  # raw SQL (a GROUP BY Top-N): DuckDB, one projected column
+            column = strata_query_table(project_db, spec.query, spec.params).column(0)
+        else:
+            column = _spec_table(project_db, spec).column(0)
     return IdSet.from_ids(pc.drop_null(column).to_numpy(zero_copy_only=False))
 
 

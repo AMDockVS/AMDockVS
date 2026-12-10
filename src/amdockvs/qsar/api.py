@@ -19,7 +19,8 @@ from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_QSAR_MODELS
 from amdockvs.core.vocab import ReprType
 from amdockvs.models import MoleculeRecord, QSARModelRecord
-from amdockvs.project.strata_query import strata_query_rows
+from ms_flow.query import QuerySpec
+from amdockvs.project.strata_query import strata_rows
 from amdockvs.project.strata_store import ActivityStore, MoleculeRepresentationStore
 from amdockvs.qsar.activities import ActivitiesMixin
 from amdockvs.qsar.build import BuildMixin
@@ -190,11 +191,9 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
 
     def list_descriptors(self) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
-        cols = ", ".join(BASIC_DESCRIPTOR_FIELDS)
-        rows = strata_query_rows(
-            self.runtime.workspace.project_db,
-            f"SELECT id, {cols} FROM amd_molecules WHERE is_ligand = TRUE AND mw IS NOT NULL ORDER BY id",
-        )
+        rows = strata_rows(self.runtime.workspace.project_db, QuerySpec(
+            table="amd_molecules", fields=("id", *BASIC_DESCRIPTOR_FIELDS),
+            filters={"is_ligand": True, "mw__is_not_null": True}, order=("id",)))
         return [
             {"molecule_id": int(r["id"]), **{name: r.get(name) for name in BASIC_DESCRIPTOR_FIELDS}}
             for r in rows
