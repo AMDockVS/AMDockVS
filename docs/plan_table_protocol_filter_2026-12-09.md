@@ -95,6 +95,11 @@ Top-1000 of 1M: Arrow `select_k_unstable` 18 ms, Polars 45 ms. DuckDB only pays 
   `data` = the ESMFold metrics/PAE JSON). A model that is the molecule's structure holds no bytes: `slot`
   "stored" (imports, a first prediction; never rewritten) or "current" (a Build, replaced by the next Build).
   Viewer ref `("model", id)`; `deletion` drops the bytes of cascaded model rows. Payload series `aux` is gone.
+- Phase 3 step 5c: ms_payloads is gone in Strata mode. `BlobStore` = one GroupedTable per series
+  (`blobs.prepared` / `poses` / `references` / `properties` / `default`, `data` + `kind`) with one shared id
+  counter, so every `*_payload_id` column keeps its meaning. A blob lives while a row holds it
+  (`referenced_strata_payload_ids`); `release` / `collect` delete the rest, idle upkeep only. Places for
+  remote hosts are `(path, shard, row, "data")`. The storage panel counts Strata files and unreferenced blobs.
 
 ## What DuckDB really does today (suite capture, 2026-12-09)
 

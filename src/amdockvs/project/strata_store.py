@@ -2131,6 +2131,138 @@ class DescriptorBlockStore:
 # LigandPrepStore, ReceptorPrepStore, ScreeningTargetStore
 # ---------------------------------------------------------------------------
 
+BLOB_FOLDERS = {  # a series' own container (its rows' lifetime and size differ)
+    "prepared": "preparation/structures",
+    "poses": "docking/poses",
+    "references": "molecules/structures/references",
+    "properties": "properties/imported",
+    "default": "assets",
+}
+
+
+class BlobStore:
+    """Bytes a row holds by id (a receptor's engine input, a pose, a complex reference, an import's
+    SDF tags): one GroupedTable per series, `data` + `kind` columns, ids from one counter so an id
+    names its container. What ms_payloads was, with no catalog row per value. A blob goes when no
+    row holds it any more (`release`, `collect`)."""
+
+    def __init__(self, project):
+        self.db = resolve_project_store(project)
+        self.tables = {series: GroupedTable(self.db, f"blobs.{series}", {"data": [
+            pa.field("data", pa.large_binary()), pa.field("kind", pa.string())]}, folder=folder)
+            for series, folder in BLOB_FOLDERS.items()}
+
+    def put(self, items: Sequence[tuple[bytes, str, str]]) -> list[int]:
+        """Store ``(data, kind, series)`` items; their ids, in order."""
+        if not items:
+            return []
+        first = next_ids(self.db, "blobs", len(items))
+        by: dict[str, list] = {}
+        for at, (data, kind, series) in enumerate(items):
+            by.setdefault(series if series in self.tables else "default", []).append((first + at, bytes(data), kind or ""))
+        for series, rows in by.items():
+            ids, data, kinds = zip(*rows)
+            self.tables[series].write("data", {"id": list(ids), "data": list(data), "kind": list(kinds)})
+        return list(range(first, first + len(items)))
+
+    def ids(self) -> IdSet:
+        out = IdSet()
+        for table in self.tables.values():
+            out = out | table.ids()
+        return out
+
+    def _where(self, ids: Iterable[int]) -> Iterator[tuple[GroupedTable, IdSet]]:
+        wanted = IdSet.from_ids(np.array(sorted({int(i) for i in ids}), dtype=np.int64))
+        for table in self.tables.values():
+            if wanted and (here := wanted & table.ids()):
+                wanted = wanted - here
+                yield table, here
+
+    def _read(self, ids: Iterable[int], columns: list[str]) -> dict[int, tuple]:
+        out = {}
+        for table, here in self._where(ids):
+            t = table.read(columns, ids=here)
+            out.update(zip(t["id"].to_pylist(), zip(*(t[c].to_pylist() for c in columns))))
+        return out
+
+    def get_many(self, ids: Iterable[int]) -> dict[int, bytes]:
+        """Bytes by id; unknown ids raise KeyError."""
+        wanted = {int(i) for i in ids}
+        found = {i: v[0] for i, v in self._read(wanted, ["data"]).items()}
+        if missing := wanted - found.keys():
+            raise KeyError(f"unknown payload ids: {sorted(missing)[:10]}")
+        return found
+
+    def get(self, blob_id: int) -> bytes:
+        return self.get_many([blob_id])[int(blob_id)]
+
+    def kinds(self, ids: Iterable[int]) -> dict[int, str]:
+        """The format each blob was stored with; unknown ids are left out."""
+        return {i: v[0] or "" for i, v in self._read(ids, ["kind"]).items()}
+
+    def iter_bytes(self, ids: Iterable[int], window: int = 512):
+        from itertools import batched
+
+        for batch in batched(ids, window):
+            yield from self.get_many(batch).items()
+
+    def references(self, ids: Iterable[int]) -> dict[int, tuple]:
+        """Where each blob is, ``(container, shard, row, "data")``: read with no project
+        (`core.payloads.read_placed`)."""
+        out = {}
+        for table, here in self._where(ids):
+            out.update({i: (*place, "data") for i, place in table.places("data", here).items()})
+        return out
+
+    def materialize(self, blob_id: int, directory, suffix: str | None = None):
+        """The blob as the file ``<directory>/<id><suffix>`` (the kind without `suffix`), written
+        once: ids are never reused, so it is never stale."""
+        import os
+        import threading
+
+        from ms_flow.engine.files import File
+
+        if suffix is None:
+            kind = self.kinds([blob_id]).get(int(blob_id))
+            suffix = f".{kind}" if kind else ""
+        path = Path(directory) / f"{int(blob_id)}{suffix}"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+            part.write_bytes(self.get(blob_id))
+            os.replace(part, path)
+        return File(path)
+
+    def release(self, ids: Iterable[int]) -> int:
+        """Delete the blobs of `ids` no row holds any more (after the rows went); how many."""
+        ids = {int(i) for i in ids}
+        if not ids:
+            return 0
+        ids -= referenced_strata_payload_ids(self.db)
+        n = 0
+        for table, here in self._where(ids):
+            n += table.delete(here)
+        return n
+
+    def unreferenced(self) -> IdSet:
+        """The blobs no row holds (a replaced engine input, what a failed write left)."""
+        live = self.ids()
+        if not live:
+            return live
+        held = referenced_strata_payload_ids(self.db)
+        return live - IdSet.from_ids(np.array(sorted(held), dtype=np.int64))
+
+    def collect(self) -> int:
+        """Delete every blob no row holds; how many. Only when no job runs: a blob a job just wrote
+        has no row yet."""
+        dead = self.unreferenced()
+        n = 0
+        for table in self.tables.values():
+            if here := dead & table.ids():
+                n += table.delete(here)
+        return n
+
+
 STRUCTURE_SLOTS = ("current", "stored")  # what a molecule is now, else what was imported
 
 
@@ -3028,12 +3160,9 @@ PAYLOAD_COLUMNS = {
 }
 
 
-def referenced_strata_payload_ids(payload_store) -> set[int]:
-    """Collect every live ``ms_payloads.id`` referenced by Strata domain stores."""
-    store = payload_store.project
-    with store.engine.connect() as conn:
-        if conn.exec_driver_sql("SELECT 1 FROM ms_payloads LIMIT 1").first() is None:
-            return set()
+def referenced_strata_payload_ids(project) -> set[int]:
+    """Every blob id (`BlobStore`) a live row holds."""
+    store = resolve_project_store(getattr(project, "project", project))
     refs: set[int] = set()
     columns = ("properties_payload_id",)
     for table in StrataMoleculeStore(store)._molecule_batches(include_excluded=True, columns=columns,
@@ -3060,15 +3189,11 @@ def referenced_strata_payload_ids(payload_store) -> set[int]:
     return refs
 
 
-from ms_flow.payloads import PayloadStore as _PayloadStore
-
-_PayloadStore.register_reference_provider(referenced_strata_payload_ids, name="amdockvs")
-
-
 __all__ = [
     "DERIVED_COLLECTIONS",
     "MOLECULES",
     "PAYLOAD_COLUMNS",
+    "BlobStore",
     "RELATIONS",
     "ACTIVITY_SCHEMA",
     "ActivityStore",

@@ -21,7 +21,7 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
         dlg = QDialog()
         layout = _storage_section(dlg, runtime)
         dlg.setLayout(layout)
-        text = next(w for w in dlg.findChildren(QLabel) if w.text() == "Reading…" or "Strata container" in w.text())
+        text = next(w for w in dlg.findChildren(QLabel) if w.text() == "Reading…" or "Strata file" in w.text())
         buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
 
         def wait(fragment: str) -> str:
@@ -40,7 +40,7 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
                 app.processEvents()
                 time.sleep(0.01)
 
-        assert "1 Strata container(s)" in wait("Strata container") and "Healthy" in text.text()
+        assert "Strata file(s)" in wait("Strata file") and "Healthy" in text.text()
         buttons["Check"].click()
         assert not buttons["Compact"].isEnabled()  # one job at a time
         wait("Healthy")
@@ -53,7 +53,7 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
         assert said().endswith("Repair: cleared 1 leftover item(s).")
         buttons["Compact"].click()
         settle()
-        assert "0 Strata container(s)" in text.text() and "  Compact: " in said()
+        assert "Strata file(s)" in text.text() and "Compact: folded 1 container(s)" in said()
     finally:
         runtime.shutdown()
 
@@ -61,21 +61,18 @@ def test_storage_panel_reads_checks_and_compacts_off_the_gui_thread(tmp_path, mo
 def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reopens(tmp_path):
     from ms_flow.artifacts import ArtifactRegistry
     from ms_flow.core.data.exclusions import active_exclusions, exclude
-    from ms_flow.payloads import Payload
 
     from amdockvs import AMDockVSRuntime
     from amdockvs.chemistry.repository import sequences_by_molecule_ids
     from amdockvs.core.vocab import ReprType
-    from amdockvs.project.strata_store import MoleculeRepresentationStore, StrataMoleculeStore
+    from amdockvs.project.strata_store import BlobStore, MoleculeRepresentationStore, StrataMoleculeStore
 
     runtime = AMDockVSRuntime()
     try:
         project = runtime.create_project(name="strata-native", folder=tmp_path / "project")
         db = runtime.workspace.project_db
-        with db.get_session() as session:
-            expected = [f"structure-{i}".encode() for i in range(70)]
-            payloads = db.payloads.put(session, [Payload(data, "pdb", "receptors") for data in expected])
-            session.commit()
+        expected = [f"structure-{i}".encode() for i in range(70)]
+        payloads = BlobStore(db).put([(data, "pdbqt", "prepared") for data in expected])
         (molecule_id,) = StrataMoleculeStore(db).append_records(
             [{"name": "receptor", "is_receptor": True}]
         )
@@ -84,23 +81,20 @@ def test_new_project_stores_payloads_features_and_exclusions_in_strata_and_reope
         )
         artifact_id = exclude(db, {1: [2, 5]})
 
-        # Verify unified relative data/ layout and zero legacy .vol files
+        # Blobs sit in their own container, no payload volumes nor ms_payloads rows
         project_dir = tmp_path / "project"
-        assert list((project_dir / "data/molecules/structures/receptors/v1").rglob("*.arrows"))
+        assert list((project_dir / "preparation/structures").rglob("*.arrows"))
         assert not list((project_dir / "volumes").glob("*.vol"))
         with db.get_session() as session:
-            paths = [row[0] for row in session.connection().exec_driver_sql(
-                "SELECT path FROM ms_containers WHERE role LIKE 'payload:%'"
-            ).all()]
-            assert paths and all(not p.startswith("/") and p.startswith("data/") for p in paths)
-            assert session.connection().exec_driver_sql(
-                "SELECT count(*) FROM ms_payloads WHERE container_id IS NULL OR volume_id IS NOT NULL").scalar() == 0
+            assert not session.connection().exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE name='ms_payloads'").first() or not session.connection(
+            ).exec_driver_sql("SELECT 1 FROM ms_payloads LIMIT 1").first()
 
         runtime.close_project()
         runtime.open_project(project.id)
         db = runtime.workspace.project_db
 
-        assert db.payloads.get_many(payloads) == dict(zip(payloads, expected))
+        assert BlobStore(db).get_many(payloads) == dict(zip(payloads, expected))
         assert sequences_by_molecule_ids(db, [molecule_id]) == {molecule_id: "MKV"}
         artifact, = ArtifactRegistry(db).find(entity_kind="exclusion", status=None)
         assert (artifact.id, artifact.format) == (artifact_id, "arrow")

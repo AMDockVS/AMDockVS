@@ -4,6 +4,7 @@ from ms_flow.core.database.project import ProjectStore
 from payload_seed import seed_payload
 from strata_seed import strata_add
 
+from amdockvs.project.strata_store import BlobStore
 from amdockvs.core.constants import SERIES_POSES
 from amdockvs.core.payloads import PAYLOAD_CACHE
 from amdockvs.docking.results.repository import docking_run_id, supersede_results
@@ -58,7 +59,7 @@ def test_only_the_pairs_docked_again_lose_their_older_rows(tmp_path):
             for name in (f"{pid}.sdf", f"{pid}.sdf.rank1.diagram.json"):
                 (cache / name).write_text("")
         cached = lambda: sorted({label[int(path.name.split(".")[0])] for path in cache.iterdir()})
-        stored = lambda: sorted(label[pid] for pid in store.payloads.kinds(pose.values()))
+        stored = lambda: sorted(label[pid] for pid in BlobStore(store).kinds(pose.values()))
 
         assert supersede_results(store, run_id="") == 0
         assert supersede_results(store, run_id="new") == 2

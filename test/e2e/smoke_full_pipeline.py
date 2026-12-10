@@ -315,6 +315,7 @@ def storage_stage(rt, label):
     def _storage():
         from amdockvs.models import CONTROL_MODELS
         from amdockvs.project.storage import storage_stats
+        from amdockvs.project.strata_store import BlobStore
 
         allowed = {model.__tablename__ for model in CONTROL_MODELS}
         with rt.workspace.project_db.engine.connect() as conn:
@@ -323,7 +324,7 @@ def storage_stage(rt, label):
             data = {name: conn.exec_driver_sql(f'SELECT COUNT(*) FROM "{name}"').scalar()
                     for name in tables if name.startswith("amd_") and name not in allowed}
         assert not any(data.values()), f"domain rows in SQLite: {data}"
-        stats = storage_stats(rt.workspace.project_db.payloads, full=True, project=rt)
+        stats = storage_stats(BlobStore(rt.workspace.project_db), full=True, project=rt)
         assert stats.healthy and stats.rows == 0, stats.summary()
         return f"{len(tables)} tables; {stats.summary().splitlines()[-1]}"
 

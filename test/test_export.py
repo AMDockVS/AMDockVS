@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from ms_flow.core.database.project import ProjectStore
 
+from amdockvs.project.strata_store import BlobStore
 from amdockvs.io.export import export_poses_sdf, export_structures
 from payload_seed import seed_payload
 
@@ -25,7 +26,7 @@ def test_poses_leave_as_one_sdf_with_their_scores(tmp_path):
     ]
     out = tmp_path / "poses.sdf"
 
-    assert export_poses_sdf(store.payloads, hits, out) == 2
+    assert export_poses_sdf(BlobStore(store), hits, out) == 2
 
     records = out.read_text().split("$$$$\n")[:-1]
     assert [r.splitlines()[0] for r in records] == ["aspirin", "caffeine"]
@@ -39,12 +40,12 @@ def test_structures_leave_as_files_or_as_a_zip(tmp_path):
              ("lig", seed_payload(store, "ROOT\n", "pdbqt")), ("gone", 999),
              ("library ligand", (b"CCO library ligand\n", "smi"))]
 
-    assert export_structures(store.payloads, items, tmp_path / "files") == 4
+    assert export_structures(BlobStore(store), items, tmp_path / "files") == 4
     assert sorted(p.name for p in (tmp_path / "files").iterdir()) == [
         "library_ligand.smi", "lig.pdbqt", "rec_1.pdb", f"rec_1_{items[1][1]}.pdb",
     ]
 
-    assert export_structures(store.payloads, items, tmp_path / "sel.zip") == 4
+    assert export_structures(BlobStore(store), items, tmp_path / "sel.zip") == 4
     with zipfile.ZipFile(tmp_path / "sel.zip") as archive:
         assert archive.read("lig.pdbqt") == b"ROOT\n"
         assert archive.read("library_ligand.smi") == b"CCO library ligand\n"

@@ -13,12 +13,11 @@ from pydantic import BaseModel, Field
 from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.results.tasks import diagrams_of_poses, interactions_of_poses
 
-from ms_flow.payloads import with_payloads
 
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.core.constants import AMDOCKVS_LOCAL_EXECUTORS
 from amdockvs.chemistry.structures import structure_file
-from amdockvs.core.payloads import PAYLOAD_CACHE, payload_file
+from amdockvs.core.payloads import PAYLOAD_CACHE, payload_file, payload_store
 from amdockvs.docking.repository import project_db_path
 from amdockvs.docking.results.repository import list_docking_result_rows
 from amdockvs.models import InteractionsResult
@@ -89,9 +88,12 @@ def _iter_interaction_chunks(*, project_db, params: InteractionJobParams) -> Ite
     if not rows:
         yield {"rows": [], "method": params.method}
         return
+    store = payload_store(project_db)
     for start in range(0, len(rows), chunk_size):
+        chunk = rows[start:start + chunk_size]
+        poses = store.get_many({row["pose_payload_id"] for row in chunk if row.get("pose_payload_id") is not None})
         yield {
-            "rows": list(with_payloads(project_db, rows[start:start + chunk_size], {"pose_payload_id": "pose"})),
+            "rows": [{**row, "pose": poses.get(row.get("pose_payload_id"))} for row in chunk],
             "method": params.method,
         }
 

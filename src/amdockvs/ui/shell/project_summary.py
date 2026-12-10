@@ -55,8 +55,8 @@ def _count_box(label: str, value: Optional[int]) -> QFrame:
 
 
 def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
-    """Size and dead bytes of the structure volumes, with Check (reads every structure), Repair
-    (clears the leftovers a check finds), Compact (reclaims the dead bytes) and Clear queue files
+    """Size of the stored bytes, with Check (reads every stored value), Repair (clears the
+    leftovers a check finds), Compact (reclaims what deletions left on disk) and Clear queue files
     (what campaigns of rows packed for a cluster's queue). All of it runs off
     the GUI thread."""
     store = payload_store(runtime)
@@ -66,8 +66,8 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
     layout.addWidget(text)
     row = QHBoxLayout()
     check, repair, compact = QPushButton("Check"), QPushButton("Repair"), QPushButton("Compact")
-    repair.setToolTip("Delete structures no row points to any more, empty volumes, orphan files and rows that point to "
-                      "something deleted. Not while jobs run.")
+    repair.setToolTip("Delete structures no row points to any more and rows that point to something deleted. "
+                      "Not while jobs run.")
     transport = QPushButton("Clear queue files")
     transport.setToolTip("Delete the plans of the dockings sent to a cluster's queue. A canceled or failed docking there can "
                          "no longer be resumed; dock it again and what is docked is skipped. Not while jobs run.")
@@ -126,9 +126,9 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
         dropped = runtime.repack_molecules()  # deleted molecules leave the base rows
         merged = runtime.merge_containers()  # the small shard containers too, as bytes
         stats = storage_stats(store)
-        rewritten = int(report.get("volumes") or 0)
+        rewritten = len(report.get("tables") or ())
         freed = max(0, before.size - stats.size)
-        said = [f"rewrote {rewritten:,} volume(s), freed {freed / 1e6:,.1f} MB" if rewritten else "",
+        said = [f"folded {rewritten:,} container(s), freed {freed / 1e6:,.1f} MB" if rewritten else "",
                 f"dropped {dropped:,} deleted molecule row(s)" if dropped else "",
                 f"merged {merged:,} container(s)" if merged else ""]
         return stats, ("Compact: " + "; ".join(part for part in said if part) + "."

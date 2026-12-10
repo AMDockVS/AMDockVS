@@ -376,13 +376,13 @@ class AMDockVSRuntime(AppRuntime):
                 configuration.set_project_root(None)
 
     def check_storage(self) -> tuple[str, str, str]:
-        """(level, title, text) of a fast check of the project's payload volumes."""
+        """(level, title, text) of a fast check of the project's stored bytes."""
         self._require_active_project()
         return self.read(_check_storage)
 
     def compact_storage_if_due(self) -> dict | None:
-        """Once no job is active, release the structures no row uses and compact the payload volumes
-        that are mostly dead bytes; the stats, or None when nothing was due."""
+        """Once no job is active, release the structures no row uses and fold the containers; the
+        stats, or None when nothing was due."""
         from amdockvs.project.storage import compact_if_idle
 
         self._require_active_project()
@@ -391,7 +391,7 @@ class AMDockVSRuntime(AppRuntime):
         )
 
     def repair_storage(self):
-        """Clear the payload volumes' leftovers (see `check_storage`); refused while a job is active."""
+        """Clear the stored bytes' leftovers (see `check_storage`); refused while a job is active."""
         from amdockvs.project.storage import repair_if_idle
 
         self._require_active_project()

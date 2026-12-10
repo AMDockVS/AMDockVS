@@ -5,7 +5,7 @@ Every job in AMDockVS passes ``result_handler_factory=strata_graph_handler(...)`
 Worker tasks remain completely unchanged: they emit dicts / ``{node: rows}`` carrying inline
 ``ms_flow.payloads.Payload`` / ``PayloadPart`` markers and ``$ref`` graph links. This module:
 
-1. Materializes all inline ``Payload`` / ``PayloadPart`` objects into ``ms_payloads`` once per
+1. Materializes all inline ``Payload`` / ``PayloadPart`` objects into the ``BlobStore`` once per
    batch (deduplicating shared objects by Python ``id()``, identical to ``ProjectStore``).
 2. Topologically orders graph nodes and resolves ``$ref`` -> allocated ID foreign keys across
    both Strata domain stores and the small SQLite control tables (e.g. ``amd_qsar_models``).
@@ -38,7 +38,7 @@ from amdockvs.project.strata_store import (
 )
 
 
-# A molecule's structures (and a model's own) go to their stores as bytes, not to ms_payloads.
+# A molecule's structures (and a model's own) go to their stores as bytes, not to the BlobStore.
 STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure", "structure"})
 
 
@@ -59,8 +59,10 @@ def _write_files(project_db, rows: Iterable[dict[str, Any]]) -> None:
 
 
 def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
-    """Replace inline ``Payload`` / ``PayloadPart`` values with stored ``ms_payloads.id``s (and
+    """Replace inline ``Payload`` / ``PayloadPart`` values with stored `BlobStore` ids (and
     ``ProjectFile`` values with their written path)."""
+    from amdockvs.project.strata_store import BlobStore
+
     rows = list(rows)
     _write_files(project_db, rows)
     found = [
@@ -71,15 +73,13 @@ def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
     ]
     if not found:
         return
-    values = [row[key] for row, key in found]
-    singles = list({id(v): v for v in values if isinstance(v, Payload)}.values())
-    groups = list({id(v.group): v.group for v in values if isinstance(v, PayloadPart)}.values())
-    with project_db.get_session() as session:
-        stored = iter(project_db.payloads.put(session, singles + groups))
-        session.commit()
-    ids: dict[Any, int] = {id(payload): next(stored) for payload in singles}
-    for group in groups:
-        ids.update({(id(group), index): next(stored) for index in range(len(group))})
+    unique = list({id(row[key]) if isinstance(row[key], Payload) else (id(row[key].group), row[key].index): row[key]
+                   for row, key in found}.items())
+    stored = BlobStore(project_db).put([
+        (value.raw(), value.kind, value.series) if isinstance(value, Payload)
+        else (bytes(value.data), value.group.kind, value.group.series)
+        for _, value in unique])
+    ids = {key: blob for (key, _), blob in zip(unique, stored)}
     for row, key in found:
         value = row[key]
         row[key] = ids[id(value)] if isinstance(value, Payload) else ids[(id(value.group), value.index)]
@@ -310,12 +310,10 @@ class StrataGraphHandler:
         return merged
 
     def write(self, results: list[Any]) -> None:
-        self.db.payloads  # initialize the store before taking the catalog write lock
         with self.db.publish():
             self._write(results)
 
     def write_batch(self, job_key, pairs) -> None:
-        self.db.payloads
         self.db.publish_results(job_key, pairs, self._write)
 
     def _write(self, results: list[Any]) -> None:
@@ -401,12 +399,10 @@ class StrataTableHandler:
         self.pk_field = pk_field
 
     def write(self, results: list[Any]) -> None:
-        self.db.payloads
         with self.db.publish():
             self._write(results)
 
     def write_batch(self, job_key, pairs) -> None:
-        self.db.payloads
         self.db.publish_results(job_key, pairs, self._write)
 
     def _write(self, results: list[Any]) -> None:

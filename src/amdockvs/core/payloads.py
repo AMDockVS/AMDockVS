@@ -1,9 +1,8 @@
-"""Structures as payloads: the bytes live in Strata (ms_flow.payloads), a catalog row keeps
-`<role>_payload_id`, and the payload's `kind` is its format ("sdf", "pdb", "pdbqt"...).
-
-A task returns `structure_payload(...)` in its row and the sink stores it; a reader asks the
-project's store. No path to a molecule exists anywhere: a program that only reads paths gets
-`ms_flow.payloads.scratch_file` or `PayloadStore.materialize`.
+"""Bytes a row holds: a task returns `structure_payload(...)` (an `ms_flow.payloads.Payload`) in
+its row and the sink stores it, a molecule's structure in the `StructureStore`, anything else in the
+`BlobStore` (the row keeps `<role>_payload_id`, the blob's `kind` is its format: "sdf", "pdbqt"...).
+No path to a molecule exists anywhere: a program that only reads paths gets
+`ms_flow.payloads.scratch_file` or `BlobStore.materialize`.
 """
 from __future__ import annotations
 
@@ -54,10 +53,10 @@ def inline_structure(row: Any) -> tuple[bytes | None, str]:
 
 
 def payload_store(project: Any):
-    """The `PayloadStore` of a runtime, workspace, project store or job `project`."""
-    from ms_flow.core.database import resolve_project_store
+    """The `BlobStore` (bytes a row holds by id) of a runtime, workspace, project store or job `project`."""
+    from amdockvs.project.strata_store import BlobStore
 
-    return resolve_project_store(project).payloads
+    return BlobStore(project)
 
 
 def far_from_disk(config: Mapping[str, Any]) -> bool:
@@ -76,7 +75,7 @@ def far_from_disk(config: Mapping[str, Any]) -> bool:
 
 
 def placed(reference) -> list:
-    """A `PayloadStore.references` entry as it travels: its container a `File`, which ms_flow sends
+    """A `BlobStore.references` entry as it travels: its container a `File`, which ms_flow sends
     to a host that does not see this disk; `read_placed` reads it there."""
     from ms_flow.engine import File
 
@@ -115,13 +114,11 @@ def read_placed(items, key: str) -> list:
     if not places:
         return items
     from ms_flow.core.data.groups import read_places
-    from ms_flow.strata_payloads import read_references
 
-    found = read_references({at: p for at, p in places.items() if len(p) != 4})
+    found: dict = {}
     by_column: dict[str, dict] = {}
-    for at, place in places.items():
-        if len(place) == 4:  # (container, shard, row, column): a keyed column (`placed_column`)
-            by_column.setdefault(place[3], {})[at] = place[:3]
+    for at, place in places.items():  # (container, shard, row, column): a keyed column (`placed_column`)
+        by_column.setdefault(place[3], {})[at] = place[:3]
     for column, these in by_column.items():
         found.update(read_places(these, column))
     return [{**item, key: found[at]} if at in found else item for at, item in enumerate(items)]
@@ -138,8 +135,8 @@ def payload_file(project: Any, payload_id: int | None) -> Path | None:
         return None
     from ms_flow.core.database import resolve_project_store
 
-    store = resolve_project_store(project)
-    return Path(store.payloads.materialize(int(payload_id), Path(store.db_path).parent / PAYLOAD_CACHE))
+    root = Path(resolve_project_store(project).db_path).parent
+    return Path(payload_store(project).materialize(int(payload_id), root / PAYLOAD_CACHE))
 
 
 def read_structure(project: Any, payload_id: int) -> tuple[str, str]:

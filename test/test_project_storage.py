@@ -1,6 +1,5 @@
 """What the storage panel shows, and how the project's Strata containers stay healthy by themselves:
-a fast check when it opens, and compaction once no job runs and a container is mostly dead bytes."""
-from pathlib import Path
+a fast check when it opens, and the blobs no row holds released once no job runs."""
 from random import Random
 
 import pytest
@@ -17,7 +16,7 @@ from amdockvs.models.molecules import (
     molecule_indexes_ready,
 )
 from amdockvs.project.deletion import delete_molecules
-from amdockvs.project.strata_store import ComplexStore, MoleculeModelStore, StrataMoleculeStore
+from amdockvs.project.strata_store import BlobStore, ComplexStore, MoleculeModelStore, StrataMoleculeStore
 from amdockvs.project.storage import (
     check_storage,
     compact_if_idle,
@@ -35,16 +34,16 @@ def _project(tmp_path):
     mols = [MoleculeRecord(name=f"m{i}", is_ligand=True) for i in range(12)]
     strata_add(store, mols)
     # Complex references are what a molecule still keeps as payloads (the rest has its own containers).
-    ComplexStore(store).upsert([
-        {"receptor_molecule_id": m.id, "ligand_molecule_id": m.id,
-         "reference_ligand_payload_id": seed_payload(store, Random(i).randbytes(300))}  # incompressible
-        for i, m in enumerate(mols)
+    blobs = BlobStore(store).put([(Random(i).randbytes(300), "pdb", "default") for i in range(len(mols))])
+    ComplexStore(store).upsert([  # one write, as an import makes; incompressible bytes
+        {"receptor_molecule_id": m.id, "ligand_molecule_id": m.id, "reference_ligand_payload_id": blob}
+        for m, blob in zip(mols, blobs)
     ])
     return store, mols
 
 
 def _held_bytes(store, molecule_id):
-    return [store.payloads.get(row["reference_ligand_payload_id"])
+    return [payload_store(store).get(row["reference_ligand_payload_id"])
             for row in ComplexStore(store).list() if row["ligand_molecule_id"] == molecule_id]
 
 
@@ -52,14 +51,16 @@ def test_compaction_waits_for_the_jobs_and_keeps_what_is_left_readable(tmp_path)
     store, mols = _project(tmp_path)
     try:
         delete_molecules(store, [m.id for idx, m in enumerate(mols, 1) if idx % 3])  # two thirds die
+        orphan = seed_payload(store, "a job's blob, its row not written yet")
         assert compact_if_idle(store, busy=True) is None
-        stats = compact_if_idle(store, busy=False)
-        assert stats["moved"] == 4 and stats["volumes"] >= 1
+        assert compact_if_idle(store, busy=False)["released"] == 1
+        assert orphan not in payload_store(store).kinds([orphan])
         assert compact_if_idle(store, busy=False) is None  # nothing left to gain
+        assert compact_storage(payload_store(store))["tables"] == ["blobs.default"]
         kept = strata_all_molecules(store)
         assert [row.name for row in kept] == ["m2", "m5", "m8", "m11"]
         assert [_held_bytes(store, row.id) for row in kept] == [[Random(i).randbytes(300)] for i in (2, 5, 8, 11)]
-        assert payload_store(store).check(full=True).clean
+        assert storage_stats(payload_store(store), full=True).healthy
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -112,39 +113,27 @@ def test_the_check_reports_by_how_bad_it_is(tmp_path):
         assert level == "warning" and "1 unused" in text
         with pytest.raises(RuntimeError):  # a running job's fresh structure has no row yet
             repair_if_idle(store, busy=True)
-        assert repair_if_idle(store, busy=False).clean and check_storage(store)[0] == "info"
-        seed_payload(store, "nobody holds this")
-        arrows = list((Path(store.db_path).parent / "data" / "molecules" / "structures" / "ligands").rglob("*.arrows"))
-        assert arrows
-        arrows[0].unlink()
-        assert check_storage(store)[0] == "error"
+        assert repair_if_idle(store, busy=False) == 1 and check_storage(store)[0] == "info"
     finally:
         ProjectStore.clear_cached_stores()
 
 
-def test_storage_stats_count_the_volumes_and_the_dead_bytes(tmp_path):
+def test_storage_stats_count_the_files_and_the_leftovers(tmp_path):
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
     try:
         configure_strata_storage(store)
-        assert storage_stats(store.payloads).volumes == 0
+        blobs = payload_store(store)
+        assert storage_stats(blobs).size == 0
 
         ids = [seed_payload(store, "ATOM %d\n" % i, "pdb") for i in range(3)]
-        stats = storage_stats(store.payloads)
-        assert stats.volumes == 1 and stats.size > 0 and stats.dead_bytes == 0 and stats.healthy
+        stats = storage_stats(blobs)
+        assert stats.files and stats.size > 0 and stats.unreferenced == 3 and stats.healthy
+        assert "3 leftover" in stats.summary()
 
-        store.payloads.close()
-        ProjectStore.clear_cached_stores()
-        store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
-        configure_strata_storage(store)
-        assert storage_stats(store.payloads).dead_bytes == 0
-
-        store.payloads.release(ids[:2])  # no row references them: their bytes are dead, not yet reclaimed
-        stats = storage_stats(store.payloads)
-        assert stats.healthy and stats.dead_bytes > 0
-        assert "reclaimable" in stats.summary() and storage_stats(store.payloads, full=True).healthy
-
-        assert compact_storage(store.payloads)["volumes"] == 1
-        assert storage_stats(store.payloads).dead_bytes == 0
+        assert blobs.release(ids[:2]) == 2  # no row holds them
+        assert storage_stats(blobs).unreferenced == 1
+        assert compact_storage(blobs)["tables"] == ["blobs.default"]
+        assert blobs.get(ids[2]) == b"ATOM 2\n" and storage_stats(blobs, full=True).healthy
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -160,7 +149,7 @@ def test_storage_upkeep_waits_for_active_jobs_without_sqlite_molecule_indexes(tm
         with pytest.raises(RuntimeError):
             repair_if_idle(store, busy=True)
         ensure_molecule_indexes(store)
-        assert repair_if_idle(store, busy=False).clean
+        assert repair_if_idle(store, busy=False) == 0
     finally:
         ProjectStore.clear_cached_stores()
 

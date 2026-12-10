@@ -168,14 +168,9 @@ class JobFeedbackController:
                                                                 open=self.w._show_project_summary))
 
     def _compact_storage(self) -> None:
-        """When the last job ends, release the structures no row uses and compact the volumes that
-        are mostly dead bytes."""
+        """When the last job ends, release the structures no row uses and fold the containers."""
         def done(stats) -> None:
-            if stats and stats["moved"]:
-                self.post_notification("Project storage compacted", f"{stats['released']} unused structures released, "
-                                       f"{stats['moved']} moved, {stats['read_mb'] - stats['written_mb']:.0f} MB freed.",
-                                       open=self.w._show_project_summary)
-            elif stats and stats["released"]:
+            if stats and stats["released"]:
                 self.post_notification("Project storage tidied", f"{stats['released']} unused structures released.",
                                        open=self.w._show_project_summary)
 

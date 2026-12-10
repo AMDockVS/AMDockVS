@@ -17,7 +17,7 @@ def _chunks(receptor: File, out: Dir, refs: dict[int, tuple] | None = None) -> l
 
     def pair(ligand_id, receptor_id):
         return {"ligand_id": ligand_id, "receptor_id": receptor_id,
-                "ligand": placed(refs.get(ligand_id, ("/nowhere/c.arrows", 1, 0, 0, 0, 0))),
+                "ligand": placed(refs.get(ligand_id, ("/nowhere/c.arrows", 0, 0, "data"))),
                 "receptor_path": receptor, "box_center": [1.0, 2.0, 3.0], "num_modes": 9,
                 "ligand_descriptors": {"mw": float(ligand_id)}}
     failed = {"ligand_id": 4, "receptor_id": 20, "invalid_reason": "no grid"}
@@ -34,14 +34,15 @@ def test_rows_travel_as_references_and_read_the_same_bytes_there(tmp_path, monke
     import amdockvs.docking.tasks as tasks
     from amdockvs.core.payloads import read_placed
     from amdockvs.project.storage import configure_strata_storage
+    from amdockvs.project.strata_store import BlobStore
     from payload_seed import seed_payload
 
-    store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
+    store =ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
     try:
         configure_strata_storage(store)
         texts = {n: f"PDBQT {n}\n" for n in (1, 2, 3)}
         ids = {n: seed_payload(store, text, "pdbqt") for n, text in texts.items()}
-        refs = store.payloads.references(list(ids.values()))
+        refs = BlobStore(store).references(list(ids.values()))
     finally:
         ProjectStore.clear_cached_stores()
     receptor = tmp_path / "r.pdbqt"

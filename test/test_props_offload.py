@@ -4,6 +4,7 @@ from pathlib import Path
 
 from ms_flow.core.database.project import ProjectStore
 
+from amdockvs.project.strata_store import BlobStore
 from amdockvs.core.constants import SERIES_PROPERTIES
 from amdockvs.io.properties import read_source_properties
 from amdockvs.io.transformers.materializers import offload_source_properties
@@ -30,10 +31,8 @@ def test_offload_round_trip(tmp_path: Path):
         assert row["properties_payload_id"] is payload
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    with store.get_session() as session:
-        (payload_id,) = store.payloads.put(session, [payload])
-        session.commit()
-    assert not list(tmp_path.glob("**/*.parquet"))  # in the volumes, not a file of its own
+    (payload_id,) = BlobStore(store).put([(payload.raw(), payload.kind, payload.series)])
+    assert not list(tmp_path.glob("**/*.parquet"))  # in the blob container, not a file of its own
 
     # each molecule reads back ONLY its own tags (filtered by source_index)
     assert read_source_properties(store, payload_id, 0) == {"MW": "46.07", "LogP": "-0.14", "Name": "ethanol"}

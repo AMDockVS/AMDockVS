@@ -1,6 +1,6 @@
 """Export stored structures: poses as one SDF with their scores, any structure as a file (or a ZIP).
 
-Pure functions over a `PayloadStore` (`core.payloads.payload_store(project)`): nothing here knows
+Pure functions over a `BlobStore` (`core.payloads.payload_store(project)`): nothing here knows
 about Qt, so the UI calls them from `run_async` and a script can call them as they are.
 """
 from __future__ import annotations

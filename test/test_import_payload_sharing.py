@@ -9,6 +9,7 @@ pytest.importorskip("rdkit")
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
+from amdockvs.project.strata_store import BlobStore
 from amdockvs.io.jobs import IMPORT_GRAPH_OUTPUT
 from amdockvs.io.transformers.materializers import build_import_graph_payload, materialize_import_batch
 from ms_flow.core.database import ProjectStore
@@ -130,7 +131,7 @@ def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monk
             with pytest.raises(OSError, match="model publication"):
                 handler.write_batch("job", [("chunk", graph)])
         assert StrataMoleculeStore(store).count(include_excluded=True) == 0
-        assert store.payloads.check().unreferenced == []
+        assert not BlobStore(store).unreferenced()
 
         handler.write_batch("job", [("chunk", graph)])
         store.disconnect()
@@ -147,34 +148,25 @@ def test_graph_delivery_rolls_back_and_replays_without_duplicates(tmp_path, monk
 def test_repair_stops_when_the_reference_scan_fails(tmp_path, monkeypatch):
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.project.strata_store import ComplexStore, StrataMoleculeStore
-    from ms_flow.payloads import Payload, PayloadStore
 
     store = ProjectStore.open_at(tmp_path / "project.db", storage_mode="strata")
     try:
         configure_strata_storage(store)
-        with store.get_session() as session:
-            (pid,) = store.payloads.put(session, [Payload(b"keep this")])
-            session.commit()
+        blobs = BlobStore(store)
+        (pid,) = blobs.put([(b"keep this", "", "references")])
         ComplexStore(store).upsert([{"receptor_molecule_id": 1, "ligand_molecule_id": 2,
                                      "reference_receptor_payload_id": pid}])
-        report = store.payloads.check()
-        assert pid not in report.unreferenced
+        assert not blobs.unreferenced()
 
         def unreadable(*args, **kwargs):
             raise OSError("unreadable collection")
 
         with monkeypatch.context() as fault:
             fault.setattr(StrataMoleculeStore, "_molecule_batches", unreadable)
-            with pytest.raises(OSError, match="unreadable collection"):
-                store.payloads.check()
-            report.unreferenced.append(pid)  # a stale diagnosis must also be safe
-            with pytest.raises(OSError, match="unreadable collection"):
-                store.payloads.repair(report)
-        with monkeypatch.context() as fault:
-            fault.setattr(PayloadStore, "_external_reference_providers", {})
-            with pytest.raises(RuntimeError, match="providers unavailable.*amdockvs"):
-                store.payloads.release([pid])
-        assert store.payloads.get(pid) == b"keep this"
+            for collect in (blobs.unreferenced, blobs.collect, lambda: blobs.release([pid])):
+                with pytest.raises(OSError, match="unreadable collection"):
+                    collect()
+        assert blobs.get(pid) == b"keep this"
     finally:
         store.disconnect()
 

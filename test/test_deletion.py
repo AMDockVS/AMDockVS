@@ -5,6 +5,7 @@ from ms_flow.strata import orphans
 from payload_seed import seed_payload
 from strata_seed import seed_structure, strata_add, strata_all_molecules
 
+from amdockvs.project.strata_store import BlobStore
 from amdockvs.core.payloads import PAYLOAD_CACHE
 from amdockvs.project.deletion import clear_derived, delete_complexes, delete_molecules
 from amdockvs.project.strata_store import (
@@ -132,7 +133,7 @@ def _project(tmp_path):
     cache.mkdir(parents=True)
     for pid in ids.values():
         (cache / f"{pid}.sdf").write_text("x")
-    stored = lambda: {name for name, pid in ids.items() if pid in store.payloads.kinds(ids.values())}
+    stored = lambda: {name for name, pid in ids.items() if pid in BlobStore(store).kinds(ids.values())}
     cached = lambda: {name for name, pid in ids.items() if (cache / f"{pid}.sdf").exists()}
     return store, stored, cached
 
@@ -163,7 +164,7 @@ def test_delete_molecule_releases_only_its_own_payloads(tmp_path):
         assert set(StructureStore(db).read([2, 3, 4])) == {4}
         delete_molecules(db, [4])
         assert StructureStore(db).read([4]) == {}
-        assert db.payloads.check().clean
+        assert not BlobStore(db).unreferenced()
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -178,7 +179,7 @@ def test_a_payload_a_result_still_holds_survives_the_molecule(tmp_path):
             DockingResultRecord(receptor_molecule_id=4, ligand_molecule_id=4, docking_run_id=1, pose_payload_id=pose),
         )
         delete_molecules(db, [3])
-        assert set(db.payloads.kinds([pose])) == {pose}   # the other molecule's result still shows it
+        assert set(BlobStore(db).kinds([pose])) == {pose}   # the other molecule's result still shows it
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -278,7 +279,7 @@ def test_a_new_build_retires_the_previous_build_versions(tmp_path):
         assert models.structure(ids["conf2"]) == (b"conf2\n", "sdf")
         assert set(models.bytes.ids().ids().tolist()) == kept  # a pruned model's bytes went
         repair_if_idle(store, busy=False)
-        assert set(store.payloads.kinds([docked])) == {docked}  # a docking result still holds it
+        assert set(BlobStore(store).kinds([docked])) == {docked}  # a docking result still holds it
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -299,7 +300,7 @@ def test_rows_left_pointing_to_a_deleted_site_are_found_and_repaired(tmp_path):
             receptor_molecule_id=1, ligand_molecule_id=2, docking_run_id=1, pose_rank=3, binding_site_id=site)])
         BindingSiteStore(db).delete([site])  # its results left behind, as before the relation
         assert row_orphans(db) == {("docking_results", "binding_site_id"): [site]}
-        assert storage_stats(db.payloads, project=db).rows == 1
+        assert storage_stats(BlobStore(db), project=db).rows == 1
         assert repair_row_orphans(db) == 1 and row_orphans(db) == {}
         assert sorted(r["pose_rank"] for r in DockingResultStore(db).list()) == [1, 2]
 
