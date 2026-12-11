@@ -671,10 +671,11 @@ def _array(value):
 
 
 def plan_count(project_db, table: str, where=None, columns: Iterable[str] = ()) -> int:
-    return _plan_frame(project_db, table, where, (), set(columns))[0].num_rows
+    return plan_frame(project_db, table, where, (), set(columns))[0].num_rows
 
 
-def _plan_frame(project_db, table, where, order, need):
+def plan_frame(project_db, table, where=None, order=(), need=()):
+    """``table`` filtered by ``where`` (an ``Expr``) and the lookup tables it and ``order`` read."""
     exprs = [e for e in (where, *(e for e, _ in order)) if e is not None]
     columns = set(need).union(*(e.columns for e in exprs))
     base = arrow_table(project_db, table, (columns or {"id"}) if table == "amd_molecules" else None)
@@ -692,7 +693,7 @@ def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = 
     most ``limit``: every stored column plus each of ``columns`` (``{name: Expr}``) evaluated on
     the page only. ``need``: columns ``after`` or ``pk`` read. ``ids_only``: the page's ``pk``
     values, no row read."""
-    frame, lookups = _plan_frame(project_db, table, where, order,
+    frame, lookups = plan_frame(project_db, table, where, order,
                                  {*need, *((pk,) if pk else ()), *(after.columns if after is not None else ())})
     if order and frame.num_rows:
         frame = frame.take(table_protocol.sort_indices(frame, order, lookups))
@@ -705,6 +706,12 @@ def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = 
     if table == "amd_molecules" and page.num_rows:  # the frame holds only what it filtered and sorted
         full = arrow_table(project_db, table, None, ids=page["id"].to_pylist())
         page = full.take(pc.index_in(page["id"], value_set=full["id"]))
+    page = plan_columns(project_db, page, columns)
+    return page.to_pylist()
+
+
+def plan_columns(project_db, page: pa.Table, columns: Mapping[str, Any] | None) -> pa.Table:
+    """``page`` with each of ``columns`` (``{name: Expr}``) evaluated on it, looking up what they read."""
     columns = dict(columns or {})
     if columns and page.num_rows:
         page_lookups = _lookups(project_db, columns.values(), page)
@@ -713,7 +720,7 @@ def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = 
             value = pa.repeat(value, page.num_rows) if isinstance(value, pa.Scalar) else value
             at = page.schema.get_field_index(name)
             page = page.set_column(at, name, value) if at >= 0 else page.append_column(name, value)
-    return page.to_pylist()
+    return page
 
 
 # ponytail: by-id reads up to this many rows; a larger scope still scans (a job's work, not a check's).

@@ -9,11 +9,16 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from ms_flow.query import QuerySpec
+from ms_flow.table import Expr, all_of, coalesce, col, concat, if_else, lookup, sort_indices
 from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import select
 
 from amdockvs.core.constants import (
+    TABLE_CODES,
     TABLE_COMPLEXES,
     TABLE_DOCKING_RESULTS,
     TABLE_DOCKING_RUNS,
@@ -22,12 +27,20 @@ from amdockvs.core.constants import (
     TABLE_SCREENING_TARGETS,
 )
 from amdockvs.models import DockingRun
-from amdockvs.models.codes import code_id, code_name_sql
+from amdockvs.models.codes import code_id
 from amdockvs.docking.repository import _runs_spec, project_db_path
 from amdockvs.docking.results.metrics import SCORE_METRICS
 from amdockvs.project.deletion import delete_results_by_ids
-from amdockvs.project.strata_query import strata_ids, strata_query_rows, strata_query_scalar
-from amdockvs.project.strata_store import DockingResultStore
+from amdockvs.project.strata_query import (
+    arrow_table,
+    derived,
+    plan_columns,
+    plan_count,
+    plan_frame,
+    plan_rows,
+    strata_ids,
+)
+from amdockvs.project.strata_store import DOCKING_RESULT_SCHEMA, DockingResultStore
 from amdockvs.project.summaries import DockingHitSummary, DockingResultsStatsSummary, ReceptorDockingSummary
 
 
@@ -97,9 +110,34 @@ def existing_result_pairs(
     }
 
 
+def _results(project_db) -> pa.Table:
+    table = arrow_table(project_db, TABLE_DOCKING_RESULTS)
+    return table if table.num_columns else DOCKING_RESULT_SCHEMA.empty_table()
+
+
+def _run(name: str) -> Expr:
+    """A column of the row's docking run (``amd_docking_runs``)."""
+    return lookup(col("docking_run_id"), TABLE_DOCKING_RUNS, "id", name)
+
+
+def _code(expr: Expr) -> Expr:
+    """A coded column read back as its name ('' for none)."""
+    return coalesce(lookup(expr, TABLE_CODES, "id", "name"), "")
+
+
+def _name(column: str) -> Expr:
+    return coalesce(lookup(col(column), TABLE_MOLECULES, "id", "name"), "")
+
+
+def _pair(table: pa.Table):
+    """One integer per (receptor, ligand): what counts as a docked pair."""
+    return pc.add(pc.multiply(pc.cast(table["receptor_molecule_id"], pa.int64()), 1 << 32),
+                  pc.cast(table["ligand_molecule_id"], pa.int64()))
+
+
 def has_docking_results(project_db) -> bool:
     """Check for a result row or a completed screening fragment without counting the library."""
-    if strata_query_scalar(project_db, f"SELECT 1 FROM {TABLE_DOCKING_RESULTS} LIMIT 1") is not None:
+    if _results(project_db).num_rows:
         return True
     with project_db.get_session() as session:
         from ms_flow.core.database.project_models import CatalogFile
@@ -116,24 +154,12 @@ def count_docking_results(project_db, *, run_id: str = "", score_lte: float | No
     This is what a capped run asks between chunks: the answer lives in the database because
     the rows are written there by the sink, in another process than the feed.
     """
-    clauses: list[str] = []
-    params: list[Any] = []
+    clauses = []
     if str(run_id).strip():
-        clauses.append(f"docking_run_id IN (SELECT id FROM {TABLE_DOCKING_RUNS} WHERE run_id = ?)")
-        params.append(str(run_id).strip())
+        clauses.append(_run("run_id") == str(run_id).strip())
     if score_lte is not None:
-        clauses.append("score <= ?")
-        params.append(float(score_lte))
-    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-    return int(
-        strata_query_scalar(
-            project_db,
-            f"SELECT COUNT(*) FROM {TABLE_DOCKING_RESULTS}{where}",
-            params,
-            default=0,
-        )
-        or 0
-    )
+        clauses.append(col("score") <= float(score_lte))
+    return plan_count(project_db, TABLE_DOCKING_RESULTS, all_of(clauses) if clauses else None)
 
 
 def list_docking_result_rows(
@@ -179,28 +205,19 @@ def supersede_results(project_db, *, run_id: str) -> int:
     run = str(run_id).strip()
     if not run:
         return 0
-    rows = strata_query_rows(
-        project_db,
-        (
-            f"SELECT r.id FROM {TABLE_DOCKING_RESULTS} r "
-            f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = r.docking_run_id "
-            "WHERE dr.run_id != ? AND EXISTS ("
-            f"  SELECT 1 FROM {TABLE_DOCKING_RESULTS} n "
-            f"  JOIN {TABLE_DOCKING_RUNS} ndr ON ndr.id = n.docking_run_id "
-            "  WHERE ndr.run_id = ? "
-            "    AND n.receptor_molecule_id = r.receptor_molecule_id "
-            "    AND n.ligand_molecule_id = r.ligand_molecule_id "
-            "    AND ndr.engine = dr.engine "
-            "    AND ndr.run_kind = dr.run_kind "
-            "    AND ndr.protocol_hash = dr.protocol_hash"
-            ")"
-        ),
-        (run, run),
-    )
-    older_ids = [int(row["id"]) for row in rows if row.get("id") is not None]
-    if not older_ids:
+    rows = plan_columns(project_db, _results(project_db), {
+        "run": _run("run_id"),
+        # the same pair docked by the same program (engine, kind, protocol)
+        "group": concat(col("receptor_molecule_id"), ":", col("ligand_molecule_id"), ":", _run("engine"),
+                        ":", _run("run_kind"), ":", _run("protocol_hash")),
+    })
+    if not rows.num_rows:
         return 0
-    return delete_results_by_ids(project_db, older_ids)
+    new = pc.unique(rows.filter(pc.equal(rows["run"], run))["group"])
+    older = rows.filter(pc.and_(pc.not_equal(rows["run"], run), pc.is_in(rows["group"], value_set=new)))
+    if not older.num_rows:
+        return 0
+    return delete_results_by_ids(project_db, older["id"].to_pylist())
 
 
 def drop_redocked_pairs(project_db, *, docking_run_id: int, receptor_ids: Iterable[int], ligand_scope: QuerySpec,
@@ -224,9 +241,8 @@ def drop_redocked_pairs(project_db, *, docking_run_id: int, receptor_ids: Iterab
 
 
 # --- Docking results ---------------------------------------------------------------
-# They used to live in a global `queries.py`: touching docking forced touching a module shared
-# with molecules. They carry JOIN and aggregation, which QuerySpec does not express, so they use
-# the raw `query=` escape hatch of db_rows.
+# Plans over Arrow: the run, the molecule names and the complex are lookups, the
+# aggregates group_by over the results table.
 
 def _decode_metadata(raw_metadata: str | None) -> dict[str, Any]:
     if isinstance(raw_metadata, dict):
@@ -240,44 +256,41 @@ def _decode_metadata(raw_metadata: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"value": parsed}
 
 
-def _hit_select_sql(*, score_expr: str = "r.score", extra: str = "") -> str:
-    """The SELECT/FROM shared by every hit query. `score_expr` is `MIN(r.score)` when the query
-    groups by ligand: SQLite then picks the rest of the bare columns from that same (best) row."""
-    return (
-        "SELECT "
-        f"{extra}"
-        "r.id AS result_id, "
-        "COALESCE(r.complex_id, c.id) AS complex_id, "
-        f"{code_name_sql('dr.run_kind')} AS run_kind, "
-        "r.ligand_molecule_id AS ligand_id, "
-        "COALESCE(l.name, '') AS ligand_name, "
-        "r.receptor_molecule_id AS receptor_id, "
-        "COALESCE(rec.name, '') AS receptor_name, "
-        f"{code_name_sql('dr.engine')} AS engine, "
-        "dr.protocol_label AS protocol_label, "
-        "dr.protocol_hash AS protocol_hash, "
-        f"{score_expr} AS score, "
-        "r.rmsd_vs_reference AS rmsd_vs_reference, "
-        "r.ligand_efficiency, r.predicted_pki, r.lle, r.fit_quality, r.bei, r.sei, "
-        "CASE WHEN r.score IS NULL THEN 'failed' ELSE 'completed' END AS status, "
-        "COALESCE(r.error, '') AS error, "
-        "r.pose_payload_id AS pose_payload_id, "
-        "r.receptor_payload_id AS receptor_payload_id, "
-        "c.reference_ligand_payload_id AS reference_ligand_payload_id, "
-        "c.reference_receptor_payload_id AS reference_receptor_payload_id, "
-        "r.pose_rank AS pose_rank, "
-        "r.extra AS metadata_json, "
-        "dr.created_at AS created_at "
-        f"FROM {TABLE_DOCKING_RESULTS} r "
-        f"JOIN {TABLE_DOCKING_RUNS} dr ON dr.id = r.docking_run_id "
-        f"LEFT JOIN {TABLE_MOLECULES} l ON l.id = r.ligand_molecule_id "
-        f"LEFT JOIN {TABLE_MOLECULES} rec ON rec.id = r.receptor_molecule_id "
-        f"LEFT JOIN {TABLE_COMPLEXES} c ON c.receptor_molecule_id = r.receptor_molecule_id "
-        f"AND c.ligand_molecule_id = r.ligand_molecule_id "
-    )
+def complexes_by_pair_table(project_db) -> pa.Table:
+    """The complexes keyed ``receptor:ligand``: what a result's reference structures come from."""
+    table = arrow_table(project_db, TABLE_COMPLEXES)
+    if not table.num_rows:
+        return pa.table({"key": pa.array([], pa.string()), "id": pa.array([], pa.int64()),
+                         "reference_ligand_payload_id": pa.array([], pa.int64()),
+                         "reference_receptor_payload_id": pa.array([], pa.int64())})
+    key = pc.binary_join_element_wise(pc.cast(table["receptor_molecule_id"], pa.string()),
+                                      pc.cast(table["ligand_molecule_id"], pa.string()), ":")
+    return table.select(["id", "reference_ligand_payload_id", "reference_receptor_payload_id"]).append_column("key", key)
 
 
-def _hit_filter_clauses(
+def _complex(name: str) -> Expr:
+    key = concat(col("receptor_molecule_id"), ":", col("ligand_molecule_id"))
+    return lookup(key, derived(complexes_by_pair_table), "key", name)
+
+
+# What a hit shows beyond the result row's own columns.
+_HIT_COLUMNS = {
+    "complex_id": coalesce(col("complex_id"), _complex("id")),
+    "run_kind": _code(_run("run_kind")),
+    "engine": _code(_run("engine")),
+    "protocol_label": _run("protocol_label"),
+    "protocol_hash": _run("protocol_hash"),
+    "created_at": _run("created_at"),
+    "ligand_name": _name("ligand_molecule_id"),
+    "receptor_name": _name("receptor_molecule_id"),
+    "reference_ligand_payload_id": _complex("reference_ligand_payload_id"),
+    "reference_receptor_payload_id": _complex("reference_receptor_payload_id"),
+}
+# Nulls last, then best score, as the hit lists read.
+_BEST_FIRST = ((col("score").is_null(), "ascending"), (col("score"), "ascending"))
+
+
+def _hit_where(
     *,
     receptor_id: int | None = None,
     ligand_id: int | None = None,
@@ -290,55 +303,50 @@ def _hit_filter_clauses(
     run_kind: str | None = None,
     protocol_hash: str | None = None,
     exclude_run_kind: str | None = None,
-) -> list[str]:
-    clauses: list[str] = []
+) -> Expr:
+    clauses = [_run("id").is_valid()]  # a result whose run is gone is not a hit
     if only_completed:
-        clauses.append("r.score IS NOT NULL")
+        clauses.append(col("score").is_valid())
     if receptor_id is not None:
-        clauses.append(f"r.receptor_molecule_id = {int(receptor_id)}")
+        clauses.append(col("receptor_molecule_id") == int(receptor_id))
     if ligand_id is not None:
-        clauses.append(f"r.ligand_molecule_id = {int(ligand_id)}")
+        clauses.append(col("ligand_molecule_id") == int(ligand_id))
     if run_kind:
-        clauses.append(f"dr.run_kind = {code_id('run_kind', run_kind)}")
+        clauses.append(_run("run_kind") == code_id("run_kind", run_kind))
     if exclude_run_kind:
-        clauses.append(f"dr.run_kind != {code_id('run_kind', exclude_run_kind)}")
+        clauses.append(_run("run_kind") != code_id("run_kind", exclude_run_kind))
     if protocol_hash is not None:
-        normalized_hash = str(protocol_hash).replace("'", "''")
-        clauses.append(f"dr.protocol_hash = '{normalized_hash}'")
+        clauses.append(_run("protocol_hash") == str(protocol_hash))
     if score_lte is not None:
-        clauses.append(f"r.score <= {float(score_lte)}")
-    metric_expr = _metric_expr(metric_key)
-    if metric_expr is not None:
+        clauses.append(col("score") <= float(score_lte))
+    metric = _metric_expr(metric_key)
+    if metric is not None:
         if metric_lte is not None:
-            clauses.append(f"{metric_expr} <= {float(metric_lte)}")
+            clauses.append(metric <= float(metric_lte))
         if metric_gte is not None:
-            clauses.append(f"{metric_expr} >= {float(metric_gte)}")
+            clauses.append(metric >= float(metric_gte))
     # Additive conditions from the results view's filter chips: they AND together, and two of
     # them on the same field ("gte" + "lte") are how a range gets expressed.
     for field, op, value in list(metric_filters or []):
         expr = _filter_expr(field)
-        sql_op = _FILTER_OPS.get(str(op))
-        if expr is not None and sql_op is not None:
-            clauses.append(f"{expr} {sql_op} {float(value)}")
-    return clauses
+        if expr is not None and op in ("gte", "lte"):
+            clauses.append(expr >= float(value) if op == "gte" else expr <= float(value))
+    return all_of(clauses)
 
 
 # A filterable metric -> its column; LLE keeps its older name in the UI.
 _RESULT_METRIC_COLUMNS = {key: key for key in SCORE_METRICS} | {"lipophilic_efficiency": "lle"}
 
 
-_FILTER_OPS = {"gte": ">=", "lte": "<="}
-
-
-def _filter_expr(field: str | None) -> str | None:
-    """SQL for a filterable result field: the score column, or one of the metric columns."""
+def _filter_expr(field: str | None) -> Expr | None:
+    """A filterable result field: the score column, or one of the metric columns."""
     key = str(field or "").strip()
-    return "r.score" if key == "score" else _metric_expr(key)
+    return col("score") if key == "score" else _metric_expr(key)
 
 
-def _metric_expr(metric_key: str | None) -> str | None:
+def _metric_expr(metric_key: str | None) -> Expr | None:
     column = _RESULT_METRIC_COLUMNS.get(str(metric_key or "").strip())
-    return None if column is None else f"r.{column}"
+    return None if column is None else col(column)
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -351,62 +359,50 @@ def _float_or_none(value: Any) -> float | None:
 
 
 def get_docking_results_stats(project_db) -> DockingResultsStatsSummary:
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT "
-            # A "result" is a docked receptor-ligand PAIR, not a pose row (N poses per pair).
-            # A failed pair is stored as a single row with score IS NULL (see run_vina_docking_rows).
-            "COUNT(DISTINCT CAST(receptor_molecule_id AS VARCHAR) || '-' || CAST(ligand_molecule_id AS VARCHAR)) AS total_results, "
-            "COUNT(DISTINCT CASE WHEN score IS NOT NULL THEN CAST(receptor_molecule_id AS VARCHAR) || '-' || CAST(ligand_molecule_id AS VARCHAR) END) AS completed_results, "
-            "(COUNT(DISTINCT CAST(receptor_molecule_id AS VARCHAR) || '-' || CAST(ligand_molecule_id AS VARCHAR)) "
-            "- COUNT(DISTINCT CASE WHEN score IS NOT NULL THEN CAST(receptor_molecule_id AS VARCHAR) || '-' || CAST(ligand_molecule_id AS VARCHAR) END)) AS failed_results, "
-            "0 AS pending_results, "
-            "COUNT(DISTINCT ligand_molecule_id) AS unique_ligands, "
-            "COUNT(DISTINCT receptor_molecule_id) AS unique_receptors, "
-            "MIN(score) AS best_score, "
-            "AVG(score) AS avg_score, "
-            "MAX(score) AS worst_score "
-            f"FROM {TABLE_DOCKING_RESULTS}"
-        ),
-    )
-    row = rows[0] if rows else {}
+    results = _results(project_db)
+    # A "result" is a docked receptor-ligand PAIR, not a pose row (N poses per pair).
+    # A failed pair is stored as a single row with score null (see run_vina_docking_rows).
+    pairs = _pair(results)
+    total = pc.count_distinct(pairs).as_py()
+    completed = pc.count_distinct(pairs.filter(pc.is_valid(results["score"]))).as_py()
+    bounds = pc.min_max(results["score"])
     return DockingResultsStatsSummary(
-        total_results=int(row.get("total_results") or 0),
-        completed_results=int(row.get("completed_results") or 0),
-        failed_results=int(row.get("failed_results") or 0),
-        pending_results=int(row.get("pending_results") or 0),
-        unique_ligands=int(row.get("unique_ligands") or 0),
-        unique_receptors=int(row.get("unique_receptors") or 0),
-        best_score=None if row.get("best_score") is None else float(row.get("best_score")),
-        avg_score=None if row.get("avg_score") is None else float(row.get("avg_score")),
-        worst_score=None if row.get("worst_score") is None else float(row.get("worst_score")),
+        total_results=total,
+        completed_results=completed,
+        failed_results=total - completed,
+        pending_results=0,
+        unique_ligands=pc.count_distinct(results["ligand_molecule_id"]).as_py(),
+        unique_receptors=pc.count_distinct(results["receptor_molecule_id"]).as_py(),
+        best_score=_float_or_none(bounds["min"].as_py()),
+        avg_score=_float_or_none(pc.mean(results["score"]).as_py()),
+        worst_score=_float_or_none(bounds["max"].as_py()),
     )
+
+
+def _hits(project_db, *, where: Expr, order, offset: int = 0, limit: int | None = None) -> list[DockingHitSummary]:
+    rows = plan_rows(project_db, TABLE_DOCKING_RESULTS, where=where, order=order, columns=_HIT_COLUMNS,
+                     offset=max(0, int(offset)), limit=limit)
+    return [_hit_summary(project_db, row) for row in rows]
+
 
 def list_results(project_db, *, limit: int = 5000, offset: int = 0) -> list[DockingHitSummary]:
     # One summary per docked receptor-ligand PAIR: the selected pose (pose_rank=1 = best
     # score). Failed pairs never reach the table (they go to the run report), so every row
     # here is a completed result. Bounded: a screening has as many rows here as pairs docked.
-    rows = strata_query_rows(
-        project_db,
-        (
-            _hit_select_sql()
-            +
-            "WHERE r.pose_rank = 1 "
-            "ORDER BY r.receptor_molecule_id ASC, r.ligand_molecule_id ASC, protocol_label ASC, r.pose_rank ASC "
-            f"LIMIT {max(1, int(limit))} OFFSET {max(0, int(offset))}"
-        ),
-    )
-    return [_hit_summary(project_db, row) for row in rows]
+    return _hits(project_db, where=_hit_where() & (col("pose_rank") == 1), order=(
+        (col("receptor_molecule_id"), "ascending"), (col("ligand_molecule_id"), "ascending"),
+        (_run("protocol_label"), "ascending"), (col("pose_rank"), "ascending"),
+    ), offset=offset, limit=max(1, int(limit)))
+
 
 def _hit_summary(project_db, row: dict[str, Any]) -> DockingHitSummary:
     return DockingHitSummary(
-        result_id=int(row.get("result_id") or 0),
+        result_id=int(row.get("id") or 0),
         complex_id=None if row.get("complex_id") is None else int(row.get("complex_id")),
         run_kind=str(row.get("run_kind") or "screening"),
-        ligand_id=int(row.get("ligand_id") or 0),
+        ligand_id=int(row.get("ligand_molecule_id") or 0),
         ligand_name=str(row.get("ligand_name") or ""),
-        receptor_id=int(row.get("receptor_id") or 0),
+        receptor_id=int(row.get("receptor_molecule_id") or 0),
         receptor_name=str(row.get("receptor_name") or ""),
         engine=str(row.get("engine") or ""),
         protocol_label=str(row.get("protocol_label") or ""),
@@ -420,119 +416,63 @@ def _hit_summary(project_db, row: dict[str, Any]) -> DockingHitSummary:
         fit_quality=_float_or_none(row.get("fit_quality")),
         bei=_float_or_none(row.get("bei")),
         sei=_float_or_none(row.get("sei")),
-        status=str(row.get("status") or ""),
+        status="failed" if row.get("score") is None else "completed",
         error=str(row.get("error") or ""),
         pose_payload_id=row.get("pose_payload_id"),
         receptor_payload_id=row.get("receptor_payload_id"),
         reference_ligand_payload_id=row.get("reference_ligand_payload_id"),
         reference_receptor_payload_id=row.get("reference_receptor_payload_id"),
-        metadata=_decode_metadata(row.get("metadata_json")),
+        metadata=_decode_metadata(row.get("extra_json")),
         pose_rank=int(row.get("pose_rank") or 1),
         created_at=row.get("created_at"),
     ).of_project(project_db)
+
 
 def list_top_hits(
     project_db,
     *,
     limit: int = 25,
-    receptor_id: int | None = None,
-    ligand_id: int | None = None,
-    only_completed: bool = True,
-    score_lte: float | None = None,
-    metric_key: str | None = None,
-    metric_lte: float | None = None,
-    metric_gte: float | None = None,
-    metric_filters: list[tuple[str, str, float]] | None = None,
-    run_kind: str | None = None,
-    protocol_hash: str | None = None,
-    exclude_run_kind: str | None = None,
     offset: int = 0,
+    **filters: Any,
 ) -> list[DockingHitSummary]:
-    clauses = _hit_filter_clauses(
-        receptor_id=receptor_id,
-        ligand_id=ligand_id,
-        only_completed=only_completed,
-        score_lte=score_lte,
-        metric_key=metric_key,
-        metric_lte=metric_lte,
-        metric_gte=metric_gte,
-        metric_filters=metric_filters,
-        run_kind=run_kind,
-        protocol_hash=protocol_hash,
-        exclude_run_kind=exclude_run_kind,
-    )
-    where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    rows = strata_query_rows(
-        project_db,
-        (
-            _hit_select_sql()
-            + f"{where_clause} "
-            "ORDER BY (r.score IS NULL) ASC, r.score ASC, r.id DESC "
-            f"LIMIT {max(1, int(limit))} OFFSET {max(0, int(offset))}"
-        ),
-    )
-    return [_hit_summary(project_db, row) for row in rows]
+    """Hits by best score; ``filters``: :func:`_hit_where`'s (``only_completed`` on by default)."""
+    filters.setdefault("only_completed", True)
+    return _hits(project_db, where=_hit_where(**filters), order=(*_BEST_FIRST, (col("id"), "descending")),
+                 offset=offset, limit=max(1, int(limit)))
 
 
 def get_hit(project_db, *, result_id: int) -> DockingHitSummary | None:
     """Hydrate one selected pose for the detail panel and molecular viewer."""
-    rows = strata_query_rows(
-        project_db,
-        (
-            _hit_select_sql()
-            + f"WHERE r.id = {int(result_id)} LIMIT 1"
-        ),
-    )
-    return _hit_summary(project_db, rows[0]) if rows else None
+    hits = _hits(project_db, where=_hit_where() & (col("id") == int(result_id)), order=(), limit=1)
+    return hits[0] if hits else None
+
 
 def list_ligand_result_summaries(
     project_db,
     *,
     limit: int = 200,
     offset: int = 0,
-    receptor_id: int | None = None,
-    only_completed: bool = False,
-    score_lte: float | None = None,
-    metric_key: str | None = None,
-    metric_lte: float | None = None,
-    metric_gte: float | None = None,
-    metric_filters: list[tuple[str, str, float]] | None = None,
-    protocol_hash: str | None = None,
-    exclude_run_kind: str | None = None,
+    **filters: Any,
 ) -> list[tuple[DockingHitSummary, int]]:
-    """One row per ligand — its best pose plus how many poses it has — paginated."""
-    clauses = _hit_filter_clauses(
-        receptor_id=receptor_id,
-        only_completed=only_completed,
-        score_lte=score_lte,
-        metric_key=metric_key,
-        metric_lte=metric_lte,
-        metric_gte=metric_gte,
-        metric_filters=metric_filters,
-        protocol_hash=protocol_hash,
-        exclude_run_kind=exclude_run_kind,
-    )
-    where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    window_extra = (
-        "COUNT(*) OVER (PARTITION BY r.ligand_molecule_id) AS pose_count, "
-        "ROW_NUMBER() OVER ("
-        "PARTITION BY r.ligand_molecule_id "
-        "ORDER BY (r.score IS NULL) ASC, r.score ASC, r.id ASC"
-        ") AS _rn, "
-    )
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT * FROM ("
-            + _hit_select_sql(score_expr="r.score", extra=window_extra)
-            + f"{where_clause}"
-            ") _ranked "
-            "WHERE _rn = 1 "
-            "ORDER BY (score IS NULL) ASC, score ASC, ligand_id ASC "
-            f"LIMIT {max(1, int(limit))} OFFSET {max(0, int(offset))}"
-        ),
-    )
-    return [(_hit_summary(project_db, row), int(row.get("pose_count") or 0)) for row in rows]
+    """One row per ligand — its best pose plus how many poses it has — paginated.
+    ``filters``: :func:`_hit_where`'s."""
+    frame, lookups = plan_frame(project_db, TABLE_DOCKING_RESULTS, _hit_where(**filters))
+    if not frame.num_rows:
+        return []
+    frame = frame.take(sort_indices(frame, ((col("ligand_molecule_id"), "ascending"), *_BEST_FIRST,
+                                            (col("id"), "ascending"))))
+    ligands = frame["ligand_molecule_id"].to_numpy()
+    starts = np.flatnonzero(np.r_[True, ligands[1:] != ligands[:-1]])
+    best = frame.take(pa.array(starts)).append_column("pose_count", pa.array(np.diff(np.r_[starts, len(ligands)])))
+    best = best.take(sort_indices(best, (*_BEST_FIRST, (col("ligand_molecule_id"), "ascending"))))
+    page = plan_columns(project_db, best.slice(max(0, int(offset)), max(1, int(limit))), _HIT_COLUMNS)
+    return [(_hit_summary(project_db, row), int(row["pose_count"])) for row in page.to_pylist()]
+
+
+def _run_ids(project_db, table: str, where: Expr | None) -> list:
+    frame = plan_frame(project_db, table, where)[0]
+    return pc.unique(frame["docking_run_id"]).to_pylist() if frame.num_rows else []
+
 
 def list_result_protocols(
     project_db,
@@ -541,29 +481,23 @@ def list_result_protocols(
     exclude_run_kind: str | None = "redocking",
 ) -> list[tuple[str, str]]:
     """Distinct (protocol_hash, label) present in results or plans — cheap combo source so the
-    results view filters by protocol in SQL instead of scanning a client-side window."""
+    results view filters by protocol instead of scanning a client-side window."""
     # The runs that have a result or a plan (for that receptor): a campaign still running has
     # no rows yet, but its program must be pickable to watch how far it got.
-    of_receptor = "" if receptor_id is None else f"AND r.receptor_molecule_id = {int(receptor_id)} "
-    clauses = [
-        f"(EXISTS (SELECT 1 FROM {TABLE_DOCKING_RESULTS} r WHERE r.docking_run_id = dr.id {of_receptor})"
-        f" OR EXISTS (SELECT 1 FROM {TABLE_SCREENING_TARGETS} r WHERE r.docking_run_id = dr.id {of_receptor}))"
-    ]
+    of = None if receptor_id is None else int(receptor_id)
+    used = {*_run_ids(project_db, TABLE_DOCKING_RESULTS, None if of is None else col("receptor_molecule_id") == of),
+            *_run_ids(project_db, TABLE_SCREENING_TARGETS, None if of is None else col("receptor_entity_id") == of)}
+    if not used:
+        return []
+    where = col("id").isin(sorted(used))
     if exclude_run_kind:
-        clauses.append(f"dr.run_kind != {code_id('run_kind', exclude_run_kind)}")
-    rows = strata_query_rows(
-        project_db,
-        (
-            f"SELECT DISTINCT dr.protocol_hash, dr.protocol_label, {code_name_sql('dr.engine')} AS engine "
-            f"FROM {TABLE_DOCKING_RUNS} dr WHERE {' AND '.join(clauses)}"
-        ),
-    )
+        where = where & (col("run_kind") != code_id("run_kind", exclude_run_kind))
     by_hash: dict[str, str] = {}
-    for row in rows:
-        phash = str(row.get("protocol_hash") or "")
-        label = str(row.get("protocol_label") or row.get("engine") or "default")
-        by_hash.setdefault(phash, label)
+    for row in plan_rows(project_db, TABLE_DOCKING_RUNS, where=where, columns={"engine": _code(col("engine"))}):
+        by_hash.setdefault(str(row.get("protocol_hash") or ""),
+                           str(row.get("protocol_label") or row.get("engine") or "default"))
     return sorted(by_hash.items(), key=lambda item: item[1].lower())
+
 
 def list_offtarget_rows(
     project_db,
@@ -576,175 +510,108 @@ def list_offtarget_rows(
     """Flat per-pose rows for the ligand-centric off-target matrix: one dict per
     (ligand, receptor, pose) with score, ligand efficiency and the payload ids of pose, receptor, ligand.
     With `protocol_hash`, only the screening poses of that protocol (what the matrix compares)."""
-    clauses: list[str] = []
+    clauses = []
     if protocol_hash is not None:
-        clauses.append(
-            f"r.docking_run_id IN (SELECT id FROM {TABLE_DOCKING_RUNS} WHERE run_kind != {code_id('run_kind', 'redocking')} "
-            f"AND protocol_hash = '{str(protocol_hash).replace(chr(39), chr(39) * 2)}')"
-        )
+        clauses += [_run("run_kind") != code_id("run_kind", "redocking"), _run("protocol_hash") == str(protocol_hash)]
     if receptor_ids:
-        ids = ",".join(str(int(rid)) for rid in receptor_ids)
-        clauses.append(f"r.receptor_molecule_id IN ({ids})")
+        clauses.append(col("receptor_molecule_id").isin([int(i) for i in receptor_ids]))
     if ligand_ids:
-        lids = ",".join(str(int(lid)) for lid in ligand_ids)
-        clauses.append(f"r.ligand_molecule_id IN ({lids})")
-    where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT "
-            "r.ligand_molecule_id AS ligand_id, "
-            "COALESCE(l.name, '') AS ligand_name, "
-            "r.receptor_molecule_id AS receptor_id, "
-            "COALESCE(rec.name, '') AS receptor_name, "
-            "r.pose_rank AS pose_rank, "
-            "r.score AS score, "
-            "r.ligand_efficiency AS ligand_efficiency, "
-            "r.pose_payload_id AS pose_payload_id, "
-            "r.receptor_payload_id AS receptor_payload_id "
-            f"FROM {TABLE_DOCKING_RESULTS} r "
-            f"LEFT JOIN {TABLE_MOLECULES} l ON l.id = r.ligand_molecule_id "
-            f"LEFT JOIN {TABLE_MOLECULES} rec ON rec.id = r.receptor_molecule_id "
-            f"{where_clause} "
-            "ORDER BY r.ligand_molecule_id ASC, r.receptor_molecule_id ASC, r.pose_rank ASC "
-            f"LIMIT {max(1, int(limit))}"
-        ),
-    )
+        clauses.append(col("ligand_molecule_id").isin([int(i) for i in ligand_ids]))
+    rows = plan_rows(project_db, TABLE_DOCKING_RESULTS, where=all_of(clauses) if clauses else None, order=(
+        (col("ligand_molecule_id"), "ascending"), (col("receptor_molecule_id"), "ascending"),
+        (col("pose_rank"), "ascending"),
+    ), limit=max(1, int(limit)), columns={"ligand_name": _name("ligand_molecule_id"),
+                                          "receptor_name": _name("receptor_molecule_id")})
     return [
         {
-            "ligand_id": int(row.get("ligand_id") or 0),
+            "ligand_id": int(row.get("ligand_molecule_id") or 0),
             "ligand_name": str(row.get("ligand_name") or ""),
-            "receptor_id": int(row.get("receptor_id") or 0),
+            "receptor_id": int(row.get("receptor_molecule_id") or 0),
             "receptor_name": str(row.get("receptor_name") or ""),
             "pose_rank": int(row.get("pose_rank") or 1),
-            "score": None if row.get("score") is None else float(row.get("score")),
-            "ligand_efficiency": (
-                None if row.get("ligand_efficiency") is None else float(row.get("ligand_efficiency"))
-            ),
+            "score": _float_or_none(row.get("score")),
+            "ligand_efficiency": _float_or_none(row.get("ligand_efficiency")),
             "pose_payload_id": row.get("pose_payload_id"),
             "receptor_payload_id": row.get("receptor_payload_id"),
         }
         for row in rows
     ]
 
+
 def max_pose_rank(project_db, *, receptor_ids: list[int]) -> int:
     """The deepest pose any of these receptors has: the off-target pose selector's range."""
-    ids = ",".join(str(int(rid)) for rid in receptor_ids) or "-1"
-    rows = strata_query_rows(
-        project_db,
-        f"SELECT MAX(pose_rank) AS n FROM {TABLE_DOCKING_RESULTS} WHERE receptor_molecule_id IN ({ids})",
-    )
-    return int((rows[0].get("n") if rows else None) or 1)
+    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS,
+                       col("receptor_molecule_id").isin([int(i) for i in receptor_ids]))[0]
+    return int((pc.max(frame["pose_rank"]).as_py() if frame.num_rows else None) or 1)
+
+
+def _pose_payloads(project_db, result_ids) -> list:
+    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, col("id").isin(result_ids))[0]
+    return frame["pose_payload_id"].drop_null().to_pylist() if frame.num_rows else []
+
 
 def list_interactions(project_db, *, result_id: int) -> list[dict[str, Any]]:
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT interaction_type, residue, residue_index, distance, geometry "
-            f"FROM {TABLE_INTERACTION_RESULTS} "
-            f"WHERE pose_payload_id = (SELECT pose_payload_id FROM {TABLE_DOCKING_RESULTS} WHERE id = {int(result_id)}) "
-            "ORDER BY interaction_type ASC, residue_index ASC, distance ASC"
-        ),
-    )
+    poses = _pose_payloads(project_db, [int(result_id)])
+    if not poses:
+        return []
+    rows = plan_rows(project_db, TABLE_INTERACTION_RESULTS, where=col("pose_payload_id") == poses[0], order=(
+        (col("interaction_type"), "ascending"), (col("residue_index"), "ascending"), (col("distance"), "ascending")))
     return [
         {
             "interaction_type": str(row.get("interaction_type") or ""),
             "residue": str(row.get("residue") or ""),
             "residue_index": int(row.get("residue_index") or 0),
             "distance": _float_or_none(row.get("distance")),
-            "geometry": _decode_metadata(row.get("geometry")),
+            "geometry": _decode_metadata(row.get("geometry_json")),
         }
         for row in rows
     ]
 
+
+def _counts(frame: pa.Table, label: pa.Array, limit: int | None = None) -> list[dict[str, Any]]:
+    """Per label: how many poses have it and how many interactions, most poses first."""
+    grouped = pa.table({"label": label, "pose": frame["pose_payload_id"]}).group_by("label").aggregate(
+        [("pose", "count_distinct"), ("pose", "count")])
+    grouped = grouped.sort_by([("pose_count_distinct", "descending"), ("pose_count", "descending"),
+                               ("label", "ascending")])
+    return [{"label": str(label or ""), "hit_count": int(hits), "interaction_count": int(count)}
+            for label, hits, count in zip(*(grouped[n].to_pylist() for n in
+                                            ("label", "pose_count_distinct", "pose_count")))][:limit]
+
+
 def interaction_stats(project_db, *, result_ids: list[int] | None = None) -> dict[str, list[dict[str, Any]]]:
-    ids = sorted({int(value) for value in (result_ids or []) if int(value) > 0})
-    id_clause = ""
+    ids = [int(value) for value in (result_ids or []) if int(value) > 0]
+    where = coalesce(col("interaction_type"), "") != "none"
     if ids:
-        id_clause = (f"AND pose_payload_id IN (SELECT pose_payload_id FROM {TABLE_DOCKING_RESULTS} "
-                     f"WHERE id IN ({','.join(str(value) for value in ids)})) ")
-    type_rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT interaction_type AS label, "
-            "COUNT(DISTINCT pose_payload_id) AS hit_count, "
-            "COUNT(*) AS interaction_count "
-            f"FROM {TABLE_INTERACTION_RESULTS} "
-            "WHERE COALESCE(interaction_type, '') != 'none' "
-            f"{id_clause}"
-            "GROUP BY interaction_type "
-            "ORDER BY hit_count DESC, interaction_count DESC, label ASC"
-        ),
-    )
-    residue_rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT "
-            "CASE "
-            "WHEN COALESCE(residue, '') != '' AND COALESCE(residue_index, 0) > 0 THEN residue || CAST(residue_index AS VARCHAR) "
-            "WHEN COALESCE(residue, '') != '' THEN residue "
-            "ELSE CAST(residue_index AS VARCHAR) "
-            "END AS label, "
-            "COUNT(DISTINCT pose_payload_id) AS hit_count, "
-            "COUNT(*) AS interaction_count "
-            f"FROM {TABLE_INTERACTION_RESULTS} "
-            "WHERE COALESCE(interaction_type, '') != 'none' "
-            f"{id_clause}"
-            "GROUP BY label "
-            "ORDER BY hit_count DESC, interaction_count DESC, label ASC "
-            "LIMIT 25"
-        ),
-    )
-    return {
-        "by_type": [
-            {
-                "label": str(row.get("label") or ""),
-                "hit_count": int(row.get("hit_count") or 0),
-                "interaction_count": int(row.get("interaction_count") or 0),
-            }
-            for row in type_rows
-        ],
-        "by_residue": [
-            {
-                "label": str(row.get("label") or ""),
-                "hit_count": int(row.get("hit_count") or 0),
-                "interaction_count": int(row.get("interaction_count") or 0),
-            }
-            for row in residue_rows
-        ],
-    }
+        where = where & col("pose_payload_id").isin(_pose_payloads(project_db, ids))
+    frame = plan_frame(project_db, TABLE_INTERACTION_RESULTS, where)[0]
+    if not frame.num_rows:
+        return {"by_type": [], "by_residue": []}
+    residue, index = coalesce(col("residue"), ""), coalesce(col("residue_index"), 0)
+    label = if_else((residue != "") & (index > 0), concat(residue, col("residue_index")),
+                    if_else(residue != "", residue, col("residue_index").as_string()))
+    return {"by_type": _counts(frame, frame["interaction_type"]),
+            "by_residue": _counts(frame, label.evaluate(frame), limit=25)}
+
 
 def pivot_availability(project_db) -> dict[str, bool]:
     """What the Docking Results pivots have data for. A pivot is gated on being
     *populated*, never on whether a run happened: molecules and runs keep arriving, so
     "you have not redocked yet" has to stop being true the moment you have."""
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT "
-            f"(EXISTS(SELECT 1 FROM {TABLE_DOCKING_RESULTS} h JOIN {TABLE_DOCKING_RUNS} dr "
-            f"ON dr.id = h.docking_run_id WHERE dr.run_kind != {code_id('run_kind', 'redocking')} LIMIT 1) "
-            # A campaign's receptors are on screen from the moment they are scheduled, so the
-            # pivot has something to show long before the first result row exists.
-            f"OR EXISTS(SELECT 1 FROM {TABLE_SCREENING_TARGETS} LIMIT 1)) AS hits, "
-            f"EXISTS(SELECT 1 FROM {TABLE_DOCKING_RESULTS} rd JOIN {TABLE_DOCKING_RUNS} dr "
-            f"ON dr.id = rd.docking_run_id WHERE dr.run_kind = {code_id('run_kind', 'redocking')} LIMIT 1) AS redocked, "
-            f"CASE WHEN (SELECT COALESCE(MIN(receptor_molecule_id), -1) "
-            f"FROM {TABLE_DOCKING_RESULTS}) = "
-            f"(SELECT COALESCE(MAX(receptor_molecule_id), -1) "
-            f"FROM {TABLE_DOCKING_RESULTS}) THEN FALSE ELSE "
-            f"EXISTS(SELECT 1 FROM {TABLE_DOCKING_RESULTS} ot "
-            "GROUP BY ot.ligand_molecule_id "
-            "HAVING MIN(ot.receptor_molecule_id) != MAX(ot.receptor_molecule_id) "
-            "LIMIT 1) END AS shared_ligands"
-        ),
-    )
-    row = rows[0] if rows else {}
+    results = _results(project_db)
+    kinds = plan_columns(project_db, results, {"kind": _run("run_kind")})
+    kind = kinds["kind"] if results.num_rows else pa.array([], pa.int64())
+    redocking = code_id("run_kind", "redocking")
     return {
-        "hits": bool(row.get("hits")),
-        "redocking": bool(row.get("redocked")),
-        "offtarget": bool(row.get("shared_ligands")),
+        # A campaign's receptors are on screen from the moment they are scheduled, so the
+        # pivot has something to show long before the first result row exists.
+        "hits": bool(pc.any(pc.not_equal(kind, redocking)).as_py())
+                or arrow_table(project_db, TABLE_SCREENING_TARGETS).num_rows > 0,
+        "redocking": bool(pc.any(pc.equal(kind, redocking)).as_py()),
+        # some ligand docked on more than one receptor
+        "offtarget": pc.count_distinct(_pair(results)).as_py() > pc.count_distinct(results["ligand_molecule_id"]).as_py(),
     }
+
 
 def count_docked_pairs(
     project_db,
@@ -759,73 +626,56 @@ def count_docked_pairs(
     the run's skip-existing guard materializes the pairs because it has to compare them
     one by one; a preview only needs the number. `input_keys` (receptor -> keys) counts only
     the results docked against those inputs, as the run's skip does."""
-    runs = ["1=1"]  # the docking runs that count
+    clauses = [_run("id").is_valid()]  # the docking runs that count
     if str(engine or "").strip():
-        runs.append(f"engine = {code_id('engine', str(engine).strip().lower())}")
+        clauses.append(_run("engine") == code_id("engine", str(engine).strip().lower()))
     if run_kind:
-        runs.append(f"run_kind = {code_id('run_kind', run_kind)}")
+        clauses.append(_run("run_kind") == code_id("run_kind", run_kind))
     if protocol_hash:
-        runs.append("protocol_hash = '{}'".format(str(protocol_hash).replace("'", "''")))
-    clauses = [f"docking_run_id IN (SELECT id FROM {TABLE_DOCKING_RUNS} WHERE {' AND '.join(runs)})"]
+        clauses.append(_run("protocol_hash") == str(protocol_hash))
     if receptor_ids is not None:
-        ids = sorted({int(value) for value in receptor_ids if int(value) > 0})
-        # An explicit selection that resolves to nothing means "no receptors", not "all of
-        # them": IN (NULL) is never true, so the count is 0 instead of the whole project.
-        clauses.append(f"receptor_molecule_id IN ({','.join(str(value) for value in ids) or 'NULL'})")
+        # An explicit selection that resolves to nothing means "no receptors", not "all of them".
+        clauses.append(col("receptor_molecule_id").isin([int(v) for v in receptor_ids if int(v) > 0]))
     if input_keys is not None:
-        def quoted(key) -> str:
-            return "'{}'".format(str(key).replace("'", "''"))
+        clauses.append(concat(col("receptor_molecule_id"), "\t", col("input_key")).isin(
+            [f"{int(receptor)}\t{key}" for receptor, keys in input_keys.items() for key in keys]))
+    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, all_of(clauses))[0]
+    return pc.count_distinct(_pair(frame)).as_py() if frame.num_rows else 0
 
-        current = [f"(receptor_molecule_id = {int(receptor)} AND input_key IN ({','.join(map(quoted, keys)) or 'NULL'}))"
-                   for receptor, keys in input_keys.items()]
-        clauses.append(f"({' OR '.join(current) or 'FALSE'})")
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT COUNT(*) AS pair_count FROM ("
-            "SELECT DISTINCT receptor_molecule_id, ligand_molecule_id "
-            f"FROM {TABLE_DOCKING_RESULTS} WHERE {' AND '.join(clauses)}) AS _pairs"
-        ),
-    )
-    return int((rows[0] if rows else {}).get("pair_count") or 0)
 
 def list_receptor_result_summaries(project_db) -> list[ReceptorDockingSummary]:
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT "
-            "r.receptor_molecule_id AS receptor_id, "
-            "COALESCE(rec.name, '') AS receptor_name, "
-            # Count docked LIGANDS, not pose rows (each pair stores several poses).
-            # Failed pairs are stored with score IS NULL.
-            "COUNT(DISTINCT r.ligand_molecule_id) AS total_results, "
-            "COUNT(DISTINCT CASE WHEN r.score IS NOT NULL THEN r.ligand_molecule_id END) AS completed_results, "
-            "(COUNT(DISTINCT r.ligand_molecule_id) "
-            "- COUNT(DISTINCT CASE WHEN r.score IS NOT NULL THEN r.ligand_molecule_id END)) AS failed_results, "
-            "MIN(r.score) AS best_score, "
-            "AVG(r.score) AS avg_score, "
-            # The screening's ligand universe: how many ligands were docked against ANY
-            # receptor. Compared against this receptor's own count it shows what's missing.
-            f"(SELECT COUNT(DISTINCT ligand_molecule_id) FROM {TABLE_DOCKING_RESULTS}) AS expected_ligands "
-            f"FROM {TABLE_DOCKING_RESULTS} r "
-            f"LEFT JOIN {TABLE_MOLECULES} rec ON rec.id = r.receptor_molecule_id "
-            "GROUP BY r.receptor_molecule_id, rec.name "
-            "ORDER BY best_score ASC, total_results DESC, receptor_id ASC"
-        ),
-    )
-    return [
-        ReceptorDockingSummary(
-            receptor_id=int(row.get("receptor_id") or 0),
-            receptor_name=str(row.get("receptor_name") or ""),
-            total_results=int(row.get("total_results") or 0),
-            completed_results=int(row.get("completed_results") or 0),
-            failed_results=int(row.get("failed_results") or 0),
-            expected_ligands=int(row.get("expected_ligands") or 0),
-            best_score=None if row.get("best_score") is None else float(row.get("best_score")),
-            avg_score=None if row.get("avg_score") is None else float(row.get("avg_score")),
-        )
-        for row in rows
-    ]
+    results = _results(project_db)
+    if not results.num_rows:
+        return []
+    # Count docked LIGANDS, not pose rows (each pair stores several poses). Failed pairs are
+    # stored with a null score.
+    grouped = results.group_by("receptor_molecule_id").aggregate(
+        [("ligand_molecule_id", "count_distinct"), ("score", "min"), ("score", "mean")])
+    scored = results.filter(pc.is_valid(results["score"])).group_by("receptor_molecule_id").aggregate(
+        [("ligand_molecule_id", "count_distinct")])
+    completed = dict(zip(scored["receptor_molecule_id"].to_pylist(),
+                         scored["ligand_molecule_id_count_distinct"].to_pylist()))
+    grouped = grouped.take(sort_indices(grouped, (
+        (col("score_min").is_null(), "ascending"), (col("score_min"), "ascending"),
+        (col("ligand_molecule_id_count_distinct"), "descending"), (col("receptor_molecule_id"), "ascending"))))
+    grouped = plan_columns(project_db, grouped, {"name": _name("receptor_molecule_id")})
+    # The screening's ligand universe: how many ligands were docked against ANY receptor.
+    # Compared against this receptor's own count it shows what's missing.
+    expected = pc.count_distinct(results["ligand_molecule_id"]).as_py()
+    summaries = []
+    for row in grouped.to_pylist():
+        total, done = row["ligand_molecule_id_count_distinct"], completed.get(row["receptor_molecule_id"], 0)
+        summaries.append(ReceptorDockingSummary(
+            receptor_id=int(row["receptor_molecule_id"]),
+            receptor_name=str(row["name"] or ""),
+            total_results=int(total),
+            completed_results=int(done),
+            failed_results=int(total - done),
+            expected_ligands=int(expected),
+            best_score=_float_or_none(row["score_min"]),
+            avg_score=_float_or_none(row["score_mean"]),
+        ))
+    return summaries
 
 
 __all__ = [
