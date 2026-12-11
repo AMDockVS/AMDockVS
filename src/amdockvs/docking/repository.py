@@ -36,7 +36,7 @@ from amdockvs.project.sets import (
     molecule_set_spec,
     prepared_molecules_spec,
 )
-from amdockvs.project.strata_query import arrow_table, derived, strata_count, strata_pages, strata_rows
+from amdockvs.project.strata_query import arrow_table, derived, derived_spec, plan_frame, strata_count, strata_pages, strata_rows
 from amdockvs.project.strata_store import (
     BindingSiteStore,
     LigandPrepStore,
@@ -327,27 +327,33 @@ def top_ligands_spec(
     ligand scope, so a narrowed scope still yields N ligands, not N minus the ones outside it.
 
     Grouped by ligand, ranked by its best score: a receptor docked in three of its sites has
-    three results per ligand, and the Top-N is N ligands, not N rows. Raw SQL because a
-    declarative `QuerySpec` has no GROUP BY.
+    three results per ligand, and the Top-N is N ligands, not N rows: a spec over
+    :func:`best_scores_table`.
     """
-    runs_sql, runs_params = _runs_spec(engine, "screening", protocol_hash).compile()
-    where = ["receptor_molecule_id = ?", "pose_rank = 1", "score IS NOT NULL",
-             f"docking_run_id IN ({runs_sql})"]
-    params: list[Any] = [int(receptor_id), *runs_params]
+    filters: dict[str, Any] = {}
     if ligand_scope is not None:
-        scope_sql, scope_params = ligand_scope.compile()
-        where.append(f"ligand_molecule_id IN ({scope_sql})")
-        params.extend(scope_params)
+        filters["ligand_molecule_id__in_subquery"] = ligand_scope
     if max_score is not None:
-        where.append("score <= ?")
-        params.append(float(max_score))
-    params.append(int(top_n))
-    return QuerySpec(
-        query=f"SELECT ligand_molecule_id FROM {TABLE_DOCKING_RESULTS} WHERE {' AND '.join(where)}"
-              " GROUP BY ligand_molecule_id ORDER BY MIN(score) LIMIT ?",
-        params=tuple(params),
-        fields=("ligand_molecule_id",),
-    )
+        filters["best_score__lte"] = float(max_score)
+    return derived_spec(best_scores_table, int(receptor_id), str(engine or "").strip().lower(),
+                        str(protocol_hash or "").strip(),
+                           fields=("ligand_molecule_id",), filters=filters,
+                        order=("best_score", "ligand_molecule_id"), limit=int(top_n))
+
+
+def best_scores_table(project_db, receptor_id: str, engine: str = "", protocol_hash: str = "") -> pa.Table:
+    """Each ligand's best pose-1 score on the receptor, over every screening run of the program."""
+    from ms_flow.table import col
+
+    from amdockvs.molecules.scope_ids import relation_ids
+
+    runs = relation_ids(project_db, _runs_spec(engine, "screening", protocol_hash))
+    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, (col("receptor_molecule_id") == int(receptor_id))
+                       & (col("pose_rank") == 1) & col("score").is_valid() & col("docking_run_id").in_ids(runs))[0]
+    if not frame.num_rows:
+        return pa.table({"ligand_molecule_id": pa.array([], pa.int64()), "best_score": pa.array([], pa.float64())})
+    best = frame.group_by("ligand_molecule_id").aggregate([("score", "min")])
+    return pa.table({"ligand_molecule_id": best["ligand_molecule_id"], "best_score": best["score_min"]})
 
 
 def molecule_scope_spec(

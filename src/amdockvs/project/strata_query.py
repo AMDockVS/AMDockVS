@@ -535,7 +535,9 @@ def _with_aliases(table_name: str, table: pa.Table) -> pa.Table:
 def _arrow_tables(project_db, table_name: str, columns: set[str] | None) -> Iterator[pa.Table]:
     """``table_name`` as a stream of Arrow tables with its view aliases. ``columns``: at least
     these (None: all); only ``amd_molecules`` reads less, one shard batch at a time."""
-    if table_name == "amd_molecules":
+    if table_name.startswith("amdockvs."):  # a derived table: a QuerySpec may read one too
+        yield arrow_table(project_db, table_name)
+    elif table_name == "amd_molecules":
         aliases = _VIEW_ALIASES[table_name]
         wanted = None if columns is None else [
             *(n for n in MOLECULE_TABLE_SCHEMA.names if n in columns),
@@ -564,7 +566,8 @@ def _filtered(project_db, spec: QuerySpec, fields: Sequence[str]) -> Iterator[pa
                          subquery=lambda sub: _subquery_values(project_db, sub))
     columns = None if not fields else {*fields, *(where.columns if where is not None else ()),
                                        *(name for name, _ in _order(spec))}
-    for table in _arrow_tables(project_db, spec.table, columns):
+    name = ":".join((spec.table, *map(str, spec.meta.get("derived_args", ()))))  # see derived_spec
+    for table in _arrow_tables(project_db, name, columns):
         if where is not None and table.num_rows:
             table = table.filter(where.mask(table))
         if table.num_rows:
@@ -614,6 +617,13 @@ def derived(build, *args) -> str:
     import path, so the engine's process resolves it without the view's module imported; ``args``
     are text, ``:`` not allowed."""
     return ":".join((f"{build.__module__}.{build.__qualname__}", *map(str, args)))
+
+
+def derived_spec(build, *args, **spec) -> QuerySpec:
+    """A :class:`QuerySpec` over a :func:`derived` table: the args travel in ``meta`` (a QuerySpec
+    table is an identifier, ``:`` not allowed)."""
+    return QuerySpec(table=f"{build.__module__}.{build.__qualname__}",
+                     meta={"derived_args": [str(a) for a in args]}, **spec)
 
 
 def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
