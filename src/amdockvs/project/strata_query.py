@@ -1,27 +1,22 @@
-"""DuckDB-over-Arrow query engine for Strata-only AMDockVS. Qt-free: the API runs headless.
+"""Strata reads for AMDockVS over Arrow (table expressions, bitsets), no SQL engine. Qt-free.
 
-All 15 high-cardinality domain datasets live in Strata ``.arrows`` containers / Arrow IPC
-sidecars; ``project.db`` holds only the 9 ``ms_*`` catalog tables + 6 O(operations) ``amd_*``
-control tables. This module exposes:
+The high-cardinality domain datasets live in Strata containers; ``project.db`` holds only the
+``ms_*`` catalog tables and the small ``amd_*`` control tables. This module exposes:
 
-1. ``open_strata_duckdb`` / ``strata_query_rows`` / ``strata_query_scalar`` / ``strata_query_table``
-   for fast analytical SQL across Strata Arrow tables and the small SQLite control tables.
-2. ``strata_rows`` / ``strata_count`` / ``strata_pages`` / ``strata_ids`` — drop-in Strata
-   executors for any ``ms_flow.query.QuerySpec`` (including nested subqueries).
-3. ``StrataExpr`` and ``StrataScope`` — declarative SQL expression / WHERE-clause descriptors
-   replacing SQLAlchemy column expressions and ``set_external_clause`` predicates.
+1. ``strata_rows`` / ``strata_count`` / ``strata_pages`` / ``strata_ids`` — executors for any
+   ``ms_flow.query.QuerySpec`` (filters as table expressions, subqueries as bitsets).
+2. ``plan_frame`` / ``plan_rows`` / ``plan_count`` / ``plan_columns`` — the table plans the UI views
+   and the domain reads run (``ms_flow.table.Expr`` columns, filters and order).
+3. ``StrataScope`` — an external table clause: an expression plus, optionally, its bitset form.
 
 The ``SmartTableView`` query builder on top of it is ``ui.catalog.strata_query_builder``.
 """
 from __future__ import annotations
 
-import contextlib
 import importlib
-import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-import duckdb
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -74,74 +69,27 @@ from amdockvs.project.strata_store import (
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class StrataExpr:
-    """Computed SQL expression evaluated by ``StrataQueryBuilder`` inside DuckDB.
-
-    The main queried table is always aliased as ``main``.
-    """
-
-    sql: str
-    params: tuple[Any, ...] = ()
-    tables: tuple[str, ...] = ()
-
-    def __sub__(self, other: "StrataExpr") -> "StrataExpr":
-        if not isinstance(other, StrataExpr):
-            return StrataExpr(f"(({self.sql}) - ?)", (*self.params, other), self.tables)
-        return StrataExpr(
-            f"(({self.sql}) - ({other.sql}))",
-            (*self.params, *other.params),
-            tuple(dict.fromkeys((*self.tables, *other.tables))),
-        )
-
-    def __add__(self, other: "StrataExpr") -> "StrataExpr":
-        if not isinstance(other, StrataExpr):
-            return StrataExpr(f"(({self.sql}) + ?)", (*self.params, other), self.tables)
-        return StrataExpr(
-            f"(({self.sql}) + ({other.sql}))",
-            (*self.params, *other.params),
-            tuple(dict.fromkeys((*self.tables, *other.tables))),
-        )
-
-
-@dataclass(frozen=True)
 class StrataScope:
-    """Declarative WHERE predicate passed to ``SmartTableView.set_external_clause``."""
+    """A clause passed to ``SmartTableView.set_external_clause``: a table expression
+    (``ms_flow.table.Expr``) over the main table."""
 
-    sql: str
-    params: tuple[Any, ...] = ()
-    tables: tuple[str, ...] = ()
-    # The same predicate as bitsets, for readers that skip SQL: the ids every one of these
-    # relation specs selects are out. Empty: the SQL is the only form. `&` and `|` drop it.
+    expr: Any
+    # The same predicate as bitsets, for readers that skip the expression: the ids every one of
+    # these relation specs selects are out. Empty: the expression is the only form.
     not_in_all: tuple[Any, ...] = field(default=(), compare=False)
-    # The same predicate as a table expression (`ms_flow.table.Expr`) over the main table: with
-    # it the tables read Arrow, without DuckDB. None: SQL only. `&` / `|` keep it when both have it.
-    expr: Any = field(default=None, compare=False)
 
     def __and__(self, other: "StrataScope") -> "StrataScope":
-        return StrataScope(
-            f"(({self.sql}) AND ({other.sql}))",
-            (*self.params, *other.params),
-            tuple(dict.fromkeys((*self.tables, *other.tables))),
-            expr=None if self.expr is None or other.expr is None else self.expr & other.expr,
-        )
+        return StrataScope(self.expr & other.expr)
 
     def __or__(self, other: "StrataScope") -> "StrataScope":
-        return StrataScope(
-            f"(({self.sql}) OR ({other.sql}))",
-            (*self.params, *other.params),
-            tuple(dict.fromkeys((*self.tables, *other.tables))),
-            expr=None if self.expr is None or other.expr is None else self.expr | other.expr,
-        )
+        return StrataScope(self.expr | other.expr)
 
     @classmethod
-    def from_ids(cls, ids: Iterable[int], *, column: str = "main.id") -> "StrataScope":
+    def from_ids(cls, ids: Iterable[int], *, column: str = "id") -> "StrataScope":
         idset = ids if isinstance(ids, IdSet) else IdSet.from_ids([x for x in ids if x is not None])
-        vals = idset.ids().tolist()
-        if not vals:
-            return cls("1 = 0", expr=table_protocol.lit(False))
-        placeholders = ", ".join("?" for _ in vals)
-        return cls(f"{column} IN ({placeholders})", tuple(vals),
-                   expr=table_protocol.col(column.split(".")[-1]).in_ids(idset))
+        if not len(idset):
+            return cls(table_protocol.lit(False))
+        return cls(table_protocol.col(column.split(".")[-1]).in_ids(idset))
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +132,6 @@ SQLITE_CONTROL_TABLES: frozenset[str] = frozenset({
 
 ALL_KNOWN_TABLES: frozenset[str] = STRATA_TABLES | SQLITE_CONTROL_TABLES
 
-_TABLE_NAME_RE = re.compile(r"\b((?:amd|ms)_[a-z0-9_]+)\b")
-
 
 def is_strata_model(model_class: type | None) -> bool:
     if model_class is None:
@@ -198,70 +144,21 @@ _MOLECULE_ALIASES = {"pains_matches": ("pains_matches_json", "COALESCE(pains_mat
                      "extra_data": ("extra_data_json", "extra_data_json")}
 
 
-def _molecule_columns(sql: str) -> list[str] | None:
-    """The ``amd_molecules`` columns ``sql`` names; None when it may take them all (a ``*``).
-    ponytail: any word equal to a column name counts, so it may load a column it does not need."""
-    if re.search(r"SELECT\s+(?:DISTINCT\s+)?\*|,\s*\*|\bamd_molecules\.\*", sql, re.I):
-        return None
-    for alias in re.findall(r"\bamd_molecules\s+(?:AS\s+)?([A-Za-z_]\w*)", sql, re.I):
-        if re.search(rf"\b{alias}\.\*", sql, re.I):
-            return None
-    words = {w.lower() for w in re.findall(r"[A-Za-z_]\w*", sql)}
-    names = [n for n in MOLECULE_TABLE_SCHEMA.names if n in words]
-    return names + [src for alias, (src, _expr) in _MOLECULE_ALIASES.items() if alias in words and src not in names]
-
-
-def _load_strata_arrow_table(project_db, table_name: str, sql: str = "",
-                             ids: set[int] | None = None) -> tuple[pa.Table, str | None]:
-    """Return ``(arrow_table, optional_view_select_sql)`` for a Strata dataset. ``sql``: the query
-    it is loaded for; given, ``amd_molecules`` loads only the columns it names, and a query that
-    scans it once gets a stream of batches (a reader) instead of the whole table in memory.
-    ``ids``: only these molecules (the ones a joined table references)."""
+def _load_strata_arrow_table(project_db, table_name: str) -> pa.Table:
+    """A Strata dataset as one Arrow table, as stored (see ``_with_aliases`` for the view columns)."""
+    stores = {
+        "amd_molecule_models": MoleculeModelStore, "amd_molecule_representations": MoleculeRepresentationStore,
+        "amd_binding_sites": BindingSiteStore, "amd_complexes": ComplexStore,
+        "amd_ligand_activities": ActivityStore, "amd_fingerprint_records": FingerprintStore,
+        "amd_descriptor_blocks": DescriptorBlockStore, "amd_ligand_preps": LigandPrepStore,
+        "amd_receptor_preps": ReceptorPrepStore, "amd_screening_targets": ScreeningTargetStore,
+        "amd_docking_results": DockingResultStore, "amd_interaction_results": InteractionStore,
+        "amd_qsar_model_members": QSARModelMemberStore, "amd_qsar_predictions": QSARPredictionStore,
+    }
     if table_name == "amd_molecules":
-        store, columns = StrataMoleculeStore(project_db), _molecule_columns(sql) if sql else None
-        once = len(re.findall(r"\bamd_molecules\b", sql, re.I)) == 1
-        tbl = (store.table(include_excluded=True, columns=columns, ids=ids) if ids is not None
-               else store.reader(columns=columns) if once
-               else store.table(include_excluded=True, columns=columns))
-        extra = "".join(f", {expr} AS {alias}" for alias, (src, expr) in _MOLECULE_ALIASES.items()
-                        if src in tbl.schema.names)
-        return tbl, f"SELECT *{extra} FROM __raw_amd_molecules"
-    if table_name == "amd_molecule_models":
-        return MoleculeModelStore(project_db).table(), None
-    if table_name == "amd_molecule_representations":
-        return MoleculeRepresentationStore(project_db).table(), None
-    if table_name == "amd_binding_sites":
-        tbl = BindingSiteStore(project_db).table()
-        return tbl, (
-            "SELECT *, flex_residues_json AS flex_residues, "
-            "extra_data_json AS extra_data FROM __raw_amd_binding_sites"
-        )
-    if table_name == "amd_complexes":
-        tbl = ComplexStore(project_db).table()
-        return tbl, "SELECT *, metadata_json AS metadata FROM __raw_amd_complexes"
-    if table_name == "amd_ligand_activities":
-        return ActivityStore(project_db).table(), None
-    if table_name == "amd_fingerprint_records":
-        return FingerprintStore(project_db).table(), None
-    if table_name == "amd_descriptor_blocks":
-        return DescriptorBlockStore(project_db).table(), None
-    if table_name == "amd_ligand_preps":
-        return LigandPrepStore(project_db).table(), None
-    if table_name == "amd_receptor_preps":
-        return ReceptorPrepStore(project_db).table(), None
-    if table_name == "amd_screening_targets":
-        tbl = ScreeningTargetStore(project_db).table()
-        return tbl, "SELECT *, receptor_entity_id AS receptor_molecule_id FROM __raw_amd_screening_targets"
-    if table_name == "amd_docking_results":
-        tbl = DockingResultStore(project_db).table()
-        return tbl, "SELECT *, extra_json AS extra FROM __raw_amd_docking_results"
-    if table_name == "amd_interaction_results":
-        tbl = InteractionStore(project_db).table()
-        return tbl, "SELECT *, geometry_json AS geometry FROM __raw_amd_interaction_results"
-    if table_name == "amd_qsar_model_members":
-        return QSARModelMemberStore(project_db).table(), None
-    if table_name == "amd_qsar_predictions":
-        return QSARPredictionStore(project_db).table(), None
+        return StrataMoleculeStore(project_db).table(include_excluded=True)
+    if table_name in stores:
+        return stores[table_name](project_db).table()
     if table_name == "amd_molecule_set_members":
         sids: list[int] = []
         mids: list[int] = []
@@ -271,10 +168,7 @@ def _load_strata_arrow_table(project_db, table_name: str, sql: str = "",
             for mid in ms.members(sid):
                 sids.append(sid)
                 mids.append(int(mid))
-        tbl = pa.table(
-            {"set_id": pa.array(sids, type=pa.int64()), "molecule_id": pa.array(mids, type=pa.int64())}
-        )
-        return tbl, None
+        return pa.table({"set_id": pa.array(sids, type=pa.int64()), "molecule_id": pa.array(mids, type=pa.int64())})
     raise KeyError(f"Unknown Strata table '{table_name}'.")
 
 
@@ -309,108 +203,6 @@ def _load_sqlite_control_table(project_db, table_name: str) -> pa.Table:
     return pa.table(arrays)
 
 
-def _referenced_tables(sql: str, extra: Iterable[str] = ()) -> set[str]:
-    found = {m for m in _TABLE_NAME_RE.findall(sql or "") if m in ALL_KNOWN_TABLES}
-    for t in extra:
-        if t in ALL_KNOWN_TABLES:
-            found.add(t)
-    return found
-
-
-def _joined_molecule_ids(sql: str, loaded: list[pa.Table]) -> set[int] | None:
-    """The molecules a query that only JOINs ``amd_molecules`` can reach: the ``*molecule_id``
-    values of the other Strata tables it reads (results, predictions, activities). None: the
-    query reads molecules on their own (``FROM amd_molecules``, a subquery too) or no table names them.
-    ponytail: assumes the join is on ``id``; a set of Python ints, fine up to a few million rows."""
-    if not loaded or re.search(r"\bFROM\s+amd_molecules\b", sql, re.I):
-        return None
-    columns = [tbl[name] for tbl in loaded if isinstance(tbl, pa.Table)
-               for name in tbl.schema.names if name.endswith("molecule_id")]
-    if not columns:
-        return None
-    return {int(i) for column in columns for i in pc.unique(column).drop_null().to_pylist()}
-
-
-@contextlib.contextmanager
-def open_strata_duckdb(
-    project_db,
-    *,
-    sql: str = "",
-    tables: Iterable[str] = (),
-    molecule_ids: set[int] | None = None,
-) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Open an in-memory DuckDB connection with only the referenced Strata/SQLite tables registered.
-    ``molecule_ids``: ``amd_molecules`` holds only these (the query's filters are a subset of them)."""
-    store = resolve_project_store(project_db)
-    needed = _referenced_tables(sql, tables)
-    con = duckdb.connect(database=":memory:")
-    loaded: list[pa.Table] = []
-    try:
-        for tname in sorted(needed, key=lambda name: (name == "amd_molecules", name)):  # molecules last
-            if tname in STRATA_TABLES:
-                ids = (None if tname != "amd_molecules" else molecule_ids if molecule_ids is not None
-                       else _joined_molecule_ids(sql, loaded))
-                tbl, view_sql = _load_strata_arrow_table(store, tname, sql, ids=ids)
-                loaded.append(tbl)
-                if view_sql is not None:
-                    con.register(f"__raw_{tname}", tbl)
-                    con.execute(f"CREATE VIEW {tname} AS {view_sql}")
-                else:
-                    con.register(tname, tbl)
-            elif tname in SQLITE_CONTROL_TABLES:
-                tbl = _load_sqlite_control_table(store, tname)
-                con.register(tname, tbl)
-        yield con
-    finally:
-        con.close()
-
-
-def _normalize_params(params: Sequence[Any] | None) -> list[Any]:
-    if not params:
-        return []
-    return list(params)
-
-
-def strata_query_rows(
-    project_db,
-    sql: str,
-    params: Sequence[Any] = (),
-    *,
-    tables: Iterable[str] = (),
-    molecule_ids: set[int] | None = None,
-) -> list[dict[str, Any]]:
-    """Run SQL against Strata Arrow tables + SQLite control tables and return dicts."""
-    with open_strata_duckdb(project_db, sql=sql, tables=tables, molecule_ids=molecule_ids) as con:
-        cur = con.execute(sql, _normalize_params(params))
-        cols = [d[0] for d in (cur.description or ())]
-        return [dict(zip(cols, row)) for row in cur.fetchall()]
-
-
-def strata_query_scalar(
-    project_db,
-    sql: str,
-    params: Sequence[Any] = (),
-    *,
-    tables: Iterable[str] = (),
-    molecule_ids: set[int] | None = None,
-    default: Any = None,
-) -> Any:
-    with open_strata_duckdb(project_db, sql=sql, tables=tables, molecule_ids=molecule_ids) as con:
-        row = con.execute(sql, _normalize_params(params)).fetchone()
-        return default if row is None else row[0]
-
-
-def strata_query_table(
-    project_db,
-    sql: str,
-    params: Sequence[Any] = (),
-    *,
-    tables: Iterable[str] = (),
-) -> pa.Table:
-    with open_strata_duckdb(project_db, sql=sql, tables=tables) as con:
-        return con.execute(sql, _normalize_params(params)).fetch_arrow_table()
-
-
 # ---------------------------------------------------------------------------
 # Drop-in Strata executors for ms_flow.query.QuerySpec
 # ---------------------------------------------------------------------------
@@ -423,21 +215,11 @@ def _as_spec(
     order: Sequence[str] | None = None,
     limit: int | None = None,
     offset: int = 0,
-    query: str = "",
-    params: Iterable[Any] = (),
 ) -> QuerySpec:
     if isinstance(table, QuerySpec):
         return table
-    return QuerySpec(
-        table=str(table or ""),
-        fields=tuple(fields or ()),
-        filters=dict(filters or {}),
-        order=tuple(order or ()),
-        limit=limit,
-        offset=offset,
-        query=query,
-        params=tuple(params or ()),
-    )
+    return QuerySpec(table=str(table or ""), fields=tuple(fields or ()), filters=dict(filters or {}),
+                     order=tuple(order or ()), limit=limit, offset=offset)
 
 
 def strata_rows(
@@ -449,19 +231,12 @@ def strata_rows(
     order: Sequence[str] | None = None,
     limit: int | None = None,
     offset: int = 0,
-    query: str = "",
-    params: Iterable[Any] = (),
 ) -> list[dict[str, Any]]:
-    """Execute a ``QuerySpec`` (or raw SQL) against Strata + SQLite control tables."""
-    spec = _as_spec(
-        table, fields=fields, filters=filters, order=order,
-        limit=limit, offset=offset, query=query, params=params,
-    )
+    """Execute a ``QuerySpec`` against Strata + SQLite control tables."""
+    spec = _table_spec(_as_spec(table, fields=fields, filters=filters, order=order, limit=limit, offset=offset))
     if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
         return list(rows)
-    if spec.table:
-        return _spec_table(project_db, spec).to_pylist()
-    return strata_query_rows(project_db, spec.query, spec.params)
+    return _spec_table(project_db, spec).to_pylist()
 
 
 def strata_count(
@@ -471,20 +246,12 @@ def strata_count(
     filters: Mapping[str, Any] | None = None,
     limit: int | None = None,
     offset: int = 0,
-    query: str = "",
-    params: Iterable[Any] = (),
 ) -> int:
     """Count rows matching a ``QuerySpec`` against Strata + SQLite control tables."""
-    spec = _as_spec(
-        table, filters=filters, limit=limit, offset=offset, query=query, params=params,
-    )
-    if spec.table:
-        if spec.limit is None and not spec.offset:
-            return sum(t.num_rows for t in _filtered(project_db, spec, ("id",)))  # reads only what it filters
-        return _spec_table(project_db, spec).num_rows
-    sql, bind = spec.compile()
-    count_sql = f"SELECT COUNT(*) FROM ({sql}) AS _strata_cnt"
-    return int(strata_query_scalar(project_db, count_sql, bind, default=0) or 0)
+    spec = _table_spec(_as_spec(table, filters=filters, limit=limit, offset=offset))
+    if spec.limit is None and not spec.offset:
+        return sum(t.num_rows for t in _filtered(project_db, spec, ("id",)))  # reads only what it filters
+    return _spec_table(project_db, spec).num_rows
 
 
 def strata_pages(
@@ -498,23 +265,23 @@ def strata_pages(
     if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
         yield from rows
         return
-    if spec.table:
-        stream = ((_spec_table(project_db, spec),) if spec.order or spec.limit is not None or spec.offset
-                  else _filtered(project_db, spec, spec.fields))
-        for table in stream:
-            for batch in table.to_batches(max_chunksize=max(1, int(page_size))):
-                yield from batch.to_pylist()
-        return
-    sql, params = spec.compile()
-    with open_strata_duckdb(project_db, sql=sql) as con:
-        rows = con.execute(sql, _normalize_params(params)).fetch_record_batch(max(1, int(page_size)))
-        for batch in rows:
+    spec = _table_spec(spec)
+    stream = ((_spec_table(project_db, spec),) if spec.order or spec.limit is not None or spec.offset
+              else _filtered(project_db, spec, spec.fields))
+    for table in stream:
+        for batch in table.to_batches(max_chunksize=max(1, int(page_size))):
             yield from batch.to_pylist()
+
+
+def _table_spec(spec: QuerySpec) -> QuerySpec:
+    if not spec.table:
+        raise ValueError("Raw SQL QuerySpecs are not supported: name a table (or a derived_spec).")
+    return spec
 
 
 # -- QuerySpec over Arrow: filters as table expressions, subqueries as bitsets ------------------
 
-# The columns the DuckDB views added: alias -> (stored column, fill for a null).
+# The view columns a table adds to what it stores: alias -> (stored column, fill for a null).
 _VIEW_ALIASES: dict[str, dict[str, tuple[str, Any]]] = {
     "amd_molecules": {"pains_matches": ("pains_matches_json", "null"), "extra_data": ("extra_data_json", None)},
     "amd_binding_sites": {"flex_residues": ("flex_residues_json", None), "extra_data": ("extra_data_json", None)},
@@ -545,7 +312,7 @@ def _arrow_tables(project_db, table_name: str, columns: set[str] | None) -> Iter
         for batch in StrataMoleculeStore(project_db).reader(columns=wanted):
             yield _with_aliases(table_name, pa.Table.from_batches([batch]))
     elif table_name in STRATA_TABLES:
-        yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name)[0])
+        yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name))
     elif table_name in SQLITE_CONTROL_TABLES:
         yield _load_sqlite_control_table(project_db, table_name)
     else:
@@ -778,7 +545,7 @@ def strata_ids(project_db, spec: QuerySpec, *, key: str = "id") -> list[int]:
 
 
 # ---------------------------------------------------------------------------
-# DTO hydration from flat DuckDB row dicts
+# DTO hydration from flat row dicts
 # ---------------------------------------------------------------------------
 
 def _hydrate_dto(model_class: type, row: Mapping[str, Any]) -> Any:
@@ -847,15 +614,10 @@ __all__ = [
     "ALL_KNOWN_TABLES",
     "SQLITE_CONTROL_TABLES",
     "STRATA_TABLES",
-    "StrataExpr",
     "StrataScope",
     "is_strata_model",
-    "open_strata_duckdb",
     "strata_count",
     "strata_ids",
     "strata_pages",
-    "strata_query_rows",
-    "strata_query_scalar",
-    "strata_query_table",
     "strata_rows",
 ]

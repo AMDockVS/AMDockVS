@@ -1,4 +1,4 @@
-"""The table builder answers the same over Arrow (table expressions) as over DuckDB (SQL)."""
+"""The table builder over Arrow (table expressions): filters, order, paging and scopes as SQL would."""
 import pytest
 from ms_components.ms_table.table_config import ColumnDef, FilterOperator, FilterSpec, SortSpec, TableConfig
 from ms_flow.core.database import ProjectStore
@@ -9,15 +9,33 @@ from amdockvs.models import MoleculeRecord
 from amdockvs.project.strata_query import StrataScope
 from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
 
+# Each case with what it keeps, in plain Python (the oracle).
 CASES = [
-    dict(filters=[], sorts=[]),
-    dict(filters=[FilterSpec("mw", FilterOperator.GT, 300.0)], sorts=[SortSpec("mw", descending=True)]),
-    dict(filters=[FilterSpec("logp", FilterOperator.NOT_NULL, None)], sorts=[SortSpec("logp")]),
-    dict(filters=[FilterSpec("name", FilterOperator.ILIKE, "%M1%")], sorts=[SortSpec("name")]),
-    dict(filters=[FilterSpec("id", FilterOperator.IN, [2, 5, 9, 40])], sorts=[SortSpec("logp", descending=True)]),
-    dict(filters=[FilterSpec("id", FilterOperator.NOT_IN, [1, 2, 3])], sorts=[SortSpec("logp")], search="m1"),
-    dict(filters=[], sorts=[SortSpec("logp")], scope=StrataScope.from_ids(range(3, 30, 2))),
+    dict(filters=[], sorts=[], keep=lambda m: True),
+    dict(filters=[FilterSpec("mw", FilterOperator.GT, 300.0)], sorts=[SortSpec("mw", descending=True)],
+         keep=lambda m: m.mw > 300),
+    dict(filters=[FilterSpec("logp", FilterOperator.NOT_NULL, None)], sorts=[SortSpec("logp")],
+         keep=lambda m: m.logp is not None),
+    dict(filters=[FilterSpec("name", FilterOperator.ILIKE, "%M1%")], sorts=[SortSpec("name")],
+         keep=lambda m: "m1" in m.name),
+    dict(filters=[FilterSpec("id", FilterOperator.IN, [2, 5, 9, 40])], sorts=[SortSpec("logp", descending=True)],
+         keep=lambda m: m.id in {2, 5, 9, 40}),
+    dict(filters=[FilterSpec("id", FilterOperator.NOT_IN, [1, 2, 3])], sorts=[SortSpec("logp")], search="m1",
+         keep=lambda m: m.id not in {1, 2, 3} and ("m1" in m.name or "m1" in str(m.mw))),
+    dict(filters=[], sorts=[SortSpec("logp")], scope=StrataScope.from_ids(range(3, 30, 2)),
+         keep=lambda m: m.id in range(3, 30, 2)),
 ]
+
+
+def _expected(mols, case):
+    """SQL order: nulls first ascending, last descending; ties by id."""
+    def key(m):
+        parts = []
+        for sort in case["sorts"]:
+            v = getattr(m, sort.field)
+            parts += [v is None, None if v is None else -v] if sort.descending else [v is not None, v]
+        return (*parts, m.id)
+    return [m.id for m in sorted((m for m in mols if case["keep"](m)), key=key)]
 
 
 def _ids(rows):
@@ -44,28 +62,21 @@ def _walk(builder):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_arrow_plan_reads_what_sql_reads(tmp_path, monkeypatch, case):
+def test_arrow_plan_reads_what_sql_reads(tmp_path, case):
     db = ProjectStore.open_at(tmp_path / "project.db")
     try:
-        strata_add(db, [MoleculeRecord(name=f"m{i}" if i % 5 else "", mw=100.0 + 37 * (i % 11),
-                                       logp=None if i % 4 == 0 else float(i % 7)) for i in range(1, 41)])
+        mols = strata_add(db, [MoleculeRecord(name=f"m{i}" if i % 5 else "", mw=100.0 + 37 * (i % 11),
+                                              logp=None if i % 4 == 0 else float(i % 7)) for i in range(1, 41)])
         config = TableConfig(model_class=MoleculeRecord, page_size=7,
                              columns=[ColumnDef("name"), ColumnDef("mw"), ColumnDef("logp")])
-        answers = []
-        for arrow in (True, False):
-            builder = StrataQueryBuilder(db, config)
-            builder.set_filters(case["filters"]).set_sort(case["sorts"])
-            if case.get("search"):
-                builder.set_search(case["search"], ["name", "mw"])
-            if case.get("scope"):
-                builder.set_external_clause("scope", case["scope"])
-            assert builder._arrow_ready()
-            if not arrow:
-                monkeypatch.setattr(StrataQueryBuilder, "_arrow_ready", lambda self: False)
-            answers.append(_walk(builder))
-            monkeypatch.undo()
-        assert answers[0] == answers[1]
-        assert answers[0][0] == len(answers[0][2]) == len(answers[0][3])
+        builder = StrataQueryBuilder(db, config)
+        builder.set_filters(case["filters"]).set_sort(case["sorts"])
+        if case.get("search"):
+            builder.set_search(case["search"], ["name", "mw"])
+        if case.get("scope"):
+            builder.set_external_clause("scope", case["scope"])
+        expected = _expected(mols, case)
+        assert _walk(builder) == (len(expected), expected, expected, expected)
     finally:
         ProjectStore.clear_cached_stores()
 
@@ -95,7 +106,6 @@ def _rows(db, config, filters=None):
     builder = StrataQueryBuilder(db, config)
     if filters is not None:
         builder.set_filters(filters)
-    assert builder._arrow_ready()
     rows, more = builder.fetch_window_at(0)
     assert not more and builder.count() == len(rows)
     return rows
@@ -178,7 +188,7 @@ def test_scopes_that_look_tables_up(tmp_path):
         config = TableConfig(model_class=MoleculeRecord, page_size=10, columns=[ColumnDef("name")])
 
         def names(expr):
-            builder = StrataQueryBuilder(db, config).set_external_clause("x", StrataScope("1 = 0", expr=expr))
+            builder = StrataQueryBuilder(db, config).set_external_clause("x", StrataScope(expr))
             return [r["name"] for r in builder.fetch_window_at(0)[0]]
 
         assert names(scope_expr(MoleculeScope(source_set_id=ref.id), set_lookup=True)) == ["m1", "m4"]

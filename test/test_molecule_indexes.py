@@ -330,6 +330,7 @@ def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, m
     from amdockvs.molecules import scope_ids
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.project.strata_query import StrataScope
+    from ms_flow.table import lit
     from amdockvs.ui.catalog.common import batch_columns
     from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
     from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
@@ -342,7 +343,7 @@ def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, m
             store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
 
         def sql_path(*_args, **_kwargs):
-            raise AssertionError("fell back to DuckDB")
+            raise AssertionError("fell back to the table plan")
 
         for name in ("count", "fetch_window_at", "fetch_window_after"):
             monkeypatch.setattr(StrataQueryBuilder, name, sql_path)
@@ -355,7 +356,7 @@ def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, m
             FilterSpec("excluded", FilterOperator.EQ, False),
             FilterSpec("molecule_type", FilterOperator.EQ, "small_molecule"),
         ])
-        builder.set_external_clause("prep", StrataScope("1 = 1", not_in_all=("a", "b")))
+        builder.set_external_clause("prep", StrataScope(lit(True), not_in_all=("a", "b")))
         assert builder.count() == 2045  # out: what both specs select (6, 7, 2000)
         page, more = builder.fetch_window_at(0)
         assert more and [row["id"] for row in page] == [*range(1, 6), *range(8, 23)]

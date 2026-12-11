@@ -1,5 +1,5 @@
-"""``ms_components.ms_table.QueryBuilder`` over Strata. A query whose columns, filters and scopes all
-have a table-expression form (``ms_flow.table.Expr``) reads Arrow; any SQL piece sends it to DuckDB.
+"""``ms_components.ms_table.QueryBuilder`` over Strata: columns, filters, scopes and order are table
+expressions (``ms_flow.table.Expr``) read over Arrow.
 
 It lives in ``ui/`` because it speaks ``ms_table`` (Qt); ``project.strata_query`` stays Qt-free.
 """
@@ -14,19 +14,13 @@ from ms_flow.core.data.idset import IdSet
 from ms_flow.table import Expr, all_of, any_of, col, lit
 
 from amdockvs.project import table_reads
-from amdockvs.project.strata_query import StrataExpr, StrataScope, _hydrate_dto, _pk_name_for
+from amdockvs.project.strata_query import _hydrate_dto, _pk_name_for
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _quote_ident(name: str) -> str:
-    if not _SAFE_IDENT_RE.match(name):
-        raise ValueError(f"Invalid SQL identifier: {name!r}")
-    return f'"{name}"'
-
-
 class StrataQueryBuilder:
-    """Drop-in ``QueryBuilder`` implementation backed by DuckDB over Strata Arrow tables."""
+    """Drop-in ``QueryBuilder`` implementation over Strata Arrow tables."""
 
     _SPEC_OPS = {
         FilterOperator.EQ: "",
@@ -154,141 +148,10 @@ class StrataQueryBuilder:
             combined.extend(flts)
         return combined
 
-    # ── SQL construction ───────────────────────────────────────────────────
+    # ── Plan construction ──────────────────────────────────────────────────
 
     def _expr_columns(self) -> list[ColumnDef]:
-        return [c for c in self._config.columns if c.expr is not None]
-
-    def _resolve_expr(self, field_path: str) -> tuple[str, tuple[Any, ...], tuple[str, ...]] | None:
-        col_def = self._config.column_by_field(field_path)
-        if col_def is not None and col_def.expr is not None:
-            if isinstance(col_def.expr, StrataExpr):
-                return col_def.expr.sql, col_def.expr.params, col_def.expr.tables
-            if isinstance(col_def.expr, str):
-                return col_def.expr, (), ()
-        if "." in field_path:
-            return None
-        if not _SAFE_IDENT_RE.match(field_path):
-            return None
-        return f"main.{_quote_ident(field_path)}", (), ()
-
-    def _build_filter_sql(self, f: FilterSpec) -> tuple[str, list[Any], list[str]] | None:
-        resolved = self._resolve_expr(f.field)
-        if resolved is None:
-            return None
-        expr_sql, expr_params, expr_tables = resolved
-        params = list(expr_params)
-        tables = list(expr_tables)
-        op = f.op
-        v = f.value
-
-        if op == FilterOperator.EQ:
-            return f"({expr_sql}) = ?", [*params, v], tables
-        if op == FilterOperator.NEQ:
-            return f"({expr_sql}) != ?", [*params, v], tables
-        if op == FilterOperator.LT:
-            return f"({expr_sql}) < ?", [*params, v], tables
-        if op == FilterOperator.LTE:
-            return f"({expr_sql}) <= ?", [*params, v], tables
-        if op == FilterOperator.GT:
-            return f"({expr_sql}) > ?", [*params, v], tables
-        if op == FilterOperator.GTE:
-            return f"({expr_sql}) >= ?", [*params, v], tables
-        if op == FilterOperator.LIKE:
-            return f"CAST(({expr_sql}) AS VARCHAR) LIKE ?", [*params, str(v)], tables
-        if op == FilterOperator.ILIKE:
-            return f"LOWER(CAST(({expr_sql}) AS VARCHAR)) LIKE LOWER(?)", [*params, str(v)], tables
-        if op == FilterOperator.IN:
-            if isinstance(v, StrataExpr):
-                return f"({expr_sql}) IN ({v.sql})", [*params, *v.params], [*tables, *v.tables]
-            vals = list(v or ())
-            if not vals:
-                return "1 = 0", [], tables
-            ph = ", ".join("?" for _ in vals)
-            return f"({expr_sql}) IN ({ph})", [*params, *vals], tables
-        if op == FilterOperator.NOT_IN:
-            if isinstance(v, StrataExpr):
-                return f"({expr_sql}) NOT IN ({v.sql})", [*params, *v.params], [*tables, *v.tables]
-            vals = list(v or ())
-            if not vals:
-                return "1 = 1", [], tables
-            ph = ", ".join("?" for _ in vals)
-            return f"({expr_sql}) NOT IN ({ph})", [*params, *vals], tables
-        if op == FilterOperator.IS_NULL:
-            return f"({expr_sql}) IS NULL", params, tables
-        if op == FilterOperator.NOT_NULL:
-            return f"({expr_sql}) IS NOT NULL", params, tables
-        return None
-
-    def _build_where(self) -> tuple[str, list[Any], list[str]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        tables: list[str] = [self._table_name]
-
-        for f in self._all_filters():
-            built = self._build_filter_sql(f)
-            if built is not None:
-                c_sql, c_params, c_tables = built
-                clauses.append(c_sql)
-                params.extend(c_params)
-                tables.extend(c_tables)
-
-        for ext in self._external_clauses.values():
-            if isinstance(ext, StrataScope):
-                clauses.append(f"({ext.sql})")
-                params.extend(ext.params)
-                tables.extend(ext.tables)
-            elif isinstance(ext, str) and ext.strip():
-                clauses.append(f"({ext})")
-
-        if self._search_text and self._search_fields:
-            pattern = f"%{self._search_text}%"
-            or_parts: list[str] = []
-            for sf in self._search_fields:
-                resolved = self._resolve_expr(sf)
-                if resolved is not None:
-                    expr_sql, expr_params, expr_tables = resolved
-                    or_parts.append(f"LOWER(CAST(({expr_sql}) AS VARCHAR)) LIKE LOWER(?)")
-                    params.extend(expr_params)
-                    params.append(pattern)
-                    tables.extend(expr_tables)
-            if or_parts:
-                clauses.append("(" + " OR ".join(or_parts) + ")")
-
-        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        return where_sql, params, tables
-
-    def _build_order(self) -> tuple[str, list[Any], list[str]]:
-        parts: list[str] = []
-        params: list[Any] = []
-        tables: list[str] = []
-        for s in self._sorts:
-            resolved = self._resolve_expr(s.field)
-            if resolved is not None:
-                expr_sql, expr_params, expr_tables = resolved
-                direction = "DESC NULLS LAST" if s.descending else "ASC NULLS FIRST"
-                parts.append(f"({expr_sql}) {direction}")
-                params.extend(expr_params)
-                tables.extend(expr_tables)
-        if self._pk_name:
-            parts.append(f"main.{_quote_ident(self._pk_name)} ASC")
-        order_sql = (" ORDER BY " + ", ".join(parts)) if parts else ""
-        return order_sql, params, tables
-
-    def _build_select(self) -> tuple[str, list[Any], list[str], list[ColumnDef]]:
-        expr_cols = self._expr_columns()
-        select_parts = ["main.*"]
-        params: list[Any] = []
-        tables: list[str] = [self._table_name]
-        for idx, col in enumerate(expr_cols):
-            alias = f"__expr_{idx}__"
-            if isinstance(col.expr, StrataExpr):
-                select_parts.append(f"({col.expr.sql}) AS {_quote_ident(alias)}")
-                params.extend(col.expr.params)
-                tables.extend(col.expr.tables)
-            elif isinstance(col.expr, str):
-                select_parts.append(f"({col.expr}) AS {_quote_ident(alias)}")
-        return ", ".join(select_parts), params, tables, expr_cols
+        return [c for c in self._config.columns if isinstance(c.expr, Expr)]
 
     def _row_to_dict(
         self,
@@ -298,8 +161,8 @@ class StrataQueryBuilder:
         expr_values: dict[str, Any] = {}
         if isinstance(row, Mapping):
             raw_dict = dict(row)
-            for idx, col in enumerate(expr_cols or ()):
-                expr_values[col.display_key] = raw_dict.pop(f"__expr_{idx}__", None)
+            for idx, column in enumerate(expr_cols or ()):
+                expr_values[column.display_key] = raw_dict.pop(f"__expr_{idx}__", None)
             main_obj = _hydrate_dto(self._config.model_class, raw_dict)
         else:
             raw_dict = {}
@@ -328,7 +191,7 @@ class StrataQueryBuilder:
         data["__cursor_values__"] = cursor_values
         return data
 
-    # ── Arrow plan: the same query as table expressions, no DuckDB ─────────
+    # ── Arrow plan: the query as table expressions ─────────────────────────
 
     def _arrow_expr(self, field_path: str) -> Expr | None:
         col_def = self._config.column_by_field(field_path)
@@ -337,15 +200,6 @@ class StrataQueryBuilder:
         if "." in field_path or not _SAFE_IDENT_RE.match(field_path):
             return None
         return col(field_path)
-
-    def _arrow_ready(self) -> bool:
-        """Whether every piece of this query has a table-expression form (else SQL answers)."""
-        if any(c.expr is not None and not isinstance(c.expr, Expr) for c in self._config.columns):
-            return False
-        if any(isinstance(f.value, StrataExpr) for f in self._all_filters()):
-            return False
-        return all(isinstance(c, Expr) or (isinstance(c, StrataScope) and c.expr is not None)
-                   for c in self._external_clauses.values())
 
     def _arrow_filter(self, f: FilterSpec) -> Expr | None:
         e = self._arrow_expr(f.field)
@@ -384,7 +238,7 @@ class StrataQueryBuilder:
         return order + ([(col(self._pk_name), "ascending")] if self._pk_name else [])
 
     def _arrow_after(self, cursor) -> Expr | None:
-        """The rows after ``cursor`` in this order: `_keyset_sql` as an expression."""
+        """The rows after ``cursor`` in this order (keyset paging)."""
         if cursor is None or not self._pk_name:
             return None
         sort_val, pk_val = cursor
@@ -409,45 +263,20 @@ class StrataQueryBuilder:
 
     # ── Execution API (matches ms_components QueryBuilder) ─────────────────
 
-    def _scope(self) -> tuple:
-        """The role / usage / type equalities of a molecule table: P2 loads only those molecules
-        when they are few (Results' receptors among millions of ligands)."""
-        from amdockvs.project.molecule_pages import PAGE_FILTER_FIELDS
-
-        if self._table_name != "amd_molecules":
-            return ()
-        return tuple(sorted(
-            (f.field, f.value) for f in self._all_filters()
-            if f.field in PAGE_FILTER_FIELDS and f.op == FilterOperator.EQ
-            and isinstance(f.value, (bool, int, str))
-            and getattr(self._config.column_by_field(f.field), "expr", None) is None
-        ))
-
     def _db_open(self) -> bool:
         return self._db is not None and getattr(self._db, "engine", None) is not None
 
     def count(self) -> int:
         if not self._db_open():
             return 0
-        if self._arrow_ready():
-            return int(table_reads.read(self._db, table_reads.plan_count, self._table_name, self._arrow_where()))
-        where_sql, params, tables = self._build_where()
-        sql = f"SELECT COUNT(*) FROM {self._table_name} AS main{where_sql}"
-        return int(table_reads.read(self._db, table_reads.sql_scalar, sql, params, tables, 0, self._scope()) or 0)
+        return int(table_reads.read(self._db, table_reads.plan_count, self._table_name, self._arrow_where()))
 
     def all_ids(self) -> list[int]:
         if not self._pk_name or not self._db_open():
             return []
-        if self._arrow_ready():
-            ids = table_reads.read(self._db, table_reads.plan_ids, self._table_name, dict(
-                where=self._arrow_where(), order=self._arrow_order(), pk=self._pk_name))
-            return [int(i) for i in ids if i is not None]
-        where_sql, w_params, w_tables = self._build_where()
-        order_sql, o_params, o_tables = self._build_order()
-        sql = f"SELECT main.{_quote_ident(self._pk_name)} AS _pk FROM {self._table_name} AS main{where_sql}{order_sql}"
-        rows = table_reads.read(self._db, table_reads.sql_rows, sql, [*w_params, *o_params], [*w_tables, *o_tables],
-                                 self._scope())
-        return [int(r["_pk"]) for r in rows if r.get("_pk") is not None]
+        ids = table_reads.read(self._db, table_reads.plan_ids, self._table_name, dict(
+            where=self._arrow_where(), order=self._arrow_order(), pk=self._pk_name))
+        return [int(i) for i in ids if i is not None]
 
     def cursor_of(self, row_dict: dict) -> tuple[Any, Any]:
         raw = row_dict.get("__raw__")
@@ -461,56 +290,12 @@ class StrataQueryBuilder:
         sort_val = cvals.get(key, row_dict.get(key))
         return (sort_val, pk_val)
 
-    def _keyset_sql(self, cursor: tuple[Any, Any] | None) -> tuple[str, list[Any], list[str]] | None:
-        if cursor is None or not self._pk_name:
-            return None
-        sort_val, pk_val = cursor
-        pk_expr = f"main.{_quote_ident(self._pk_name)}"
-        if not self._sorts:
-            return f"({pk_expr} > ?)", [pk_val], []
-        sort = self._sorts[0]
-        resolved = self._resolve_expr(sort.field)
-        if resolved is None:
-            return f"({pk_expr} > ?)", [pk_val], []
-        attr_sql, attr_params, attr_tables = resolved
-        if sort_val is None:
-            if not sort.descending:
-                sql = f"(({attr_sql}) IS NOT NULL OR (({attr_sql}) IS NULL AND {pk_expr} > ?))"
-                return sql, [*attr_params, *attr_params, pk_val], list(attr_tables)
-            sql = f"(({attr_sql}) IS NULL AND {pk_expr} > ?)"
-            return sql, [*attr_params, pk_val], list(attr_tables)
-        if sort.descending:
-            sql = (
-                f"(({attr_sql}) < ? OR (({attr_sql}) = ? AND {pk_expr} > ?) OR ({attr_sql}) IS NULL)"
-            )
-            return sql, [*attr_params, sort_val, *attr_params, sort_val, pk_val, *attr_params], list(attr_tables)
-        sql = f"(({attr_sql}) > ? OR (({attr_sql}) = ? AND {pk_expr} > ?))"
-        return sql, [*attr_params, sort_val, *attr_params, sort_val, pk_val], list(attr_tables)
-
     def fetch_window_after(self, cursor: tuple[Any, Any] | None) -> tuple[list[dict], bool]:
         if not self._db_open():
             return [], False
-        if self._arrow_ready():
-            raw_rows = self._arrow_rows(limit=self._page_size + 1, after=cursor)
-            out = [self._row_to_dict(r, self._expr_columns()) for r in raw_rows[: self._page_size]]
-            return out, len(raw_rows) > self._page_size
-        select_sql, s_params, s_tables, expr_cols = self._build_select()
-        where_sql, w_params, w_tables = self._build_where()
-        ks = self._keyset_sql(cursor)
-        ks_params: list[Any] = []
-        ks_tables: list[str] = []
-        if ks is not None:
-            ks_sql, ks_params, ks_tables = ks
-            where_sql = f"{where_sql} AND {ks_sql}" if where_sql else f" WHERE {ks_sql}"
-        order_sql, o_params, o_tables = self._build_order()
-        limit = self._page_size + 1
-        sql = f"SELECT {select_sql} FROM {self._table_name} AS main{where_sql}{order_sql} LIMIT ?"
-        all_params = [*s_params, *w_params, *ks_params, *o_params, limit]
-        all_tables = [*s_tables, *w_tables, *ks_tables, *o_tables]
-        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables, self._scope())
-        has_more = len(raw_rows) > self._page_size
-        out = [self._row_to_dict(r, expr_cols) for r in raw_rows[: self._page_size]]
-        return out, has_more
+        raw_rows = self._arrow_rows(limit=self._page_size + 1, after=cursor)
+        out = [self._row_to_dict(r, self._expr_columns()) for r in raw_rows[: self._page_size]]
+        return out, len(raw_rows) > self._page_size
 
     def fetch_after(self, cursor: tuple[Any, Any] | None) -> list[dict]:
         rows, _ = self.fetch_window_after(cursor)
@@ -524,23 +309,9 @@ class StrataQueryBuilder:
     ) -> tuple[list[dict], bool]:
         if not self._db_open():
             return [], False
-        if self._arrow_ready():
-            raw_rows = self._arrow_rows(offset=max(0, int(page_index)) * self._page_size,
-                                        limit=self._page_size + 1)
-            out = [self._row_to_dict(r, self._expr_columns()) for r in raw_rows[: self._page_size]]
-            return out, len(raw_rows) > self._page_size
-        select_sql, s_params, s_tables, expr_cols = self._build_select()
-        where_sql, w_params, w_tables = self._build_where()
-        order_sql, o_params, o_tables = self._build_order()
-        offset = max(0, int(page_index)) * self._page_size
-        limit = self._page_size + 1
-        sql = f"SELECT {select_sql} FROM {self._table_name} AS main{where_sql}{order_sql} LIMIT ? OFFSET ?"
-        all_params = [*s_params, *w_params, *o_params, limit, offset]
-        all_tables = [*s_tables, *w_tables, *o_tables]
-        raw_rows = table_reads.read(self._db, table_reads.sql_rows, sql, all_params, all_tables, self._scope())
-        has_more = len(raw_rows) > self._page_size
-        out = [self._row_to_dict(r, expr_cols) for r in raw_rows[: self._page_size]]
-        return out, has_more
+        raw_rows = self._arrow_rows(offset=max(0, int(page_index)) * self._page_size, limit=self._page_size + 1)
+        out = [self._row_to_dict(r, self._expr_columns()) for r in raw_rows[: self._page_size]]
+        return out, len(raw_rows) > self._page_size
 
     def fetch(self) -> tuple[list[dict], int]:
         total = self.count()

@@ -178,7 +178,7 @@ def molecule_2d_preview_tooltip(row_data: dict) -> str:
 
 
 class StrataSmartTableView(SmartTableView):
-    """SmartTableView that routes Strata DTO tables to DuckDB-over-Arrow (StrataQueryBuilder)
+    """SmartTableView that routes Strata DTO tables to table plans over Arrow (StrataQueryBuilder)
     and real SQLite catalog/control tables to ms_components' SQLAlchemy QueryBuilder."""
 
     def _make_builder(self, db, config: TableConfig):

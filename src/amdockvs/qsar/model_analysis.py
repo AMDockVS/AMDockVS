@@ -62,16 +62,12 @@ def member_columns(model_id: int, subset: str) -> dict[str, Expr]:
 def member_scope(model_id: int, subset: str) -> StrataScope:
     """The molecules of one model in ``subset`` (see ``ModelAnalysisMixin.model_members``)."""
     mid = int(model_id)
-    members = "main.id IN (SELECT qm.molecule_id FROM amd_qsar_model_members qm WHERE qm.model_id = ?"
-    tables = (TABLE_QSAR_MODEL_MEMBERS,)
     role = _member(mid, "role")
     if subset in {"train", "test"}:
-        return StrataScope(f"{members} AND qm.role = ?)", (mid, str(subset)), tables,
-                           expr=coalesce(role == str(subset), False))
+        return StrataScope(coalesce(role == str(subset), False))
     if subset == "cv":
-        return StrataScope(f"{members} AND qm.role = 'train' AND qm.oof_predicted IS NOT NULL)", (mid,), tables,
-                           expr=coalesce((role == "train") & _member(mid, "oof_predicted").is_valid(), False))
-    return StrataScope(f"{members})", (mid,), tables, expr=_member(mid, "molecule_id").is_valid())
+        return StrataScope(coalesce((role == "train") & _member(mid, "oof_predicted").is_valid(), False))
+    return StrataScope(_member(mid, "molecule_id").is_valid())
 
 
 class ModelAnalysisMixin:

@@ -1,7 +1,7 @@
 """What the UI's tables read of the project, read where ms_flow's engine runs.
 
-A table builds its SQL here (P1) and hydrates the rows it gets back; the reading itself (DuckDB
-over Arrow, the molecule page index, payload locations) is a `runtime.read`: in the engine's
+A table builds its plan here (P1) and hydrates the rows it gets back; the reading itself (table
+expressions over Arrow, the molecule page index, payload locations) is a `runtime.read`: in the engine's
 process it holds that process's GIL, not the GUI thread's. The page indexes stay there, in
 `_indexes`; only pages and counts cross the pipe.
 """
@@ -25,32 +25,6 @@ def read(db, fn, /, *args):
     if reader is None:
         return fn(SimpleNamespace(project_db=db), *args)
     return reader(fn, *args)
-
-
-# A scope this small loads only its molecules into DuckDB (the receptors: a few rows of millions).
-SCOPED_ROWS = 100_000
-
-
-def _scoped_ids(project, scope):
-    """The ids of `scope` (page fields: role, usage, type) when few enough to load only them, else
-    None (the query reads the whole library). The SQL still filters them: this only narrows."""
-    if not scope or (index := _index(project, scope, (), None)) is None or index.total > SCOPED_ROWS:
-        return None
-    return set(index.ids().ids().tolist())
-
-
-def sql_scalar(workspace, sql, params, tables, default=0, scope=()):
-    from amdockvs.project.strata_query import strata_query_scalar
-
-    return strata_query_scalar(workspace.project_db, sql, params, tables=tables, default=default,
-                               molecule_ids=_scoped_ids(workspace.project_db, scope))
-
-
-def sql_rows(workspace, sql, params, tables, scope=()):
-    from amdockvs.project.strata_query import strata_query_rows
-
-    return strata_query_rows(workspace.project_db, sql, params, tables=tables,
-                             molecule_ids=_scoped_ids(workspace.project_db, scope))
 
 
 def plan_rows(workspace, table, plan):

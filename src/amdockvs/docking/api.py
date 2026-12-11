@@ -86,7 +86,7 @@ from amdockvs.chemistry.structures import structure_file
 from amdockvs.io.formats import as_pdb
 from amdockvs.molecules.api import ensure_molecule_set_ref
 from amdockvs.models import MoleculeRecord
-from amdockvs.models.docking import box_error, defined_box_sql
+from amdockvs.models.docking import box_error
 from amdockvs.project.sets import ComplexSetRef, MoleculeSetRef, prepared_molecules_spec
 from amdockvs.project.strata_query import StrataScope, strata_ids
 from amdockvs.project.strata_store import (
@@ -239,33 +239,14 @@ class DockingAPI:
             return None  # a family nothing is ready for leaves every row in: no anti-join to run
         if not normalized_engines:
             return None
-        if role == "receptor":
-            parts = [
-                "id NOT IN (SELECT receptor_molecule_id FROM amd_receptor_preps "
-                "WHERE family = ? AND rigid_payload_id IS NOT NULL AND binding_site_id = 0)"
-                for _ in normalized_engines
-            ]
-        else:
-            parts = [
-                "id NOT IN (SELECT molecule_id FROM amd_ligand_preps "
-                "WHERE family = ? AND prepared)"
-                for _ in normalized_engines
-            ]
-        sql = parts[0] if len(parts) == 1 else " OR ".join(f"({p})" for p in parts)
-        return StrataScope(sql=sql, params=normalized_engines, not_in_all=prepared,
-                           expr=unprepared_expr(role, normalized_engines))
+        return StrataScope(unprepared_expr(role, normalized_engines), not_in_all=prepared)
 
     def receptor_setup_clause(self, *, engines: list[str] | tuple[str, ...]):
         """SmartTable clause for receptors needing preparation or an active search box."""
         unprepared = self.unprepared_molecules_clause(role_type="receptor", engines=engines)
         if unprepared is None:
             return None
-        no_box = (
-            "id NOT IN (SELECT bs.molecule_id FROM amd_binding_sites AS bs "
-            f"WHERE bs.is_active = TRUE AND {defined_box_sql('bs')})"
-        )
-        return StrataScope(sql=f"({unprepared.sql}) OR ({no_box})", params=unprepared.params,
-                           expr=unprepared.expr | unboxed_expr())
+        return StrataScope(unprepared.expr | unboxed_expr())
 
     def delete_results(self, result_ids: list[int] | tuple[int, ...], *, with_siblings: bool = False) -> int:
         """Delete results, their interactions and files. `with_siblings`: every pose of the same

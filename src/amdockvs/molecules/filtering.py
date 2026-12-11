@@ -3,8 +3,7 @@
 Filter rules and the MoleculeScope compile to ``ms_flow.table`` expressions, evaluated batch by batch
 with Arrow kernels: a rule whose properties are unknown gives null, and ``false AND null`` is false,
 so one failed rule decides even when others cannot be evaluated. Mutations write back through
-``StrataMoleculeStore``. ``scope_conditions`` (SQL) stays for the table views until they read through
-ms_flow too.
+``StrataMoleculeStore``.
 """
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ from amdockvs.chemistry.filtering import (
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models.molecules import MoleculeRecord
 from amdockvs.project import molecule_marks
-from amdockvs.project.strata_query import StrataScope, derived
+from amdockvs.project.strata_query import derived
 from amdockvs.molecules.scopes import MoleculeScope
 
 _NUMERIC_OPS = {OP.LT: operator.lt, OP.LTE: operator.le, OP.GT: operator.gt, OP.GTE: operator.ge, OP.EQ: operator.eq}
@@ -126,59 +125,6 @@ def scope_expr(scope, *, exclusion_reason_prefix: str = "", set_lookup: bool = F
     if prefix := str(exclusion_reason_prefix or "").strip():
         conds.append(col("exclusion_reason").starts_with(prefix))
     return all_of(conds)
-
-
-def scope_conditions(scope, *, exclusion_reason_prefix: str = "") -> list[StrataScope]:
-    """Translate MoleculeScope into ``StrataScope`` conditions over ``amd_molecules AS main``."""
-    conds: list[StrataScope] = []
-    set_id = getattr(scope, "source_set_id", None)
-    if set_id is not None:
-        conds.append(
-            StrataScope(
-                "main.id IN (SELECT molecule_id FROM amd_molecule_set_members WHERE set_id = ?)",
-                (int(set_id),),
-                ("amd_molecule_set_members",),
-            )
-        )
-    for key, value in dict(getattr(scope, "filters", None) or {}).items():
-        field, _, op = str(key).partition("__")
-        op = op or "eq"
-        if field not in _ALLOWED_FIELDS:
-            raise ValueError(f"Strata filter can't translate scope key '{key}'.")
-        col_sql = f'main."{field}"'
-        if op == "eq":
-            conds.append(StrataScope(f"{col_sql} = ?", (value,)))
-        elif op == "ne":
-            conds.append(StrataScope(f"{col_sql} != ?", (value,)))
-        elif op == "gt":
-            conds.append(StrataScope(f"{col_sql} > ?", (value,)))
-        elif op == "gte":
-            conds.append(StrataScope(f"{col_sql} >= ?", (value,)))
-        elif op == "lt":
-            conds.append(StrataScope(f"{col_sql} < ?", (value,)))
-        elif op == "lte":
-            conds.append(StrataScope(f"{col_sql} <= ?", (value,)))
-        elif op == "in":
-            vals = list(value or ())
-            if not vals:
-                conds.append(StrataScope("1 = 0"))
-            else:
-                ph = ", ".join("?" for _ in vals)
-                conds.append(StrataScope(f"{col_sql} IN ({ph})", tuple(vals)))
-        elif op == "not_in":
-            vals = list(value or ())
-            if vals:
-                ph = ", ".join("?" for _ in vals)
-                conds.append(StrataScope(f"{col_sql} NOT IN ({ph})", tuple(vals)))
-        elif op == "is_null":
-            conds.append(StrataScope(f"{col_sql} IS NULL" if value else f"{col_sql} IS NOT NULL"))
-        elif op == "is_not_null":
-            conds.append(StrataScope(f"{col_sql} IS NOT NULL" if value else f"{col_sql} IS NULL"))
-        else:
-            raise ValueError(f"Strata filter can't translate scope key '{key}'.")
-    if prefix := str(exclusion_reason_prefix or "").strip():
-        conds.append(StrataScope("main.exclusion_reason LIKE ?", (f"{prefix}%",)))
-    return conds
 
 
 def known_column(field: str) -> str:

@@ -111,12 +111,12 @@ class _CatalogQuery(StrataQueryBuilder):
         return rows
 
     def _native_key(self):
-        """(filters, drops, token) of the page index that answers this query, or None: SQL does."""
+        """(filters, drops, token) of the page index that answers this query, or None: the table plan does."""
         if not self._db_open() or self._search_text:
             return None
         clauses = tuple(self._external_clauses.values())
         if not all(isinstance(clause, StrataScope) and clause.not_in_all for clause in clauses):
-            return None  # only clauses with a bitset form skip DuckDB
+            return None  # only clauses with a bitset form skip the table plan
         if any(sort.field != "id" or sort.descending for sort in self._sorts):
             return None
         filters = {}
@@ -128,7 +128,7 @@ class _CatalogQuery(StrataQueryBuilder):
                 filters[item.field] = item.value
                 continue
             # Any other plain column: a bitset where the reads run (QuerySpec syntax).
-            # ponytail: LIKE/ILIKE stay SQL; a case-folded substring op in scope_ids if name search lags.
+            # ponytail: LIKE/ILIKE stay on the table plan; a case-folded substring op in scope_ids if name search lags.
             suffix = self._SPEC_OPS.get(item.op)
             column = self._config.column_by_field(item.field)
             key = f"{item.field}{suffix}"
@@ -137,7 +137,7 @@ class _CatalogQuery(StrataQueryBuilder):
             value = tuple(item.value) if isinstance(item.value, (list, tuple, set, frozenset)) else item.value
             if not all(v is None or isinstance(v, (bool, int, float, str))
                        for v in (value if isinstance(value, tuple) else (value,))):
-                return None  # a subquery, an expression: SQL
+                return None  # a subquery, an expression: the table plan
             filters[key] = value
         if any(col.field not in {"source", "format"} or repr(col.expr) != repr(batch_field(MoleculeRecord, col.field))
                for col in self._expr_columns()):

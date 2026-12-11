@@ -101,7 +101,7 @@ def test_scope_counts_from_bitsets_match_sql(tmp_path):
         ProjectStore.clear_cached_stores()
 
 
-def test_relation_subqueries_read_as_bitsets_match_duckdb(tmp_path, monkeypatch):
+def test_relation_subqueries_read_as_bitsets_match_the_spec_engine(tmp_path, monkeypatch):
     from ms_flow.query import QuerySpec
 
     from amdockvs.docking.repository import docked_ligands_spec
@@ -109,7 +109,7 @@ def test_relation_subqueries_read_as_bitsets_match_duckdb(tmp_path, monkeypatch)
     from amdockvs.models.docking import defined_box_filters
     from amdockvs.molecules import scope_ids
     from amdockvs.project.sets import prepared_molecules_spec
-    from amdockvs.project.strata_query import strata_query_table
+    from amdockvs.project.strata_query import _spec_table
 
     db = ProjectStore.open_at(tmp_path / "project.db")
     try:
@@ -138,20 +138,8 @@ def test_relation_subqueries_read_as_bitsets_match_duckdb(tmp_path, monkeypatch)
                                                                              filters={"engine": "gnina"})}),
         ]
         for spec in specs:
-            sql, params = spec.compile()
-            expected = sorted(strata_query_table(db, sql, params).column(0).drop_null().to_pylist())
+            expected = sorted(_spec_table(db, spec).column(0).drop_null().to_pylist())  # the general engine
             assert sorted(scope_ids.relation_values(db, spec).drop_null().to_pylist()) == expected, spec
         assert sorted(scope_ids.relation_values(db, specs[4]).to_pylist()) == [10, 12, 13]
-        # A JOIN reads only the molecules the other table references, with the same rows.
-        from amdockvs.project import strata_query
-
-        join = "SELECT a.molecule_id, m.name FROM amd_ligand_activities a LEFT JOIN amd_molecules m ON m.id = a.molecule_id"
-        reached = []
-        real = strata_query._joined_molecule_ids
-        monkeypatch.setattr(strata_query, "_joined_molecule_ids",
-                            lambda sql, loaded: reached.append(real(sql, loaded)) or reached[-1])
-        assert sorted(tuple(r.values()) for r in strata_query.strata_query_rows(db, join)) == [(3, "m3"), (4, "m4")]
-        assert reached == [{3, 4}]
-        assert real("SELECT id FROM amd_molecules m JOIN amd_ligand_activities a ON a.molecule_id = m.id", [object()]) is None
     finally:
         ProjectStore.clear_cached_stores()

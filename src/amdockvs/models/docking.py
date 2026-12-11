@@ -70,11 +70,6 @@ def defined_box_clauses(model=None) -> list:
     return [_COMPARE[op][0](getattr(model, column), value) for column, op, value in DEFINED_BOX]
 
 
-def defined_box_sql(alias: str) -> str:
-    """`DEFINED_BOX` as an SQL condition on the binding-sites table under `alias`."""
-    return " AND ".join(f"{alias}.{column} {_COMPARE[op][1]} {value!r}" for column, op, value in DEFINED_BOX)
-
-
 class BindingSite(SQLModel):
     """Binding site / docking grid DTO backed by Strata ``binding_sites`` DeltaCollection."""
 

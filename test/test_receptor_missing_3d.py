@@ -177,7 +177,7 @@ def test_escape_keeps_the_existing_skip_path_for_an_all_sequence_scope(receptor_
 @pytest.mark.parametrize("box_state", ["missing", "inactive", "undefined", "active"])
 def test_prepared_receptors_stay_selectable_until_their_box_is_ready(receptor_studio, box_state):
     from amdockvs.models import ReceptorPrep
-    from amdockvs.project.strata_query import strata_query_rows
+    from amdockvs.project.strata_query import plan_rows
     from amdockvs.project.strata_store import BindingSiteStore, StrataMoleculeStore
     from strata_seed import strata_add
 
@@ -204,13 +204,7 @@ def test_prepared_receptors_stay_selectable_until_their_box_is_ready(receptor_st
         bs_store.upsert([site.model_dump(mode="python")])
     clause = scene.studio._unprepared_clause("receptor")
     assert clause is not None
-    rows = strata_query_rows(
-        store,
-        f"SELECT main.id FROM amd_molecules AS main WHERE {clause.sql}",
-        clause.params,
-        tables=clause.tables,
-    )
-    shown = [int(r["id"]) for r in rows]
+    shown = plan_rows(store, "amd_molecules", where=clause.expr, pk="id", ids_only=True)
     assert (scene.ids[0] in shown) == (box_state != "active")
     assert scene.ids[1] in shown  # an unprepared row remains visible
 

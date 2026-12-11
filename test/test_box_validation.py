@@ -9,7 +9,7 @@ from amdockvs.docking.api import DockingAPI
 from amdockvs.docking.repository import _augment_molecule_rows, persist_receptor_grid
 from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.models.docking import box_error
-from amdockvs.project.strata_query import strata_query_rows, strata_rows
+from amdockvs.project.strata_query import strata_rows
 from amdockvs.project.strata_store import BindingSiteStore
 from strata_seed import strata_add
 
@@ -96,10 +96,13 @@ def test_the_database_and_the_model_agree_on_what_a_box_is(tmp_path, center, siz
     """PR #115 review: `is_defined` refused a legacy (-10, 22, 22) box while `has_search_box`,
     the receptor setup filter and the receptor status still counted it, so the preparation
     preflight never offered to repair it."""
-    from amdockvs.models.docking import defined_box_sql
+    from ms_flow.query import filters_expr
+
+    from amdockvs.models.docking import defined_box_filters
     from amdockvs.molecules.api import _molecule_spec
-    from amdockvs.molecules.repository import _RECEPTOR_STATUS_SQL
+    from amdockvs.molecules.repository import _molecules, _receptor_status
     from amdockvs.molecules.scopes import MoleculeScope
+    from amdockvs.project.strata_query import plan_rows
 
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
@@ -111,16 +114,14 @@ def test_the_database_and_the_model_agree_on_what_a_box_is(tmp_path, center, siz
         )
         [site] = BindingSiteStore(store).list_records()
         defined = site.is_defined
-        by_sql = [
-            row["id"]
-            for row in strata_query_rows(store, f"SELECT id FROM amd_binding_sites b WHERE {defined_box_sql('b')}")
-        ] == [site.id]
+        by_sql = plan_rows(store, "amd_binding_sites", where=filters_expr(defined_box_filters()),
+                           pk="id", ids_only=True) == [site.id]
 
         def receptors(has_box: bool) -> list[int]:
             scope = MoleculeScope(filters={"is_receptor": True, "has_search_box": has_box})
             return [row["id"] for row in strata_rows(store, _molecule_spec(scope))]
 
-        status = strata_query_rows(store, f"SELECT {_RECEPTOR_STATUS_SQL} AS status FROM amd_molecules m")[0]["status"]
+        status = _receptor_status(store, _molecules(store, "is_receptor"))[0].as_py()
         assert defined is (box_error(center, size) is None)
         assert by_sql is defined
         assert receptors(True) == ([1] if defined else []) and receptors(False) == ([] if defined else [1])

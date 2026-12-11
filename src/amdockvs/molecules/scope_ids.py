@@ -1,4 +1,4 @@
-"""Molecule scopes as id bitsets: counts and id streams without DuckDB over the library.
+"""Molecule scopes as id bitsets: counts and id streams without scanning the library.
 
 A scope's spec (``molecules.api._molecule_spec``) splits in three:
 - marks and sets (``excluded``, ``in_set``, ``source_set_id``) and the relation subqueries
@@ -43,12 +43,9 @@ def relation_ids(project_db, spec) -> IdSet:
     try:
         column = relation_values(project_db, spec)
     except Unsupported:  # order/limit, the molecules table, an alias column: the Arrow QuerySpec engine
-        from amdockvs.project.strata_query import _spec_table, strata_query_table
+        from amdockvs.project.strata_query import _spec_table
 
-        if spec.query:  # raw SQL (a GROUP BY Top-N): DuckDB, one projected column
-            column = strata_query_table(project_db, spec.query, spec.params).column(0)
-        else:
-            column = _spec_table(project_db, spec).column(0)
+        column = _spec_table(project_db, spec).column(0)
     return IdSet.from_ids(pc.drop_null(column).to_numpy(zero_copy_only=False))
 
 
@@ -58,7 +55,7 @@ def _flat(values):
 
 def relation_values(project_db, spec):
     """The one column a relation subquery (``QuerySpec(table, fields=(column,), filters)``)
-    selects, without DuckDB: the child table's columns the spec names, filtered here with SQL
+    selects, read directly: the child table's columns the spec names, filtered here with SQL
     semantics; nested ``__in_subquery`` / ``__not_in_subquery`` recurse. Unsupported: raw SQL,
     order/limit, the molecules table, a column the store does not hold as such."""
     from amdockvs.project.strata_query import SQLITE_CONTROL_TABLES, STRATA_TABLES, _load_strata_arrow_table
@@ -72,7 +69,7 @@ def relation_values(project_db, spec):
             return pa.array([row[0] for row in conn.exec_driver_sql(sql, tuple(params)).all()])
     if spec.table not in STRATA_TABLES or spec.table == "amd_molecules":
         raise Unsupported(spec.table)
-    table = _load_strata_arrow_table(project_db, spec.table)[0]
+    table = _load_strata_arrow_table(project_db, spec.table)
     subs = {key: value for key, value in spec.filters.items() if str(key).endswith("_subquery")}
     columns = list(dict.fromkeys([field, *(str(key).partition("__")[0] for key in spec.filters)]))
     if missing := set(columns) - set(table.schema.names):

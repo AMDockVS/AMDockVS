@@ -64,7 +64,7 @@ def ensure_molecule_set_ref(runtime: Any, source, *, name: str) -> MoleculeSetRe
 
 
 def _molecule_spec(scope: MoleculeScope | Selection[Any]) -> QuerySpec:
-    """MoleculeScope -> QuerySpec executed against Strata via DuckDB."""
+    """MoleculeScope -> QuerySpec executed against Strata."""
     scope = as_molecule_scope(scope)
     if scope is None:
         raise ValueError("A molecule scope is required.")
@@ -277,17 +277,12 @@ class MoleculeAPI:
     ) -> StrataScope | None:
         """Opaque SmartTable adapter returning a ``StrataScope`` for a molecule scope."""
         self.runtime._require_active_project()
-        from amdockvs.molecules import filtering as filter_sql
+        from amdockvs.molecules.filtering import scope_expr
 
-        conditions = filter_sql.scope_conditions(as_molecule_scope(scope), exclusion_reason_prefix=exclusion_reason_prefix)
-        if not conditions:
+        scope = as_molecule_scope(scope)
+        if scope.source_set_id is None and not scope.filters and not str(exclusion_reason_prefix or "").strip():
             return None
-        out = conditions[0]
-        for nxt in conditions[1:]:
-            out = out & nxt
-        expr = filter_sql.scope_expr(as_molecule_scope(scope), exclusion_reason_prefix=exclusion_reason_prefix,
-                                     set_lookup=True)
-        return replace(out, expr=expr)
+        return StrataScope(scope_expr(scope, exclusion_reason_prefix=exclusion_reason_prefix, set_lookup=True))
 
     def evaluate_filter(
         self,

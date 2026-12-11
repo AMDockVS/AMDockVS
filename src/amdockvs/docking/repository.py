@@ -450,7 +450,7 @@ def count_entity_rows(
     filters: Mapping[str, Any] | None = None,
     extra_filters: Mapping[str, Any] | None = None,
 ) -> int:
-    """How many rows match the scope: bitsets and the page index; DuckDB only for what they can't."""
+    """How many rows match the scope: bitsets and the page index; the table plan for what they can't."""
     from amdockvs.molecules import scope_ids
 
     spec = molecule_scope_spec(

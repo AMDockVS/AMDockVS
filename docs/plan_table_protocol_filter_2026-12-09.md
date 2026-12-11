@@ -136,3 +136,14 @@ in ms_flow fed by `scan()` streams, never in AMDockVS. Script: /tmp/tpbench/j.py
   Gate 1M: mixed 0.89 -> 0.68 s, n_atoms<30 0.93 -> 0.55 s (DuckDB was 1.27 / 1.41 s).
 - Mario 2026-12-09 on PAINS: the bool column stays (fast enough); phase 4 normalizes flag indexes as bitsets
   for every such flag (a declared bool column keeps its true-set IdSet), not a PAINS special case.
+- Phases 4/5 core (ms_flow 5a5a1a9..186e456): lookups, arithmetic and text in expressions, SQL order with
+  `top`, value / sorted indexes and zone maps, `to_sql` so every storage mode scans and queries alike;
+  QuerySpec filters compile to expressions, subqueries to bitsets.
+- Phase 4 migration (2026-12-10, AMDockVS 0b9163a..): every `strata_query` consumer reads Arrow — QuerySpec
+  reads, the table views (`StrataQueryBuilder`: columns, filters, scopes, order and keyset paging as
+  expressions; no SQL fallback), docking results (hits, stats, pivots, off-target rows, interactions), QSAR
+  activities / predictions, molecule stats, import batches, deletion, the off-target Top-N
+  (`best_scores_table` through `derived_spec`). `StrataScope` is an expression plus its optional bitset form;
+  `StrataExpr`, `scope_conditions`, `open_strata_duckdb` / `strata_query_rows|scalar|table` and raw-SQL
+  QuerySpecs are gone. DuckDB is left only in `ipc_scan.sort_batches` (the scan's spilling ORDER BY, 128 MB);
+  the dependency goes when that gets an external merge sort of its own.
