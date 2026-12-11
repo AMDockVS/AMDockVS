@@ -3,12 +3,25 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from ms_flow.table import Expr, col, lookup
+
 from amdockvs.project import molecule_marks
 from amdockvs.models import QSARModelRecord, QSARPredictionRecord
 from amdockvs.project.sets import QSARModelRef
-from amdockvs.project.strata_query import strata_query_rows, strata_query_scalar
+from amdockvs.project.strata_query import plan_count, plan_rows
 from amdockvs.project.strata_store import QSARPredictionStore
 from amdockvs.qsar.tasks import PREDICTION_COLUMNS
+
+TABLE = "amd_qsar_predictions"
+
+
+def _molecule(name: str) -> Expr:
+    return lookup(col("molecule_id"), "amd_molecules", "id", name)
+
+
+def _live(model_id: int) -> Expr:
+    """The model's predictions of ligands that are there and not excluded."""
+    return (col("model_id") == int(model_id)) & (_molecule("excluded") == False)  # noqa: E712
 
 
 class ResultsMixin:
@@ -40,16 +53,8 @@ class ResultsMixin:
         out, as in every other ligand listing."""
         self.runtime._require_active_project()
         model_id = self._model_id(model)
-        rows = strata_query_rows(
-            self.runtime.workspace.project_db,
-            "SELECT p.molecule_id, m.name, p.value, p.confidence, "
-            "       p.positive_probability, p.ad_similarity "
-            "FROM amd_qsar_predictions p "
-            "JOIN amd_molecules m ON m.id = p.molecule_id "
-            "WHERE p.model_id = ? AND m.excluded = FALSE "
-            "ORDER BY p.molecule_id",
-            [model_id],
-        )
+        rows = plan_rows(self.runtime.workspace.project_db, TABLE, where=_live(model_id),
+                         order=((col("molecule_id"), "ascending"),), columns={"name": _molecule("name")})
         return [
             {
                 "molecule_id": int(r["molecule_id"]),
@@ -85,49 +90,24 @@ class ResultsMixin:
         model_id = self._model_id(model)
         classification = self._is_classifier(model_id)
         db = self.runtime.workspace.project_db
-        val_col = "p.positive_probability" if classification else "p.value"
-        if classification:
-            missing_prob = strata_query_scalar(
-                db,
-                "SELECT 1 FROM amd_qsar_predictions p "
-                "JOIN amd_molecules m ON m.id = p.molecule_id "
-                "WHERE p.model_id = ? AND m.excluded = FALSE AND p.positive_probability IS NULL "
-                "LIMIT 1",
-                [model_id],
+        live = _live(model_id)
+        value = col("positive_probability" if classification else "value")
+        if classification and plan_count(db, TABLE, live & value.is_null()):
+            raise ValueError(
+                "Classifier ranking requires positive-class probabilities: multiclass or "
+                "non-probabilistic classifiers cannot use this ranking."
             )
-            if missing_prob is not None:
-                raise ValueError(
-                    "Classifier ranking requires positive-class probabilities: multiclass or "
-                    "non-probabilistic classifiers cannot use this ranking."
-                )
-
-        scored_rows = strata_query_rows(
-            db,
-            "SELECT p.molecule_id FROM amd_qsar_predictions p "
-            "JOIN amd_molecules m ON m.id = p.molecule_id "
-            "WHERE p.model_id = ? AND m.excluded = FALSE",
-            [model_id],
-        )
-        scored_ids = [int(r["molecule_id"]) for r in scored_rows]
+        scored_ids = plan_rows(db, TABLE, where=live, pk="molecule_id", ids_only=True)
         n_scored = len(scored_ids)
 
-        order_dir = "DESC" if higher_is_better else "ASC"
-        kept_sql = (
-            "SELECT p.molecule_id FROM amd_qsar_predictions p "
-            "JOIN amd_molecules m ON m.id = p.molecule_id "
-            "WHERE p.model_id = ? AND m.excluded = FALSE"
-        )
-        kept_params: list[Any] = [model_id]
+        kept = live
         if cutoff is not None:
-            cmp_op = ">=" if higher_is_better else "<="
-            kept_sql += f" AND {val_col} {cmp_op} ?"
-            kept_params.append(float(cutoff))
-        kept_sql += f" ORDER BY {val_col} {order_dir}, p.molecule_id ASC"
-        if top_n is not None:
-            kept_sql += " LIMIT ?"
-            kept_params.append(max(0, int(top_n)))
-
-        kept_ids = [int(r["molecule_id"]) for r in strata_query_rows(db, kept_sql, kept_params)]
+            kept = kept & (value >= float(cutoff) if higher_is_better else value <= float(cutoff))
+        kept_ids = plan_rows(db, TABLE, where=kept, pk="molecule_id", ids_only=True,
+                             limit=None if top_n is None else max(0, int(top_n)), order=(
+                                 (value.is_null(), "ascending"),
+                                 (value, "descending" if higher_is_better else "ascending"),
+                                 (col("molecule_id"), "ascending")))
         n_kept = len(kept_ids)
         ids = kept_ids[: min(int(ids_limit), n_kept)] if ids_limit else []
 

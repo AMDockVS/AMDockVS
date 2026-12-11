@@ -1,12 +1,22 @@
-"""Queries behind the Molecules tool (Strata + DuckDB over Arrow)."""
+"""Queries behind the Molecules tool: aggregates over the molecules table, in Arrow."""
 from __future__ import annotations
 
 from pathlib import Path
 
-from amdockvs.core.constants import TABLE_BINDING_SITES, TABLE_IMPORT_BATCHES, TABLE_MOLECULES, TABLE_RECEPTOR_PREPS
-from amdockvs.models.codes import code_name_sql
-from amdockvs.models.docking import defined_box_sql
-from amdockvs.project.strata_query import strata_query_rows
+import pyarrow as pa
+import pyarrow.compute as pc
+from ms_flow.query import filters_expr
+from ms_flow.table import coalesce, col, lookup
+
+from amdockvs.core.constants import (
+    TABLE_BINDING_SITES,
+    TABLE_CODES,
+    TABLE_IMPORT_BATCHES,
+    TABLE_MOLECULES,
+    TABLE_RECEPTOR_PREPS,
+)
+from amdockvs.models.docking import defined_box_filters
+from amdockvs.project.strata_query import arrow_table, plan_columns, plan_frame
 from amdockvs.project.summaries import (
     LigandTableStatsSummary,
     NumericRangeSummary,
@@ -15,104 +25,85 @@ from amdockvs.project.summaries import (
     ValueCountSummary,
 )
 
-_RECEPTOR_STATUS_SQL = (
-    "CASE "
-    f"WHEN EXISTS (SELECT 1 FROM {TABLE_BINDING_SITES} b WHERE b.molecule_id = m.id "
-    f"AND {defined_box_sql('b')}) THEN 'grid_ready' "
-    f"WHEN EXISTS (SELECT 1 FROM {TABLE_RECEPTOR_PREPS} e WHERE e.receptor_molecule_id = m.id "
-    "AND e.rigid_payload_id IS NOT NULL) THEN 'prepared' "
-    "WHEN m.has_3d IS TRUE THEN 'imported' "
-    "ELSE 'unknown' END"
-)
-_LIGAND_STATUS_SQL = "CASE WHEN m.excluded IS TRUE THEN 'excluded' ELSE 'active' END"
+_COLUMNS = {"id", "excluded", "has_3d", "n_atoms", "import_batch_id", "source_index"}
 
 
-def _grouped_counts(project_db, *, role_column: str, expression: str) -> list[ValueCountSummary]:
-    rows = strata_query_rows(
-        project_db,
-        (
-            f"SELECT {expression} AS value, COUNT(*) AS count "
-            f"FROM {TABLE_MOLECULES} m WHERE m.{role_column} IS TRUE "
-            "GROUP BY value ORDER BY count DESC, value ASC"
-        ),
-    )
-    return [ValueCountSummary(value=str(row.get("value") or ""), count=int(row.get("count") or 0)) for row in rows]
+def _molecules(project_db, role_column: str) -> pa.Table:
+    return plan_frame(project_db, TABLE_MOLECULES, col(role_column) == True, need=_COLUMNS)[0]  # noqa: E712
 
 
-def _per_batch_sql(role_column: str) -> str:
-    return (
-        "SELECT ib.source AS source_value, ib.format AS format, c.count, c.min_source_index, "
-        "c.max_source_index FROM (SELECT import_batch_id, COUNT(*) AS count, "
-        "MIN(source_index) AS min_source_index, MAX(source_index) AS max_source_index "
-        f"FROM {TABLE_MOLECULES} WHERE {role_column} IS TRUE GROUP BY import_batch_id) c "
-        f"LEFT JOIN {TABLE_IMPORT_BATCHES} ib ON ib.id = c.import_batch_id"
-    )
+def _ids(project_db, table: str, column: str, where) -> pa.Array:
+    rows = arrow_table(project_db, table)
+    return rows.filter(where.mask(rows))[column] if rows.num_rows else pa.array([], pa.int64())
 
 
-def _by_input_format(project_db, *, role_column: str) -> list[ValueCountSummary]:
-    rows = strata_query_rows(
-        project_db,
-        (
-            f"SELECT {code_name_sql('b.format')} AS value, SUM(b.count) AS count "
-            f"FROM ({_per_batch_sql(role_column)}) b GROUP BY value ORDER BY count DESC, value ASC"
-        ),
-    )
-    return [ValueCountSummary(value=str(row.get("value") or ""), count=int(row.get("count") or 0)) for row in rows]
+def _receptor_status(project_db, molecules: pa.Table) -> pa.Array:
+    boxed = _ids(project_db, TABLE_BINDING_SITES, "molecule_id", filters_expr(defined_box_filters()))
+    prepared = _ids(project_db, TABLE_RECEPTOR_PREPS, "receptor_molecule_id", col("rigid_payload_id").is_valid())
+    ids = molecules["id"]
+    return pc.case_when(
+        pc.make_struct(pc.is_in(ids, value_set=pc.cast(boxed, ids.type)),
+                       pc.is_in(ids, value_set=pc.cast(prepared, ids.type)),
+                       pc.fill_null(molecules["has_3d"], False)),
+        "grid_ready", "prepared", "imported", "unknown")
 
 
-def _by_source_file(project_db, *, role_column: str) -> list[SourceFileCountSummary]:
-    rows = strata_query_rows(
-        project_db,
-        f"SELECT * FROM ({_per_batch_sql(role_column)}) b ORDER BY count DESC, source_value ASC",
-    )
-    return [
+def _ligand_status(_project_db, molecules: pa.Table) -> pa.Array:
+    return pc.if_else(pc.fill_null(molecules["excluded"], False), "excluded", "active")
+
+
+def _value_counts(values: pa.Array, counts: pa.Array | None = None) -> list[ValueCountSummary]:
+    table = pa.table({"value": values, "count": counts if counts is not None else pa.repeat(1, len(values))})
+    grouped = table.group_by("value").aggregate([("count", "sum")]).sort_by(
+        [("count_sum", "descending"), ("value", "ascending")])
+    return [ValueCountSummary(value=str(v or ""), count=int(c or 0))
+            for v, c in zip(grouped["value"].to_pylist(), grouped["count_sum"].to_pylist())]
+
+
+def _per_batch(project_db, molecules: pa.Table) -> pa.Table:
+    """Per import batch: how many molecules, their source index range, the file and its format."""
+    grouped = molecules.group_by("import_batch_id").aggregate(
+        [("id", "count"), ("source_index", "min"), ("source_index", "max")])
+    batch = lambda name: lookup(col("import_batch_id"), TABLE_IMPORT_BATCHES, "id", name)  # noqa: E731
+    return plan_columns(project_db, grouped, {
+        "source_value": batch("source"),
+        "format": coalesce(lookup(batch("format"), TABLE_CODES, "id", "name"), ""),
+    })
+
+
+def _table_stats(project_db, role_column: str, status):
+    molecules = _molecules(project_db, role_column)
+    total = molecules.num_rows
+    if not total:
+        return 0, [], [], [], NumericRangeSummary(min=0, avg=0.0, max=0)
+    atoms = pc.min_max(molecules["n_atoms"])
+    batches = _per_batch(project_db, molecules)
+    files = batches.take(pc.sort_indices(batches, sort_keys=[("id_count", "descending"), ("source_value", "ascending")]))
+    by_file = [
         SourceFileCountSummary(
-            source_file=Path(str(row.get("source_value") or "")).expanduser().resolve(),
-            count=int(row.get("count") or 0),
-            min_source_index=int(row.get("min_source_index") or 0),
-            max_source_index=int(row.get("max_source_index") or 0),
+            source_file=Path(str(row["source_value"] or "")).expanduser().resolve(),
+            count=int(row["id_count"] or 0),
+            min_source_index=int(row["source_index_min"] or 0),
+            max_source_index=int(row["source_index_max"] or 0),
         )
-        for row in rows
+        for row in files.to_pylist()
     ]
-
-
-def _totals_and_atoms(project_db, *, role_column: str) -> tuple[int, NumericRangeSummary]:
-    rows = strata_query_rows(
-        project_db,
-        (
-            "SELECT COUNT(*) AS total, MIN(m.n_atoms) AS min_atoms, "
-            "AVG(m.n_atoms) AS avg_atoms, MAX(m.n_atoms) AS max_atoms "
-            f"FROM {TABLE_MOLECULES} m WHERE m.{role_column} IS TRUE"
-        ),
-    )
-    row = rows[0] if rows else {}
-    return int(row.get("total") or 0), NumericRangeSummary(
-        min=int(row.get("min_atoms") or 0),
-        avg=float(row.get("avg_atoms") or 0.0),
-        max=int(row.get("max_atoms") or 0),
-    )
+    return (total, _value_counts(status(project_db, molecules)),
+            _value_counts(batches["format"], batches["id_count"]), by_file,
+            NumericRangeSummary(min=int(atoms["min"].as_py() or 0), avg=float(pc.mean(molecules["n_atoms"]).as_py() or 0.0),
+                                max=int(atoms["max"].as_py() or 0)))
 
 
 def ligand_table_stats(project_db) -> LigandTableStatsSummary:
-    total, atoms = _totals_and_atoms(project_db, role_column="is_ligand")
-    return LigandTableStatsSummary(
-        total_ligands=total,
-        by_status=_grouped_counts(project_db, role_column="is_ligand", expression=_LIGAND_STATUS_SQL),
-        by_input_format=_by_input_format(project_db, role_column="is_ligand"),
-        by_source_file=_by_source_file(project_db, role_column="is_ligand"),
-        atoms=atoms,
-    )
+    total, by_status, by_format, by_file, atoms = _table_stats(project_db, "is_ligand", _ligand_status)
+    return LigandTableStatsSummary(total_ligands=total, by_status=by_status, by_input_format=by_format,
+                                   by_source_file=by_file, atoms=atoms)
 
 
 def receptor_table_stats(project_db) -> ReceptorTableStatsSummary:
-    total, atoms = _totals_and_atoms(project_db, role_column="is_receptor")
-    return ReceptorTableStatsSummary(
-        total_receptors=total,
-        by_status=_grouped_counts(project_db, role_column="is_receptor", expression=_RECEPTOR_STATUS_SQL),
-        by_input_format=_by_input_format(project_db, role_column="is_receptor"),
-        by_source_file=_by_source_file(project_db, role_column="is_receptor"),
-        atoms=atoms,
-    )
+    total, by_status, by_format, by_file, atoms = _table_stats(project_db, "is_receptor", _receptor_status)
+    return ReceptorTableStatsSummary(total_receptors=total, by_status=by_status, by_input_format=by_format,
+                                     by_source_file=by_file, atoms=atoms)
 
 
 __all__ = ["ligand_table_stats", "receptor_table_stats"]

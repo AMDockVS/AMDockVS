@@ -15,7 +15,8 @@ from typing import Any, Sequence
 from amdockvs.core.normalize import PathLike
 from amdockvs.core.vocab import ReprType
 from amdockvs.models import ActivityRecord
-from amdockvs.project.strata_query import strata_query_rows, strata_query_scalar
+from ms_flow.table import col, lookup
+from amdockvs.project.strata_query import arrow_table, plan_rows
 from amdockvs.project.strata_store import (
     ROLE_LIGAND,
     ActivityStore,
@@ -130,17 +131,10 @@ class ActivitiesMixin:
         """Activities joined with the ligand name, for the editor table:
         [{molecule_id, name, value, unit}] ordered by ligand id."""
         self.runtime._require_active_project()
-        sql = (
-            "SELECT a.molecule_id, m.name, a.value, a.unit "
-            "FROM amd_ligand_activities a "
-            "LEFT JOIN amd_molecules m ON m.id = a.molecule_id"
-        )
-        params: list[Any] = []
-        if endpoint is not None:
-            sql += " WHERE a.activity_type = ?"
-            params.append(str(endpoint))
-        sql += " ORDER BY a.molecule_id"
-        rows = strata_query_rows(self.runtime.workspace.project_db, sql, params)
+        rows = plan_rows(self.runtime.workspace.project_db, "amd_ligand_activities",
+                         where=None if endpoint is None else col("activity_type") == str(endpoint),
+                         order=((col("molecule_id"), "ascending"),),
+                         columns={"name": lookup(col("molecule_id"), "amd_molecules", "id", "name")})
         return [
             {
                 "molecule_id": int(r["molecule_id"]),
@@ -154,20 +148,12 @@ class ActivitiesMixin:
     def has_activities(self) -> bool:
         """Whether any activity is recorded here — a one-row lookup, like `molecules.has_receptors`."""
         self.runtime._require_active_project()
-        return strata_query_scalar(
-            self.runtime.workspace.project_db,
-            "SELECT 1 FROM amd_ligand_activities LIMIT 1",
-        ) is not None
+        return arrow_table(self.runtime.workspace.project_db, "amd_ligand_activities").num_rows > 0
 
     def list_endpoints(self) -> list[str]:
         """Distinct activity endpoints present in the project."""
         self.runtime._require_active_project()
-        rows = strata_query_rows(
-            self.runtime.workspace.project_db,
-            "SELECT DISTINCT activity_type FROM amd_ligand_activities "
-            "WHERE TRIM(COALESCE(activity_type, '')) <> '' ORDER BY activity_type",
-        )
-        return [str(r["activity_type"]) for r in rows]
+        return sorted(self._endpoint_kinds())
 
     def _structural_ligand_index(self, session=None) -> tuple[dict[str, int], dict[str, int]]:
         """(inchikey->id, canonical_smiles->id) over all ligands, from their representations; a
@@ -485,9 +471,12 @@ class ActivitiesMixin:
     def endpoint_kinds(self) -> dict[str, str]:
         """{endpoint: 'categorical'|'continuous'} so the model UI can default the task."""
         self.runtime._require_active_project()
-        rows = strata_query_rows(
-            self.runtime.workspace.project_db,
-            "SELECT DISTINCT activity_type, kind FROM amd_ligand_activities "
-            "WHERE TRIM(COALESCE(activity_type, '')) <> ''",
-        )
-        return {str(r["activity_type"]): str(r["kind"] or "continuous") for r in rows}
+        return self._endpoint_kinds()
+
+    def _endpoint_kinds(self) -> dict[str, str]:
+        table = arrow_table(self.runtime.workspace.project_db, "amd_ligand_activities")
+        if not table.num_rows:
+            return {}
+        return {str(t): str(k or "continuous")
+                for t, k in zip(table["activity_type"].to_pylist(), table["kind"].to_pylist())
+                if str(t or "").strip()}

@@ -64,8 +64,6 @@ def duplicate_imports(project_db, files: Iterable[str | Path]) -> list[str]:
     Batch counters describe import history, so they survive deletion of the imported records.
     History alone must not prevent importing a deleted file again.
     """
-    from amdockvs.project.strata_query import strata_query_rows
-
     digests = {f: quick_hash(f) for f in map(resolved_path, files)}
     if not digests:
         return []
@@ -91,14 +89,8 @@ def duplicate_imports(project_db, files: Iterable[str | Path]) -> list[str]:
         return []
 
     batch_ids = [int(b.id) for b in batches if b.id is not None]
-    ph = ", ".join("?" for _ in batch_ids)
-    mol_presence = strata_query_rows(
-        project_db,
-        f"SELECT import_batch_id, BOOL_OR(is_receptor) AS has_receptor "
-        f"FROM amd_molecules WHERE import_batch_id IN ({ph}) GROUP BY import_batch_id",
-        batch_ids,
-    )
-    by_batch = {int(r["import_batch_id"]): bool(r["has_receptor"]) for r in mol_presence if r.get("import_batch_id") is not None}
+    by_batch = {bid: bool(r["is_receptor_any"])
+                for bid, r in _per_batch(project_db, batch_ids, [("is_receptor", "any")]).items()}
 
     read: dict[str, int] = {}
     for b in batches:
@@ -113,6 +105,20 @@ def duplicate_imports(project_db, files: Iterable[str | Path]) -> list[str]:
             prev = read.get(b.quick_hash, 0)
             read[b.quick_hash] = max(prev, int(b.n_records or 0))
     return [f for f, d in digests.items() if d in read and int(read[d]) >= count_import_records(f)]
+
+
+def _per_batch(project_db, batch_ids, aggregates) -> dict[int, dict]:
+    """``aggregates`` (pyarrow ``group_by`` pairs) over the molecules of each of ``batch_ids``."""
+    from ms_flow.table import col as field
+
+    from amdockvs.project.strata_query import plan_frame
+
+    need = {"id", "import_batch_id", *(column for column, _ in aggregates)}
+    frame = plan_frame(project_db, "amd_molecules", field("import_batch_id").isin(batch_ids), need=need)[0]
+    if not frame.num_rows:
+        return {}
+    rows = frame.group_by("import_batch_id").aggregate(aggregates).to_pylist()
+    return {int(r["import_batch_id"]): r for r in rows if r["import_batch_id"] is not None}
 
 
 def _holds_batch(batch_id):
@@ -199,24 +205,14 @@ def stamp_job(project_db, batch_ids: Iterable[int], job_id: str) -> None:
 def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool) -> None:
     """Count what each batch wrote. A completed job read the whole file; one that stopped read
     up to its last written record — a floor, which is all `duplicate_imports` needs."""
-    from amdockvs.project.strata_query import strata_query_rows
-
     bmap = dict(batch_ids or {})
     if not bmap:
         return
     ids = [int(bid) for bid in bmap.values() if bid is not None]
     counts_by_batch: dict[int, tuple[int, int | None]] = {}
     if ids:
-        ph = ", ".join("?" for _ in ids)
-        for row in strata_query_rows(
-            project_db,
-            f"SELECT import_batch_id, COUNT(*) AS cnt, MAX(source_index) AS last_idx "
-            f"FROM amd_molecules WHERE import_batch_id IN ({ph}) GROUP BY import_batch_id",
-            ids,
-        ):
-            bid = row.get("import_batch_id")
-            if bid is not None:
-                counts_by_batch[int(bid)] = (int(row["cnt"] or 0), row["last_idx"])
+        for bid, row in _per_batch(project_db, ids, [("id", "count"), ("source_index", "max")]).items():
+            counts_by_batch[bid] = (int(row["id_count"] or 0), row["source_index_max"])
 
     with project_db.get_session() as session:
         for path, batch_id in bmap.items():

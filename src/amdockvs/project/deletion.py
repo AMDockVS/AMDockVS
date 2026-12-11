@@ -18,12 +18,13 @@ from typing import Any, Iterable
 
 import pyarrow as pa
 from ms_flow.strata import cascade_delete, orphans, relations
+from ms_flow.table import Expr, col
 
 from amdockvs.core.payloads import PAYLOAD_CACHE, payload_store
 from amdockvs.project.transactions import after_commit, transactional
 from amdockvs.core.vocab import MoleculeUsageClass
 from amdockvs.models import BindingSite
-from amdockvs.project.strata_query import StrataScope, strata_query_rows
+from amdockvs.project.strata_query import plan_rows
 from amdockvs.project.strata_store import (
     DERIVED_COLLECTIONS,
     MOLECULES,
@@ -117,24 +118,16 @@ def delete_results_where(project_db, predicate: Any) -> int:
 
     ``predicate`` may be:
     - a callable ``(row_dict) -> bool``
-    - a ``StrataScope`` evaluated against ``amd_docking_results AS main``
-    - a raw DuckDB SQL WHERE string (against ``amd_docking_results AS main``)
+    - an ``ms_flow.table.Expr`` over ``amd_docking_results``
     - an iterable of integer result IDs
     """
     if callable(predicate):
         rows = DockingResultStore(project_db).list()
         ids = [int(r["id"]) for r in rows if predicate(r)]
         return delete_results_by_ids(project_db, ids)
-    if isinstance(predicate, StrataScope):
-        sql = f"SELECT main.id FROM amd_docking_results AS main WHERE {predicate.sql}"
-        rows = strata_query_rows(
-            project_db, sql, predicate.params, tables=("amd_docking_results", *predicate.tables)
-        )
-        return delete_results_by_ids(project_db, [int(r["id"]) for r in rows])
-    if isinstance(predicate, str):
-        sql = f"SELECT main.id FROM amd_docking_results AS main WHERE {predicate}"
-        rows = strata_query_rows(project_db, sql, tables=("amd_docking_results",))
-        return delete_results_by_ids(project_db, [int(r["id"]) for r in rows])
+    if isinstance(predicate, Expr):
+        return delete_results_by_ids(
+            project_db, plan_rows(project_db, "amd_docking_results", where=predicate, pk="id", ids_only=True))
     if isinstance(predicate, Iterable):
         return delete_results_by_ids(project_db, predicate)
     raise TypeError(f"Unsupported delete_results_where predicate: {type(predicate)!r}")
@@ -274,8 +267,7 @@ def discard_docking_results(project_db, molecule_ids: Iterable[int]) -> int:
     ids = sorted(_ids(molecule_ids))
     if not ids:
         return 0
-    return delete_results_where(
-        project_db, f"main.ligand_molecule_id IN ({','.join(str(i) for i in ids)})")
+    return delete_results_where(project_db, col("ligand_molecule_id").isin(ids))
 
 
 def _unshared_reference_ligands(project_db, receptor_ids: set[int]) -> list[int]:
