@@ -24,7 +24,7 @@ from amdockvs.core.constants import (
 # ---------------------------------------------------------------------------
 
 class LigandActivity(SQLModel):
-    """Biological activity DTO backed by Strata ``ligand_activities`` DeltaCollection."""
+    """Biological activity DTO backed by Strata ``ligand_activities``."""
 
     __tablename__ = TABLE_LIGAND_ACTIVITIES
 
@@ -101,7 +101,7 @@ class QSARModel(SQLModel, table=True):
 # ---------------------------------------------------------------------------
 
 class QSARModelMember(SQLModel):
-    """QSAR split member DTO backed by Strata ``qsar_model_members`` DeltaCollection."""
+    """QSAR split member DTO backed by Strata ``qsar_model_members``."""
 
     __tablename__ = TABLE_QSAR_MODEL_MEMBERS
 

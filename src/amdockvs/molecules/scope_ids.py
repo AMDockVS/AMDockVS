@@ -69,9 +69,9 @@ def relation_values(project_db, spec):
             return pa.array([row[0] for row in conn.exec_driver_sql(sql, tuple(params)).all()])
     if spec.table not in STRATA_TABLES or spec.table == "amd_molecules":
         raise Unsupported(spec.table)
-    table = _load_strata_arrow_table(project_db, spec.table)
     subs = {key: value for key, value in spec.filters.items() if str(key).endswith("_subquery")}
     columns = list(dict.fromkeys([field, *(str(key).partition("__")[0] for key in spec.filters)]))
+    table = _load_strata_arrow_table(project_db, spec.table, columns)
     if missing := set(columns) - set(table.schema.names):
         raise Unsupported(sorted(missing))
     table = table.select(columns)

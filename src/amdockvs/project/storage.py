@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
 
-from ms_flow.strata import compact_deltas, declare_relations
+from ms_flow.strata import declare_relations, tidy_tables
 
 from amdockvs.core.payloads import payload_store
 from amdockvs.models.molecules import molecule_indexes_ready
-from amdockvs.project.strata_store import BlobStore, MoleculeModelStore
+from amdockvs.project.strata_store import ROW_TABLES, BlobStore, MoleculeModelStore
 
 
 def configure_strata_storage(project_db) -> None:
@@ -25,22 +25,12 @@ def configure_strata_storage(project_db) -> None:
 
     ensure_control_tables(project_db)
     declare_relations(project_db, RELATIONS)
-    # One folder per domain; things of the row store sit directly in it, the sharded library's
-    # under its `library/`. New projects only: an existing project keeps the layout it was made with.
+    # One folder per domain; the sharded library's things under its `library/` (the row and grouped
+    # tables name theirs, beside `data/`). New projects only: an existing project keeps the layout it was made with.
     configure_project(
         project_db,
         collections={
             **{name: folder for name, folder in MOLECULE_COLLECTIONS.values()},
-            "molecule_models": "molecules/models",
-            "binding_sites": "annotations/binding_sites",
-            "complexes": "annotations/complexes",
-            "ligand_activities": "annotations/activities",
-            "receptor_preps": "preparation/receptors",
-            "screening_targets": "docking/targets",
-            "docking_results": "docking/results",
-            "interaction_results": "docking/interactions",
-            "qsar_model_members": "qsar/members",
-            "qsar_predictions": "qsar/predictions",
             "source": "library/records",
             "prepared": "preparation/library",
             "summary": "docking/library/summary",
@@ -53,7 +43,7 @@ def configure_strata_storage(project_db) -> None:
     )
 
 
-LAYOUT = "blobs-1"  # bump when stored data changes shape; older projects are re-made, never migrated
+LAYOUT = "tables-1"  # bump when stored data changes shape; older projects are re-made, never migrated
 
 
 def open_strata_storage(project_db) -> None:
@@ -168,7 +158,7 @@ def repair_if_idle(project_db, *, busy: bool) -> int:
 
 def compact_if_idle(project_db, *, busy: bool) -> dict | None:
     """Once no job runs: release the blobs no row holds any more (an engine input a new preparation
-    replaced) and fold the delta collections and grouped tables with many writes kept apart.
+    replaced) and fold the row and grouped tables with many writes kept apart.
     Returns ``{"released": blobs, "deltas": what was folded}``, or None when there was nothing to do.
 
     An import's job is terminal before its finalizer rebuilds the deferred `molecules` indexes; a
@@ -179,7 +169,7 @@ def compact_if_idle(project_db, *, busy: bool) -> dict | None:
     from amdockvs.project.strata_store import DescriptorBlockStore, LigandPrepStore, StrataMoleculeStore, StructureStore
 
     released = payload_store(project_db).collect()
-    deltas = compact_deltas(project_db)
+    deltas = tidy_tables(project_db, ROW_TABLES)
     for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups,
                   LigandPrepStore(project_db).groups, StructureStore(project_db).groups,
                   MoleculeModelStore(project_db).bytes, *BlobStore(project_db).tables.values()):

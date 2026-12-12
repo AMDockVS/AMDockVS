@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pyarrow as pa
-from ms_flow.strata import cascade_delete, orphans, relations
+from ms_flow.strata import IdSet, cascade_delete, orphans, relations
 from ms_flow.table import Expr, col
 
 from amdockvs.core.payloads import PAYLOAD_CACHE, payload_store
@@ -57,7 +57,7 @@ def _released(removed: dict[str, pa.Table]) -> set[int]:
 
 
 def _drop_model_bytes(project_db, removed: dict[str, pa.Table]) -> None:
-    """Model bytes live outside the delta the cascade went through (`MoleculeModelStore.bytes`)."""
+    """Model bytes live outside the table the cascade went through (`MoleculeModelStore.bytes`)."""
     models = removed.get("molecule_models")
     if models is not None and models.num_rows:
         MoleculeModelStore(project_db).drop_bytes(models["id"].to_pylist())
@@ -103,7 +103,7 @@ def delete_results_by_ids(project_db, result_ids: Iterable[int]) -> int:
     if not ids:
         return 0
     dstore = DockingResultStore(project_db)
-    rows = dstore.delta.read_latest(filters={"id": sorted(ids)})
+    rows = dstore.table(ids=IdSet.from_ids(sorted(ids)))
     if not rows.num_rows:
         return 0
     cascade_delete(project_db, "docking_results", rows)
@@ -219,7 +219,7 @@ def delete_binding_sites(project_db, binding_site_ids: Iterable[int]) -> int:
     if not ids:
         return 0
     bstore = BindingSiteStore(project_db)
-    rows = bstore.delta.read_latest(filters={"id": sorted(ids)})
+    rows = bstore.table(ids=IdSet.from_ids(sorted(ids)))
     if not rows.num_rows:
         return 0
     removed = cascade_delete(project_db, "binding_sites", rows)  # per-site preps; complexes lose the pointer

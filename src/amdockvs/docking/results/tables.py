@@ -74,7 +74,7 @@ def _molecule_name(column: str) -> Expr:
 # ponytail: each one reads the whole results table; cache per read if a big campaign lags.
 
 def _read(project_db, name: str, schema: pa.Schema) -> pa.Table:
-    table = arrow_table(project_db, name)
+    table = arrow_table(project_db, name, schema.names)
     if not table.num_rows:
         return schema.empty_table()
     return pa.table({f.name: pc.cast(table[f.name], f.type) for f in schema})

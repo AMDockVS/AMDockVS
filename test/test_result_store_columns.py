@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
 def test_an_old_project_gets_the_columns_added_since(tmp_path):
-    """In Strata-only mode, `receptor_preps` is an Arrow DeltaCollection with `warnings` in its schema."""
+    """In Strata-only mode, `receptor_preps` is a Strata table with `warnings` in its schema."""
     from amdockvs.project.strata_store import RECEPTOR_PREP_SCHEMA, ReceptorPrepStore
     from amdockvs.runtime import AMDockVSRuntime
 

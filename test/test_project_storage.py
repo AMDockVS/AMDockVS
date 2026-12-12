@@ -154,7 +154,7 @@ def test_storage_upkeep_waits_for_active_jobs_without_sqlite_molecule_indexes(tm
         ProjectStore.clear_cached_stores()
 
 
-def test_idle_upkeep_compacts_delta_collections_of_many_small_writes(tmp_path):
+def test_idle_upkeep_folds_tables_of_many_small_writes(tmp_path):
     store, mols = _project(tmp_path)
     try:
         for name in ("a", "b", "c") * 10:  # thirty single-row state writes, one live row

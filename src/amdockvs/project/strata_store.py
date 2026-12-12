@@ -33,10 +33,11 @@ from ms_flow.core.data import catalog, container
 from ms_flow.core.database import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
 from ms_flow.strata_layout import for_project
+from ms_flow.table import Expr, all_of, col
 from ms_flow.strata import (
     SET_NULL,
+    Table,
     cascade_delete,
-    DeltaCollection,
     GroupedTable,
     IdSet,
     Relation,
@@ -132,6 +133,11 @@ def _opt_float(value: Any) -> float | None:
         return None
     v = float(value)
     return None if math.isnan(v) else v
+
+
+def _one_or_many(one: Any, many: Sequence[int] | None) -> int | list[int] | None:
+    """A filter's value: ``one`` id when given, else the ids of ``many``, else none."""
+    return int(one) if one is not None else None if many is None else [int(v) for v in many]
 
 
 def _json_dump(value: Any, default: str = "{}") -> str:
@@ -851,7 +857,7 @@ class StrataMoleculeStore:
         return state_overlay(self.state, columns, ids=sorted(ids) if ids else None)
 
     def update(self, patches: Sequence[Mapping[str, Any]]) -> int:
-        """Apply sparse field updates to existing molecules via ``molecule_state`` DeltaCollection."""
+        """Apply sparse field updates to existing molecules via ``molecule_state``."""
         if not patches:
             return 0
         with self.db.publish():
@@ -1309,61 +1315,98 @@ class StrataMoleculeStore:
 # MoleculeModelStore & MoleculeRepresentationStore
 # ---------------------------------------------------------------------------
 
-class MoleculeModelStore:
-    """A molecule's models (imported, predicted, built conformers): the rows in a delta, their bytes
-    in a GroupedTable keyed by model id (the delta's live rows are cached whole). A model that is
-    the molecule's own structure holds no bytes: ``slot`` names it (``stored`` never changes;
-    ``current`` only for a Build, which the next Build replaces)."""
+class RowStore:
+    """A store of plain rows: one `Table` (ms_flow) of one group. A subclass names its table, columns
+    and natural key (`upsert` finds the id of a row that brings none by it) and normalises a row."""
+
+    NAME: str
+    FOLDER: str
+    SCHEMA: pa.Schema
+    KEY: tuple[str, ...] = ()
 
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "molecule_models",
-            schema=MOLECULE_MODEL_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+        self.rows = Table(self.db, self.NAME, {"rows": [f for f in self.SCHEMA if f.name != "id"]},
+                          key=self.KEY, folder=self.FOLDER)
+
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Write whole rows; their ids, in order."""
+        if not rows:
+            return []
+        return self.rows.upsert(pa.Table.from_pylist([self._row(r) for r in rows], schema=self.SCHEMA)).tolist()
+
+    def delete(self, ids: Iterable[int]) -> int:
+        return self.rows.delete([int(i) for i in ids])
+
+    def table(self, columns: Iterable[str] | None = None, *, where=None, ids: IdSet | None = None) -> pa.Table:
+        """The rows in id order, ``columns`` (all by default) of the schema."""
+        names = self.SCHEMA.names if columns is None else [n for n in self.SCHEMA.names if n in set(columns)]
+        return self.rows.read(names, where=where, ids=ids).select(names)
+
+    def _where(self, **filters) -> Expr | None:
+        """Equal to each value, in it when a list; None is not filtered."""
+        terms = [col(k).isin(v) if isinstance(v, (list, tuple, set)) else col(k) == v
+                 for k, v in filters.items() if v is not None]
+        return all_of(terms) if terms else None
+
+    def _find(self, **filters) -> list[dict[str, Any]]:
+        return self.table(where=self._where(**filters)).to_pylist()
+
+    def get(self, row_id: int):
+        rows = self.table(ids=IdSet.from_ids([int(row_id)])).to_pylist()
+        return self.to_record(rows[0]) if rows else None
+
+    def list_records(self, **kwargs) -> list:
+        return [self.to_record(r) for r in self.list(**kwargs)]
+
+
+class MoleculeModelStore(RowStore):
+    """A molecule's models (imported, predicted, built conformers): the rows, and their bytes
+    in a GroupedTable of their own keyed by model id (the rows are read whole). A model that is
+    the molecule's own structure holds no bytes: ``slot`` names it (``stored`` never changes;
+    ``current`` only for a Build, which the next Build replaces)."""
+
+    NAME, FOLDER, SCHEMA = "molecule_models", "molecules/models", MOLECULE_MODEL_SCHEMA
+
+    def __init__(self, project_db):
+        super().__init__(project_db)
         # `data`: what came with the model (an ESMFold run: its metrics and PAE, JSON).
         self.bytes = GroupedTable(self.db, "model_bytes", {
             "structure": [pa.field("structure", pa.large_binary())],
             "data": [pa.field("data", pa.large_binary())],
         }, folder="molecules/models", span=1024)
 
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        data, kind = _structure_pair(r.get("structure"))
+        return {
+            "id": _opt_int(r.get("id")),
+            "molecule_id": int(r["molecule_id"]),
+            "source": str(r.get("source") or ModelSource.IMPORTED),
+            "build": _opt_int(r.get("build")),
+            "slot": None if data is not None else (r.get("slot") or None),
+            "kind": kind if data is not None else None,
+        }
+
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
         """Rows: ``molecule_id``, ``source``, ``build``, and either ``slot`` or ``structure``
         (Payload | PayloadPart | (bytes, kind)), plus an optional ``data`` (Payload | bytes | str)."""
-        if not rows:
-            return []
-        need = sum(1 for r in rows if r.get("id") is None)
-        nid = next_ids(self.db, "molecule_models", need) if need else 0
-        ids: list[int] = []
-        norm = []
-        held: dict[str, dict[int, bytes]] = {"structure": {}, "data": {}}
-        for r in rows:
-            rid = int(r["id"]) if r.get("id") is not None else nid
-            if r.get("id") is None:
-                nid += 1
-            ids.append(rid)
-            data, kind = _structure_pair(r.get("structure"))
-            aux = r.get("data")
-            aux = aux.raw() if isinstance(aux, Payload) else aux.encode() if isinstance(aux, str) else aux
-            for group, value in (("structure", data), ("data", aux)):
-                if value is not None:
-                    held[group][rid] = bytes(value)
-            norm.append({
-                "id": rid,
-                "molecule_id": int(r["molecule_id"]),
-                "source": str(r.get("source") or ModelSource.IMPORTED),
-                "build": _opt_int(r.get("build")),
-                "slot": None if data is not None else (r.get("slot") or None),
-                "kind": kind if data is not None else None,
-            })
-        for group, values in held.items():
-            if values:
-                order = sorted(values)
-                self.bytes.write(group, {"id": order, group: [values[i] for i in order]})
-        self.delta.upsert(norm)
+        with self.db.publish():
+            ids = super().upsert(rows)
+            held: dict[str, dict[int, bytes]] = {"structure": {}, "data": {}}
+            for rid, r in zip(ids, rows):
+                aux = r.get("data")
+                aux = aux.raw() if isinstance(aux, Payload) else aux.encode() if isinstance(aux, str) else aux
+                for group, value in (("structure", _structure_pair(r.get("structure"))[0]), ("data", aux)):
+                    if value is not None:
+                        held[group][rid] = bytes(value)
+            for group, values in held.items():
+                if values:
+                    self.bytes.write(group, {"id": list(values), group: list(values.values())})
         return ids
 
     def prune_superseded(self) -> int:
@@ -1371,7 +1414,7 @@ class MoleculeModelStore:
         original (imported, predicted, NMR) rows and the rows of its latest Build (an ETKDG ensemble
         is one Build: its rows share a `build` token). Run when idle: one read of the collection,
         not one per Build."""
-        rows = self.delta.read_latest(columns=["id", "molecule_id", "source", "build"])
+        rows = self.table(("id", "molecule_id", "source", "build"))
         rows = rows.filter(pc.is_in(rows["source"], pa.array(sorted(ModelSource.BUILT)))).to_pylist()
         latest: dict[int, int] = {}
         for r in rows:
@@ -1383,14 +1426,13 @@ class MoleculeModelStore:
         with self.db.publish():
             return self.delete(stale)
 
-    def delete(self, ids: Sequence[int]) -> int:
-        if not ids:
-            return 0
+    def delete(self, ids: Iterable[int]) -> int:
+        ids = {int(i) for i in ids}
         self.drop_bytes(ids)
-        return self.delta.delete([(int(i),) for i in sorted({int(i) for i in ids})])
+        return super().delete(ids)
 
     def drop_bytes(self, ids: Iterable[int]) -> None:
-        """The bytes of models whose rows are gone (`delete`, or a cascade over the delta)."""
+        """The bytes of models whose rows are gone (`delete`, or a cascade)."""
         arr = np.array(sorted({int(i) for i in ids}), dtype=np.int64)
         held = sorted({int(i) for g in ("structure", "data") for i in arr[self.bytes.presence(g).contains(arr)]})
         if held:
@@ -1403,14 +1445,8 @@ class MoleculeModelStore:
         molecule_ids: Sequence[int] | None = None,
         sources: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if molecule_id is not None:
-            flt["molecule_id"] = int(molecule_id)
-        elif molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if sources is not None:
-            flt["source"] = list(sources)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
+        return self._find(molecule_id=_one_or_many(molecule_id, molecule_ids),
+                          source=None if sources is None else list(sources))
 
     def _bytes(self, group: str, model_id: int) -> bytes | None:
         t = self.bytes.read([group], ids=IdSet.from_ids([int(model_id)]))
@@ -1418,7 +1454,7 @@ class MoleculeModelStore:
 
     def structure(self, model_id: int) -> tuple[bytes | None, str]:
         """The model's bytes and format, the molecule's when the model is its structure."""
-        rows = self.delta.read_latest(filters={"id": int(model_id)}).to_pylist()
+        rows = self.table(ids=IdSet.from_ids([int(model_id)])).to_pylist()
         if not rows:
             return None, ""
         row = rows[0]
@@ -1432,9 +1468,6 @@ class MoleculeModelStore:
     def has_data(self, model_ids: Iterable[int]) -> set[int]:
         arr = np.array(sorted({int(i) for i in model_ids}), dtype=np.int64)
         return {int(i) for i in arr[self.bytes.presence("data").contains(arr)]}
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> MoleculeModel:
@@ -1530,99 +1563,38 @@ class MoleculeRepresentationStore:
 # BindingSiteStore, ComplexStore, ActivityStore
 # ---------------------------------------------------------------------------
 
-class BindingSiteStore:
+class BindingSiteStore(RowStore):
     """Strata-backed binding site store (scales to 200k+ pockets across 50k+ receptors)."""
 
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "binding_sites",
-            schema=BINDING_SITE_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+    NAME, FOLDER, SCHEMA = "binding_sites", "annotations/binding_sites", BINDING_SITE_SCHEMA
+    KEY = ("molecule_id", "site_id")
 
-    def upsert(self, sites: Sequence[Mapping[str, Any]]) -> list[int]:
-        if not sites:
-            return []
-        # Resolve natural key (molecule_id, site_id) if no explicit id was provided
-        existing_by_key: dict[tuple[int, str], int] = {}
-        if any(s.get("id") is None and s.get("site_id") for s in sites):
-            for row in self.list():
-                if row.get("site_id"):
-                    existing_by_key[(int(row["molecule_id"]), str(row["site_id"]))] = int(row["id"])
-        need = 0
-        resolved_ids: list[int | None] = []
-        for s in sites:
-            mid = int(s["molecule_id"] if "molecule_id" in s else s["receptor_entity_id"])
-            sid_str = str(s.get("site_id") or "")
-            eid = _opt_int(s.get("id"))
-            if eid is None and sid_str:
-                eid = existing_by_key.get((mid, sid_str))
-            if eid is None:
-                need += 1
-            resolved_ids.append(eid)
-        nid = next_ids(self.db, "binding_sites", need) if need else 0
-
-        ids: list[int] = []
-        normalized = []
-        for s, eid in zip(sites, resolved_ids):
-            if eid is None:
-                eid = nid
-                nid += 1
-            ids.append(eid)
-            mid = int(s["molecule_id"] if "molecule_id" in s else s["receptor_entity_id"])
-            extra = s.get("extra_data") if "extra_data" in s else s.get("metadata")
-            extra_json = (
-                _json_dump(extra, "null")
-                if extra is not None
-                else (str(s["extra_data_json"]) if s.get("extra_data_json") is not None else (
-                    str(s["metadata_json"]) if s.get("metadata_json") is not None else None
-                ))
-            )
-            flex = s.get("flex_residues") if "flex_residues" in s else s.get("flex_residues_json", [])
-            normalized.append({
-                "id": eid,
-                "molecule_id": mid,
-                "site_id": str(s.get("site_id") or ""),
-                "is_active": bool(s.get("is_active", False)),
-                "name": str(s.get("name") or ""),
-                "source": str(s.get("source") or BindingSiteSource.MANUAL),
-                "source_ref": str(s.get("source_ref") or ""),
-                "center_x": _opt_float(s.get("center_x")),
-                "center_y": _opt_float(s.get("center_y")),
-                "center_z": _opt_float(s.get("center_z")),
-                "size_x": _opt_float(s.get("size_x")),
-                "size_y": _opt_float(s.get("size_y")),
-                "size_z": _opt_float(s.get("size_z")),
-                "score": _opt_float(s.get("score")),
-                "flex_residues_json": _json_dump(flex, "[]"),
-                "extra_data_json": extra_json,
-            })
-        self.delta.upsert(normalized)
-        return ids
-
-    def delete(self, keys: Sequence[Any]) -> int:
-        if not keys:
-            return 0
-        del_ids: list[tuple[int]] = []
-        by_pair: list[tuple[int, str]] = []
-        for k in keys:
-            if isinstance(k, tuple) and len(k) == 2:
-                by_pair.append((int(k[0]), str(k[1])))
-            else:
-                del_ids.append((int(k),))
-        if by_pair:
-            want = set(by_pair)
-            for row in self.list():
-                if (int(row["molecule_id"]), str(row.get("site_id") or "")) in want:
-                    del_ids.append((int(row["id"]),))
-        return self.delta.delete(del_ids) if del_ids else 0
-
-    def get(self, site_id: int) -> BindingSite | None:
-        rows = self.delta.read_latest(filters={"id": int(site_id)}).to_pylist()
-        return self.to_record(rows[0]) if rows else None
+    @staticmethod
+    def _row(s: Mapping[str, Any]) -> dict[str, Any]:
+        extra = s.get("extra_data") if "extra_data" in s else s.get("metadata")
+        if extra is not None:
+            extra_json = _json_dump(extra, "null")
+        else:
+            extra_json = next((str(s[k]) for k in ("extra_data_json", "metadata_json") if s.get(k) is not None), None)
+        flex = s.get("flex_residues") if "flex_residues" in s else s.get("flex_residues_json", [])
+        return {
+            "id": _opt_int(s.get("id")),
+            "molecule_id": int(s["molecule_id"] if "molecule_id" in s else s["receptor_entity_id"]),
+            "site_id": str(s.get("site_id") or "") or None,  # null: a site no one named is always a new row
+            "is_active": bool(s.get("is_active", False)),
+            "name": str(s.get("name") or ""),
+            "source": str(s.get("source") or BindingSiteSource.MANUAL),
+            "source_ref": str(s.get("source_ref") or ""),
+            "center_x": _opt_float(s.get("center_x")),
+            "center_y": _opt_float(s.get("center_y")),
+            "center_z": _opt_float(s.get("center_z")),
+            "size_x": _opt_float(s.get("size_x")),
+            "size_y": _opt_float(s.get("size_y")),
+            "size_z": _opt_float(s.get("size_z")),
+            "score": _opt_float(s.get("score")),
+            "flex_residues_json": _json_dump(flex, "[]"),
+            "extra_data_json": extra_json,
+        }
 
     def list(
         self,
@@ -1633,44 +1605,19 @@ class BindingSiteStore:
         source: str | None = None,
         is_active: bool | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
         mid = molecule_id if molecule_id is not None else receptor_entity_id
-        if mid is not None:
-            flt["molecule_id"] = int(mid)
-        elif molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if source is not None:
-            flt["source"] = str(source)
-        if is_active is not None:
-            flt["is_active"] = bool(is_active)
-        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        rows = self._find(molecule_id=_one_or_many(mid, molecule_ids), source=source, is_active=is_active)
         rows.sort(key=lambda r: (int(r["molecule_id"]), int(r["id"])))
         return rows
 
-    def list_records(self, **kwargs) -> list[BindingSite]:
-        return [self.to_record(r) for r in self.list(**kwargs)]
-
     def set_active(self, molecule_id: int, site_id: int | None) -> None:
-        rows = self.list(molecule_id=int(molecule_id))
-        if not rows:
-            return
-        updates = []
-        for r in rows:
-            r = dict(r)
-            r["is_active"] = (site_id is not None and int(r["id"]) == int(site_id))
-            updates.append(r)
-        self.delta.upsert(updates)
+        """One active site of the molecule (none when ``site_id`` is None)."""
+        ids = self.table(["id"], where=col("molecule_id") == int(molecule_id))["id"]
+        self.rows.upsert(pa.table({"id": ids, "is_active": pc.equal(ids, -1 if site_id is None else int(site_id))}))
 
     def set_site_active(self, site_id: int, active: bool) -> None:
-        rows = self.delta.read_latest(filters={"id": int(site_id)}).to_pylist()
-        if not rows:
-            return
-        r = dict(rows[0])
-        r["is_active"] = bool(active)
-        self.delta.upsert([r])
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        if self.get(site_id) is not None:
+            self.rows.upsert(pa.table({"id": [int(site_id)], "is_active": [bool(active)]}))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> BindingSite:
@@ -1693,85 +1640,27 @@ class BindingSiteStore:
         )
 
 
-class ComplexStore:
+class ComplexStore(RowStore):
     """Strata-backed receptor-ligand complex store."""
 
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "complexes",
-            schema=COMPLEX_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+    NAME, FOLDER, SCHEMA = "complexes", "annotations/complexes", COMPLEX_SCHEMA
+    KEY = ("receptor_molecule_id", "ligand_molecule_id", "purpose")
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
-        if not rows:
-            return []
-        existing_by_key: dict[tuple[int, int, str], int] = {
-            (int(r["receptor_molecule_id"]), int(r["ligand_molecule_id"]), str(r["purpose"])): int(r["id"])
-            for r in self.list()
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        meta = r.get("metadata") if "metadata" in r else r.get("metadata_json", "{}")
+        return {
+            "id": _opt_int(r.get("id")),
+            "name": str(r.get("name") or ""),
+            "receptor_molecule_id": int(r["receptor_molecule_id"] if "receptor_molecule_id" in r else r["receptor_entity_id"]),
+            "ligand_molecule_id": int(r["ligand_molecule_id"] if "ligand_molecule_id" in r else r["ligand_entity_id"]),
+            "reference_receptor_payload_id": _opt_int(r.get("reference_receptor_payload_id")),
+            "reference_ligand_payload_id": _opt_int(r.get("reference_ligand_payload_id")),
+            "binding_site_id": _opt_int(r.get("binding_site_id")),
+            "activity_id": _opt_int(r.get("activity_id")),
+            "purpose": str(r.get("purpose") or ComplexPurpose.REDOCKING),
+            "metadata_json": _json_dump(meta, "{}"),
         }
-        need = 0
-        resolved: list[int | None] = []
-        for r in rows:
-            rec_id = int(r["receptor_molecule_id"] if "receptor_molecule_id" in r else r["receptor_entity_id"])
-            lig_id = int(r["ligand_molecule_id"] if "ligand_molecule_id" in r else r["ligand_entity_id"])
-            purpose = str(r.get("purpose") or ComplexPurpose.REDOCKING)
-            cid = _opt_int(r.get("id"))
-            if cid is None:
-                cid = existing_by_key.get((rec_id, lig_id, purpose))
-            if cid is None:
-                need += 1
-            resolved.append(cid)
-        nid = next_ids(self.db, "complexes", need) if need else 0
-
-        ids: list[int] = []
-        normalized = []
-        for r, cid in zip(rows, resolved):
-            if cid is None:
-                cid = nid
-                nid += 1
-            ids.append(cid)
-            rec_id = int(r["receptor_molecule_id"] if "receptor_molecule_id" in r else r["receptor_entity_id"])
-            lig_id = int(r["ligand_molecule_id"] if "ligand_molecule_id" in r else r["ligand_entity_id"])
-            meta = r.get("metadata") if "metadata" in r else r.get("metadata_json", "{}")
-            normalized.append({
-                "id": cid,
-                "name": str(r.get("name") or ""),
-                "receptor_molecule_id": rec_id,
-                "ligand_molecule_id": lig_id,
-                "reference_receptor_payload_id": _opt_int(r.get("reference_receptor_payload_id")),
-                "reference_ligand_payload_id": _opt_int(r.get("reference_ligand_payload_id")),
-                "binding_site_id": _opt_int(r.get("binding_site_id")),
-                "activity_id": _opt_int(r.get("activity_id")),
-                "purpose": str(r.get("purpose") or ComplexPurpose.REDOCKING),
-                "metadata_json": _json_dump(meta, "{}"),
-            })
-        self.delta.upsert(normalized)
-        return ids
-
-    def delete(self, keys: Sequence[Any]) -> int:
-        if not keys:
-            return 0
-        del_ids: list[tuple[int]] = []
-        by_pair: list[tuple[int, int]] = []
-        for k in keys:
-            if isinstance(k, tuple) and len(k) == 2:
-                by_pair.append((int(k[0]), int(k[1])))
-            else:
-                del_ids.append((int(k),))
-        if by_pair:
-            want = set(by_pair)
-            for row in self.list():
-                if (int(row["receptor_molecule_id"]), int(row["ligand_molecule_id"])) in want:
-                    del_ids.append((int(row["id"]),))
-        return self.delta.delete(del_ids) if del_ids else 0
-
-    def get(self, complex_id: int) -> ComplexRecord | None:
-        rows = self.delta.read_latest(filters={"id": int(complex_id)}).to_pylist()
-        return self.to_record(rows[0]) if rows else None
 
     def list(
         self,
@@ -1782,25 +1671,11 @@ class ComplexStore:
         purposes: Sequence[str] | None = None,
         ids: Sequence[int] | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
         rid = receptor_molecule_id if receptor_molecule_id is not None else receptor_entity_id
-        if rid is not None:
-            flt["receptor_molecule_id"] = int(rid)
-        if ligand_molecule_id is not None:
-            flt["ligand_molecule_id"] = int(ligand_molecule_id)
-        if purposes is not None:
-            flt["purpose"] = list(purposes)
-        if ids is not None:
-            flt["id"] = [int(i) for i in ids]
-        rows = self.delta.read_latest(filters=flt or None).to_pylist()
-        rows.sort(key=lambda r: int(r["id"]))
-        return rows
-
-    def list_records(self, **kwargs) -> list[ComplexRecord]:
-        return [self.to_record(r) for r in self.list(**kwargs)]
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        where = self._where(receptor_molecule_id=_one_or_many(rid, None),
+                            ligand_molecule_id=_one_or_many(ligand_molecule_id, None),
+                            purpose=None if purposes is None else list(purposes))
+        return self.table(where=where, ids=None if ids is None else IdSet.from_ids([int(i) for i in ids])).to_pylist()
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> ComplexRecord:
@@ -1818,103 +1693,41 @@ class ComplexStore:
         )
 
 
-class ActivityStore:
+class ActivityStore(RowStore):
     """Strata-backed ligand experimental activity store."""
 
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "ligand_activities",
-            schema=ACTIVITY_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+    NAME, FOLDER, SCHEMA = "ligand_activities", "annotations/activities", ACTIVITY_SCHEMA
+    KEY = ("molecule_id", "activity_type")
+
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": _opt_int(r.get("id")),
+            "molecule_id": int(r["molecule_id"] if "molecule_id" in r else r["molecule_entity_id"]),
+            "value": float(r["value"]),
+            "unit": str(r.get("unit") if "unit" in r else (r.get("units") or "")),
+            "activity_type": str(r.get("activity_type") if "activity_type" in r else (r.get("endpoint") or "")),
+            "kind": str(r.get("kind") or "continuous"),
+            "description": str(r.get("description") or ""),
+            "source": str(r.get("source") or ""),
+        }
 
     def insert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
-        """Insert activity rows (always assigns fresh ``id``s unless ``id`` is given)."""
-        if not rows:
-            return []
-        need = sum(1 for r in rows if r.get("id") is None)
-        nid = next_ids(self.db, "ligand_activities", need) if need else 0
-        ids: list[int] = []
-        norm = []
-        for r in rows:
-            aid = int(r["id"]) if r.get("id") is not None else nid
-            if r.get("id") is None:
-                nid += 1
-            ids.append(aid)
-            mid = int(r["molecule_id"] if "molecule_id" in r else r["molecule_entity_id"])
-            atype = str(r.get("activity_type") if "activity_type" in r else (r.get("endpoint") or ""))
-            unit = str(r.get("unit") if "unit" in r else (r.get("units") or ""))
-            norm.append({
-                "id": aid,
-                "molecule_id": mid,
-                "value": float(r["value"]),
-                "unit": unit,
-                "activity_type": atype,
-                "kind": str(r.get("kind") or "continuous"),
-                "description": str(r.get("description") or ""),
-                "source": str(r.get("source") or ""),
-            })
-        self.delta.upsert(norm)
-        return ids
+        """Add rows, however many their molecule and endpoint have already (``id`` given: that row);
+        `upsert` rewrites the one there is."""
+        first = allocate(self.db, len(rows)) if rows else 0
+        return self.upsert([r if r.get("id") is not None else {**r, "id": first + i} for i, r in enumerate(rows)])
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
-        """Upsert activity rows by ``(molecule_id, activity_type)`` (or explicit ``id``)."""
-        if not rows:
-            return []
-        existing = {
-            (int(r["molecule_id"]), str(r["activity_type"])): int(r["id"])
-            for r in self.list()
-        }
-        enriched = []
-        for r in rows:
-            mid = int(r["molecule_id"] if "molecule_id" in r else r["molecule_entity_id"])
-            atype = str(r.get("activity_type") if "activity_type" in r else (r.get("endpoint") or ""))
-            aid = _opt_int(r.get("id"))
-            if aid is None:
-                aid = existing.get((mid, atype))
-            copy = dict(r)
-            if aid is not None:
-                copy["id"] = aid
-            enriched.append(copy)
-        return self.insert(enriched)
+    def delete(self, ids: Iterable[int]) -> int:
+        ids = [int(i) for i in ids]
+        with self.db.publish():
+            if ids:  # complexes that named them lose the pointer (RELATIONS)
+                cascade_delete(self.db, "ligand_activities", {"id": ids})
+            return super().delete(ids)
 
-    def delete(self, keys: Sequence[Any]) -> int:
-        if not keys:
-            return 0
-        del_ids: list[tuple[int]] = []
-        by_pair: list[tuple[int, str]] = []
-        for k in keys:
-            if isinstance(k, tuple) and len(k) == 2:
-                by_pair.append((int(k[0]), str(k[1])))
-            else:
-                del_ids.append((int(k),))
-        if by_pair:
-            want = set(by_pair)
-            for row in self.list():
-                if (int(row["molecule_id"]), str(row["activity_type"])) in want:
-                    del_ids.append((int(row["id"]),))
-        if del_ids:  # complexes that named them lose the pointer (RELATIONS)
-            cascade_delete(self.db, "ligand_activities", {"id": [key for (key,) in del_ids]})
-        return self.delta.delete(del_ids) if del_ids else 0
-
-    def delete_for_molecules(
-        self,
-        molecule_ids: Sequence[int],
-        *,
-        activity_type: str | None = None,
-    ) -> int:
-        mset = {int(m) for m in molecule_ids}
-        if not mset:
-            return 0
-        rows = self.list(molecule_ids=list(mset), activity_type=activity_type)
-        return self.delete([int(r["id"]) for r in rows])
-
-    def get(self, activity_id: int) -> LigandActivity | None:
-        rows = self.delta.read_latest(filters={"id": int(activity_id)}).to_pylist()
-        return self.to_record(rows[0]) if rows else None
+    def delete_for_molecules(self, molecule_ids: Sequence[int], *, activity_type: str | None = None) -> int:
+        where = self._where(molecule_id=[int(m) for m in molecule_ids], activity_type=activity_type)
+        return self.delete(self.rows.ids(where).ids().tolist())
 
     def list(
         self,
@@ -1925,27 +1738,10 @@ class ActivityStore:
         molecule_ids: Sequence[int] | None = None,
         molecule_entity_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        ep = activity_type if activity_type is not None else endpoint
-        if ep is not None:
-            flt["activity_type"] = str(ep)
         mid = molecule_id if molecule_id is not None else molecule_entity_id
-        if mid is not None:
-            flt["molecule_id"] = int(mid)
-        elif molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        rows = self.delta.read_latest(filters=flt or None).to_pylist()
-        rows.sort(key=lambda r: int(r["id"]))
-        for r in rows:
-            r.setdefault("molecule_entity_id", r["molecule_id"])
-            r.setdefault("endpoint", r["activity_type"])
-        return rows
-
-    def list_records(self, **kwargs) -> list[LigandActivity]:
-        return [self.to_record(r) for r in self.list(**kwargs)]
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        rows = self._find(activity_type=activity_type if activity_type is not None else endpoint,
+                          molecule_id=_one_or_many(mid, molecule_ids))
+        return [{**r, "molecule_entity_id": r["molecule_id"], "endpoint": r["activity_type"]} for r in rows]
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> LigandActivity:
@@ -2449,53 +2245,22 @@ class LigandPrepStore:
                           prepared=bool(row.get("prepared")), error=row.get("error"))
 
 
-class ReceptorPrepStore:
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "receptor_preps",
-            schema=RECEPTOR_PREP_SCHEMA,
-            key=("receptor_molecule_id", "family", "binding_site_id"),
-            records_per_shard=64,
-        )
+class ReceptorPrepStore(RowStore):
+    NAME, FOLDER, SCHEMA = "receptor_preps", "preparation/receptors", RECEPTOR_PREP_SCHEMA
+    KEY = ("receptor_molecule_id", "family", "binding_site_id")
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        if not rows:
-            return 0
-        existing = {
-            (int(r["receptor_molecule_id"]), str(r["family"]), int(r["binding_site_id"])): int(r["id"])
-            for r in self.list()
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": _opt_int(r.get("id")),
+            "receptor_molecule_id": int(r["receptor_molecule_id"]),
+            "family": str(r.get("family") or "ad4"),
+            "binding_site_id": int(r.get("binding_site_id") or 0),
+            "rigid_payload_id": _opt_int(r.get("rigid_payload_id")),
+            "flex_payload_id": _opt_int(r.get("flex_payload_id")),
+            "error": None if r.get("error") is None else str(r["error"]),
+            "warnings": None if r.get("warnings") is None else str(r["warnings"]),
         }
-        need = 0
-        resolved: list[int | None] = []
-        for r in rows:
-            k = (int(r["receptor_molecule_id"]), str(r.get("family") or "ad4"), int(r.get("binding_site_id") or 0))
-            rid = _opt_int(r.get("id")) or existing.get(k)
-            if rid is None:
-                need += 1
-            resolved.append(rid)
-        nid = next_ids(self.db, "receptor_preps", need) if need else 0
-
-        norm = []
-        for r, rid in zip(rows, resolved):
-            if rid is None:
-                rid = nid
-                nid += 1
-            norm.append({
-                "id": rid,
-                "receptor_molecule_id": int(r["receptor_molecule_id"]),
-                "family": str(r.get("family") or "ad4"),
-                "binding_site_id": int(r.get("binding_site_id") or 0),
-                "rigid_payload_id": _opt_int(r.get("rigid_payload_id")),
-                "flex_payload_id": _opt_int(r.get("flex_payload_id")),
-                "error": None if r.get("error") is None else str(r["error"]),
-                "warnings": None if r.get("warnings") is None else str(r["warnings"]),
-            })
-        return self.delta.upsert(norm)
-
-    def delete(self, keys: Sequence[tuple[int, str, int]]) -> int:
-        return self.delta.delete([(int(m), str(f), int(s)) for m, f, s in keys]) if keys else 0
 
     def list(
         self,
@@ -2506,21 +2271,9 @@ class ReceptorPrepStore:
         families: Sequence[str] | None = None,
         binding_site_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if receptor_molecule_id is not None:
-            flt["receptor_molecule_id"] = int(receptor_molecule_id)
-        elif receptor_molecule_ids is not None:
-            flt["receptor_molecule_id"] = [int(m) for m in receptor_molecule_ids]
-        if family is not None:
-            flt["family"] = str(family)
-        elif families is not None:
-            flt["family"] = list(families)
-        if binding_site_id is not None:
-            flt["binding_site_id"] = int(binding_site_id)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        return self._find(receptor_molecule_id=_one_or_many(receptor_molecule_id, receptor_molecule_ids),
+                          family=family if family is not None or families is None else list(families),
+                          binding_site_id=_one_or_many(binding_site_id, None))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> ReceptorPrep:
@@ -2536,48 +2289,31 @@ class ReceptorPrepStore:
         )
 
 
-class ScreeningTargetStore:
+class ScreeningTargetStore(RowStore):
     """Strata-backed screening target progress store (scales to 50k+ receptors / reverse screening)."""
 
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "screening_targets",
-            schema=SCREENING_TARGET_SCHEMA,
-            key=("docking_run_id", "receptor_entity_id"),
-            records_per_shard=256,
-        )
+    NAME, FOLDER, SCHEMA = "screening_targets", "docking/targets", SCREENING_TARGET_SCHEMA
+    KEY = ("docking_run_id", "receptor_entity_id")
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        normalized = [
-            {
-                "docking_run_id": int(r["docking_run_id"]),
-                "receptor_entity_id": int(
-                    r["receptor_entity_id"] if "receptor_entity_id" in r else r["receptor_molecule_id"]
-                ),
-                "receptor_name": str(r.get("receptor_name") or ""),
-                "engine": str(r.get("engine") or ""),
-                "state": str(r.get("state") or TargetState.SCHEDULED),
-                "ligands_total": int(r.get("ligands_total") or 0),
-                "ligands_done": int(r.get("ligands_done") or 0),
-                "hits": int(r.get("hits") or 0),
-                "imported": int(r.get("imported") or 0),
-                "state_keys": str(r.get("state_keys") or ""),
-            }
-            for r in rows
-        ]
-        return self.delta.upsert(normalized)
-
-    def delete(self, keys: Sequence[tuple[int, int]]) -> int:
-        return self.delta.delete([(int(run), int(rec)) for run, rec in keys]) if keys else 0
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "docking_run_id": int(r["docking_run_id"]),
+            "receptor_entity_id": int(
+                r["receptor_entity_id"] if "receptor_entity_id" in r else r["receptor_molecule_id"]
+            ),
+            "receptor_name": str(r.get("receptor_name") or ""),
+            "engine": str(r.get("engine") or ""),
+            "state": str(r.get("state") or TargetState.SCHEDULED),
+            "ligands_total": int(r.get("ligands_total") or 0),
+            "ligands_done": int(r.get("ligands_done") or 0),
+            "hits": int(r.get("hits") or 0),
+            "imported": int(r.get("imported") or 0),
+            "state_keys": str(r.get("state_keys") or ""),
+        }
 
     def delete_for_runs(self, docking_run_ids: Sequence[int]) -> int:
-        rset = {int(r) for r in docking_run_ids}
-        if not rset:
-            return 0
-        rows = self.list(docking_run_ids=list(rset))
-        return self.delete([(int(r["docking_run_id"]), int(r["receptor_entity_id"])) for r in rows])
+        return self.rows.delete(col("docking_run_id").isin([int(r) for r in docking_run_ids]))
 
     def list(
         self,
@@ -2587,80 +2323,45 @@ class ScreeningTargetStore:
         receptor_entity_id: int | None = None,
         states: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if docking_run_id is not None:
-            flt["docking_run_id"] = int(docking_run_id)
-        elif docking_run_ids is not None:
-            flt["docking_run_id"] = [int(x) for x in docking_run_ids]
-        if receptor_entity_id is not None:
-            flt["receptor_entity_id"] = int(receptor_entity_id)
-        if states is not None:
-            flt["state"] = list(states)
-        rows = self.delta.read_latest(filters=flt or None).to_pylist()
-        for r in rows:
-            r.setdefault("receptor_molecule_id", int(r["receptor_entity_id"]))
-        return rows
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
-
-    def compact(self) -> int:
-        return self.delta.compact()
+        rows = self._find(docking_run_id=_one_or_many(docking_run_id, docking_run_ids),
+                          receptor_entity_id=_one_or_many(receptor_entity_id, None),
+                          state=None if states is None else list(states))
+        return [{**r, "receptor_molecule_id": r["receptor_entity_id"]} for r in rows]
 
 
 # ---------------------------------------------------------------------------
 # DockingResultStore & InteractionStore
 # ---------------------------------------------------------------------------
 
-class DockingResultStore:
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "docking_results",
-            schema=DOCKING_RESULT_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+class DockingResultStore(RowStore):
+    NAME, FOLDER, SCHEMA = "docking_results", "docking/results", DOCKING_RESULT_SCHEMA
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
-        if not rows:
-            return []
-        need = sum(1 for r in rows if r.get("id") is None)
-        nid = next_ids(self.db, "docking_results", need) if need else 0
-        ids: list[int] = []
-        norm = []
-        for r in rows:
-            rid = int(r["id"]) if r.get("id") is not None else nid
-            if r.get("id") is None:
-                nid += 1
-            ids.append(rid)
-            extra_val = r["extra"] if "extra" in r else r.get("extra_json")
-            norm.append({
-                "id": rid,
-                "docking_run_id": int(r["docking_run_id"]),
-                "receptor_molecule_id": int(r["receptor_molecule_id"]),
-                "ligand_molecule_id": int(r["ligand_molecule_id"]),
-                "binding_site_id": _opt_int(r.get("binding_site_id")),
-                "complex_id": _opt_int(r.get("complex_id")),
-                "pose_rank": int(r.get("pose_rank") or 1),
-                "score": _opt_float(r.get("score")),
-                "score_type": str(r.get("score_type") or ""),
-                "rmsd_vs_reference": _opt_float(r.get("rmsd_vs_reference")),
-                "ligand_efficiency": _opt_float(r.get("ligand_efficiency")),
-                "predicted_pki": _opt_float(r.get("predicted_pki")),
-                "lle": _opt_float(r.get("lle")),
-                "fit_quality": _opt_float(r.get("fit_quality")),
-                "bei": _opt_float(r.get("bei")),
-                "sei": _opt_float(r.get("sei")),
-                "pose_payload_id": _opt_int(r.get("pose_payload_id")),
-                "receptor_payload_id": _opt_int(r.get("receptor_payload_id")),
-                "input_key": str(r.get("input_key") or ""),
-                "error": None if r.get("error") is None else str(r["error"]),
-                "extra_json": None if extra_val is None else _json_dump(extra_val, "null"),
-            })
-        self.delta.upsert(norm)
-        return ids
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        extra_val = r["extra"] if "extra" in r else r.get("extra_json")
+        return {
+            "id": _opt_int(r.get("id")),
+            "docking_run_id": int(r["docking_run_id"]),
+            "receptor_molecule_id": int(r["receptor_molecule_id"]),
+            "ligand_molecule_id": int(r["ligand_molecule_id"]),
+            "binding_site_id": _opt_int(r.get("binding_site_id")),
+            "complex_id": _opt_int(r.get("complex_id")),
+            "pose_rank": int(r.get("pose_rank") or 1),
+            "score": _opt_float(r.get("score")),
+            "score_type": str(r.get("score_type") or ""),
+            "rmsd_vs_reference": _opt_float(r.get("rmsd_vs_reference")),
+            "ligand_efficiency": _opt_float(r.get("ligand_efficiency")),
+            "predicted_pki": _opt_float(r.get("predicted_pki")),
+            "lle": _opt_float(r.get("lle")),
+            "fit_quality": _opt_float(r.get("fit_quality")),
+            "bei": _opt_float(r.get("bei")),
+            "sei": _opt_float(r.get("sei")),
+            "pose_payload_id": _opt_int(r.get("pose_payload_id")),
+            "receptor_payload_id": _opt_int(r.get("receptor_payload_id")),
+            "input_key": str(r.get("input_key") or ""),
+            "error": None if r.get("error") is None else str(r["error"]),
+            "extra_json": None if extra_val is None else _json_dump(extra_val, "null"),
+        }
 
     def attach_poses(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
         """The pose of a row that was stored without one (a campaign that brought home only the
@@ -2671,21 +2372,15 @@ class DockingResultStore:
                   for r in rows if r.get("pose_payload_id") is not None}
         if not wanted:
             return []
-        found = self.delta.read_latest(filters={
-            "docking_run_id": sorted({key[0] for key in wanted}),
-            "ligand_molecule_id": sorted({key[2] for key in wanted}),
-        }).to_pylist()
-        mine = [{**row, "pose_payload_id": wanted[key]} for row in found
-                if (key := (int(row["docking_run_id"]), int(row["receptor_molecule_id"]),
-                            int(row["ligand_molecule_id"]), int(row.get("pose_rank") or 1))) in wanted]
-        return self.upsert(mine)
-
-    def delete(self, ids: Sequence[int]) -> int:
-        return self.delta.delete([(int(i),) for i in ids]) if ids else 0
-
-    def get(self, result_id: int) -> DockingResult | None:
-        rows = self.delta.read_latest(filters={"id": int(result_id)}).to_pylist()
-        return self.to_record(rows[0]) if rows else None
+        key = ("docking_run_id", "receptor_molecule_id", "ligand_molecule_id", "pose_rank")
+        found = self.table(("id", *key), where=self._where(docking_run_id={k[0] for k in wanted},
+                                                           ligand_molecule_id={k[2] for k in wanted}))
+        mine = {i: wanted[k] for i, k in zip(found["id"].to_pylist(),
+                                             zip(*(found[n].to_pylist() for n in key))) if k in wanted}
+        if mine:
+            self.rows.upsert(pa.table({"id": pa.array(list(mine), pa.int64()),
+                                       "pose_payload_id": pa.array(list(mine.values()), pa.int64())}))
+        return list(mine)
 
     def list(
         self,
@@ -2696,21 +2391,10 @@ class DockingResultStore:
         ligand_molecule_id: int | None = None,
         pose_rank: int | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if docking_run_id is not None:
-            flt["docking_run_id"] = int(docking_run_id)
-        elif docking_run_ids is not None:
-            flt["docking_run_id"] = [int(x) for x in docking_run_ids]
-        if receptor_molecule_id is not None:
-            flt["receptor_molecule_id"] = int(receptor_molecule_id)
-        if ligand_molecule_id is not None:
-            flt["ligand_molecule_id"] = int(ligand_molecule_id)
-        if pose_rank is not None:
-            flt["pose_rank"] = int(pose_rank)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        return self._find(docking_run_id=_one_or_many(docking_run_id, docking_run_ids),
+                          receptor_molecule_id=_one_or_many(receptor_molecule_id, None),
+                          ligand_molecule_id=_one_or_many(ligand_molecule_id, None),
+                          pose_rank=_one_or_many(pose_rank, None))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> DockingResult:
@@ -2739,52 +2423,25 @@ class DockingResultStore:
         )
 
 
-class InteractionStore:
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "interaction_results",
-            schema=INTERACTION_SCHEMA,
-            key=("id",),
-            records_per_shard=256,
-        )
+class InteractionStore(RowStore):
+    NAME, FOLDER, SCHEMA = "interaction_results", "docking/interactions", INTERACTION_SCHEMA
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
-        if not rows:
-            return []
-        need = sum(1 for r in rows if r.get("id") is None)
-        nid = next_ids(self.db, "interaction_results", need) if need else 0
-        ids: list[int] = []
-        norm = []
-        for r in rows:
-            rid = int(r["id"]) if r.get("id") is not None else nid
-            if r.get("id") is None:
-                nid += 1
-            ids.append(rid)
-            geom = r["geometry"] if "geometry" in r else r.get("geometry_json", {})
-            norm.append({
-                "id": rid,
-                "receptor_payload_id": int(r["receptor_payload_id"]),
-                "pose_payload_id": int(r["pose_payload_id"]),
-                "interaction_type": str(r["interaction_type"]),
-                "residue": str(r["residue"]),
-                "residue_index": int(r.get("residue_index") or 0),
-                "distance": _opt_float(r.get("distance")),
-                "geometry_json": _json_dump(geom, "{}"),
-            })
-        self.delta.upsert(norm)
-        return ids
-
-    def delete(self, ids: Sequence[int]) -> int:
-        return self.delta.delete([(int(i),) for i in ids]) if ids else 0
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        geom = r["geometry"] if "geometry" in r else r.get("geometry_json", {})
+        return {
+            "id": _opt_int(r.get("id")),
+            "receptor_payload_id": int(r["receptor_payload_id"]),
+            "pose_payload_id": int(r["pose_payload_id"]),
+            "interaction_type": str(r["interaction_type"]),
+            "residue": str(r["residue"]),
+            "residue_index": int(r.get("residue_index") or 0),
+            "distance": _opt_float(r.get("distance")),
+            "geometry_json": _json_dump(geom, "{}"),
+        }
 
     def delete_by_pose_payloads(self, pose_payload_ids: Sequence[int]) -> int:
-        pset = {int(p) for p in pose_payload_ids if p is not None}
-        if not pset:
-            return 0
-        rows = self.list(pose_payload_ids=list(pset))
-        return self.delete([int(r["id"]) for r in rows])
+        return self.rows.delete(col("pose_payload_id").isin([int(p) for p in pose_payload_ids if p is not None]))
 
     def list(
         self,
@@ -2793,17 +2450,8 @@ class InteractionStore:
         pose_payload_ids: Sequence[int] | None = None,
         receptor_payload_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if pose_payload_id is not None:
-            flt["pose_payload_id"] = int(pose_payload_id)
-        elif pose_payload_ids is not None:
-            flt["pose_payload_id"] = [int(p) for p in pose_payload_ids]
-        if receptor_payload_id is not None:
-            flt["receptor_payload_id"] = int(receptor_payload_id)
-        return self.delta.read_latest(filters=flt or None).to_pylist()
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        return self._find(pose_payload_id=_one_or_many(pose_payload_id, pose_payload_ids),
+                          receptor_payload_id=_one_or_many(receptor_payload_id, None))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> InteractionsResult:
@@ -2823,42 +2471,26 @@ class InteractionStore:
 # QSARModelMemberStore & QSARPredictionStore
 # ---------------------------------------------------------------------------
 
-class QSARModelMemberStore:
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "qsar_model_members",
-            schema=QSAR_MODEL_MEMBER_SCHEMA,
-            key=("model_id", "molecule_id"),
-            records_per_shard=256,
-        )
+class QSARModelMemberStore(RowStore):
+    NAME, FOLDER, SCHEMA = "qsar_model_members", "qsar/members", QSAR_MODEL_MEMBER_SCHEMA
+    KEY = ("model_id", "molecule_id")
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        if not rows:
-            return 0
-        norm = [
-            {
-                "model_id": int(r["model_id"]),
-                "molecule_id": int(r["molecule_id"]),
-                "role": str(r.get("role") or "train"),
-                "fold": _opt_int(r.get("fold")),
-                "observed": float(r["observed"]),
-                "predicted": float(r["predicted"]),
-                "probability": _opt_float(r.get("probability")),
-                "oof_predicted": _opt_float(r.get("oof_predicted")),
-                "oof_probability": _opt_float(r.get("oof_probability")),
-            }
-            for r in rows
-        ]
-        return self.delta.upsert(norm)
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "model_id": int(r["model_id"]),
+            "molecule_id": int(r["molecule_id"]),
+            "role": str(r.get("role") or "train"),
+            "fold": _opt_int(r.get("fold")),
+            "observed": float(r["observed"]),
+            "predicted": float(r["predicted"]),
+            "probability": _opt_float(r.get("probability")),
+            "oof_predicted": _opt_float(r.get("oof_predicted")),
+            "oof_probability": _opt_float(r.get("oof_probability")),
+        }
 
     def delete_for_models(self, model_ids: Sequence[int]) -> int:
-        mset = {int(m) for m in model_ids}
-        if not mset:
-            return 0
-        rows = self.list(model_ids=list(mset))
-        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
+        return self.rows.delete(col("model_id").isin([int(m) for m in model_ids]))
 
     def list(
         self,
@@ -2868,24 +2500,10 @@ class QSARModelMemberStore:
         molecule_ids: Sequence[int] | None = None,
         role: str | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if model_id is not None:
-            flt["model_id"] = int(model_id)
-        elif model_ids is not None:
-            flt["model_id"] = [int(m) for m in model_ids]
-        if molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        if role is not None:
-            flt["role"] = str(role)
-        rows = self.delta.read_latest(filters=flt or None).to_pylist()
+        rows = self._find(model_id=_one_or_many(model_id, model_ids),
+                          molecule_id=_one_or_many(None, molecule_ids), role=role)
         rows.sort(key=lambda r: (int(r["model_id"]), int(r["molecule_id"])))
         return rows
-
-    def list_records(self, **kwargs) -> list[QSARModelMember]:
-        return [self.to_record(r) for r in self.list(**kwargs)]
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> QSARModelMember:
@@ -2902,56 +2520,24 @@ class QSARModelMemberStore:
         )
 
 
-class QSARPredictionStore:
-    def __init__(self, project_db):
-        self.db = resolve_project_store(project_db)
-        self.delta = DeltaCollection(
-            self.db,
-            "qsar_predictions",
-            schema=QSAR_PREDICTION_SCHEMA,
-            key=("model_id", "molecule_id"),
-            records_per_shard=256,
-        )
+class QSARPredictionStore(RowStore):
+    NAME, FOLDER, SCHEMA = "qsar_predictions", "qsar/predictions", QSAR_PREDICTION_SCHEMA
+    KEY = ("model_id", "molecule_id")
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        if not rows:
-            return 0
-        existing = {
-            (int(r["model_id"]), int(r["molecule_id"])): int(r["id"])
-            for r in self.list()
+    @staticmethod
+    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": _opt_int(r.get("id")),
+            "molecule_id": int(r["molecule_id"]),
+            "model_id": int(r["model_id"]),
+            "value": float(r["value"]),
+            "confidence": _opt_float(r.get("confidence")),
+            "positive_probability": _opt_float(r.get("positive_probability")),
+            "ad_similarity": _opt_float(r.get("ad_similarity")),
         }
-        need = 0
-        resolved: list[int | None] = []
-        for r in rows:
-            k = (int(r["model_id"]), int(r["molecule_id"]))
-            pid = _opt_int(r.get("id")) or existing.get(k)
-            if pid is None:
-                need += 1
-            resolved.append(pid)
-        nid = next_ids(self.db, "qsar_predictions", need) if need else 0
-
-        norm = []
-        for r, pid in zip(rows, resolved):
-            if pid is None:
-                pid = nid
-                nid += 1
-            norm.append({
-                "id": pid,
-                "molecule_id": int(r["molecule_id"]),
-                "model_id": int(r["model_id"]),
-                "value": float(r["value"]),
-                "confidence": _opt_float(r.get("confidence")),
-                "positive_probability": _opt_float(r.get("positive_probability")),
-                "ad_similarity": _opt_float(r.get("ad_similarity")),
-            })
-        return self.delta.upsert(norm)
 
     def delete_for_models(self, model_ids: Sequence[int]) -> int:
-        mset = {int(m) for m in model_ids}
-        if not mset:
-            return 0
-        rows = self.list(model_ids=list(mset))
-        return self.delta.delete([(int(r["model_id"]), int(r["molecule_id"])) for r in rows]) if rows else 0
+        return self.rows.delete(col("model_id").isin([int(m) for m in model_ids]))
 
     def list(
         self,
@@ -2960,20 +2546,7 @@ class QSARPredictionStore:
         model_ids: Sequence[int] | None = None,
         molecule_ids: Sequence[int] | None = None,
     ) -> list[dict[str, Any]]:
-        flt: dict[str, Any] = {}
-        if model_id is not None:
-            flt["model_id"] = int(model_id)
-        elif model_ids is not None:
-            flt["model_id"] = [int(m) for m in model_ids]
-        if molecule_ids is not None:
-            flt["molecule_id"] = [int(m) for m in molecule_ids]
-        return self.delta.read_latest(filters=flt or None).to_pylist()
-
-    def list_records(self, **kwargs) -> list[QSARPrediction]:
-        return [self.to_record(r) for r in self.list(**kwargs)]
-
-    def table(self) -> pa.Table:
-        return self.delta.read_latest()
+        return self._find(model_id=_one_or_many(model_id, model_ids), molecule_id=_one_or_many(None, molecule_ids))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> QSARPrediction:
@@ -3117,6 +2690,9 @@ class MoleculeSetStore:
 # Payload reference provider for ms_flow.PayloadStore.check / release / compact
 # ---------------------------------------------------------------------------
 
+# The tables of plain rows (`RowStore`).
+ROW_TABLES = tuple(store.NAME for store in RowStore.__subclasses__())
+
 MOLECULES = "molecules"  # the parent AMDockVS deletes itself (molecule_state tombstones)
 
 # What deleting a row of a parent does to the stores that refer to it (declared at project open).
@@ -3170,22 +2746,13 @@ def referenced_strata_payload_ids(project) -> set[int]:
         # Arrow, not a dict per row: most rows share one payload per shard.
         for k in columns:
             refs.update(pc.unique(table[k].drop_null()).to_pylist())
-    for row in ComplexStore(store).list():
-        for k in ("reference_receptor_payload_id", "reference_ligand_payload_id"):
-            if row.get(k) is not None:
-                refs.add(int(row[k]))
-    for row in ReceptorPrepStore(store).list():
-        for k in ("rigid_payload_id", "flex_payload_id"):
-            if row.get(k) is not None:
-                refs.add(int(row[k]))
-    for row in DockingResultStore(store).list():
-        for k in ("pose_payload_id", "receptor_payload_id"):
-            if row.get(k) is not None:
-                refs.add(int(row[k]))
-    for row in InteractionStore(store).list():
-        for k in ("pose_payload_id", "receptor_payload_id"):
-            if row.get(k) is not None:
-                refs.add(int(row[k]))
+    for rows, names in ((ComplexStore, ("reference_receptor_payload_id", "reference_ligand_payload_id")),
+                        (ReceptorPrepStore, ("rigid_payload_id", "flex_payload_id")),
+                        (DockingResultStore, ("pose_payload_id", "receptor_payload_id")),
+                        (InteractionStore, ("pose_payload_id", "receptor_payload_id"))):
+        table = rows(store).table(names)
+        for k in names:
+            refs.update(pc.unique(table[k].drop_null()).to_pylist())
     return refs
 
 
@@ -3195,6 +2762,7 @@ __all__ = [
     "PAYLOAD_COLUMNS",
     "BlobStore",
     "RELATIONS",
+    "ROW_TABLES",
     "ACTIVITY_SCHEMA",
     "ActivityStore",
     "BINDING_SITE_SCHEMA",

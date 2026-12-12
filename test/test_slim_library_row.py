@@ -389,7 +389,6 @@ def test_filter_can_apply_a_saved_sqlite_preview(tmp_path, monkeypatch):
 
 def test_filter_jobs_apply_only_the_confirmed_index_and_preserve_newer_changes(tmp_path, monkeypatch):
     from ms_flow.core.data import container
-    from ms_flow.core.data.overlays import DeltaCollection
 
     from amdockvs.project.strata_store import StrataMoleculeStore
 
@@ -409,17 +408,10 @@ def test_filter_jobs_apply_only_the_confirmed_index_and_preserve_newer_changes(t
             field=SmallMoleculeFilterField.N_ATOMS, operator=SmallMoleculeFilterOperator.LT, value=4,
         ),))
         scope = rt.molecules.select(excluded=False, in_set=False)
-        read_latest = DeltaCollection.read_latest
-
-        def keyed_only(self, **kwargs):
-            if self.name == "molecule_state":
-                assert kwargs.get("filters"), "the filter must not hydrate all molecule states"
-            return read_latest(self, **kwargs)
 
         def whole_table(*_args, **_kwargs):
             pytest.fail("the filter must not hydrate the whole molecule table")
 
-        monkeypatch.setattr(DeltaCollection, "read_latest", keyed_only)
         monkeypatch.setattr(StrataMoleculeStore, "table", whole_table)
 
         preview, job = rt.molecules.submit_filter_preview(scope, criteria, compute_missing=False, reuse=False)

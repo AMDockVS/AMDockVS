@@ -71,7 +71,7 @@ def defined_box_clauses(model=None) -> list:
 
 
 class BindingSite(SQLModel):
-    """Binding site / docking grid DTO backed by Strata ``binding_sites`` DeltaCollection."""
+    """Binding site / docking grid DTO backed by Strata ``binding_sites``."""
 
     __tablename__ = TABLE_BINDING_SITES
 
@@ -103,7 +103,7 @@ class BindingSite(SQLModel):
 
 
 class ReceptorPrep(SQLModel):
-    """Prepared receptor DTO backed by Strata ``receptor_preps`` DeltaCollection."""
+    """Prepared receptor DTO backed by Strata ``receptor_preps``."""
 
     __tablename__ = TABLE_RECEPTOR_PREPS
 
@@ -157,7 +157,7 @@ class DockingRun(SQLModel, table=True):
 
 
 class DockingResult(SQLModel, DockingScore, DockingMetrics):
-    """Docking pose result DTO backed by Strata ``docking_results`` DeltaCollection."""
+    """Docking pose result DTO backed by Strata ``docking_results``."""
 
     __tablename__ = TABLE_DOCKING_RESULTS
 

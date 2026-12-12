@@ -144,16 +144,28 @@ _MOLECULE_ALIASES = {"pains_matches": ("pains_matches_json", "COALESCE(pains_mat
                      "extra_data": ("extra_data_json", "extra_data_json")}
 
 
-def _load_strata_arrow_table(project_db, table_name: str) -> pa.Table:
-    """A Strata dataset as one Arrow table, as stored (see ``_with_aliases`` for the view columns)."""
+# The tables of plain rows (`RowStore`): the columns asked for are the ones read.
+_ROW_STORES = {
+    "amd_molecule_models": MoleculeModelStore, "amd_binding_sites": BindingSiteStore, "amd_complexes": ComplexStore,
+    "amd_ligand_activities": ActivityStore, "amd_receptor_preps": ReceptorPrepStore,
+    "amd_screening_targets": ScreeningTargetStore, "amd_docking_results": DockingResultStore,
+    "amd_interaction_results": InteractionStore, "amd_qsar_model_members": QSARModelMemberStore,
+    "amd_qsar_predictions": QSARPredictionStore,
+}
+
+
+def _load_strata_arrow_table(project_db, table_name: str, columns: Iterable[str] | None = None,
+                             ids: Iterable[int] | None = None) -> pa.Table:
+    """A Strata dataset as one Arrow table, as stored (see ``_with_aliases`` for the view columns).
+    ``columns`` (at least those) and ``ids`` narrow the tables of plain rows only."""
+    if (store := _ROW_STORES.get(table_name)) is not None:
+        names = store.SCHEMA.names
+        if columns is not None:
+            names = [n for n in names if n in set(columns)] or names[:1]
+        return store(project_db).table(names, ids=None if ids is None else IdSet.from_ids(list(ids)))
     stores = {
-        "amd_molecule_models": MoleculeModelStore, "amd_molecule_representations": MoleculeRepresentationStore,
-        "amd_binding_sites": BindingSiteStore, "amd_complexes": ComplexStore,
-        "amd_ligand_activities": ActivityStore, "amd_fingerprint_records": FingerprintStore,
+        "amd_molecule_representations": MoleculeRepresentationStore, "amd_fingerprint_records": FingerprintStore,
         "amd_descriptor_blocks": DescriptorBlockStore, "amd_ligand_preps": LigandPrepStore,
-        "amd_receptor_preps": ReceptorPrepStore, "amd_screening_targets": ScreeningTargetStore,
-        "amd_docking_results": DockingResultStore, "amd_interaction_results": InteractionStore,
-        "amd_qsar_model_members": QSARModelMemberStore, "amd_qsar_predictions": QSARPredictionStore,
     }
     if table_name == "amd_molecules":
         return StrataMoleculeStore(project_db).table(include_excluded=True)
@@ -301,18 +313,17 @@ def _with_aliases(table_name: str, table: pa.Table) -> pa.Table:
 
 def _arrow_tables(project_db, table_name: str, columns: set[str] | None) -> Iterator[pa.Table]:
     """``table_name`` as a stream of Arrow tables with its view aliases. ``columns``: at least
-    these (None: all); only ``amd_molecules`` reads less, one shard batch at a time."""
+    these (None: all); ``amd_molecules`` comes one shard batch at a time."""
+    if columns is not None:  # what an alias shows is the column it names
+        columns = {*columns, *(src for alias, (src, _fill) in _VIEW_ALIASES.get(table_name, {}).items() if alias in columns)}
     if table_name.startswith("amdockvs."):  # a derived table: a QuerySpec may read one too
         yield arrow_table(project_db, table_name)
     elif table_name == "amd_molecules":
-        aliases = _VIEW_ALIASES[table_name]
-        wanted = None if columns is None else [
-            *(n for n in MOLECULE_TABLE_SCHEMA.names if n in columns),
-            *(src for alias, (src, _fill) in aliases.items() if alias in columns)] or ["id"]
+        wanted = None if columns is None else [n for n in MOLECULE_TABLE_SCHEMA.names if n in columns] or ["id"]
         for batch in StrataMoleculeStore(project_db).reader(columns=wanted):
             yield _with_aliases(table_name, pa.Table.from_batches([batch]))
     elif table_name in STRATA_TABLES:
-        yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name))
+        yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name, columns))
     elif table_name in SQLITE_CONTROL_TABLES:
         yield _load_sqlite_control_table(project_db, table_name)
     else:
@@ -395,8 +406,8 @@ def derived_spec(build, *args, **spec) -> QuerySpec:
 
 def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
                 ids: Iterable[int] | None = None) -> pa.Table:
-    """A table by name (Strata, control or :func:`derived`) with its view aliases. ``columns``/
-    ``ids``: for ``amd_molecules`` only these (None: all); other tables are read whole."""
+    """A table by name (Strata, control or :func:`derived`) with its view aliases. ``columns``
+    (at least these) and ``ids`` (None: all) narrow the molecules and the tables of plain rows."""
     path, *args = name.split(":")
     if path.startswith("amdockvs."):  # derived: only this package's functions are ever imported
         module, _, function = path.rpartition(".")
@@ -408,6 +419,8 @@ def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
             *(src for alias, (src, _fill) in aliases.items() if alias in set(columns))]
         return _with_aliases(name, StrataMoleculeStore(project_db).table(
             include_excluded=True, columns=wanted, ids={int(i) for i in ids}))
+    if name in _ROW_STORES and ids is not None:
+        return _with_aliases(name, _load_strata_arrow_table(project_db, name, None, ids))
     tables = list(_arrow_tables(project_db, name, None if columns is None else set(columns)))
     if not tables:
         return MOLECULE_TABLE_SCHEMA.empty_table() if name == "amd_molecules" else pa.table({})
@@ -439,7 +452,7 @@ def _lookups(project_db, exprs, base: pa.Table) -> dict[str, pa.Table]:
                    for i in pc.unique(_array(key.evaluate(base))).drop_null().to_pylist()}
             loaded[name] = arrow_table(project_db, name, columns, ids=ids)
         else:
-            loaded[name] = arrow_table(project_db, name)
+            loaded[name] = arrow_table(project_db, name, columns)
     return loaded
 
 
@@ -448,14 +461,20 @@ def _array(value):
 
 
 def plan_count(project_db, table: str, where=None, columns: Iterable[str] = ()) -> int:
-    return plan_frame(project_db, table, where, (), set(columns))[0].num_rows
+    return plan_frame(project_db, table, where, (), set(columns), narrow=True)[0].num_rows
 
 
-def plan_frame(project_db, table, where=None, order=(), need=()):
-    """``table`` filtered by ``where`` (an ``Expr``) and the lookup tables it and ``order`` read."""
+def _by_id(table: str) -> bool:
+    """Whether the rows of ``table`` can be read by id."""
+    return table == "amd_molecules" or (table in _ROW_STORES and "id" in _ROW_STORES[table].SCHEMA.names)
+
+
+def plan_frame(project_db, table, where=None, order=(), need=(), *, narrow: bool = False):
+    """``table`` filtered by ``where`` (an ``Expr``) and the lookup tables it and ``order`` read.
+    ``narrow``: only ``id``, ``need`` and what they read (always so for the molecules)."""
     exprs = [e for e in (where, *(e for e, _ in order)) if e is not None]
     columns = set(need).union(*(e.columns for e in exprs))
-    base = arrow_table(project_db, table, (columns or {"id"}) if table == "amd_molecules" else None)
+    base = arrow_table(project_db, table, {"id", *columns} if narrow or table == "amd_molecules" else None)
     lookups = _lookups(project_db, exprs, base)
     if where is not None and base.num_rows:
         base = base.filter(where.mask(base, lookups))
@@ -471,7 +490,8 @@ def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = 
     the page only. ``need``: columns ``after`` or ``pk`` read. ``ids_only``: the page's ``pk``
     values, no row read."""
     frame, lookups = plan_frame(project_db, table, where, order,
-                                 {*need, *((pk,) if pk else ()), *(after.columns if after is not None else ())})
+                                 {*need, *((pk,) if pk else ()), *(after.columns if after is not None else ())},
+                                 narrow=ids_only or _by_id(table))
     if order and frame.num_rows:
         frame = frame.take(table_protocol.sort_indices(frame, order, lookups))
     if after is not None:
@@ -480,7 +500,7 @@ def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = 
     page = frame.slice(int(offset), limit)
     if ids_only:
         return page[pk].to_pylist()
-    if table == "amd_molecules" and page.num_rows:  # the frame holds only what it filtered and sorted
+    if _by_id(table) and page.num_rows:  # the frame holds only what it filtered and sorted
         full = arrow_table(project_db, table, None, ids=page["id"].to_pylist())
         page = full.take(pc.index_in(page["id"], value_set=full["id"]))
     page = plan_columns(project_db, page, columns)

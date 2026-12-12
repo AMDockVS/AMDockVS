@@ -33,7 +33,7 @@ def _molecules(project_db, role_column: str) -> pa.Table:
 
 
 def _ids(project_db, table: str, column: str, where) -> pa.Array:
-    rows = arrow_table(project_db, table)
+    rows = arrow_table(project_db, table, {column, *where.columns})
     return rows.filter(where.mask(rows))[column] if rows.num_rows else pa.array([], pa.int64())
 
 

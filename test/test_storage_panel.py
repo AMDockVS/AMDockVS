@@ -275,7 +275,7 @@ def test_strata_project_db_unified_catalog_and_control_split(tmp_path):
 
 
 def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets(tmp_path):
-    """End-to-end test of typed molecular containers, per-molecule role overlays, DeltaCollection
+    """End-to-end test of typed molecular containers, per-molecule role overlays, row
     stores (binding sites, complexes, activities, screening targets), and Arrow set sidecars
     on a pure 15-table Strata project.db."""
     from ms_flow.core.data import catalog
@@ -342,30 +342,30 @@ def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets
         assert {r["name"] for r in lig_rows} == {f"lig_{i}" for i in range(5)} | {"prot_0"}
         assert {r["name"] for r in rec_rows} == {f"prot_{i}" for i in range(6)}
 
-        # 2. Binding sites, complexes, activities (DeltaCollection)
+        # 2. Binding sites, complexes, activities (row stores)
         sites = BindingSiteStore(store)
-        sites.upsert([
+        s1, s2 = sites.upsert([
             {"receptor_entity_id": prot_eids[0], "site_id": "s1", "name": "active", "center_x": 1.0, "center_y": 2.0, "center_z": 3.0},
             {"receptor_entity_id": prot_eids[0], "site_id": "s2", "name": "allosteric", "center_x": 4.0, "center_y": 5.0, "center_z": 6.0},
         ])
-        sites.upsert([{"receptor_entity_id": prot_eids[0], "site_id": "s1", "name": "active_v2", "center_x": 1.5, "center_y": 2.0, "center_z": 3.0}])
-        sites.delete([(prot_eids[0], "s2")])
+        assert sites.upsert([{"receptor_entity_id": prot_eids[0], "site_id": "s1", "name": "active_v2", "center_x": 1.5, "center_y": 2.0, "center_z": 3.0}]) == [s1]
+        assert sites.delete([s2]) == 1
         site_rows = sites.list(receptor_entity_id=prot_eids[0])
         assert len(site_rows) == 1 and site_rows[0]["name"] == "active_v2"
 
         complexes = ComplexStore(store)
-        complexes.upsert([{"receptor_entity_id": prot_eids[0], "ligand_entity_id": lig_eids[0], "name": "cpx1", "chain_id": "A"}])
+        cpx = complexes.upsert([{"receptor_entity_id": prot_eids[0], "ligand_entity_id": lig_eids[0], "name": "cpx1", "chain_id": "A"}])
         assert len(complexes.list(receptor_entity_id=prot_eids[0])) == 1
-        complexes.delete([(prot_eids[0], lig_eids[0])])
+        complexes.delete(cpx)
         assert complexes.list() == []
 
         activities = ActivityStore(store)
-        activities.upsert([
+        acts = activities.upsert([
             {"molecule_entity_id": lig_eids[0], "endpoint": "IC50", "value": 5.2, "units": "uM"},
             {"molecule_entity_id": lig_eids[1], "endpoint": "IC50", "value": 1.1, "units": "uM"},
         ])
         assert len(activities.list(endpoint="IC50")) == 2
-        activities.delete([(lig_eids[1], "IC50")])
+        activities.delete(acts[1:])
         assert [r["molecule_entity_id"] for r in activities.list(endpoint="IC50")] == [lig_eids[0]]
 
         # 3. Molecule sets (1 row in amd_molecule_sets + sorted uint64 Arrow sidecar)
@@ -408,7 +408,7 @@ def test_strata_domain_stores_typed_molecules_roles_annotations_sets_and_targets
         assert campaign.list_targets(store, run_id="camp-1", active_only=True) == []
         finished = campaign.list_targets(store, run_id="camp-1")
         assert all(r["state"] == TargetState.DONE for r in finished)
-        assert ScreeningTargetStore(store).compact() == 2
+        assert ScreeningTargetStore(store).table().num_rows == 2
 
         # Verify project.db STILL has strictly 15 tables after all operations
         with store.engine.connect() as conn:

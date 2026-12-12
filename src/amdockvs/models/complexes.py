@@ -16,7 +16,7 @@ from amdockvs.core.vocab import ComplexPurpose
 
 
 class ComplexRecord(SQLModel):
-    """Explicit receptor-ligand pair DTO backed by Strata ``complexes`` DeltaCollection."""
+    """Explicit receptor-ligand pair DTO backed by Strata ``complexes``."""
 
     __tablename__ = TABLE_COMPLEXES
 
