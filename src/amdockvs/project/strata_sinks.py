@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from ms_flow.core.database import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
 
+from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import (
     ActivityStore,
     BindingSiteStore,
@@ -314,7 +315,8 @@ class StrataGraphHandler:
             self._write(results)
 
     def write_batch(self, job_key, pairs) -> None:
-        self.db.publish_results(job_key, pairs, self._write)
+        with molecule_marks.cut_by(job_key):
+            self.db.publish_results(job_key, pairs, self._write)
 
     def _write(self, results: list[Any]) -> None:
         merged = self._merge_results(results)
@@ -403,7 +405,8 @@ class StrataTableHandler:
             self._write(results)
 
     def write_batch(self, job_key, pairs) -> None:
-        self.db.publish_results(job_key, pairs, self._write)
+        with molecule_marks.cut_by(job_key):
+            self.db.publish_results(job_key, pairs, self._write)
 
     def _write(self, results: list[Any]) -> None:
         rows: list[dict[str, Any]] = []

@@ -8,6 +8,8 @@ here from the active cuts and the sets.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Iterable
 
 import numpy as np
@@ -19,6 +21,18 @@ from ms_flow.strata import IdSet
 SCOPE = 0  # molecule ids
 MARK_FIELDS = frozenset(("excluded", "exclusion_reason", "in_set"))
 _SETS: dict = {}  # (project root, active set artifacts) -> union of their members
+_JOB: ContextVar[str] = ContextVar("amdock_cutting_job", default="")
+
+
+@contextmanager
+def cut_by(job_id: str):
+    """Exclusions made inside belong to ``job_id`` and grow its one cut per reason: a job that
+    excludes per chunk leaves one file per reason, not one per chunk."""
+    token = _JOB.set(str(job_id or ""))
+    try:
+        yield
+    finally:
+        _JOB.reset(token)
 
 
 def _bits(ids) -> IdSet:
@@ -30,7 +44,9 @@ def exclude(project_db, ids, reason: str) -> int:
     bits = _bits(ids)
     if not bits:
         return 0
-    exclusions.exclude(project_db, {SCOPE: bits}, reason=str(reason or ""), refresh=False)
+    job = _JOB.get()
+    exclusions.exclude(project_db, {SCOPE: bits}, reason=str(reason or ""), refresh=False,
+                       producer_job_id=job, grow=bool(job))
     return len(bits)
 
 

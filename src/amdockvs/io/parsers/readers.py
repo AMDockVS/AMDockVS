@@ -604,12 +604,15 @@ def _sniff_smiles_table(file_path: Path) -> tuple[bool, str, int, int | None]:
     when a header has no name column: falling back to column 1 would store whatever sits
     there (an IC50, say) as the molecule's name. # ponytail: header sniff only."""
     from rdkit import Chem
+    from rdkit.rdBase import BlockLogs
 
     first = _first_table_line(file_path)
     delimiter = _table_delimiter(file_path, first)
     tokens = split_table_line(first, delimiter)
     leading = next((t for t in tokens if t), "")
-    has_header = bool(leading) and Chem.MolFromSmiles(leading) is None
+    # A probe: a header cell failing to parse is the expected answer, not a "SMILES Parse Error".
+    with BlockLogs():
+        has_header = bool(leading) and Chem.MolFromSmiles(leading) is None
     smiles_col: int = 0
     name_col: int | None = 1
     if has_header:
