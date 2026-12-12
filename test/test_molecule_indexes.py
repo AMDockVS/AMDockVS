@@ -36,7 +36,6 @@ EXPECTED_MS_TABLES = {
     "ms_collection_versions",
     "ms_containers",
     "ms_payloads",
-    "ms_payload_dicts",
     "ms_artifacts",
     "ms_relations",
 }
