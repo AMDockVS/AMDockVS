@@ -13,7 +13,7 @@ from ms_flow.engine import chain, report, task
 from ms_flow.payloads import PayloadGroup, PayloadPart, scratch_file
 
 from amdockvs.core.constants import SERIES_POSES
-from amdockvs.core.payloads import read_placed
+from amdockvs.core.payloads import CODEC, read_placed
 from amdockvs.core.paths import get_default_project_root
 from amdockvs.core.rows import interaction_rows
 from amdockvs.docking.results.tasks import detect_interactions
@@ -42,7 +42,7 @@ def _poses_as_payloads(rows: list[dict], keep: bool = False) -> list[dict]:
             continue
         if str(path) not in groups:
             records = _sdf_records(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else []
-            groups[str(path)] = records, PayloadGroup(kind="sdf", series=SERIES_POSES)
+            groups[str(path)] = records, PayloadGroup(kind="sdf", series=SERIES_POSES, codec=CODEC)
         records, group = groups[str(path)]
         if 0 <= index < len(records):
             row["pose_payload_id"] = group.add(records[index].encode())
@@ -237,7 +237,7 @@ def fetch_poses(payload: dict) -> dict:
         path = Path(str(pose.get("file") or ""))
         if str(path) not in files:
             text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-            files[str(path)] = _sdf_records(text), PayloadGroup(kind="sdf", series=SERIES_POSES)
+            files[str(path)] = _sdf_records(text), PayloadGroup(kind="sdf", series=SERIES_POSES, codec=CODEC)
         records, group = files[str(path)]
         index = int(pose.get("index") or 0)
         if 0 <= index < len(records):

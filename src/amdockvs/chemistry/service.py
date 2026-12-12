@@ -23,7 +23,7 @@ from amdockvs.chemistry.tools import (
     protonate_receptor_reduce_file,
 )
 from amdockvs.core.constants import SERIES_MOLECULES, SERIES_RECEPTORS
-from amdockvs.core.payloads import structure_payload
+from amdockvs.core.payloads import CODEC, structure_payload
 from amdockvs.core.rows import molecule_model_row
 from amdockvs.core.vocab import ModelSource
 from amdockvs.io.formats import as_pdb
@@ -165,7 +165,7 @@ def transform_ligand_rows(
                 from rdkit import Chem
 
                 current = None
-                group = PayloadGroup(kind="sdf", series=SERIES_MOLECULES)  # the ensemble compresses as one
+                group = PayloadGroup(kind="sdf", series=SERIES_MOLECULES, codec=CODEC)  # the ensemble travels as one
                 for conformer in result.GetConformers():
                     payload = group.add(Chem.MolToMolBlock(result, confId=conformer.GetId()).encode() + b"$$$$\n")
                     first = current is None

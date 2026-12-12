@@ -24,10 +24,15 @@ class ProjectFile:
         self.path, self.data = str(path), bytes(data)
 
 
+# The container a sink writes compresses its rows together: compressing each value in the worker
+# only makes the sink undo it first (twice the work, the same disk).
+CODEC = "none"
+
+
 def structure_payload(data: bytes | str, kind: str, series: str = SERIES_MOLECULES) -> Payload:
     """Bytes (or text) of one structure in format `kind` ("sdf", ".PDB"...), as a sink stores them."""
     return Payload(data.encode() if isinstance(data, str) else bytes(data), kind=kind.lstrip(".").lower(),
-                   series=series)
+                   series=series, codec=CODEC)
 
 
 def series_for(role: str | None) -> str:
@@ -145,5 +150,5 @@ def read_structure(project: Any, payload_id: int) -> tuple[str, str]:
     return store.get(payload_id).decode(), store.kinds([payload_id]).get(payload_id, "")
 
 
-__all__ = ["PAYLOAD_CACHE", "far_from_disk", "inline_structure", "has_structure", "payload_file", "payload_store",
+__all__ = ["CODEC", "PAYLOAD_CACHE", "far_from_disk", "inline_structure", "has_structure", "payload_file", "payload_store",
            "placed", "read_placed", "read_structure", "series_for", "structure_payload", "with_places"]

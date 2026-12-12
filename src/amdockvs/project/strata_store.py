@@ -2336,7 +2336,7 @@ class StructureStore:
 def _structure_pair(value: Any) -> tuple[bytes | None, str | None]:
     if value is None:
         return None, None
-    if isinstance(value, Payload):  # a worker's payload arrives compressed: its raw bytes
+    if isinstance(value, Payload):  # its raw bytes: the container compresses them
         return value.raw(), str(value.kind or "")
     if isinstance(value, PayloadPart):
         return bytes(value.data), str(value.group.kind or "")

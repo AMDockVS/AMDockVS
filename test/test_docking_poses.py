@@ -118,14 +118,7 @@ def test_vina_docks_with_the_ligand_as_bytes_and_the_receptor_carried(where, tmp
         assert engine.wait(job, 300).status == "completed"
     ((_key, rows),) = got
     assert rows and all((row["score"] or 0) < -4 for row in rows), rows[0]["error"]
-    import zstandard  # the poses crossed a process: pickling compressed their group in the worker
-
-    def sdf(part):
-        whole, sizes = part.group.packed()
-        raw = zstandard.ZstdDecompressor().decompress(whole.data, max_output_size=whole.raw_length)
-        start = sum(sizes[:part.index])
-        return raw[start:start + sizes[part.index]]
-    poses = [Chem.MolFromMolBlock(sdf(row["pose_payload_id"]).decode()) for row in rows]
+    poses = [Chem.MolFromMolBlock(row["pose_payload_id"].data.decode()) for row in rows]
     assert all(pose is not None and pose.GetNumAtoms() > 10 for pose in poses)
     assert {row["receptor_payload_id"] for row in rows} == {7}
     assert not list((tmp_path / "out").rglob("*.*"))  # the poses went as bytes
