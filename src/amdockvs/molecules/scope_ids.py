@@ -177,7 +177,7 @@ def _flags_signature(store) -> tuple:
 
     files = []
     for role, _ in MOLECULE_COLLECTIONS.values():
-        library = Table.library(store.db, role)
+        library = Table.versioned(store.db, role)
         version = library.version()
         if version is not None:
             files += [(row["id"], row["n_rows"], row["n_retired"]) for row in library.files(version=version)]

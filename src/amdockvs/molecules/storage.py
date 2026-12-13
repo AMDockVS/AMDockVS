@@ -30,7 +30,7 @@ def general_ligand_count(project_db) -> int:
 
 def catalog_molecule_count(project_db) -> int:
     """Size of the active molecule containers, including rows hidden by state overlays."""
-    return sum(Table.library(project_db, role).count() for role, _ in MOLECULE_COLLECTIONS.values())
+    return sum(Table.versioned(project_db, role).count() for role, _ in MOLECULE_COLLECTIONS.values())
 
 
 def has_ligand_rows(project_db) -> bool:
@@ -53,7 +53,7 @@ def _has_row(project_db, role: str) -> bool:
     mask = ROLE_LIGAND if role == "is_ligand" else ROLE_RECEPTOR
     # O(1) container-level bitmask check first
     if not any(row for name, _ in MOLECULE_COLLECTIONS.values()
-               for row in Table.library(project_db, name).files(role_mask_any=mask)):
+               for row in Table.versioned(project_db, name).files(role_mask_any=mask)):
         return False
     store = StrataMoleculeStore(project_db)
     return next(

@@ -81,7 +81,7 @@ class MoleculePageIndex(ShardPages):
         instance = cls(store, filters)
         files = (row for mtype, (role, _) in MOLECULE_COLLECTIONS.items()
                  if wanted_type is None or mtype == wanted_type
-                 for row in Table.library(project, role).files())
+                 for row in Table.versioned(project, role).files())
         loaded = instance._load_shards(files, instance._count)
         if loaded is None:
             return None

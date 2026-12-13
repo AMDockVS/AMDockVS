@@ -538,7 +538,7 @@ class ShardImportWriter:
         for (version, role), receipts in groups.items():
             writer = self._writers.get((version, role))
             if writer is None:
-                library = Table.library(self._project_db, role)
+                library = Table.versioned(self._project_db, role)
                 writer = self._writers[(version, role)] = library.part_writer(
                     Path(receipts[0]["path"]).parent, version=version,
                     prefix=self._prefix, index_summary=_molecule_index_summary)

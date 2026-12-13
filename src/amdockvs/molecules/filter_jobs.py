@@ -123,7 +123,7 @@ def preview_containers(project_db):
     """Collect only container metadata on submission. Workers read their own shards."""
     files = []
     for role, _ in MOLECULE_COLLECTIONS.values():
-        for row in Table.library(project_db, role).files():
+        for row in Table.versioned(project_db, role).files():
             if row["n_records"] and row["ready"]:
                 if row["location"]:
                     raise ValueError("Bring the molecule containers to this machine before previewing the filter.")

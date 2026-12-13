@@ -186,7 +186,7 @@ def molecule_version(db, molecule_type: str) -> tuple[str, int, Path, int]:
     mtype = _normalize_mol_type(molecule_type)
     col_name, directory = MOLECULE_COLLECTIONS[mtype]
     shard_size = MOLECULE_SHARD_SIZES[mtype]
-    library = Table.library(db, col_name)
+    library = Table.versioned(db, col_name)
     ver = library.declare(directory=f"data/{directory}", step="import",
                           policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True))
     # The layout's series root (configure_strata_storage): the containers land there too.
@@ -723,7 +723,7 @@ class StrataMoleculeStore:
         entity_ids: list[int] = []
         try:
             chunk_sizes = write_part(part_path, rows, molecule_type=mtype, shard_size=shard_size, scope=scope)
-            library = Table.library(self.db, col_name)
+            library = Table.versioned(self.db, col_name)
             with library.part_writer(folder, version=ver, index_summary=_molecule_index_summary) as writer:
                 receipt = Table.part_receipt(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
                 (res,) = writer.commit([receipt], role_mask=union_mask)
@@ -759,7 +759,7 @@ class StrataMoleculeStore:
             return {}
         dropped: dict[str, int] = {}
         for mtype, (col_name, directory) in MOLECULE_COLLECTIONS.items():
-            library = Table.library(self.db, col_name)
+            library = Table.versioned(self.db, col_name)
             # Every live shard, in id order: the pager wants the new shards disjoint and ascending.
             shards, total = [], 0
             for crow in library.files():
@@ -1088,7 +1088,7 @@ class StrataMoleculeStore:
                 types = [_normalize_mol_type(t) for t in molecule_types] if molecule_types else MOLECULE_COLLECTIONS
                 for mtype in types:
                     col_name, _directory, _shard_size = self.collection_info(mtype)
-                    library = Table.library(self.db, col_name)
+                    library = Table.versioned(self.db, col_name)
                     for crow in library.files(role_mask_any=role_mask_any, summary=True):
                         cid = int(crow["id"])
                         if ids and cid not in physical:

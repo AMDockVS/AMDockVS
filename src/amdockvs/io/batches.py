@@ -136,7 +136,7 @@ def set_imported(project_db, batch_ids: Iterable[int], *, role: str, generation_
     wanted = {int(b) for b in batch_ids}
     if not wanted:
         return
-    library = Table.library(project_db, role)
+    library = Table.versioned(project_db, role)
     files = library.files() if generation_id is None else library.files(version=int(generation_id))
     counts = dict.fromkeys(wanted, 0)
     for row in files:
