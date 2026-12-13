@@ -14,17 +14,13 @@ The ``SmartTableView`` query builder on top of it is ``ui.catalog.strata_query_b
 from __future__ import annotations
 
 import importlib
-import pickle
-import threading
-from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from ms_flow import table as table_protocol
-from ms_flow.core.data.idset import IdSet, is_dense
+from ms_flow.strata import IdSet, Table, is_dense
 from ms_flow.core.database import resolve_project_store
 from ms_flow.query import QuerySpec
 
@@ -407,32 +403,6 @@ def derived_spec(build, *args, **spec) -> QuerySpec:
                      meta={"derived_args": [str(a) for a in args]}, **spec)
 
 
-# What was worked out of a project's tables and still holds: (project db, what) -> (its
-# `change_stamp`, the value), the last used last.
-_KEPT: "OrderedDict[tuple, tuple[Any, Any]]" = OrderedDict()
-_KEPT_BYTES = 128 << 20
-_KEPT_LOCK = threading.Lock()
-
-
-def _kept(project_db, what: tuple, build):
-    """``build()`` (an array or a table), kept until anything is written to the project."""
-    store = resolve_project_store(project_db)
-    if (stamp := store.change_stamp()) is None:  # inside a publication
-        return build()
-    key = (str(store.db_path), *what)
-    with _KEPT_LOCK:
-        if (hit := _KEPT.get(key)) is not None and hit[0] == stamp:
-            _KEPT.move_to_end(key)
-            return hit[1]
-    value = build()
-    with _KEPT_LOCK:
-        _KEPT[key] = stamp, value
-        _KEPT.move_to_end(key)
-        while sum(kept.nbytes for _stamp, kept in _KEPT.values()) > _KEPT_BYTES:
-            _KEPT.popitem(last=False)
-    return value
-
-
 def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
                 ids: Iterable[int] | None = None) -> pa.Table:
     """A table by name (Strata, control or :func:`derived`) with its view aliases. ``columns``
@@ -440,7 +410,7 @@ def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
     path, *args = name.split(":")
     if path.startswith("amdockvs."):  # derived: only this package's functions are ever imported
         module, _, function = path.rpartition(".")
-        return _kept(project_db, (name,),
+        return Table.cached_read(project_db, (name,),
                      lambda: getattr(importlib.import_module(module), function)(project_db, *args))
     if name == "amd_molecules" and ids is not None:
         aliases = _VIEW_ALIASES[name]
@@ -457,50 +427,23 @@ def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
     return pa.concat_tables(tables, promote_options="default")
 
 
-def _walk(expr):
-    yield expr
-    for arg in expr.args:
-        if isinstance(arg, table_protocol.Expr):
-            yield from _walk(arg)
-
-
 _FEW_MOLECULES = 10_000  # more of them than this are read as a filtered scan
 
 
-def _lookups(project_db, exprs, base: pa.Table) -> dict[str, pa.Table]:
-    """The tables the lookups of ``exprs`` read; molecules only for the keys ``base`` holds."""
-    wanted: dict[str, set[str]] = {}
-    keys: dict[str, list] = {}
-    for expr in exprs:
-        for node in _walk(expr):
-            if node.op == "lookup":
-                name, key_col, value_col = node.args[1:]
-                wanted.setdefault(name, set()).update((key_col, value_col))
-                keys.setdefault(name, []).append(node.args[0])
-    loaded: dict[str, pa.Table] = {}
-    for name, columns in wanted.items():
-        if name == "amd_molecules":
-            # ponytail: a key that is itself a lookup is not narrowed by; molecules keyed by base only
-            ids = [pc.unique(_array(key.evaluate(base))) for key in keys[name] if not key.tables]
-            ids = pa.concat_arrays([a.cast(pa.int64()) for a in ids]).drop_null() if ids else pa.array([], pa.int64())
-            if len(ids) <= _FEW_MOLECULES or not is_dense(ids):
-                loaded[name] = arrow_table(project_db, name, columns, ids=ids.to_pylist())
-            else:  # whole shards are read either way: one pass over the columns, keeping these
-                keep = table_protocol.col("id").in_ids(IdSet.from_ids(ids.to_numpy()))
-                loaded[name] = pa.concat_tables([t.filter(keep.mask(t)) for t in _arrow_tables(project_db, name, columns)])
-        else:
-            loaded[name] = arrow_table(project_db, name, columns)
-    return loaded
+def _lookup(project_db, name, columns, keys, base):
+    if name != "amd_molecules":
+        return arrow_table(project_db, name, columns)
+    # A key that is itself a lookup is not narrowed by.
+    ids = [pc.unique(_array(key.evaluate(base))) for key in keys if not key.tables]
+    ids = pa.concat_arrays([a.cast(pa.int64()) for a in ids]).drop_null() if ids else pa.array([], pa.int64())
+    if len(ids) <= _FEW_MOLECULES or not is_dense(ids):
+        return arrow_table(project_db, name, columns, ids=ids.to_pylist())
+    keep = table_protocol.col("id").in_ids(IdSet.from_ids(ids.to_numpy()))
+    return pa.concat_tables([t.filter(keep.mask(t)) for t in _arrow_tables(project_db, name, columns)])
 
 
 def _array(value):
     return value if not isinstance(value, pa.Scalar) else pa.array([value.as_py()])
-
-
-def plan_count(project_db, table: str, where=None, columns: Iterable[str] = ()) -> int:
-    if _by_id(table):
-        return len(_plan_ids(project_db, table, where))
-    return plan_frame(project_db, table, where, need=columns)[0].num_rows
 
 
 def _by_id(table: str) -> bool:
@@ -508,79 +451,11 @@ def _by_id(table: str) -> bool:
     return table == "amd_molecules" or (table in _ROW_STORES and "id" in _ROW_STORES[table].SCHEMA.names)
 
 
-def plan_frame(project_db, table, where=None, order=(), need: Iterable[str] | None = None):
-    """``table`` filtered by ``where`` (an ``Expr``) and the lookup tables it and ``order`` read.
-    ``need``: only ``id``, these columns and what ``where`` and ``order`` read; None: every stored
-    column (except for the molecules, always narrow)."""
-    exprs = [e for e in (where, *(e for e, _ in order)) if e is not None]
-    columns = set(need or ()).union(*(e.columns for e in exprs))
-    base = arrow_table(project_db, table, {"id", *columns} if need is not None or table == "amd_molecules" else None)
-    lookups = _lookups(project_db, exprs, base)
-    if where is not None and base.num_rows:
-        base = base.filter(where.mask(base, lookups))
-    return base, lookups
-
-
-def _plan_ids(project_db, table: str, where=None, order=()) -> np.ndarray:
-    """The ids of the rows of ``table`` where ``where`` holds, by ``order``: what the count of a
-    table view and every page of it share."""
-    def build():
-        frame, lookups = plan_frame(project_db, table, where, order, need=())
-        ids = frame["id"].to_numpy()
-        return ids[table_protocol.sort_indices(frame, order, lookups).to_numpy()] if order and len(ids) else ids
-
-    return _kept(project_db, (table, pickle.dumps((where, tuple(order)))), build)
-
-
-def plan_rows(project_db, table: str, *, where=None, order=(), pk: str | None = None,
-              columns: Mapping[str, Any] | None = None, offset: int = 0, limit: int | None = None,
-              after=None, after_id: int | None = None, ids_only: bool = False) -> list:
-    """The rows of ``table`` matching ``where`` (an ``Expr``), sorted by ``order`` (``(Expr,
-    direction)`` pairs), from ``offset``, or the one after row ``after_id`` (``after``, an ``Expr``,
-    tells where to go on when that row is gone), at most ``limit``: every stored column plus each of
-    ``columns`` (``{name: Expr}``) evaluated on the page only. ``ids_only``: the page's ``pk``
-    values, no row read."""
-    if _by_id(table) and not (ids_only and pk != "id"):
-        ids = _plan_ids(project_db, table, where, order)
-        if after is not None:
-            at = np.flatnonzero(ids == after_id) if after_id is not None else ()
-            if len(at):
-                offset = int(at[0]) + 1
-            else:
-                left = np.isin(ids, _plan_ids(project_db, table, after if where is None else where & after))
-                offset = int(np.argmax(left)) if left.any() else len(ids)
-        ids = ids[int(offset):None if limit is None else int(offset) + int(limit)]
-        if ids_only:
-            return ids.tolist()
-        page = arrow_table(project_db, table, None, ids=ids.tolist())
-        if len(ids):
-            at = pc.index_in(pa.array(ids), value_set=page["id"])
-            page = page.take(at.drop_null())
-        return plan_columns(project_db, page, columns).to_pylist()
-    frame, lookups = plan_frame(project_db, table, where, order,
-                                {*((pk,) if pk else ()), *(after.columns if after is not None else ())} if ids_only else None)
-    if order and frame.num_rows:
-        frame = frame.take(table_protocol.sort_indices(frame, order, lookups))
-    if after is not None:
-        hits = np.flatnonzero(after.mask(frame, lookups).to_numpy(zero_copy_only=False))
-        offset = int(hits[0]) if len(hits) else frame.num_rows
-    page = frame.slice(int(offset), limit)
-    if ids_only:
-        return page[pk].to_pylist()
-    return plan_columns(project_db, page, columns).to_pylist()
-
-
-def plan_columns(project_db, page: pa.Table, columns: Mapping[str, Any] | None) -> pa.Table:
-    """``page`` with each of ``columns`` (``{name: Expr}``) evaluated on it, looking up what they read."""
-    columns = dict(columns or {})
-    if columns and page.num_rows:
-        page_lookups = _lookups(project_db, columns.values(), page)
-        values = {name: expr.evaluate(page, page_lookups) for name, expr in columns.items()}
-        for name, value in values.items():  # a column may show something else under a stored name
-            value = pa.repeat(value, page.num_rows) if isinstance(value, pa.Scalar) else value
-            at = page.schema.get_field_index(name)
-            page = page.set_column(at, name, value) if at >= 0 else page.append_column(name, value)
-    return page
+_planner = Table.query_plan(arrow_table, by_id=_by_id, lookup=_lookup, narrow=("amd_molecules",))
+plan_frame = _planner.frame
+plan_rows = _planner.rows
+plan_count = _planner.count
+plan_columns = _planner.columns
 
 
 # ponytail: by-id reads up to this many rows; a larger scope still scans (a job's work, not a check's).

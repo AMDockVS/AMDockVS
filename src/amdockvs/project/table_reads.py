@@ -2,29 +2,14 @@
 
 A table builds its plan here (P1) and hydrates the rows it gets back; the reading itself (table
 expressions over Arrow, the molecule page index, payload locations) is a `runtime.read`: in the engine's
-process it holds that process's GIL, not the GUI thread's. The page indexes stay there, in
-`_indexes`; only pages and counts cross the pipe.
+process it holds that process's GIL, not the GUI thread's. The page indexes stay there.
+Only pages and counts cross the pipe.
 """
 from __future__ import annotations
 
-import threading
-import weakref
-from collections import OrderedDict
-from types import SimpleNamespace
-
 import pyarrow as pa
 
-# The project store a table holds -> the `read` of the runtime it belongs to (a WeakMethod).
-readers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
-
-
-def read(db, fn, /, *args):
-    """`fn(workspace, *args)` through the runtime that registered `db`; here when none did."""
-    ref = readers.get(db)
-    reader = ref() if ref is not None else None
-    if reader is None:
-        return fn(SimpleNamespace(project_db=db), *args)
-    return reader(fn, *args)
+from ms_flow.table_reads import PageCache, read, readers
 
 
 def plan_rows(workspace, table, plan):
@@ -51,12 +36,7 @@ def structure_places(workspace, molecule_ids):
     return StructureStore(workspace.project_db).places(molecule_ids)
 
 
-# ponytail: one lock and 8 indexes; per-key locks if two tables opening at once ever waits too long.
-_indexes: OrderedDict = OrderedDict()
-_lock = threading.Lock()
-# token -> (rows read, rows to read, the index of what passed so far) of the column scan that
-# token's index is waiting on.
-_progress: dict = {}
+_pages = PageCache()
 
 
 def _index(project, filters, drops, token):
@@ -96,34 +76,24 @@ def _index(project, filters, drops, token):
         if predicate is None:
             return index.within(keep)
 
-        def progress(done, total, found):
-            _progress[token] = (done, total, lambda: index.within(found() if keep is None else found() & keep))
+        def index_for(found):
+            return index.within(found if keep is None else found & keep)
 
         try:
-            found = index.ids(keep=keep, columns=columns, predicate=predicate, progress=progress)
+            with _pages.scan(token, index_for) as progress:
+                found = index.ids(keep=keep, columns=columns, predicate=predicate, progress=progress)
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError, TypeError):
             return None  # a value the column's type does not compare with: SQL casts it
-        finally:
-            _progress.pop(token, None)
-        return index.within(found if keep is None else found & keep)
+        return index_for(found)
 
-    if token is None:
-        return open_()
-    key = (id(project), filters, repr(drops), token)
-    with _lock:
-        if key not in _indexes:
-            _indexes[key] = open_()
-            while len(_indexes) > 8:
-                _indexes.popitem(last=False)
-        _indexes.move_to_end(key)
-        return _indexes[key]
+    return _pages.index(project, token, (filters, repr(drops)), open_)
 
 
 def native_progress(workspace, token, size=0, batch_fields=()):
     """(rows read, rows to read, the first `size` rows found so far) of the scan the index of
     `token` waits on; None when none runs. The rows let a table show what the scan has found
     before it ends. ponytail: one page; more of it as the scan goes if one page is not enough."""
-    state = _progress.get(token)
+    state = _pages.progress(token)
     if state is None:
         return None
     done, total, found = state

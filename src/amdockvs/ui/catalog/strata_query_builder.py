@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 from ms_components.ms_table.table_config import ColumnDef, FilterOperator, FilterSpec, SortSpec, TableConfig
 from ms_flow.core.database import resolve_project_store
-from ms_flow.core.data.idset import IdSet
+from ms_flow.strata import IdSet
 from ms_flow.table import Expr, all_of, any_of, col, lit
 
 from amdockvs.project import table_reads

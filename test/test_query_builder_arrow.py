@@ -223,8 +223,8 @@ def test_a_write_shows_in_the_next_page_and_count(tmp_path, monkeypatch):
         best = [r.id for r in rows[::-1]]
         assert page() == best[:2]
         builds = []
-        frame = strata_query.plan_frame
-        monkeypatch.setattr(strata_query, "plan_frame", lambda *a, **k: builds.append(a) or frame(*a, **k))
+        frame = strata_query._planner.frame
+        monkeypatch.setattr(strata_query._planner, "frame", lambda *a, **k: builds.append(a) or frame(*a, **k))
         after = col("score") > -3.0  # the rows after best[1]
         assert page(after, after_id=best[1]) == best[2:4] and not builds
         assert strata_query.plan_count(db, TABLE_DOCKING_RESULTS) == 5
@@ -238,7 +238,6 @@ def test_a_write_shows_in_the_next_page_and_count(tmp_path, monkeypatch):
         by_name = page(order=((name, "ascending"),))
         monkeypatch.setattr(strata_query, "_FEW_MOLECULES", 0)  # names read by a scan, not by id
         ProjectStore.clear_cached_stores()
-        strata_query._KEPT.clear()
         assert page(order=((name, "ascending"),)) == by_name
     finally:
         ProjectStore.clear_cached_stores()
