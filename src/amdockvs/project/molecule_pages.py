@@ -10,8 +10,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ms_flow.core.data import catalog, container
-from ms_flow.strata import IdSet, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
+from ms_flow.strata import IdSet, Table, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
 
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import (
@@ -102,14 +101,15 @@ def _container_shards(path, n_rows, n_retired):
     """A container's first ``n_rows`` index rows: the live ones as arrays (index row, id bounds,
     facet code into ``texts``, counts), or None when a shard names no facets. Kept while the index
     file is unchanged, so a container is parsed once, not at every table refresh; the index itself
-    is read again (``container.read_index_table``) only for the shards a page reads."""
-    stat = container.index_path(path).stat()
+    is read again only for the shards a page reads."""
+    file = Table.file(path)
+    stat = file.sidecar.stat()
     key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size, int(n_rows), int(n_retired or 0))
     with _PARSED_LOCK:
         if key in _PARSED:
             _PARSED.move_to_end(key)
             return _PARSED[key]
-    index = container.read_index_table(path)[1].slice(0, n_rows)
+    index = file.index.slice(0, n_rows)
     retired = index["retired"]
     retired = (pc.fill_null(retired, False) if retired.null_count else retired).to_numpy()
     live = np.flatnonzero(~retired)
@@ -171,13 +171,10 @@ class MoleculePageIndex:
         for mtype, (role, _) in MOLECULE_COLLECTIONS.items():
             if wanted_type is not None and mtype != wanted_type:
                 continue
-            version = catalog.active_version_id(project, role)
-            if version is None:
-                continue
-            for row in catalog.files(project, catalog.shard_spec(role=role, generation_id=version)):
+            for row in Table.library(project, role).files():
                 if not row["n_records"]:
                     continue
-                if row["location"] or row["status"] not in catalog.READABLE:
+                if row["location"] or not row["ready"]:
                     return None
                 parsed = _container_shards(row["path"], row["n_rows"], row["n_retired"])
                 if parsed is None:
@@ -333,14 +330,14 @@ class MoleculePageIndex:
             rows[int(self._shards["container"][k])].append(int(self._shards["row"][k]))
         for at, picked in rows.items():
             cid, path = self._containers[at]
-            info, index = container.read_index_table(path)
-            yield cid, path, info, index.take(picked).to_pylist()
+            file = Table.file(path)
+            yield cid, file, file.index.take(picked).to_pylist()
 
     def _source_of(self, shards, k):
         """The shard at position ``k`` as a `_filtered` source; its index entry is built here."""
         cid, path = self._containers[shards["container"][k]]
-        info, index = container.read_index_table(path)
-        return cid, path, info, [index.slice(int(shards["row"][k]), 1).to_pylist()[0]]
+        file = Table.file(path)
+        return cid, file, file.index.slice(int(shards["row"][k]), 1).to_pylist()
 
     def _changes_visibility(self, state, facets):
         if state is None:

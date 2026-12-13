@@ -255,7 +255,7 @@ class LoaderAPI:
         force: bool = False,
     ) -> list[str]:
         """Append a screening library. ``span_size`` bounds input records per task independently of shard size."""
-        from ms_flow.core.data.catalog import MAX_SHARDS
+        from ms_flow.strata import MAX_FILE_SHARDS as MAX_SHARDS
 
         normalized_files = normalize_files(files, label="ligand files")
         if not normalized_files:

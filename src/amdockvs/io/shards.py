@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from ms_flow.core.data.shard import SUFFIX
+from ms_flow.strata import PART_SUFFIX as SUFFIX
 from amdockvs.core.constants import ShardKind
 
 from amdockvs.io.import_stats import (FILTERED_PREFILTER, IMPORTED, MULTI_MODEL_PDBQT, TOO_MANY_FRAGMENTS,
@@ -412,8 +412,7 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
     + k) through those ranges, so it depends neither on task order nor on what a filter dropped.
     More than F molecules from one record: the record is skipped, the import goes on.
     """
-    from ms_flow.core.data.catalog import file_row
-    from ms_flow.strata import RecordRange, record_id
+    from ms_flow.strata import RecordRange, Table, record_id
 
     from amdockvs.core.vocab import MoleculeType, MoleculeUsageClass
     from amdockvs.project.molecule_schema import ROLE_LIGAND, write_part
@@ -474,7 +473,7 @@ def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[st
     path = Path(part["dir"]) / f".part-{uuid4().hex[:16]}.arrows"
     path.parent.mkdir(parents=True, exist_ok=True)
     write_part(path, rows, molecule_type=mtype, shard_size=max(1, int(part["shard_records"])), scope=scope)
-    receipt = file_row(path, part=str(part["id"]), role=str(part["role"]), generation_id=part["generation_id"])
+    receipt = Table.part_receipt(path, part=str(part["id"]), role=str(part["role"]), generation_id=part["generation_id"])
     receipt["import_batch_id"] = scope
     if activities:
         receipt["activities"] = activities
@@ -500,7 +499,7 @@ def _over_the_bits(path, records: int, width: int) -> str:
 
 class ShardImportWriter:
     """The import's sink: the parts the workers wrote, committed into the molecule containers of
-    their ``(version, role)`` (one `catalog.ContainerWriter` each), idempotent by part id. Holds
+    their ``(version, role)`` (one table writer each), idempotent by part id. Holds
     no row.
 
     A batch's `n_imported` is what its committed shards hold, read from the catalog when the job
@@ -516,7 +515,7 @@ class ShardImportWriter:
         self.failed: list[str] = []
 
     def write(self, results: list) -> None:
-        from ms_flow.core.data import catalog
+        from ms_flow.strata import Table
 
         from amdockvs.project.molecule_schema import ROLE_LIGAND
         from amdockvs.project.strata_store import _molecule_index_summary
@@ -539,10 +538,11 @@ class ShardImportWriter:
         for (version, role), receipts in groups.items():
             writer = self._writers.get((version, role))
             if writer is None:
-                writer = self._writers[(version, role)] = catalog.ContainerWriter(
-                    self._project_db, Path(receipts[0]["path"]).parent, generation_id=version, role=role,
+                library = Table.library(self._project_db, role)
+                writer = self._writers[(version, role)] = library.part_writer(
+                    Path(receipts[0]["path"]).parent, version=version,
                     prefix=self._prefix, index_summary=_molecule_index_summary)
-            done = writer.commit_parts(receipts)
+            done = writer.commit(receipts, role_mask=ROLE_LIGAND)
             self.failed += [r["error"] for r in done if r.get("error")]
             for r in done:
                 for spec in activities.get(str(r["part"]), ()) if not r.get("error") else ():
@@ -554,9 +554,6 @@ class ShardImportWriter:
                 from amdockvs.project.strata_store import MoleculeRepresentationStore
 
                 MoleculeRepresentationStore(self._project_db).upsert(identity)
-            files = {catalog.split_shard_id(s)[0] for r in done for s in r.get("shards") or ()}
-            if files:
-                catalog.or_container_role_mask(self._project_db, files, ROLE_LIGAND)
 
     def _store_preps(self, preps: list[dict]) -> None:
         """Imported PDBQT files, registered as their molecules' ad4 preparation, as the rows path

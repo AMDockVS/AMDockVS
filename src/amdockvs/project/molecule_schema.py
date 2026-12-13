@@ -95,13 +95,11 @@ def write_part(path, rows: list[dict], *, molecule_type: str, shard_size: int, s
     facets when the ids ascend, so a read by ids, or a count, need not open it."""
     import json
 
-    from ms_flow.core.data import container
+    from ms_flow.strata import Table
 
     table = pa.Table.from_pylist(rows, schema=MOLECULE_SCHEMA)
     ids = [int(row["id"]) for row in rows]
     ordered = bool(ids) and ids[0] > 0 and all(a < b for a, b in zip(ids, ids[1:]))
-    appender = container.Appender.create(path, MOLECULE_SCHEMA, app={"immutable": True, "molecule_type": molecule_type},
-                                         durable=False)
     entries, sizes = [], []
     for start in range(0, table.num_rows, shard_size):
         chunk = table.slice(start, shard_size)
@@ -109,8 +107,8 @@ def write_part(path, rows: list[dict], *, molecule_type: str, shard_size: int, s
             "first_id": ids[start], "last_id": ids[start + chunk.num_rows - 1],
             "facets": molecule_facets(rows[start:start + chunk.num_rows]),
         }) if ordered else ""
-        entries.append(container.encode(MOLECULE_SCHEMA, chunk.to_batches(), dict(
+        entries.append((chunk, dict(
             base_id=start, slot_count=chunk.num_rows, n_records=chunk.num_rows, scope=scope, meta=meta)))
         sizes.append(chunk.num_rows)
-    appender.commit(entries)
+    Table.write_part(path, MOLECULE_SCHEMA, entries, app={"immutable": True, "molecule_type": molecule_type})
     return sizes

@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ms_flow.core.database import resolve_project_store
-from ms_flow.strata import IdSet, read_entity_set_bits
+from ms_flow.strata import IdSet, Table, read_entity_set_bits
 
 from amdockvs.core.constants import TABLE_MOLECULE_SET_MEMBERS
 from amdockvs.project import molecule_marks
@@ -173,16 +173,14 @@ _flags_lock = threading.Lock()
 
 
 def _flags_signature(store) -> tuple:
-    from ms_flow.core.data import catalog
-
     from amdockvs.project.strata_store import MOLECULE_COLLECTIONS
 
     files = []
     for role, _ in MOLECULE_COLLECTIONS.values():
-        version = catalog.active_version_id(store.db, role)
+        library = Table.library(store.db, role)
+        version = library.version()
         if version is not None:
-            files += [(row["id"], row["n_rows"], row["n_retired"]) for row in
-                      catalog.files(store.db, catalog.shard_spec(role=role, generation_id=version))]
+            files += [(row["id"], row["n_rows"], row["n_retired"]) for row in library.files(version=version)]
         files.append((role, version))
     return store.state.version(), tuple(files)
 

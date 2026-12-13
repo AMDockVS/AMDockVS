@@ -31,3 +31,19 @@ def test_batch_state_reads_match_scoped_reads(tmp_path):
         assert strata_count(store, "amd_molecules") == 5
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_state_written_between_batches_is_visible(tmp_path):
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(store, MoleculeRecord(name="first", smiles="C"))
+        second = strata_add(store, MoleculeRecord(name="second", smiles="CC"))
+        molecules = StrataMoleculeStore(store)
+        batches = molecules._molecule_batches(columns=("name",), batch_shards=1, include_excluded=True)
+        assert next(batches)["name"].to_pylist() == ["first"]
+        molecules.update([{"id": second.id, "name": "updated"}])
+        assert next(batches)["name"].to_pylist() == ["updated"]
+    finally:
+        ProjectStore.clear_cached_stores()

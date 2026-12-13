@@ -416,21 +416,14 @@ class AMDockVSRuntime(AppRuntime):
 
     def merge_containers(self) -> int:
         """The project's small containers (and those with retired shards) merged into few, role by
-        role, their shards copied as bytes (`catalog.merge`); how many went. Refused while a job is
+        role, their shards copied as bytes; how many went. Refused while a job is
         active: a merge changes shard ids under whatever reads them."""
-        from sqlmodel import select
-
-        from ms_flow.core.data import catalog
-        from ms_flow.core.database.project_models import CatalogFile
+        from ms_flow.strata import Table
 
         self._require_active_project()
         if self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
             raise RuntimeError("Jobs are running; merge the containers once they end.")
-        db = self.workspace.project_db
-        with db.get_session() as session:
-            pairs = session.exec(select(CatalogFile.generation_id, CatalogFile.role)
-                                 .where(CatalogFile.location == "").distinct()).all()
-        return sum(catalog.merge(db, generation_id, role) for generation_id, role in pairs)
+        return Table.merge_files(self.workspace.project_db)
 
     def queue_copies(self) -> dict[str, dict[str, int]]:
         """By executor, the project's containers only on its queue and those here with a copy there."""

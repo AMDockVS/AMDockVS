@@ -131,15 +131,16 @@ def set_imported(project_db, batch_ids: Iterable[int], *, role: str, generation_
     """Each batch's `n_imported` = the rows its committed shards of ``role`` hold: read from the
     containers' indexes (no data block), so it is the same however often it is set."""
     import pyarrow.compute as pc
-    from ms_flow.core.data import catalog, container
+    from ms_flow.strata import Table
 
     wanted = {int(b) for b in batch_ids}
     if not wanted:
         return
-    filters = {"role": role} if generation_id is None else {"role": role, "generation_id": int(generation_id)}
+    library = Table.library(project_db, role)
+    files = library.files() if generation_id is None else library.files(version=int(generation_id))
     counts = dict.fromkeys(wanted, 0)
-    for row in catalog.files(project_db, catalog.shard_spec(**filters)):
-        _info, index = container.read_index_table(row["path"])
+    for row in files:
+        index = Table.file(row["path"]).index.slice(0, row["n_rows"])
         index = index.filter(pc.invert(index["retired"]))
         for scope, n in zip(index["scope"].to_pylist(), index["n_records"].to_pylist()):
             if scope in counts:

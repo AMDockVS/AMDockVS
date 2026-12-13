@@ -8,11 +8,9 @@ from typing import Any
 from uuid import UUID
 
 import pyarrow as pa
-from ms_flow.core.data import container
+from ms_flow.strata import Table, encode_shard, unpack_table
 from ms_flow.strata_layout import resolve_path
 from pydantic import BaseModel
-
-from ms_flow.strata import encode_shard
 
 from amdockvs.chemistry import nvmolkit
 from amdockvs.chemistry.filtering import (SmallMoleculeFilterCriteria, SmallMoleculeFilterOperator as OP,
@@ -101,14 +99,15 @@ def preview_filter_part(payload, progress_cb):
         _check_current(directory, params)
 
     check()
-    info, index = container.read_index_table(file_path)
+    file = Table.file(file_path)
+    index = file.index
     if stop > index.num_rows:
         raise RuntimeError("A molecule container changed during the filter preview.")
     entries = index.slice(start, stop - start).to_pylist()
     visited = sum(entry["n_records"] for entry in entries if not entry["retired"])
     counts, table = build_preview_part(
         project, scope, criteria, exclusion_reason_prefix=params.exclusion_reason_prefix,
-        compute_missing=params.compute_missing, sources=[(cid, file_path, info, entries)],
+        compute_missing=params.compute_missing, sources=[(cid, file, entries)],
         total=visited, check=check, progress=progress_cb,
         defer_pains=payload.get("defer_pains", False),
     )
@@ -122,7 +121,7 @@ def preview_filter_part(payload, progress_cb):
 def _finish_pains(payload, progress):
     from amdockvs.molecules.filter_index import OUTCOME_SCHEMA
 
-    parts = [(attrs, container.unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
+    parts = [(attrs, unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
     graphs = [graph for _, table in parts for graph in table["graph"].to_pylist() if graph is not None]
     alerts = nvmolkit.pains_alerts(graphs) if payload["use_gpu"] else None
     backend = "nvMolKit" if alerts is not None else "RDKit"
@@ -197,6 +196,6 @@ def run_filter_application(payload):
                                action=params.action, reason=params.reason, set_name=params.set_name)
         _write_json(directory / "applied.json", result)
         index.unlink()
-        container.index_path(index).unlink(missing_ok=True)
+        Table.file(index).sidecar.unlink(missing_ok=True)
     finally:
         store.dispose()

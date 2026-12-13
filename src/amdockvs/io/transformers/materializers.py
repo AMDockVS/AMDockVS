@@ -197,10 +197,10 @@ def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
         return None
 
     import pyarrow as pa
-    from ms_flow.core.data import container
+    from ms_flow.strata import pack_table
 
     table = pa.table({"source_index": src_idx, "key": keys, "value": vals})
-    payload = structure_payload(container.pack_table(table), "arrow", SERIES_PROPERTIES)
+    payload = structure_payload(pack_table(table), "arrow", SERIES_PROPERTIES)
     for row in rows:
         row["source_properties"] = []
         row["properties_payload_id"] = payload

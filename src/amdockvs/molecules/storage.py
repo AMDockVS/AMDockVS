@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ms_flow.core.data import catalog
+from ms_flow.strata import Table
 from ms_flow.query import QuerySpec
 
 from amdockvs.core.constants import TABLE_MOLECULES
@@ -30,12 +30,7 @@ def general_ligand_count(project_db) -> int:
 
 def catalog_molecule_count(project_db) -> int:
     """Size of the active molecule containers, including rows hidden by state overlays."""
-    total = 0
-    for role, _directory in MOLECULE_COLLECTIONS.values():
-        version = catalog.active_version_id(project_db, role)
-        if version is not None:
-            total += catalog.record_count(project_db, catalog.shard_spec(role=role, generation_id=version), whole=True)
-    return total
+    return sum(Table.library(project_db, role).count() for role, _ in MOLECULE_COLLECTIONS.values())
 
 
 def has_ligand_rows(project_db) -> bool:
@@ -57,22 +52,8 @@ def _has_row(project_db, role: str) -> bool:
 
     mask = ROLE_LIGAND if role == "is_ligand" else ROLE_RECEPTOR
     # O(1) container-level bitmask check first
-    has_candidate = False
-    for col_name, _ in MOLECULE_COLLECTIONS.values():
-        ver = catalog.active_version_id(project_db, col_name)
-        if ver is None:
-            continue
-        if any(
-            True
-            for _ in catalog.files(
-                project_db,
-                catalog.shard_spec(role=col_name, generation_id=ver),
-                role_mask_any=mask,
-            )
-        ):
-            has_candidate = True
-            break
-    if not has_candidate:
+    if not any(row for name, _ in MOLECULE_COLLECTIONS.values()
+               for row in Table.library(project_db, name).files(role_mask_any=mask)):
         return False
     store = StrataMoleculeStore(project_db)
     return next(

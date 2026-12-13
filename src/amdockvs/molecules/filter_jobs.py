@@ -13,11 +13,9 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from ms_flow.core.data import catalog, container
+from ms_flow.strata import Table, decode_shard, pack_table
 from ms_flow.strata_layout import store_path
 from pydantic import BaseModel
-
-from ms_flow.strata import decode_shard
 
 from amdockvs.chemistry.filtering import SmallMoleculeFilterField as F, SmallMoleculeFilterOperator as OP
 from amdockvs.chemistry import nvmolkit
@@ -68,7 +66,7 @@ class FilterPreview:
 
     def ready(self):
         index = self.index
-        return (index.is_file() and (index.suffix == ".db" or container.index_path(index).is_file())
+        return (index.is_file() and (index.suffix == ".db" or Table.file(index).sidecar.is_file())
                 and (self.directory / "summary.json").is_file() and not self._applied_exists())
 
     def _applied_exists(self):
@@ -90,7 +88,7 @@ class FilterPreview:
                 shutil.rmtree(stale)
             index = _outcomes(self.directory, previous)
             index.unlink(missing_ok=True)
-            container.index_path(index).unlink(missing_ok=True)
+            Table.file(index).sidecar.unlink(missing_ok=True)
             (self.directory / f"outcomes-{previous}.partial.db").unlink(missing_ok=True)
         for name in ("summary.json", "applied.json", "progress.json", "cancelled", "outcomes.db", "members.db"):
             (self.directory / name).unlink(missing_ok=True)
@@ -125,11 +123,8 @@ def preview_containers(project_db):
     """Collect only container metadata on submission. Workers read their own shards."""
     files = []
     for role, _ in MOLECULE_COLLECTIONS.values():
-        version = catalog.active_version_id(project_db, role)
-        if version is None:
-            continue
-        for row in catalog.files(project_db, catalog.shard_spec(role=role, generation_id=version)):
-            if row["n_records"] and row["status"] in catalog.READABLE:
+        for row in Table.library(project_db, role).files():
+            if row["n_records"] and row["ready"]:
                 if row["location"]:
                     raise ValueError("Bring the molecule containers to this machine before previewing the filter.")
                 files.append((row["id"], store_path(project_db, row["path"]), row["n_rows"], row["n_records"]))
@@ -181,13 +176,13 @@ class _PreviewWriter:
 
     def _open(self):
         if self.appender is None:
-            if container.index_path(self.index).exists():
-                self.appender = container.Appender(self.index)
+            if Table.file(self.index).sidecar.exists():
+                self.appender = Table.part_writer(self.index)
                 for shard in self.appender.rows:
                     self._record(shard)
             else:
                 self.index.unlink(missing_ok=True)
-                self.appender = container.Appender.create(self.index, OUTCOME_SCHEMA)
+                self.appender = Table.part_writer(self.index, OUTCOME_SCHEMA)
 
     def _record(self, attrs):
         self.done.add(attrs["base_id"])
@@ -243,7 +238,7 @@ class _PreviewWriter:
                     if self.prepared is not None and self.prepared.path == staged:
                         self.prepared = None
                     staged.unlink(missing_ok=True)
-                    container.index_path(staged).unlink(missing_ok=True)
+                    Table.file(staged).sidecar.unlink(missing_ok=True)
 
     def _stage(self, part):
         number = part[0]["base_id"]
@@ -252,12 +247,12 @@ class _PreviewWriter:
         path = _prepared_path(self.work, number)
         if self.prepared is None or self.prepared.path != path:
             self.prepared_ids.clear()
-            if container.index_path(path).is_file():
-                self.prepared = container.Appender(path)
+            if Table.file(path).sidecar.is_file():
+                self.prepared = Table.part_writer(path)
                 self.prepared_ids.update(row["base_id"] for row in self.prepared.rows)
             else:
                 path.unlink(missing_ok=True)
-                self.prepared = container.Appender.create(path, PREPARED_SCHEMA)
+                self.prepared = Table.part_writer(path, PREPARED_SCHEMA)
         if number not in self.prepared_ids:
             self.prepared.commit([part])
             self.prepared_ids.add(number)
@@ -306,19 +301,21 @@ def _cancel_filter_job(params, config):
 
 
 def _committed(path):
-    if not container.index_path(path).is_file():
+    file = Table.file(path)
+    if not file.sidecar.is_file():
         return None, {}
     try:
-        info, entries = container.read_index(path)
+        entries = file.index.to_pylist()
     except FileNotFoundError:  # the writer can finish and retire a staging window
         return None, {}
-    return info, {row["base_id"]: row for row in entries}
+    return file, {row["base_id"]: row for row in entries}
 
 
 def _done_parts(path):
-    if not container.index_path(path).is_file():
+    file = Table.file(path)
+    if not file.sidecar.is_file():
         return set()
-    _, entries = container.read_index_table(path)
+    entries = file.index
     return set(entries["base_id"].to_pylist())
 
 
@@ -400,7 +397,7 @@ def _preview_chunks(params, config, scope, criteria, work, check, plan):
         while True:
             check()
             _raise_chunk_error(work)
-            info, staged = _committed(prepared_path)
+            file, staged = _committed(prepared_path)
             done = _done_parts(final_path)
             if ids <= staged.keys() | done:
                 break
@@ -418,7 +415,7 @@ def _preview_chunks(params, config, scope, criteria, work, check, plan):
                 if len(inflight) >= outstanding:
                     sleep(0.05)
             check()
-            parts = [(staged[number], container.pack_table(container.read_table(prepared_path, info, [staged[number]])))
+            parts = [(staged[number], pack_table(file.read([staged[number]])))
                      for number in group]
             inflight.append(set(group))
             plan.scoring_left -= 1

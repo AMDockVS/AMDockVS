@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import suppress
-from dataclasses import replace
 from pathlib import Path
 import math
 from bisect import bisect_left
@@ -29,7 +28,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from sqlmodel import select
 
-from ms_flow.core.data import catalog, container
 from ms_flow.core.data.idset import is_dense
 from ms_flow.core.database import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
@@ -50,6 +48,7 @@ from ms_flow.strata import (
     read_entity_set,
     remove_from_entity_set,
     set_role_overrides,
+    split_shard_id,
     unpack_entity_id,
     write_entity_set,
 )
@@ -187,19 +186,9 @@ def molecule_version(db, molecule_type: str) -> tuple[str, int, Path, int]:
     mtype = _normalize_mol_type(molecule_type)
     col_name, directory = MOLECULE_COLLECTIONS[mtype]
     shard_size = MOLECULE_SHARD_SIZES[mtype]
-    catalog.ensure_collection(
-        db,
-        col_name,
-        domain="dataset",
-        mode="strata",
-        directory=f"data/{directory}",
-        policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True),
-        immutable=True,
-    )
-    ver = catalog.active_version_id(db, col_name)
-    if ver is None:
-        ver = catalog.create_version(db, collection=col_name, step="import")
-        catalog.activate_version(db, ver)
+    library = Table.library(db, col_name)
+    ver = library.declare(directory=f"data/{directory}", step="import",
+                          policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True))
     # The layout's series root (configure_strata_storage): the containers land there too.
     layout = for_project(db)
     folder = layout.root(col_name) if layout is not None else None
@@ -734,22 +723,19 @@ class StrataMoleculeStore:
         entity_ids: list[int] = []
         try:
             chunk_sizes = write_part(part_path, rows, molecule_type=mtype, shard_size=shard_size, scope=scope)
-            with catalog.ContainerWriter(self.db, folder, generation_id=ver, role=col_name,
-                                         index_summary=_molecule_index_summary) as writer:
-                receipt = catalog.file_row(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
-                (res,) = writer.commit_parts([receipt])
+            library = Table.library(self.db, col_name)
+            with library.part_writer(folder, version=ver, index_summary=_molecule_index_summary) as writer:
+                receipt = Table.part_receipt(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
+                (res,) = writer.commit([receipt], role_mask=union_mask)
                 if res.get("error"):
                     raise RuntimeError(res["error"])
                 committed_shards = list(res.get("shards") or ())
-                cids = {catalog.split_shard_id(sid)[0] for sid in committed_shards}
-                if union_mask and cids:
-                    catalog.or_container_role_mask(self.db, cids, union_mask)
                 for sid, count in zip(committed_shards, chunk_sizes):
-                    cid, shard_idx = catalog.split_shard_id(sid)
+                    cid, shard_idx = split_shard_id(sid)
                     for row_idx in range(count):
                         entity_ids.append(pack_entity_id(cid, shard_idx, row_idx))
         finally:
-            for p in (part_path, container.index_path(part_path)):
+            for p in (part_path, Table.file(part_path).sidecar):
                 p.unlink(missing_ok=True)
             with suppress(OSError):
                 tmp_dir.rmdir()
@@ -773,17 +759,15 @@ class StrataMoleculeStore:
             return {}
         dropped: dict[str, int] = {}
         for mtype, (col_name, directory) in MOLECULE_COLLECTIONS.items():
-            ver = catalog.active_version_id(self.db, col_name)
-            if ver is None:
-                continue
+            library = Table.library(self.db, col_name)
             # Every live shard, in id order: the pager wants the new shards disjoint and ascending.
             shards, total = [], 0
-            for crow in catalog.files(self.db, catalog.shard_spec(role=col_name, generation_id=ver)):
-                info, entries = container.read_index(crow["path"])
-                for entry in entries[:crow["n_rows"]]:
+            for crow in library.files():
+                file = Table.file(crow["path"])
+                for entry in file.index.slice(0, crow["n_rows"]).to_pylist():
                     if not entry["retired"]:
                         first = _json_load(entry["meta"], {}).get("first_id", 0)
-                        shards.append((first, int(crow["id"]), crow["path"], info, entry))
+                        shards.append((first, int(crow["id"]), file, entry))
                         total += int(entry["n_records"]) + int(entry["n_dropped"])
             dead = sum(int(gone.contains(batch["id"].to_numpy()).sum())
                        for batch in self._molecule_batches(
@@ -792,7 +776,7 @@ class StrataMoleculeStore:
             if not dead or dead <= min_dead * total:
                 continue
             shards.sort(key=lambda item: item[0])
-            new_ver = catalog.create_version(self.db, collection=col_name, step="repack")
+            new_ver = library.new_version(step="repack")
             layout = for_project(self.db)
             folder = layout.root(col_name) if layout is not None else None
             if folder is None:
@@ -816,18 +800,13 @@ class StrataMoleculeStore:
                 # Each row as it reads now (state and role merged in), deleted ones left out.
                 for batch in self._molecule_batches(
                         include_excluded=True, columns=names, derive_ro5=False,
-                        sources=((cid, path, info, [entry]) for _first, cid, path, info, entry in shards)):
+                        sources=((cid, file, [entry]) for _first, cid, file, entry in shards)):
                     rows.extend(batch.sort_by("id").select(names).to_pylist())
                     if len(rows) >= part_rows:
                         flush()
                 if rows:
                     flush()
-                # Not a derivation: the old rows go now rather than one version later.
-                from ms_flow.core.database.project_models import CollectionVersion
-                with self.db.get_session() as session:
-                    session.get(CollectionVersion, int(new_ver)).parent_id = None
-                    session.commit()
-                catalog.activate_version(self.db, new_ver)
+                library.publish(new_ver, replace_parent=True)
             dropped[col_name] = int(dead)
         return dropped
 
@@ -1109,12 +1088,8 @@ class StrataMoleculeStore:
                 types = [_normalize_mol_type(t) for t in molecule_types] if molecule_types else MOLECULE_COLLECTIONS
                 for mtype in types:
                     col_name, _directory, _shard_size = self.collection_info(mtype)
-                    ver = catalog.active_version_id(self.db, col_name)
-                    if ver is None:
-                        continue
-                    spec = catalog.shard_spec(role=col_name, generation_id=ver)
-                    spec = replace(spec, fields=(*spec.fields, "summary_json"))
-                    for crow in catalog.files(self.db, spec, role_mask_any=role_mask_any):
+                    library = Table.library(self.db, col_name)
+                    for crow in library.files(role_mask_any=role_mask_any, summary=True):
                         cid = int(crow["id"])
                         if ids and cid not in physical:
                             if not logical:
@@ -1124,12 +1099,12 @@ class StrataMoleculeStore:
                                 at = bisect_left(logical, int(bounds["first_id"]))
                                 if at == len(logical) or logical[at] > int(bounds["last_id"]):
                                     continue
-                        info, entries = container.read_index(crow["path"])
-                        yield cid, crow["path"], info, entries[:crow["n_rows"]]
+                        file = Table.file(crow["path"])
+                        yield cid, file, file.index.slice(0, crow["n_rows"]).to_pylist()
             sources = all_sources()
 
-        for cid, path, info, entries in sources:
-            available = set(container.read_schema(path, info).names)
+        for cid, file, entries in sources:
+            available = set(file.schema.names)
             projection = [name for name in read_cols if name in available]
             entries = [
                 entry for entry in entries if not entry["retired"]
@@ -1139,7 +1114,7 @@ class StrataMoleculeStore:
             ]
             for start in range(0, len(entries), batch_shards):
                 group = entries[start:start + batch_shards]
-                base = container.read_table(path, info, group, projection)
+                base = file.read(group, projection)
                 n = base.num_rows
                 data = {
                     name: base[name] if name in available else pa.nulls(n, MOLECULE_SCHEMA.field(name).type)
@@ -1794,11 +1769,8 @@ class FingerprintStore:
 
     def kinds(self) -> list[tuple[str, int, int]]:
         """``(fp_type, nbits, radius_key)`` of every fingerprint kind the project holds."""
-        from ms_flow.core.data.groups import DOMAIN
-
         found = set()
-        for row in catalog.list_collections(self.db, domain=DOMAIN):
-            name = str(row["name"]).split(":", 1)[0]
+        for name in Table.names(self.db):
             if name.startswith(self.PREFIX):
                 fp_type, nbits, radius_key = name[len(self.PREFIX):].rsplit(".", 2)
                 found.add((fp_type, int(nbits), int(radius_key)))
