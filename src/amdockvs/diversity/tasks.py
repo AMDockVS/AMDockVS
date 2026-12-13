@@ -77,11 +77,11 @@ def cluster_molecules_task(payload: dict) -> dict | list:
     # Fingerprints are derivable: they are deleted at the end so no run leaves 256 B/mol behind.
     for key in ("fp_path", "ids_path"):
         Path(str(payload.get(key) or "")).unlink(missing_ok=True)
-    from ms_flow.core.data.container import index_path
+    from ms_flow.strata import Table
 
     return {"rows": rows, "run_id": str(payload.get("cluster_run_id") or ""),
             "graph_parts": [str(part) for part in parts],
-            "sidecars": [str(index_path(part)) for part in parts]}
+            "sidecars": [str(Table.file(part).sidecar) for part in parts]}
 
 
 def _write_graph_sidecar(
