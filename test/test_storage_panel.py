@@ -455,35 +455,3 @@ def test_runtime_create_and_reopen_strata_project_keeps_15_tables(tmp_path, monk
     finally:
         if rt.workspace.active_context is not None:
             rt.close_project()
-
-
-
-@pytest.mark.parametrize("mode", ["sqlite", "sqlite+volumes", "ipc", "strata"])
-def test_content_collection_store_supports_all_four_modes(tmp_path, mode):
-    import pyarrow as pa
-    from pydantic import BaseModel
-    from ms_flow.core.database.project import ProjectStore
-
-    from amdockvs.project.storage import content_collection_store
-
-    class _LigandRow(BaseModel):
-        name: str
-        smiles: str
-        blob: bytes
-
-    proj_dir = tmp_path / f"mode_{mode.replace('+', '_')}"
-    db = ProjectStore.open_at(proj_dir / "project.db", storage_mode=mode if mode != "ipc" else None)
-    try:
-        with content_collection_store(db, mode=mode) as cstore:
-            col = cstore.create_collection("ligands", model=_LigandRow, key=("name",), records_per_shard=4)
-            batch = pa.Table.from_pylist(
-                [{"name": f"m{i}", "smiles": "CCO", "blob": f"b{i}".encode()} for i in range(6)],
-                schema=col.schema,
-            )
-            assert col.append(batch) == 6
-            out = col.read(columns=["name", "smiles", "blob"])
-            assert out.num_rows == 6
-            assert set(out.column("name").to_pylist()) == {f"m{i}" for i in range(6)}
-            assert set(out.column("blob").to_pylist()) == {f"b{i}".encode() for i in range(6)}
-    finally:
-        db.disconnect()

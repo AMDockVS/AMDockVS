@@ -4,8 +4,7 @@ Compares:
 1. Payload storage: classic Volumes vs Strata Payloads v2 (packed Payload and PayloadGroup)
    on both large structures (400 x ~195 KB PDBs) and small high-frequency commits
    (100 commits x 10 x 256 B), including concurrent SQLite write-lock contention.
-2. All 4 active storage modes via ``ms_flow.strata.CollectionStore``:
-   ``sqlite``, ``sqlite+volumes``, ``ipc``, and ``strata``.
+2. The three ``ms_flow.strata.Table`` backends: SQLite, SQLite with volumes, and Strata.
 3. ``ShardMoleculeIndex`` lookup latency: O(1) ``by_entity_id`` vs ``by_id`` across
    16 containers (container #1, #8, #16).
 4. QSAR ``shard_predictions``: batched container reads vs N+1 per-shard reads (1,000 shards).
@@ -33,7 +32,7 @@ from pydantic import BaseModel
 from ms_flow.core.data import catalog, container, shard as shard_mod
 from ms_flow.core.database import ProjectStore
 from ms_flow.payloads import Payload, PayloadGroup
-from ms_flow.strata import CollectionStore, configure_project
+from ms_flow.strata import STORAGE_MODES, Table, arrow_schema, compile_columns, configure_project
 
 
 class _BenchLigandModel(BaseModel):
@@ -271,15 +270,17 @@ def bench_payloads_small(n_commits: int = 100, per_commit: int = 10) -> dict[str
     return results
 
 
-def bench_four_storage_modes(n_batches: int = 10, batch_rows: int = 2000) -> dict[str, dict[str, float]]:
+def bench_storage_modes(n_batches: int = 10, batch_rows: int = 2000) -> dict[str, dict[str, float]]:
     sample_blob = b"ATOM      1  CA  ALA A   1      10.000  11.000  12.000  1.00 20.00           C\n" * 4
     results: dict[str, dict[str, float]] = {}
 
-    for mode in ("sqlite", "sqlite+volumes", "ipc", "strata"):
+    for mode in STORAGE_MODES:
         with tempfile.TemporaryDirectory(prefix=f"bench_mode_{mode.replace('+', '_')}_") as td:
             root = Path(td)
-            with CollectionStore(root, mode=mode) as store:
-                col = store.create_collection("ligands", model=_BenchLigandModel, records_per_shard=500, immutable=True)
+            db = ProjectStore.open_at(root / "project.db", storage_mode=mode)
+            try:
+                schema = arrow_schema(compile_columns(_BenchLigandModel))
+                table = Table.declare(db, "ligands", {"rows": [f for f in schema if f.name != "id"]}, mode=mode)
                 batches = [
                     pa.table(
                         {
@@ -291,22 +292,22 @@ def bench_four_storage_modes(n_batches: int = 10, batch_rows: int = 2000) -> dic
                             "score": [-7.5 - (i % 40) * 0.1 for i in range(batch_rows)],
                             "blob": [sample_blob if i % 4 == 0 else None for i in range(batch_rows)],
                         },
-                        schema=col.schema,
+                        schema=table.schema,
                     )
                     for b in range(n_batches)
                 ]
                 t0 = time.perf_counter()
                 for tbl in batches:
-                    col.append(tbl)
+                    table.upsert(tbl)
                 append_s = time.perf_counter() - t0
 
                 r0 = time.perf_counter()
-                full = col.read()
+                full = table.read()
                 read_full_ms = (time.perf_counter() - r0) * 1000.0
                 assert full.num_rows == n_batches * batch_rows
 
                 p0 = time.perf_counter()
-                proj = col.read(columns=["id", "score"])
+                proj = table.read(columns=["id", "score"])
                 read_proj_ms = (time.perf_counter() - p0) * 1000.0
                 assert proj.num_rows == n_batches * batch_rows and proj.num_columns == 2
 
@@ -317,6 +318,8 @@ def bench_four_storage_modes(n_batches: int = 10, batch_rows: int = 2000) -> dic
                     "read_2col_ms": round(read_proj_ms, 2),
                     "disk_mb": round(_dir_bytes(root) / (1024 * 1024), 2),
                 }
+            finally:
+                db.disconnect()
     return results
 
 
@@ -400,28 +403,29 @@ def bench_incremental_commits(n_commits: int = 1000) -> dict[str, float]:
         }
 
 
-def bench_delta_reads(n_rows: int = 200_000, batch: int = 10_000) -> dict[str, float]:
-    """DeltaCollection reads (P1): ``n_rows`` docking-result-like rows upserted in ``batch``-row
+def bench_table_reads(n_rows: int = 200_000, batch: int = 10_000) -> dict[str, float]:
+    """Table reads: ``n_rows`` docking-result-like rows upserted in ``batch``-row
     commits, 1 % of them updated again; full, key and filtered reads, cold and warm (ms)."""
     import numpy as np
 
-    from ms_flow.core.data import overlays
-    from ms_flow.strata import DeltaCollection
+    from ms_flow.core.data import keyed
+    from ms_flow.strata import IdSet
+    from ms_flow.table import col
 
     schema = pa.schema([("id", pa.int64()), ("molecule_id", pa.int64()), ("run_id", pa.int64()),
                         ("score", pa.float64()), ("extra_json", pa.string())])
     out: dict[str, float] = {}
     with tempfile.TemporaryDirectory() as tmp:
         db = ProjectStore.open_at(Path(tmp) / "project.db", storage_mode="strata")
-        dc = DeltaCollection(db, "bench_results", schema=schema, key=("id",), records_per_shard=4096)
+        table = Table.declare(db, "bench_results", {"rows": list(schema)[1:]})
         rng = np.random.default_rng(0)
         t0 = time.perf_counter()
         for start in range(0, n_rows, batch):
             ids = np.arange(start, min(n_rows, start + batch), dtype=np.int64)
-            dc.upsert(pa.table({"id": ids, "molecule_id": ids // 4, "run_id": ids % 7, "score": rng.normal(-7, 1, len(ids)),
+            table.upsert(pa.table({"id": ids, "molecule_id": ids // 4, "run_id": ids % 7, "score": rng.normal(-7, 1, len(ids)),
                                 "extra_json": pa.array(['{"pose": 1}'] * len(ids))}, schema=schema))
         again = rng.choice(n_rows, n_rows // 100, replace=False).astype(np.int64)
-        dc.upsert(pa.table({"id": again, "molecule_id": again // 4, "run_id": again % 7, "score": np.zeros(len(again)),
+        table.upsert(pa.table({"id": again, "molecule_id": again // 4, "run_id": again % 7, "score": np.zeros(len(again)),
                             "extra_json": pa.array(["{}"] * len(again))}, schema=schema))
         out["write_s"] = time.perf_counter() - t0
 
@@ -434,20 +438,22 @@ def bench_delta_reads(n_rows: int = 200_000, batch: int = 10_000) -> dict[str, f
             return best * 1000
 
         key = int(again[0])
-        overlays._LIVE.clear()
+        keyed._HELD.clear()
         t = time.perf_counter()
-        full = dc.read_latest()
+        full = table.read()
         out["full_cold_ms"] = (time.perf_counter() - t) * 1000
         assert full.num_rows == n_rows
-        out["full_warm_ms"] = ms(dc.read_latest)
-        out["get_warm_ms"] = ms(lambda: dc.read_latest(filters={"id": key}))
-        out["page_warm_ms"] = ms(lambda: dc.read_latest(filters={"run_id": 3, "molecule_id": list(range(0, n_rows // 4, 997))}))
+        out["full_warm_ms"] = ms(table.read)
+        picked = IdSet.from_ids([key])
+        out["get_warm_ms"] = ms(lambda: table.read(ids=picked))
+        where = (col("run_id") == 3) & col("molecule_id").isin(range(0, n_rows // 4, 997))
+        out["page_warm_ms"] = ms(lambda: table.read(where=where))
 
         def cold_get():
-            overlays._LIVE.clear()
-            dc.read_latest(filters={"id": key})
+            keyed._HELD.clear()
+            table.read(ids=picked)
         out["get_cold_ms"] = ms(cold_get)
-        out["containers"] = len(dc._containers(catalog.active_version_id(db, "bench_results")))
+        out["containers"] = len(table.store._containers("rows")[1])
         db.disconnect()
     return out
 
@@ -456,7 +462,7 @@ def main() -> None:
     report = {
         "payloads_large_400_pdbs": bench_payloads_large(),
         "payloads_small_100x10": bench_payloads_small(),
-        "four_storage_modes_20k": bench_four_storage_modes(),
+        "storage_modes_20k": bench_storage_modes(),
         "qsar_batched_vs_n_plus_1": bench_qsar_batched_vs_n_plus_1(),
         "incremental_1000_commits": bench_incremental_commits(),
     }
@@ -466,8 +472,8 @@ def main() -> None:
 if __name__ == "__main__":
     import sys
 
-    if sys.argv[1:2] == ["delta"]:  # python bench_strata_v2.py delta [n_rows ...]
+    if sys.argv[1:2] == ["table"]:  # python bench_strata_v2.py table [n_rows ...]
         for n in [int(a) for a in sys.argv[2:]] or [200_000]:
-            print(n, json.dumps(bench_delta_reads(n), indent=2))
+            print(n, json.dumps(bench_table_reads(n), indent=2))
     else:
         main()

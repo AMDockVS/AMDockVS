@@ -89,7 +89,7 @@ def placed(reference) -> list:
 
 
 def placed_column(place, column: str) -> list:
-    """A `GroupedTable.places` entry as it travels (`placed`), naming the column `read_placed` reads."""
+    """A `Table.grouped(...).places` entry as it travels (`placed`), naming the column `read_placed` reads."""
     return [*placed(place), column]
 
 
@@ -118,7 +118,7 @@ def read_placed(items, key: str) -> list:
     places = {at: tuple(item[key]) for at, item in enumerate(items) if isinstance(item.get(key), (list, tuple))}
     if not places:
         return items
-    from ms_flow.core.data.groups import read_places
+    from ms_flow.strata import read_places
 
     found: dict = {}
     by_column: dict[str, dict] = {}

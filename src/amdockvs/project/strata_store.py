@@ -37,7 +37,6 @@ from ms_flow.strata import (
     SET_NULL,
     Table,
     cascade_delete,
-    GroupedTable,
     IdSet,
     Relation,
     active_role_overrides,
@@ -621,14 +620,14 @@ class StrataMoleculeStore:
     Base rows are immutable inside ``molecules:<type>`` containers with per-type shard sizing
     (small_molecule=256, peptide=64, protein=4, nucleotide=4, polymer=16). Mutable properties
     (``has_current``, descriptors, PAINS, ``extra_data``, soft-delete tombstones) live in
-    the ``molecule_state`` GroupedTable (`STATE_GROUPS`); exclusions and sets are id bitsets.
+    the ``molecule_state`` table (`STATE_GROUPS`); exclusions and sets are id bitsets.
     Per-molecule role overrides live in ``ms_flow.strata.set_role_overrides`` with O(1)
     container-level ``role_mask`` pruning.
     """
 
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.state = GroupedTable(self.db, "molecule_state", STATE_GROUPS, folder="molecules/state")
+        self.state = Table.grouped(self.db, "molecule_state", STATE_GROUPS, folder="molecules/state")
 
     @staticmethod
     def collection_info(molecule_type: str) -> tuple[str, str, int]:
@@ -1358,7 +1357,7 @@ class RowStore:
 
 class MoleculeModelStore(RowStore):
     """A molecule's models (imported, predicted, built conformers): the rows, and their bytes
-    in a GroupedTable of their own keyed by model id (the rows are read whole). A model that is
+    in their own grouped table keyed by model id (the rows are read whole). A model that is
     the molecule's own structure holds no bytes: ``slot`` names it (``stored`` never changes;
     ``current`` only for a Build, which the next Build replaces)."""
 
@@ -1367,7 +1366,7 @@ class MoleculeModelStore(RowStore):
     def __init__(self, project_db):
         super().__init__(project_db)
         # `data`: what came with the model (an ESMFold run: its metrics and PAE, JSON).
-        self.bytes = GroupedTable(self.db, "model_bytes", {
+        self.bytes = Table.grouped(self.db, "model_bytes", {
             "structure": [pa.field("structure", pa.large_binary())],
             "data": [pa.field("data", pa.large_binary())],
         }, folder="molecules/models", span=1024)
@@ -1483,8 +1482,10 @@ class MoleculeRepresentationStore:
 
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.groups = GroupedTable(self.db, "representations", {t: [pa.field(t, pa.large_string())] for t in REPR_TYPES},
-                                   folder="molecules/representations")
+        self.groups = Table.grouped(
+            self.db, "representations", {t: [pa.field(t, pa.large_string())] for t in REPR_TYPES},
+            folder="molecules/representations",
+        )
 
     @staticmethod
     def _type(repr_type: Any) -> str:
@@ -1762,10 +1763,12 @@ class FingerprintStore:
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
 
-    def _table(self, fp_type: str, nbits: int, radius_key: int) -> GroupedTable:
-        return GroupedTable(self.db, f"{self.PREFIX}{fp_type}.{int(nbits)}.{int(radius_key)}",
-                            {"bits": [pa.field("fp_binary", pa.large_binary())]},
-                            folder=f"properties/fingerprints/{fp_type}_{int(nbits)}_r{int(radius_key)}")
+    def _table(self, fp_type: str, nbits: int, radius_key: int):
+        return Table.grouped(
+            self.db, f"{self.PREFIX}{fp_type}.{int(nbits)}.{int(radius_key)}",
+            {"bits": [pa.field("fp_binary", pa.large_binary())]},
+            folder=f"properties/fingerprints/{fp_type}_{int(nbits)}_r{int(radius_key)}",
+        )
 
     def kinds(self) -> list[tuple[str, int, int]]:
         """``(fp_type, nbits, radius_key)`` of every fingerprint kind the project holds."""
@@ -1839,7 +1842,7 @@ class FingerprintStore:
 
 
 class DescriptorBlockStore:
-    """The RDKit 2D block: one float column per descriptor in a GroupedTable keyed by molecule id.
+    """The RDKit 2D block: one float column per descriptor in a grouped table keyed by molecule id.
     ``rdkit`` is the version that computed the row; a cleared row (`clear`) has it null. The rows
     keep the old ``{molecule_id, block, values_json}`` shape for the readers."""
 
@@ -1849,7 +1852,7 @@ class DescriptorBlockStore:
         self.db = resolve_project_store(project_db)
         self.names = tuple(rdkit2d_descriptor_names())
         # A descriptor a newer RDKit adds reads as null in the rows written before it.
-        self.groups = GroupedTable(self.db, "descriptors", {RDKIT2D: [
+        self.groups = Table.grouped(self.db, "descriptors", {RDKIT2D: [
             pa.field("rdkit", pa.string()), *(pa.field(name, pa.float64()) for name in self.names)]},
             folder="properties/descriptors")
 
@@ -1927,13 +1930,13 @@ BLOB_FOLDERS = {  # a series' own container (its rows' lifetime and size differ)
 
 class BlobStore:
     """Bytes a row holds by id (a receptor's engine input, a pose, a complex reference, an import's
-    SDF tags): one GroupedTable per series, `data` + `kind` columns, ids from one counter so an id
+    SDF tags): one grouped table per series, `data` + `kind` columns, ids from one counter so an id
     names its container. What ms_payloads was, with no catalog row per value. A blob goes when no
     row holds it any more (`release`, `collect`)."""
 
     def __init__(self, project):
         self.db = resolve_project_store(project)
-        self.tables = {series: GroupedTable(self.db, f"blobs.{series}", {"data": [
+        self.tables = {series: Table.grouped(self.db, f"blobs.{series}", {"data": [
             pa.field("data", pa.large_binary()), pa.field("kind", pa.string())]}, folder=folder)
             for series, folder in BLOB_FOLDERS.items()}
 
@@ -1956,7 +1959,7 @@ class BlobStore:
             out = out | table.ids()
         return out
 
-    def _where(self, ids: Iterable[int]) -> Iterator[tuple[GroupedTable, IdSet]]:
+    def _where(self, ids: Iterable[int]) -> Iterator[tuple[Any, IdSet]]:
         wanted = IdSet.from_ids(np.array(sorted({int(i) for i in ids}), dtype=np.int64))
         for table in self.tables.values():
             if wanted and (here := wanted & table.ids()):
@@ -2059,7 +2062,7 @@ class StructureStore:
 
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.groups = GroupedTable(
+        self.groups = Table.grouped(
             self.db, "molecule_structures",
             {slot: [pa.field(slot, pa.large_binary()), pa.field(f"{slot}_kind", pa.string())] for slot in STRUCTURE_SLOTS},
             folder="molecules/structures", span=1024)
@@ -2088,7 +2091,7 @@ class StructureStore:
 
     def places(self, molecule_ids: Iterable[int], slot: str | None = None) -> dict[int, tuple[tuple, str, str]]:
         """``{id: (place, column, kind)}`` of what `read` would return, for a worker that reads the
-        container itself (`GroupedTable.places`, `core.payloads.placed_column`)."""
+        container itself (`Table.grouped(...).places`, `core.payloads.placed_column`)."""
         want = sorted({int(m) for m in molecule_ids})
         out: dict[int, tuple[tuple, str, str]] = {}
         for name in ((slot,) if slot else STRUCTURE_SLOTS):
@@ -2141,7 +2144,7 @@ class LigandPrepStore:
             groups[family] = [pa.field(f"{family}_ok", pa.bool_()), pa.field(f"{family}_error", pa.string())]
             groups[f"{family}_pdbqt"] = [pa.field(f"{family}_pdbqt", pa.large_binary())]
         # ponytail: span 1024 keeps a repacked PDBQT entry a few MB, as one ligand's read decodes it all
-        self.groups = GroupedTable(self.db, "ligand_preps", groups, folder="preparation/ligands", span=1024)
+        self.groups = Table.grouped(self.db, "ligand_preps", groups, folder="preparation/ligands", span=1024)
 
     @staticmethod
     def _family(family: Any) -> str:
@@ -2224,7 +2227,7 @@ class LigandPrepStore:
         return {i: b for i, b in zip(t["id"].to_pylist(), t[f"{family}_pdbqt"].to_pylist()) if b is not None}
 
     def places(self, molecule_ids: Iterable[int], family: str = "ad4") -> dict[int, tuple]:
-        """Where each molecule's PDBQT is (`GroupedTable.places`): a worker reads it there."""
+        """Where each molecule's PDBQT is (`Table.grouped(...).places`): a worker reads it there."""
         family = self._family(family)
         return self.groups.places(f"{family}_pdbqt", IdSet.from_ids(sorted({int(m) for m in molecule_ids})))
 
@@ -2709,7 +2712,7 @@ RELATIONS = (
 )
 # Kept out of the relations, being no collections: molecule set members (sidecars, cleared by
 # `MoleculeSetStore.remove_from_all`), P2Rank folders (files, `deletion._drop_unreferenced_predictions`)
-# and the GroupedTables keyed by molecule id (structures, representations, fingerprints, descriptors,
+# and the grouped tables keyed by molecule id (structures, representations, fingerprints, descriptors,
 # ligand preps: `deletion` clears or deletes them).
 
 # Computed from a molecule's structure: what `clear_derived` drops.

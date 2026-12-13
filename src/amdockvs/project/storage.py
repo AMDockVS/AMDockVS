@@ -62,17 +62,6 @@ def open_strata_storage(project_db) -> None:
     configure_strata_storage(project_db)
 
 
-def content_collection_store(project_db, *, mode: str = "strata", directory: str = "data"):
-    """Open a MolSuite ``CollectionStore`` bound to ``project_db`` in any of the 4 supported modes
-    (``"sqlite"``, ``"sqlite+volumes"``, ``"ipc"``, or ``"strata"``)."""
-    from ms_flow.core.database import resolve_project_store
-    from ms_flow.strata import CollectionStore
-
-    store = resolve_project_store(project_db)
-    root = Path(store.db_path).parent
-    return CollectionStore(root, mode=mode, directory=directory, db=None if mode == "ipc" else store)
-
-
 @dataclass
 class StorageStats:
     files: int = 0
@@ -185,7 +174,6 @@ __all__ = [
     "compact_if_idle",
     "compact_storage",
     "configure_strata_storage",
-    "content_collection_store",
     "open_strata_storage",
     "repair_if_idle",
     "storage_stats",

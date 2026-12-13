@@ -41,7 +41,7 @@ def publish(db, run_id: str, parts) -> None:
 
 
 def write(db, run_id: str, frame) -> None:
-    _snapshots(db).write(run_id, _arrow(frame))
+    _snapshots(db).publish(run_id, _arrow(frame))
 
 
 def read(db, run_id: str, *, columns=None):
