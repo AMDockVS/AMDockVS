@@ -195,3 +195,50 @@ def test_scopes_that_look_tables_up(tmp_path):
         assert names(unboxed_expr()) == ["m0", "m1", "m3", "m4", "m5"]
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_a_write_shows_in_the_next_page_and_count(tmp_path, monkeypatch):
+    """The ids of a view are kept between its pages, and only until the project is written."""
+    from amdockvs.core.constants import TABLE_DOCKING_RESULTS
+    from amdockvs.models import DockingResult
+    from amdockvs.project import strata_query
+    from amdockvs.project.strata_store import DockingResultStore
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        mols = strata_add(db, [MoleculeRecord(name=f"m{9 - i}", is_ligand=True) for i in range(6)])
+
+        def pose(i):
+            return DockingResult(receptor_molecule_id=1, ligand_molecule_id=mols[i].id, docking_run_id=1,
+                                 score=-float(i), pose_rank=1)
+
+        rows = strata_add(db, [pose(i) for i in range(5)])
+        name = lookup(col("ligand_molecule_id"), "amd_molecules", "id", "name")
+        order = ((col("score"), "ascending"),)
+
+        def page(after=None, order=order, **cursor):
+            return [r["id"] for r in strata_query.plan_rows(db, TABLE_DOCKING_RESULTS, order=order, limit=2,
+                                                            after=after, **cursor)]
+
+        best = [r.id for r in rows[::-1]]
+        assert page() == best[:2]
+        builds = []
+        frame = strata_query.plan_frame
+        monkeypatch.setattr(strata_query, "plan_frame", lambda *a, **k: builds.append(a) or frame(*a, **k))
+        after = col("score") > -3.0  # the rows after best[1]
+        assert page(after, after_id=best[1]) == best[2:4] and not builds
+        assert strata_query.plan_count(db, TABLE_DOCKING_RESULTS) == 5
+
+        DockingResultStore(db).delete([best[1]])  # the cursor's row is gone: where it was says where to go on
+        assert page(after, after_id=best[1]) == best[2:4]
+        assert strata_query.plan_count(db, TABLE_DOCKING_RESULTS) == 4
+        new = strata_add(db, pose(5))
+        assert page() == [getattr(new[0] if isinstance(new, (list, tuple)) else new, "id"), best[0]]
+
+        by_name = page(order=((name, "ascending"),))
+        monkeypatch.setattr(strata_query, "_FEW_MOLECULES", 0)  # names read by a scan, not by id
+        ProjectStore.clear_cached_stores()
+        strata_query._KEPT.clear()
+        assert page(order=((name, "ascending"),)) == by_name
+    finally:
+        ProjectStore.clear_cached_stores()

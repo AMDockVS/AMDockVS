@@ -349,7 +349,8 @@ def best_scores_table(project_db, receptor_id: str, engine: str = "", protocol_h
 
     runs = relation_ids(project_db, _runs_spec(engine, "screening", protocol_hash))
     frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, (col("receptor_molecule_id") == int(receptor_id))
-                       & (col("pose_rank") == 1) & col("score").is_valid() & col("docking_run_id").in_ids(runs))[0]
+                       & (col("pose_rank") == 1) & col("score").is_valid() & col("docking_run_id").in_ids(runs),
+                       need=("ligand_molecule_id", "score"))[0]
     if not frame.num_rows:
         return pa.table({"ligand_molecule_id": pa.array([], pa.int64()), "best_score": pa.array([], pa.float64())})
     best = frame.group_by("ligand_molecule_id").aggregate([("score", "min")])

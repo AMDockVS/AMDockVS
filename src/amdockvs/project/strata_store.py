@@ -1157,6 +1157,9 @@ class StrataMoleculeStore:
                     keep = live if keep is None else pc.and_(keep, live)
                 if keep is not None and not pc.any(keep).as_py():
                     continue
+                if ids:  # a few rows of each batch: only they go on
+                    data = {name: value.filter(keep) for name, value in data.items()}
+                    entity_ids, keep = data["entity_id"], None
                 if state is not None:
                     index = pc.index_in(data["id"], value_set=state["id"])
                     for name in state.column_names:

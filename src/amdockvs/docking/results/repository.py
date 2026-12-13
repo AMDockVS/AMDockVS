@@ -110,8 +110,8 @@ def existing_result_pairs(
     }
 
 
-def _results(project_db) -> pa.Table:
-    table = arrow_table(project_db, TABLE_DOCKING_RESULTS)
+def _results(project_db, *columns: str) -> pa.Table:
+    table = arrow_table(project_db, TABLE_DOCKING_RESULTS, columns)
     return table if table.num_columns else DOCKING_RESULT_SCHEMA.empty_table()
 
 
@@ -137,7 +137,7 @@ def _pair(table: pa.Table):
 
 def has_docking_results(project_db) -> bool:
     """Check for a result row or a completed screening fragment without counting the library."""
-    if _results(project_db).num_rows:
+    if plan_count(project_db, TABLE_DOCKING_RESULTS):
         return True
     with project_db.get_session() as session:
         from ms_flow.core.database.project_models import CatalogFile
@@ -205,7 +205,8 @@ def supersede_results(project_db, *, run_id: str) -> int:
     run = str(run_id).strip()
     if not run:
         return 0
-    rows = plan_columns(project_db, _results(project_db), {
+    rows = plan_columns(project_db, _results(
+        project_db, "id", "docking_run_id", "receptor_molecule_id", "ligand_molecule_id"), {
         "run": _run("run_id"),
         # the same pair docked by the same program (engine, kind, protocol)
         "group": concat(col("receptor_molecule_id"), ":", col("ligand_molecule_id"), ":", _run("engine"),
@@ -359,7 +360,7 @@ def _float_or_none(value: Any) -> float | None:
 
 
 def get_docking_results_stats(project_db) -> DockingResultsStatsSummary:
-    results = _results(project_db)
+    results = _results(project_db, "receptor_molecule_id", "ligand_molecule_id", "score")
     # A "result" is a docked receptor-ligand PAIR, not a pose row (N poses per pair).
     # A failed pair is stored as a single row with score null (see run_vina_docking_rows).
     pairs = _pair(results)
@@ -456,7 +457,8 @@ def list_ligand_result_summaries(
 ) -> list[tuple[DockingHitSummary, int]]:
     """One row per ligand — its best pose plus how many poses it has — paginated.
     ``filters``: :func:`_hit_where`'s."""
-    frame, lookups = plan_frame(project_db, TABLE_DOCKING_RESULTS, _hit_where(**filters))
+    frame, _lookups = plan_frame(project_db, TABLE_DOCKING_RESULTS, _hit_where(**filters),
+                                 need=("id", "ligand_molecule_id", "score"))
     if not frame.num_rows:
         return []
     frame = frame.take(sort_indices(frame, ((col("ligand_molecule_id"), "ascending"), *_BEST_FIRST,
@@ -464,13 +466,17 @@ def list_ligand_result_summaries(
     ligands = frame["ligand_molecule_id"].to_numpy()
     starts = np.flatnonzero(np.r_[True, ligands[1:] != ligands[:-1]])
     best = frame.take(pa.array(starts)).append_column("pose_count", pa.array(np.diff(np.r_[starts, len(ligands)])))
-    best = best.take(sort_indices(best, (*_BEST_FIRST, (col("ligand_molecule_id"), "ascending"))))
-    page = plan_columns(project_db, best.slice(max(0, int(offset)), max(1, int(limit))), _HIT_COLUMNS)
-    return [(_hit_summary(project_db, row), int(row["pose_count"])) for row in page.to_pylist()]
+    start, limit = max(0, int(offset)), max(1, int(limit))
+    best = best.take(sort_indices(best, (*_BEST_FIRST, (col("ligand_molecule_id"), "ascending")),
+                                  n=start + limit)).slice(start)
+    poses = dict(zip(best["id"].to_pylist(), best["pose_count"].to_pylist()))
+    page = plan_columns(project_db, arrow_table(project_db, TABLE_DOCKING_RESULTS, ids=poses), _HIT_COLUMNS)
+    rows = {row["id"]: row for row in page.to_pylist()}
+    return [(_hit_summary(project_db, rows[i]), count) for i, count in poses.items() if i in rows]
 
 
 def _run_ids(project_db, table: str, where: Expr | None) -> list:
-    frame = plan_frame(project_db, table, where)[0]
+    frame = plan_frame(project_db, table, where, need=("docking_run_id",))[0]
     return pc.unique(frame["docking_run_id"]).to_pylist() if frame.num_rows else []
 
 
@@ -541,12 +547,12 @@ def list_offtarget_rows(
 def max_pose_rank(project_db, *, receptor_ids: list[int]) -> int:
     """The deepest pose any of these receptors has: the off-target pose selector's range."""
     frame = plan_frame(project_db, TABLE_DOCKING_RESULTS,
-                       col("receptor_molecule_id").isin([int(i) for i in receptor_ids]))[0]
+                       col("receptor_molecule_id").isin([int(i) for i in receptor_ids]), need=("pose_rank",))[0]
     return int((pc.max(frame["pose_rank"]).as_py() if frame.num_rows else None) or 1)
 
 
 def _pose_payloads(project_db, result_ids) -> list:
-    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, col("id").isin(result_ids))[0]
+    frame = arrow_table(project_db, TABLE_DOCKING_RESULTS, ids=result_ids)
     return frame["pose_payload_id"].drop_null().to_pylist() if frame.num_rows else []
 
 
@@ -598,7 +604,7 @@ def pivot_availability(project_db) -> dict[str, bool]:
     """What the Docking Results pivots have data for. A pivot is gated on being
     *populated*, never on whether a run happened: molecules and runs keep arriving, so
     "you have not redocked yet" has to stop being true the moment you have."""
-    results = _results(project_db)
+    results = _results(project_db, "docking_run_id", "receptor_molecule_id", "ligand_molecule_id")
     kinds = plan_columns(project_db, results, {"kind": _run("run_kind")})
     kind = kinds["kind"] if results.num_rows else pa.array([], pa.int64())
     redocking = code_id("run_kind", "redocking")
@@ -639,12 +645,13 @@ def count_docked_pairs(
     if input_keys is not None:
         clauses.append(concat(col("receptor_molecule_id"), "\t", col("input_key")).isin(
             [f"{int(receptor)}\t{key}" for receptor, keys in input_keys.items() for key in keys]))
-    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, all_of(clauses))[0]
+    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, all_of(clauses),
+                       need=("receptor_molecule_id", "ligand_molecule_id"))[0]
     return pc.count_distinct(_pair(frame)).as_py() if frame.num_rows else 0
 
 
 def list_receptor_result_summaries(project_db) -> list[ReceptorDockingSummary]:
-    results = _results(project_db)
+    results = _results(project_db, "receptor_molecule_id", "ligand_molecule_id", "score")
     if not results.num_rows:
         return []
     # Count docked LIGANDS, not pose rows (each pair stores several poses). Failed pairs are

@@ -258,7 +258,8 @@ class StrataQueryBuilder:
         rows = table_reads.read(self._db, table_reads.plan_rows, self._table_name, dict(
             where=self._arrow_where(), order=self._arrow_order(), pk=self._pk_name,
             columns={f"__expr_{i}__": c.expr for i, c in enumerate(expr_cols)},
-            offset=offset, limit=limit, after=self._arrow_after(after)))
+            offset=offset, limit=limit, after=self._arrow_after(after),
+            after_id=after[1] if after is not None and self._pk_name == "id" else None))
         return rows
 
     # ── Execution API (matches ms_components QueryBuilder) ─────────────────

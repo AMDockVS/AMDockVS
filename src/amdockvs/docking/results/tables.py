@@ -70,8 +70,8 @@ def _molecule_name(column: str) -> Expr:
     return coalesce(if_else(name != "", name), concat("#", col(column)))
 
 
-# -- Aggregates: tables built per read that the rows look up ------------------------------------
-# ponytail: each one reads the whole results table; cache per read if a big campaign lags.
+# -- Aggregates: tables the rows look up, kept until the project is written (`arrow_table`) ------
+# ponytail: each one reads the whole results table (2.4 s at 4M rows); a write makes it read again.
 
 def _read(project_db, name: str, schema: pa.Schema) -> pa.Table:
     table = arrow_table(project_db, name, schema.names)
@@ -178,7 +178,7 @@ def receptor_progress(project_db, receptor_ids=(), protocol_hash: str = "") -> d
         return {}
     names = ("ligands", "progress", "run_state", "per_program")
     return {int(row["id"]): {n: row[n] for n in names}
-            for row in receptor_progress_table(project_db, protocol_hash).to_pylist()
+            for row in arrow_table(project_db, derived(receptor_progress_table, protocol_hash)).to_pylist()
             if row["id"] in ids or not ids}
 
 
