@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from ms_flow.strata import PART_SUFFIX as SUFFIX
+from ms_flow.core.data.shard import SUFFIX
 from amdockvs.core.constants import ShardKind
 
 from amdockvs.io.import_stats import (FILTERED_PREFILTER, IMPORTED, MULTI_MODEL_PDBQT, TOO_MANY_FRAGMENTS,

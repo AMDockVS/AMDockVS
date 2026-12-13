@@ -8,7 +8,6 @@ from typing import Any
 from uuid import UUID
 
 import pyarrow as pa
-from ms_flow.strata import Table, encode_shard, unpack_table
 from ms_flow.strata_layout import resolve_path
 from pydantic import BaseModel
 
@@ -85,6 +84,8 @@ def preview_filter_part(payload, progress_cb):
         return _finish_pains(payload, progress_cb)
     from ms_flow.core.database.project import ProjectStore
 
+    from ms_flow.strata import Table, encode_shard
+
     from amdockvs.molecules.filtering import build_preview_part
 
     project = ProjectStore.open_cached(payload["project_db_path"])
@@ -119,6 +120,8 @@ def preview_filter_part(payload, progress_cb):
 
 
 def _finish_pains(payload, progress):
+    from ms_flow.strata import encode_shard, unpack_table
+
     from amdockvs.molecules.filter_index import OUTCOME_SCHEMA
 
     parts = [(attrs, unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
@@ -162,6 +165,7 @@ def _finish_pains(payload, progress):
 @task(executor="thread")
 def run_filter_application(payload):
     from ms_flow.core.database.project import ProjectStore
+    from ms_flow.strata import Table
 
     from amdockvs.molecules.filtering import apply_preview
 

@@ -23,7 +23,7 @@ from amdockvs.core.constants import (
     RESOURCE_IMPORT_STATS,
     TABLE_MOLECULES,
 )
-from ms_flow.strata import MAX_PART_RECORDS as MAX_SHARD_RECORDS
+from ms_flow.core.data.shard import MAX_RECORDS as MAX_SHARD_RECORDS
 
 from amdockvs.io.loaders import (
     IMPORT_CHUNK_BYTES,
