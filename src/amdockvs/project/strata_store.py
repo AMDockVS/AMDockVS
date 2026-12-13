@@ -30,6 +30,7 @@ import pyarrow.compute as pc
 from sqlmodel import select
 
 from ms_flow.core.data import catalog, container
+from ms_flow.core.data.idset import is_dense
 from ms_flow.core.database import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
 from ms_flow.strata_layout import for_project
@@ -264,35 +265,66 @@ STATE_GROUP_OF = {f.name: group for group, fields in STATE_GROUPS.items() for f 
 HAS = "__has_"  # a state column of a group replaces the base only where the group holds the id
 
 
-def state_batches(state, columns=None, *, ids=None):
-    """The state's rows for ``columns`` (all by default) a shard at a time, in id order, each
-    with a ``__has_<group>`` flag per group of those columns. Deleted ids are left out."""
-    names = [n for n in (MOLECULE_STATE_SCHEMA.names if columns is None else columns) if n in STATE_GROUP_OF]
-    if not names:
-        return
-    groups = list(dict.fromkeys(STATE_GROUP_OF[n] for n in names))
-    presence = {group: state.presence(group) for group in groups}
-    for table in state.batches(names, ids=ids):
+def _state_columns(columns):
+    return [n for n in (MOLECULE_STATE_SCHEMA.names if columns is None else columns) if n in STATE_GROUP_OF]
+
+
+def _state_tables(reads, presence):
+    for load in reads:
+        table = load()
         keys = table["id"].to_numpy()
-        for group in groups:
-            table = table.append_column(HAS + group, pa.array(presence[group].contains(keys)))
+        for group, bits in presence.items():
+            table = table.append_column(HAS + group, pa.array(bits.contains(keys)))
         yield table
 
 
+def state_batches(state, columns=None, *, ids=None):
+    """State columns with one presence flag per group, in id order, excluding tombstones."""
+    names = _state_columns(columns)
+    if names:
+        reads, presence, _ = state.read_plan(names)
+        yield from _state_tables(reads(ids), presence)
+
+
+def _state_reader(state, columns):
+    names = _state_columns(columns)
+    stamp = object()
+    plan = None
+
+    def overlay(ids=None):
+        nonlocal stamp, plan
+        current = state.db.change_stamp()
+        if current is None or stamp != current:
+            stamp = current
+            plan = state.read_plan(names) if names else (None, {}, state.deleted())
+        reads, presence, dead = plan
+        want = None
+        if ids is not None:
+            if isinstance(ids, (pa.Array, pa.ChunkedArray)):
+                ids = ids.to_numpy()
+            elif not isinstance(ids, np.ndarray):
+                ids = np.fromiter(ids, dtype=np.int64)
+            if dead:
+                dead = IdSet.from_ids(ids[dead.contains(ids)])
+            if names:
+                if not is_dense(ids):
+                    # A batch can mix physical and sequential ids.
+                    found = np.zeros(len(ids), dtype=bool)
+                    for bits in presence.values():
+                        found |= bits.contains(ids)
+                    ids = ids[found]
+                want = IdSet.from_ids(ids)
+        tables = list(_state_tables(reads(want), presence)) if reads is not None else []
+        return (pa.concat_tables(tables) if tables else None,
+                pa.array(dead.ids(), pa.int64()) if dead else None)
+
+    return overlay
+
+
 def state_overlay(state, columns=None, *, ids=None) -> tuple[pa.Table | None, pa.Array | None]:
-    """``(rows, deleted ids)`` of the state (`state_batches` as one table), None for none.
-    ``ids`` limits both to those molecules."""
-    want = None if ids is None else IdSet.from_ids(np.fromiter(ids, dtype=np.int64))
-    dead = state.deleted()
-    if want is not None:
-        dead = dead & want
-    tables = list(state_batches(state, columns, ids=want))
-    deleted = pa.array(dead.ids(), pa.int64()) if dead else None
-    return (pa.concat_tables(tables) if tables else None), deleted
+    """The projected state and tombstones, restricted to `ids` if supplied."""
+    return _state_reader(state, columns)(ids)
 
-
-# Above this (an upper bound), whole-library reads look the state up on disk instead of loading it.
-STATE_IN_MEMORY_ROWS = 500_000
 
 MOLECULE_TABLE_SCHEMA = pa.schema([
     pa.field("id", pa.int64()),
@@ -756,7 +788,7 @@ class StrataMoleculeStore:
             dead = sum(int(gone.contains(batch["id"].to_numpy()).sum())
                        for batch in self._molecule_batches(
                            molecule_types=[mtype], include_excluded=True, columns=("id",), derive_ro5=False,
-                           overlays=(None, None, {})))
+                           overlays=(None, None), roles={}))
             if not dead or dead <= min_dead * total:
                 continue
             shards.sort(key=lambda item: item[0])
@@ -847,10 +879,6 @@ class StrataMoleculeStore:
                 for (orig_idx, _), mid in zip(indexed, sub_ids):
                     out_ids[orig_idx] = mid
         return out_ids
-
-    def _state_rows(self) -> int:
-        """How many molecules have a state row (bitsets only, no rows read)."""
-        return len(self.state.ids())
 
     def _state_map(self, ids=None, columns=None) -> tuple[pa.Table | None, pa.Array | None]:
         """``(state rows, deleted ids)`` (`state_overlay`); ``ids`` limits the read to those molecules."""
@@ -1028,6 +1056,7 @@ class StrataMoleculeStore:
         ids: set[int] | None = None,
         sources=None,
         overlays=None,
+        roles=None,
         shard_selected=None,
         batch_shards: int = 128,
         derive_ro5: bool = True,
@@ -1047,36 +1076,19 @@ class StrataMoleculeStore:
         if "pains_any" in read_cols and "pains_matches_json" not in read_cols:
             read_cols.append("pains_matches_json")  # rows written before the flag existed derive it
 
+        if overlays is None and ids and not any(is_entity_id(i) for i in ids):
+            overlays = self._state_map(ids, read_cols)
+        state, deleted = (None, None) if overlays is None else overlays
         if overlays is None:
-            # Entity ids hide their project ids until read: those lookups need the whole state.
-            known = ids if ids and not any(is_entity_id(i) for i in ids) else None
-            if known is None and self._state_rows() > STATE_IN_MEMORY_ROWS:
-                # A large state goes through a sorted on-disk overlay, looked up per batch, never
-                # whole into RAM (a 26M-row state is several GB per read).
-                from amdockvs.project.molecule_scan import molecule_scan
-
-                with molecule_scan(self.db, read_cols, roles=True) as (_store, scan):
-                    yield from self._molecule_batches(
-                        role_mask_any=role_mask_any, molecule_types=molecule_types,
-                        include_excluded=include_excluded, columns=columns, ids=ids, sources=sources,
-                        overlays=scan, shard_selected=shard_selected, batch_shards=batch_shards,
-                        derive_ro5=derive_ro5)
-                return
-            overlays = (*self._state_map(known), active_role_overrides(self.db))
-        def prepare_overlay(state, deleted, overrides):
-            # Overrides are keyed by sequential id; older sidecars hold entity ids.
-            by_id = {k: v for k, v in overrides.items() if not is_entity_id(k)}
-            by_entity = {k: v for k, v in overrides.items() if is_entity_id(k)}
-            return (
-                state, deleted,
-                pa.array(list(by_id), type=pa.int64()) if by_id else None,
-                pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None,
-                pa.array(list(by_entity), type=pa.uint64()) if by_entity else None,
-                pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None,
-            )
-
-        if not callable(overlays):
-            state, deleted, override_ids, override_masks, legacy_ids, legacy_masks = prepare_overlay(*overlays)
+            read_state = _state_reader(self.state, read_cols)
+        roles = active_role_overrides(self.db) if roles is None else roles
+        # Overrides are keyed by sequential id; older sidecars hold entity ids.
+        by_id = {k: v for k, v in roles.items() if not is_entity_id(k)}
+        by_entity = {k: v for k, v in roles.items() if is_entity_id(k)}
+        override_ids = pa.array(list(by_id), type=pa.int64()) if by_id else None
+        override_masks = pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None
+        legacy_ids = pa.array(list(by_entity), type=pa.uint64()) if by_entity else None
+        legacy_masks = pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None
         logical = sorted(i for i in ids if not is_entity_id(i)) if ids else []
         wanted_ids = pa.array(logical, type=pa.int64()) if ids else None
         wanted_entities = pa.array([i for i in ids if is_entity_id(i)], type=pa.uint64()) if ids else None
@@ -1143,15 +1155,15 @@ class StrataMoleculeStore:
                 data["entity_id"] = entity_ids
                 missing_id = pc.equal(pc.fill_null(data["id"], 0), 0)
                 data["id"] = pc.if_else(missing_id, pc.cast(entity_ids, pa.int64()), data["id"])
-                if callable(overlays):
-                    state, deleted, override_ids, override_masks, legacy_ids, legacy_masks = prepare_overlay(
-                        *overlays(data["id"], entity_ids)
-                    )
                 keep = None
                 if ids:
-                    matches = pc.or_(pc.is_in(data["id"], value_set=wanted_ids),
-                                     pc.is_in(entity_ids, value_set=wanted_entities))
-                    keep = matches if keep is None else pc.and_(keep, matches)
+                    keep = pc.or_(pc.is_in(data["id"], value_set=wanted_ids),
+                                  pc.is_in(entity_ids, value_set=wanted_entities))
+                    if not pc.any(keep).as_py():
+                        continue
+                if overlays is None:
+                    keys = data["id"] if keep is None else data["id"].filter(keep)
+                    state, deleted = read_state(keys)
                 if deleted is not None:
                     live = pc.invert(pc.is_in(data["id"], value_set=deleted))
                     keep = live if keep is None else pc.and_(keep, live)
@@ -1166,22 +1178,24 @@ class StrataMoleculeStore:
                         if name != "id" and name in data:
                             has = pc.fill_null(pc.take(state[HAS + STATE_GROUP_OF[name]], index), False)
                             data[name] = pc.if_else(has, pc.take(state[name], index), data[name])
-                roles = pc.fill_null(data["role_mask"], 0)
+                effective_roles = pc.fill_null(data["role_mask"], 0)
                 if legacy_ids is not None:
-                    roles = pc.coalesce(pc.take(legacy_masks, pc.index_in(entity_ids, value_set=legacy_ids)), roles)
+                    effective_roles = pc.coalesce(
+                        pc.take(legacy_masks, pc.index_in(entity_ids, value_set=legacy_ids)), effective_roles)
                 if override_ids is not None:
-                    roles = pc.coalesce(pc.take(override_masks, pc.index_in(data["id"], value_set=override_ids)), roles)
-                data["role_mask"] = roles
+                    effective_roles = pc.coalesce(
+                        pc.take(override_masks, pc.index_in(data["id"], value_set=override_ids)), effective_roles)
+                data["role_mask"] = effective_roles
                 for name, flag in (("is_ligand", ROLE_LIGAND), ("is_receptor", ROLE_RECEPTOR),
                                    ("is_reference", ROLE_REFERENCE)):
-                    data[name] = pc.not_equal(pc.bit_wise_and(roles, flag), 0)
+                    data[name] = pc.not_equal(pc.bit_wise_and(effective_roles, flag), 0)
                 if marks is not None:
                     marks.apply(data)
                 if not include_excluded:
                     visible = pc.invert(data["excluded"])
                     keep = visible if keep is None else pc.and_(keep, visible)
                 if role_mask_any is not None:
-                    selected = pc.not_equal(pc.bit_wise_and(roles, int(role_mask_any)), 0)
+                    selected = pc.not_equal(pc.bit_wise_and(effective_roles, int(role_mask_any)), 0)
                     keep = selected if keep is None else pc.and_(keep, selected)
                 if include_ro5:
                     data["ro5_violations"] = ro5_violations_column(data)

@@ -49,9 +49,6 @@ def has_receptor_rows(project_db) -> bool:
 
 
 def _has_row(project_db, role: str) -> bool:
-    from ms_flow.strata import active_role_overrides
-
-    from amdockvs.project.molecule_scan import page_state
     from amdockvs.project.strata_store import (
         ROLE_LIGAND,
         ROLE_RECEPTOR,
@@ -78,11 +75,9 @@ def _has_row(project_db, role: str) -> bool:
     if not has_candidate:
         return False
     store = StrataMoleculeStore(project_db)
-    roles = active_role_overrides(project_db)
     return next(
         (batch for batch in store._molecule_batches(
             role_mask_any=mask, include_excluded=False, columns=("id",), batch_shards=1, derive_ro5=False,
-            overlays=lambda ids, _entities: (*page_state(store, (), ids=ids.to_pylist()), roles),
         ) if batch.num_rows),
         None,
     ) is not None

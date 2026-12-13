@@ -27,7 +27,7 @@ from amdockvs.molecules.filter_tasks import (
     FilterJobParams, _check_current, _outcomes, _root, _saved_index, _scope_and_criteria, _work,
     _work_dir, _write_json, preview_filter_part, run_filter_application,
 )
-from amdockvs.molecules.filtering import persist_outcome_properties, prepare_preview_scan
+from amdockvs.molecules.filtering import persist_outcome_properties
 from amdockvs.project.ipc_scan import decode_shard
 from amdockvs.project.molecule_schema import MOLECULE_COLLECTIONS
 from amdockvs.project import molecule_marks
@@ -484,23 +484,6 @@ def _build_preview(raw_params, config, plan):
     check()
     if (directory / "summary.json").exists():
         return
-    files = params.containers or ()
-    snapshot = work / "scan"
-    if not snapshot.exists():
-        library_total = sum(file[3] for file in files)
-        _progress(directory, "Preparing filter", 0, library_total, 0, library_total, 0)
-        partial = work / "scan.partial"
-        if partial.exists():
-            shutil.rmtree(partial)
-        try:
-            prepare_preview_scan(project, partial, scope, criteria,
-                                 exclusion_reason_prefix=params.exclusion_reason_prefix,
-                                 compute_missing=params.compute_missing, check=check)
-            check()
-            partial.replace(snapshot)
-        finally:
-            if partial.exists():
-                shutil.rmtree(partial)
     yield from _preview_chunks(params, config, scope, criteria, work, check, plan)
 
 

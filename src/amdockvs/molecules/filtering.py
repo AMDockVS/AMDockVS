@@ -150,18 +150,13 @@ def _evaluated_batches(project_db, scope, criteria, *, exclusion_reason_prefix="
     yield from query_molecule_batches(project_db, scope, where, outputs, **options)
 
 
-def _scan_projection(scope, exprs, extra_columns=()):
+def _scan_projection(exprs, extra_columns=()):
     names = frozenset().union(*(expr.columns for expr in exprs))
     read = [name for name in sorted(names) if name not in _DERIVED]
     read += [source for name in sorted(names) if name in _DERIVED for source in _DERIVED[name]]
     if "pains_any" in read:
         read.append("pains_matches_json")  # computing PAINS fills both
-    columns = tuple(dict.fromkeys((*extra_columns, "id", *read)))
-    options = {
-        "roles": bool({"role_mask", "is_ligand", "is_receptor", "is_reference"}.intersection(columns)),
-        "set_id": scope.source_set_id,
-    }
-    return columns, options
+    return tuple(dict.fromkeys((*extra_columns, "id", *read)))
 
 
 def _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missing, *, defer_pains=False):
@@ -169,14 +164,6 @@ def _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missin
     where, outputs = _evaluation(scope, criteria, exclusion_reason_prefix, fields, defer_pains=defer_pains)
     structures = ("record", "format", "has_stored", "has_current") if fields else ()
     return fields, where, outputs, structures
-
-
-def prepare_preview_scan(project_db, path, scope, criteria, *, exclusion_reason_prefix, compute_missing, check):
-    from amdockvs.project.molecule_scan import prepare_scan
-
-    _, where, outputs, structures = _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missing)
-    columns, options = _scan_projection(scope, (where, *outputs.values()), structures)
-    prepare_scan(project_db, path, columns, check=check, **options)
 
 
 def _evaluate(batch, where: Expr, outputs: Mapping[str, Expr]):
@@ -193,7 +180,7 @@ def _evaluate(batch, where: Expr, outputs: Mapping[str, Expr]):
 
 def query_molecule_batches(
     project_db, scope, where: Expr, outputs: Mapping[str, Expr], *, extra_columns=(), selected=None,
-    check=lambda: None, transform=None, sources=None, snapshot=None,
+    check=lambda: None, transform=None, sources=None,
 ):
     """``(batch, result)`` per molecule batch of ``scope``: ``result`` is an Arrow table of ``id``
     and the named ``outputs`` for the rows ``where`` keeps. ``transform(batch, result)`` may return
@@ -203,8 +190,12 @@ def query_molecule_batches(
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    from amdockvs.project.molecule_scan import molecule_scan
-    columns, scan_options = _scan_projection(scope, (where, *outputs.values()), extra_columns)
+    from ms_flow.strata import read_entity_set, read_entity_set_bits
+
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    columns = _scan_projection((where, *outputs.values()), extra_columns)
+    uses_roles = {"role_mask", "is_ligand", "is_receptor", "is_reference"}.intersection(columns)
     batch_shards = 8 if "record" in columns else 128
     # _molecule_batches derives Ro5 from these four columns when it is requested.
     shard_selected = None
@@ -233,39 +224,53 @@ def query_molecule_batches(
                 return False
             return by_selection is None or by_selection(entry)
 
+    members = sparse = None
+    if keep is None and scope.source_set_id is not None:
+        key = f"set:{scope.source_set_id}"
+        try:
+            members = read_entity_set_bits(project_db, key)
+        except ValueError:  # legacy sets can contain widely spaced physical ids
+            sparse = pa.array(read_entity_set(project_db, key), type=pa.int64())
     scope_fields = {key.partition("__")[0] for key in scope.filters}
-    with molecule_scan(project_db, columns, snapshot=snapshot, check=check, **scan_options) as (store, overlays):
-        for batch in store._molecule_batches(columns=columns, include_excluded=True, overlays=overlays,
-                                             shard_selected=shard_selected, batch_shards=batch_shards,
-                                             derive_ro5=False, sources=sources):
-            check()
-            if keep is not None or drop:
-                ids = batch["id"].to_numpy()
-                batch = batch.filter(pa.array(keep.contains(ids) if keep is not None else ~drop.contains(ids)))
-                if not batch.num_rows:
-                    continue
-            if selected is not None:
-                candidates = index.ids(batch["id"], verdict)
-                batch = batch.filter(pc.is_in(batch["id"], value_set=candidates))
-                if not batch.num_rows:
-                    continue
-            if scope.source_set_id is not None:
-                members = overlays.members("members", batch["id"])
-                batch = batch.append_column(SET_MEMBER, pc.is_in(batch["id"], value_set=members))
-            if "pains_matches" in scope_fields:
-                batch = batch.append_column("pains_matches", pc.fill_null(batch["pains_matches_json"], "null"))
-            if "extra_data" in scope_fields:
-                batch = batch.append_column("extra_data", batch["extra_data_json"])
-            result = _evaluate(batch, where, outputs)
-            if transform is not None:
-                updated = transform(batch, result)
-                if updated is not batch:
-                    batch, result = updated, _evaluate(updated, where, outputs)
-            yield batch, result
+    store = StrataMoleculeStore(project_db)
+    for batch in store._molecule_batches(
+        columns=columns, include_excluded=True, roles=None if uses_roles else {},
+        shard_selected=shard_selected, batch_shards=batch_shards, derive_ro5=False, sources=sources,
+    ):
+        check()
+        if keep is not None or drop:
+            ids = batch["id"].to_numpy()
+            batch = batch.filter(pa.array(keep.contains(ids) if keep is not None else ~drop.contains(ids)))
+            if not batch.num_rows:
+                continue
+        if selected is not None:
+            candidates = index.ids(batch["id"], verdict)
+            batch = batch.filter(pc.is_in(batch["id"], value_set=candidates))
+            if not batch.num_rows:
+                continue
+        if scope.source_set_id is not None:
+            if members is not None:
+                matches = pa.array(members.contains(batch["id"]))
+            elif sparse is not None:
+                matches = pc.is_in(batch["id"], value_set=sparse)
+            else:
+                matches = pa.repeat(True, batch.num_rows)  # the narrowed ids all belong to the set
+            batch = batch.append_column(SET_MEMBER, matches)
+        if "pains_matches" in scope_fields:
+            batch = batch.append_column("pains_matches", pc.fill_null(batch["pains_matches_json"], "null"))
+        if "extra_data" in scope_fields:
+            batch = batch.append_column("extra_data", batch["extra_data_json"])
+        result = _evaluate(batch, where, outputs)
+        if transform is not None:
+            updated = transform(batch, result)
+            if updated is not batch:
+                batch, result = updated, _evaluate(updated, where, outputs)
+        yield batch, result
+
 
 def build_preview_part(
     project_db, scope, criteria, *, exclusion_reason_prefix, compute_missing,
-    sources, snapshot, total, check, progress, defer_pains=False,
+    sources, total, check, progress, defer_pains=False,
 ):
     """Evaluate the allotted input shards, returning the Arrow batches of one result shard."""
     import pyarrow as pa
@@ -292,7 +297,7 @@ def build_preview_part(
 
     for batch, result in query_molecule_batches(
         project_db, scope, where, outputs, check=check, transform=calculate if fields else None,
-        extra_columns=structures, sources=sources, snapshot=snapshot,
+        extra_columns=structures, sources=sources,
     ):
         verdicts = result["verdict"]
         counts["scanned"] += result.num_rows

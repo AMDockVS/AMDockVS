@@ -1,10 +1,9 @@
-"""Bounded reads and external sorting for temporary Strata containers."""
+"""Bounded reads for temporary Strata containers."""
 from __future__ import annotations
 
 import json
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from contextlib import closing
 from itertools import accumulate
 
 import pyarrow as pa
@@ -77,14 +76,3 @@ class ShardLookup:
                 self.cache.move_to_end(key)
             tables.append(table.filter(pc.is_in(table["id"], value_set=ids)))
         return pa.concat_tables(tables) if tables else self.schema.empty_table()
-
-
-def sort_batches(batches, schema, order, scratch):
-    """Order a stream with bounded memory and spill space beside the scan."""
-    import duckdb
-
-    options = {"threads": 1, "memory_limit": "128MB", "temp_directory": str(scratch)}
-    with closing(duckdb.connect(config=options)) as con:
-        reader = pa.RecordBatchReader.from_batches(schema, batches)
-        con.register("source", reader)
-        yield from con.execute(f"SELECT * FROM source ORDER BY {order}").fetch_record_batch(8192)

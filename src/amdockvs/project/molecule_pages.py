@@ -14,10 +14,46 @@ from ms_flow.core.data import catalog, container
 from ms_flow.strata import IdSet, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
 
 from amdockvs.project import molecule_marks
-from amdockvs.project.molecule_scan import page_state, visibility_state_matches
 from amdockvs.project.strata_store import (
-    MOLECULE_COLLECTIONS, MOLECULE_STATE_SCHEMA, ROLE_LIGAND, ROLE_RECEPTOR, StrataMoleculeStore,
+    HAS, MOLECULE_COLLECTIONS, ROLE_LIGAND, ROLE_RECEPTOR, STATE_GROUP_OF,
+    StrataMoleculeStore, state_batches, state_overlay,
 )
+
+
+_VISIBILITY: dict = {}  # (project, state files as committed, baseline) -> visibility_state_matches
+
+
+def _state_signature(store):
+    """The state's artifacts as committed: any write to it changes this."""
+    return str(store.db.db_path), store.state.version()
+
+
+def visibility_state_matches(store, baseline):
+    """Stream the overlay and check whether its visibility fields agree with a common base facet.
+    Remembered per committed state (every table refresh asks; reading the overlay is ~50 ms per
+    660k edits)."""
+    key = None
+    if store.db.publication is None:
+        key = (_state_signature(store), tuple(sorted(baseline.items())))
+        if (known := _VISIBILITY.get(key)) is not None:
+            return known
+    matches = _visibility_state_matches(store, baseline)
+    if key is not None:
+        if len(_VISIBILITY) >= 64:  # ponytail: wholesale reset, an LRU if many projects stay open
+            _VISIBILITY.clear()
+        _VISIBILITY[key] = matches
+    return matches
+
+
+def _visibility_state_matches(store, baseline):
+    if store.state.deleted():
+        return False
+    for batch in state_batches(store.state, list(baseline)):
+        for name, value in baseline.items():
+            differs = pc.fill_null(pc.not_equal(batch[name], value), True)
+            if pc.any(pc.and_(batch[HAS + STATE_GROUP_OF[name]], differs)).as_py():
+                return False
+    return True
 
 
 PAGE_FILTER_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "excluded", "molecule_type"))
@@ -187,7 +223,7 @@ class MoleculePageIndex:
         if uniform and visibility_state_matches(self.store, baseline):
             state = deleted = None
         else:
-            state, deleted = page_state(self.store, fields, sort_ids=True)
+            state, deleted = state_overlay(self.store.state, fields)
         state_ids = state["id"].to_numpy() if state is not None and fields else np.zeros(0, np.int64)
         gone_ids = deleted.to_numpy() if deleted is not None else np.zeros(0, np.int64)
         logical_roles = {}
@@ -255,7 +291,7 @@ class MoleculePageIndex:
                 if identifier in self.roles:
                     roles[identifier] = self.roles[identifier]
         return sum(table.num_rows for table in self._filtered(
-            [self._source_of(shards, k)], columns=tuple(self.row_filters), overlays=(local, gone, roles),
+            [self._source_of(shards, k)], columns=tuple(self.row_filters), overlays=(local, gone), roles=roles,
         ))
 
     def ids(self, keep=None, columns=(), predicate=None, progress=None) -> IdSet:
@@ -359,18 +395,11 @@ class MoleculePageIndex:
             ) if (expected := self.filters.get(field)) is not None
         )
 
-    def _filtered(self, sources, columns=None, overlays=None):
-        if overlays is None:
-            # Only the state columns this read returns: all of them read every state group per batch
-            # (3/4 of an 11 s `has_3d` count over 3.9M ligands).
-            wanted = MOLECULE_STATE_SCHEMA.names if columns is None else [
-                name for name in MOLECULE_STATE_SCHEMA.names if name in columns]
-
-            def overlays(ids, _entities):
-                return (*page_state(self.store, wanted, ids=ids.to_pylist()), self.roles)
-
-        for table in self.store._molecule_batches(sources=sources, include_excluded=True,
-                                                  columns=columns, overlays=overlays, derive_ro5=columns is None):
+    def _filtered(self, sources, columns=None, overlays=None, roles=None):
+        for table in self.store._molecule_batches(
+            sources=sources, include_excluded=True, columns=columns, overlays=overlays,
+            roles=self.roles if roles is None else roles, derive_ro5=columns is None,
+        ):
             mask = None
             for field, value in self.row_filters.items():
                 matches = pc.equal(table[field], value)

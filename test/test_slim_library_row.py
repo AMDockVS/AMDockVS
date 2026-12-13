@@ -180,46 +180,6 @@ def test_filter_preview_computes_and_keeps_its_result_until_applied(tmp_path, mo
         rt.close_project()
 
 
-def test_filter_reads_legacy_compressed_sidecars_in_bounded_batches(tmp_path, monkeypatch):
-    import pyarrow as pa
-
-    from ms_flow.core.data.overlays import ENTITY_SET_KIND, ROLE_OVERRIDE_KIND
-    from ms_flow.strata import IdSet, set_role_overrides, write_entity_set
-
-    from amdockvs.project.molecule_scan import molecule_scan, sidecar_batches
-    from amdockvs.project.strata_store import MoleculeSetStore
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    rt = AMDockVSRuntime()
-    rt.create_project(name="filter-sidecars", folder=tmp_path / "project")
-    try:
-        db = rt.workspace.project_db
-        ids = range(1, 20_001)
-        write_entity_set(db, "set:999", ids)
-        set_role_overrides(db, {mid: mid % 4 for mid in ids})
-        set_id = MoleculeSetStore(db).create_filter_set("new", IdSet.from_ids(ids))
-        for kind, key, field in (
-            (ENTITY_SET_KIND, "set:999", "entity_id"),
-            (ENTITY_SET_KIND, f"set:{set_id}", "entity_id"),
-            (ROLE_OVERRIDE_KIND, None, "record_id"),
-        ):
-            offset = 1
-            for batch in sidecar_batches(db, kind, key=key):
-                assert batch.num_rows <= 8192
-                end = offset + batch.num_rows
-                assert batch[field].to_pylist() == list(range(offset, end))
-                if kind == ROLE_OVERRIDE_KIND:
-                    assert batch["role_mask"].to_pylist() == [mid % 4 for mid in range(offset, end)]
-                offset = end
-            assert offset == 20_001
-        sample = pa.array([20, 8193, 20_000, 20_001], type=pa.int64())
-        with molecule_scan(db, ("id",), roles=True, set_id=999) as (_, overlays):
-            assert overlays.members("members", sample).to_pylist() == [20, 8193, 20_000]
-            assert overlays(sample, sample.cast(pa.uint64())) == (None, None, {20: 0, 8193: 1, 20_000: 0})
-    finally:
-        rt.close_project()
-
-
 @pytest.mark.usefixtures("inline_engine")
 def test_filter_preview_merges_jobs_for_disjoint_shards(tmp_path, monkeypatch):
     from threading import Event
@@ -234,15 +194,15 @@ def test_filter_preview_merges_jobs_for_disjoint_shards(tmp_path, monkeypatch):
     library.write_text("CCO pass\nOc1ccccc1O fail\nCCO pass_again\n")
     rt = AMDockVSRuntime()
     rt.create_project(name="filter-parts", folder=tmp_path / "project")
-    preparing, proceed = Event(), Event()
-    prepare = filter_jobs.prepare_preview_scan
+    dispatching, proceed = Event(), Event()
+    chunks = filter_jobs._preview_chunks
 
-    def pause_preparation(*args, **kwargs):
-        preparing.set()
+    def pause_dispatch(*args, **kwargs):
+        dispatching.set()
         assert proceed.wait(15)
-        return prepare(*args, **kwargs)
+        yield from chunks(*args, **kwargs)
 
-    monkeypatch.setattr(filter_jobs, "prepare_preview_scan", pause_preparation)
+    monkeypatch.setattr(filter_jobs, "_preview_chunks", pause_dispatch)
     monkeypatch.setattr(filter_jobs.nvmolkit, "probe", lambda: False)
     try:
         rt.wait_for_jobs(rt.loader.shard_ligands([library], shard_size=1, executor_name="thread"), timeout_s=300)
@@ -251,7 +211,7 @@ def test_filter_preview_merges_jobs_for_disjoint_shards(tmp_path, monkeypatch):
             field=SmallMoleculeFilterField.PAINS_MATCHES, operator=SmallMoleculeFilterOperator.IS_EMPTY,
         ),))
         preview, job = rt.molecules.submit_filter_preview(scope, criteria)
-        assert preparing.wait(15)
+        assert dispatching.wait(15)
         queued = next(row for row in rt.workspace.jobs() if row.key == job)
         assert queued.chunks_total == 3 and queued.chunks_done == 0
         assert rt.measure_job(job)["estimate_from_items"] is True

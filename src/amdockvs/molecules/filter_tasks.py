@@ -91,7 +91,6 @@ def preview_filter_part(payload, progress_cb):
     project = ProjectStore.open_cached(payload["project_db_path"])
     params = FilterJobParams.model_validate(payload["params"])
     directory = _work_dir(project.db_path, params.directory)
-    work = _work(directory, params)
     scope, criteria = _scope_and_criteria(params)
     cid, raw_path, start, stop = payload["span"]
     file_path = resolve_path(project, raw_path)
@@ -109,7 +108,7 @@ def preview_filter_part(payload, progress_cb):
     counts, table = build_preview_part(
         project, scope, criteria, exclusion_reason_prefix=params.exclusion_reason_prefix,
         compute_missing=params.compute_missing, sources=[(cid, file_path, info, entries)],
-        snapshot=work / "scan", total=visited, check=check, progress=progress_cb,
+        total=visited, check=check, progress=progress_cb,
         defer_pains=payload.get("defer_pains", False),
     )
     if "graph" in table.column_names:
