@@ -17,6 +17,8 @@ from ms_flow.core.data import catalog, container
 from ms_flow.strata_layout import store_path
 from pydantic import BaseModel
 
+from ms_flow.strata import decode_shard
+
 from amdockvs.chemistry.filtering import SmallMoleculeFilterField as F, SmallMoleculeFilterOperator as OP
 from amdockvs.chemistry import nvmolkit
 from amdockvs.core.jobs import job, workspaces
@@ -28,7 +30,6 @@ from amdockvs.molecules.filter_tasks import (
     _work_dir, _write_json, preview_filter_part, run_filter_application,
 )
 from amdockvs.molecules.filtering import persist_outcome_properties
-from amdockvs.project.ipc_scan import decode_shard
 from amdockvs.project.molecule_schema import MOLECULE_COLLECTIONS
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_sinks import strata_graph_handler

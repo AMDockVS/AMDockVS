@@ -7,8 +7,9 @@ from contextlib import closing, contextmanager
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ms_flow.strata import ShardLookup
+
 from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
-from amdockvs.project.ipc_scan import ShardLookup
 from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA
 
 

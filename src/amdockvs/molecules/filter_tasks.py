@@ -12,12 +12,13 @@ from ms_flow.core.data import container
 from ms_flow.strata_layout import resolve_path
 from pydantic import BaseModel
 
+from ms_flow.strata import encode_shard
+
 from amdockvs.chemistry import nvmolkit
 from amdockvs.chemistry.filtering import (SmallMoleculeFilterCriteria, SmallMoleculeFilterOperator as OP,
                                            molecule_pains_matches)
 from amdockvs.core.jobs import task
 from amdockvs.molecules.scopes import MoleculeScope
-from amdockvs.project.ipc_scan import encode_shard
 
 
 class FilterJobParams(BaseModel):
