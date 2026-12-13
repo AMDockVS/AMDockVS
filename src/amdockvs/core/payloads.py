@@ -15,8 +15,7 @@ from amdockvs.core.constants import SERIES_MOLECULES, SERIES_RECEPTORS
 
 
 class ProjectFile:
-    """Bytes a worker made for a file of the project, at ``path`` (relative to the project root):
-    the sink writes them there and the row keeps the path."""
+    """Native file returned by older QSAR workers and retained in their job journals."""
 
     __slots__ = ("path", "data")
 

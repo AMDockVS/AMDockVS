@@ -40,6 +40,7 @@ from amdockvs.project.strata_store import (
     StructureStore,
     MoleculeSetStore,
     StrataMoleculeStore,
+    binding_site_payload_ids,
 )
 
 
@@ -49,7 +50,7 @@ def _ids(values: Iterable[int]) -> set[int]:
 
 def _released(removed: dict[str, pa.Table]) -> set[int]:
     """The payloads the removed rows owned."""
-    held: set[int] = set()
+    held = binding_site_payload_ids(removed.get("binding_sites"))
     for name, table in removed.items():
         for column in PAYLOAD_COLUMNS.get(name, ()):
             held.update(table[column].drop_null().to_pylist())
@@ -224,7 +225,7 @@ def delete_binding_sites(project_db, binding_site_ids: Iterable[int]) -> int:
         return 0
     removed = cascade_delete(project_db, "binding_sites", rows)  # per-site preps; complexes lose the pointer
     bstore.delete(rows["id"].to_pylist())
-    release(project_db, _released(removed))
+    release(project_db, _released(removed) | binding_site_payload_ids(rows))
     candidates = _site_dirs(rows)
     after_commit(project_db, lambda: _drop_unreferenced_predictions(project_db, candidates))
     return rows.num_rows

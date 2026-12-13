@@ -6,7 +6,7 @@ from typing import Any, Sequence
 from ms_flow.table import Expr, col, lookup
 
 from amdockvs.project import molecule_marks
-from amdockvs.models import QSARModelRecord, QSARPredictionRecord
+from amdockvs.models import QSARPredictionRecord
 from amdockvs.project.sets import QSARModelRef
 from amdockvs.project.strata_query import plan_count, plan_rows
 from amdockvs.project.strata_store import QSARPredictionStore
@@ -26,11 +26,7 @@ def _live(model_id: int) -> Expr:
 
 class ResultsMixin:
     def _is_classifier(self, model_id: int) -> bool:
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = session.get(QSARModelRecord, model_id)
-        if record is None:
-            raise ValueError(f"Unknown QSAR model id: {model_id}")
-        return record.task == "classification"
+        return self._require_model(model_id).task == "classification"
 
     def list_predictions(
         self,

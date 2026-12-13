@@ -356,11 +356,16 @@ def parse_p2rank_outputs(
     profile_reason: str = "",
     version: str = P2RANK_VERSION,
     input_name: str = "*",
+    retain_paths: bool = True,
 ) -> list[dict[str, Any]]:
     output = Path(output_dir).expanduser().resolve()
     predictions_path = _find_single(output, f"{input_name}_predictions.csv")
     points_path = _find_single(output, f"{input_name}_points.pdb.gz")
-    pml_path = _find_single(output, "*.pml" if input_name == "*" else f"{input_name}_pymol.pml", required=False)
+    paths = {}
+    if retain_paths:
+        pml_path = _find_single(output, "*.pml" if input_name == "*" else f"{input_name}_pymol.pml", required=False)
+        paths = {"predictions_path": str(predictions_path), "points_path": str(points_path),
+                 "pymol_script_path": "" if pml_path is None else str(pml_path)}
     points = _point_coordinates_by_rank(points_path)
 
     rows: list[dict[str, Any]] = []
@@ -404,9 +409,7 @@ def parse_p2rank_outputs(
                             for value in str(record.get("surf_atom_ids") or "").split()
                             if value.isdigit()
                         ],
-                        "predictions_path": str(predictions_path),
-                        "points_path": str(points_path),
-                        "pymol_script_path": "" if pml_path is None else str(pml_path),
+                        **paths,
                     },
                 )
             )
@@ -484,7 +487,7 @@ def effective_profile(requested: str, path: str | Path, *, predicted: bool = Fal
     return "default", B_FACTOR_VARIES
 
 
-def run_p2rank_prediction(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def run_p2rank_prediction(payload: dict[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
     """Run a list of receptors, also accepting a receptor from an older recorded job."""
     receptors = payload.get("receptors", [payload])
     if not receptors:
@@ -514,7 +517,10 @@ def run_p2rank_prediction(payload: dict[str, Any]) -> list[dict[str, Any]]:
     # AMDock stores receptors as mmCIF, so use the project's PDB tool boundary.
     from amdockvs.io.formats import as_pdb
 
+    strata_outputs = bool(payload.get("strata_outputs"))
+    run_id = str(payload.get("run_id") or "")
     rows: list[dict[str, Any]] = []
+    runs = []
     with tempfile.TemporaryDirectory(prefix="amdock_p2rank_") as folder:
         root = Path(folder)
         groups: dict[str, list[tuple[dict, str, str]]] = {}
@@ -540,31 +546,46 @@ def run_p2rank_prediction(payload: dict[str, Any]) -> list[dict[str, Any]]:
                        "-threads", str(threads), "-visualizations", "1", "-vis_renderers", "pymol"]
             if profile == "alphafold":
                 command.extend(["-c", "alphafold"])
-            _run_managed(command, cwd=command_path.parent, env=env)
+            stdout, stderr = _run_managed(command, cwd=command_path.parent, env=env)
+            predictions = []
             for receptor, name, reason in group:
-                destination = Path(str(receptor["output_dir"])).expanduser().resolve()
-                for relative in (f"{name}_predictions.csv", f"{name}_residues.csv",
-                                 f"visualizations/{name}_pymol.pml",
-                                 f"visualizations/data/{name}_points.pdb.gz", f"visualizations/data/{name}"):
-                    source = output / relative
-                    if source.is_file():
-                        target = destination / relative
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(source, target)
+                destination = output
+                if not strata_outputs:  # old journal entries still have the native output-directory contract
+                    destination = Path(str(receptor["output_dir"])).expanduser().resolve()
+                    for relative in (f"{name}_predictions.csv", f"{name}_residues.csv",
+                                     f"visualizations/{name}_pymol.pml",
+                                     f"visualizations/data/{name}_points.pdb.gz", f"visualizations/data/{name}"):
+                        source = output / relative
+                        if source.is_file():
+                            target = destination / relative
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(source, target)
                 try:
                     if not (output / f"{name}_predictions.csv").is_file():
                         raise RuntimeError("no prediction CSV was produced")
-                    if not (output / "visualizations" / "data" / f"{name}_points.pdb.gz").is_file():
+                    points_path = output / "visualizations" / "data" / f"{name}_points.pdb.gz"
+                    if not points_path.is_file():
                         raise RuntimeError("no pocket points file was produced")
-                    rows.extend(parse_p2rank_outputs(
-                        output_dir=destination, receptor_id=int(receptor["receptor_id"]),
-                        run_id=str(payload.get("run_id") or ""), profile=profile,
-                        profile_reason=reason, version=version, input_name=name,
-                    ))
+                    receptor_id = int(receptor["receptor_id"])
+                    sites = parse_p2rank_outputs(
+                        output_dir=destination, receptor_id=receptor_id, run_id=run_id, profile=profile,
+                        profile_reason=reason, version=version, input_name=name, retain_paths=not strata_outputs,
+                    )
+                    if strata_outputs:
+                        predictions.append({"receptor_id": receptor_id, "sites": sites,
+                                            "points": gzip.decompress(points_path.read_bytes()) if sites else b""})
+                    else:
+                        rows.extend(sites)
                 except (OSError, ValueError, RuntimeError) as exc:
                     label = receptor.get("receptor_name") or receptor["receptor_id"]
                     raise RuntimeError(f"P2Rank failed to produce usable output for {label}: {exc}") from exc
-    return rows
+            if strata_outputs:
+                params_file, log_file = output / "params.txt", output / "run.log"
+                runs.append({"run_id": run_id, "predictions": predictions,
+                             "params": {"version": version, "profile": profile, "threads": threads,
+                                        "effective": params_file.read_text(errors="replace") if params_file.is_file() else ""},
+                             "log": log_file.read_bytes() if log_file.is_file() else (stdout + stderr).encode()})
+    return {"runs": runs} if strata_outputs else rows
 
 
 __all__ = [

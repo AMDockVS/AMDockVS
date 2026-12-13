@@ -17,7 +17,7 @@ from amdockvs.core.jobs import task
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
-def p2rank_prediction_task(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def p2rank_prediction_task(payload: dict[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
     if bool(payload.get("reuse_only")):
         return []
     return run_p2rank_prediction(payload)

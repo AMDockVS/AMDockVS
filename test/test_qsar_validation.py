@@ -334,6 +334,9 @@ def test_binary_prediction_ranking_uses_positive_probability(qsar_runtime):
 
 @pytest.mark.parametrize("source,expected", [("rdkit2d", "descriptors_2d"), ("ecfp4", "fingerprints_ecfp4")])
 def test_trained_and_external_models_record_their_feature_type(qsar_runtime, source, expected):
+    from ms_flow.artifacts import ArtifactRegistry
+    from ms_flow.strata import resolve_path
+
     from amdockvs.core.vocab import CODES
 
     runtime = qsar_runtime
@@ -345,7 +348,11 @@ def test_trained_and_external_models_record_their_feature_type(qsar_runtime, sou
     assert model.metrics["feature_kind"] == source
     assert model.model_path.startswith("models/") and runtime.qsar._model_file(model).is_file()
     path = runtime.qsar._model_file(model)
+    registry = ArtifactRegistry(runtime.workspace.project_db)
+    own = registry.current(entity_kind="qsar_model", entity_id=model.id, artifact_kind="model")
+    assert resolve_path(runtime.workspace.project_db, own.path) == str(path.parent)
     external = runtime.qsar.load_external_model(path=path, name=f"external_{source}")
+    assert runtime.qsar._model_file(external) == path
     assert external.feature_type == expected
     assert external.metrics["feature_kind"] == source
     assert (external.task, external.source) == ("regression", "external")
@@ -355,6 +362,24 @@ def test_trained_and_external_models_record_their_feature_type(qsar_runtime, sou
             "SELECT feature_type FROM amd_qsar_models WHERE id = ?", (model.id,)).scalar()
         assert code == CODES["feature_type"][expected]
     assert CODES["feature_type"]["descriptors_2d"] == 1501  # existing codes must never move
+
+
+def test_model_bundle_import_registers_a_native_file_in_the_new_project(qsar_runtime, tmp_path):
+    from ms_flow.artifacts import ArtifactRegistry
+
+    runtime = qsar_runtime
+    model = runtime.qsar.train(endpoint="regression", algorithm="ridge")
+    bundle = runtime.qsar.export_model(model=model, path=tmp_path / "model.zip")
+    runtime.close_project()
+    runtime.create_project(name="imported", folder=tmp_path / "imported")
+
+    result = runtime.qsar.import_model(path=bundle)
+    record = result["model"]
+    db = runtime.workspace.project_db
+    artifact = ArtifactRegistry(db).current(entity_kind="qsar_model", entity_id=record.id)
+    assert artifact.path.startswith("models/")
+    assert runtime.qsar._model_file(record).is_file()
+    assert runtime.qsar.import_model(path=bundle)["existing"]
 
 
 def test_identical_training_reuses_the_stored_model(qsar_runtime):

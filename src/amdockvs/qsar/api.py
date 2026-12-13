@@ -23,6 +23,7 @@ from ms_flow.query import QuerySpec
 from amdockvs.project.strata_query import strata_rows
 from amdockvs.project.strata_store import ActivityStore, MoleculeRepresentationStore
 from amdockvs.qsar.activities import ActivitiesMixin
+from amdockvs.qsar.artifacts import model_entrypoint
 from amdockvs.qsar.build import BuildMixin
 from amdockvs.qsar.features import design_matrix, fingerprint_matrix
 from amdockvs.qsar.jobs import (
@@ -200,15 +201,19 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
             if r.get("id") is not None
         ]
 
-    def _load_fitted(self, session, model: QSARModelRef | int) -> tuple[QSARModelRecord, FittedModel]:
-        record = session.get(QSARModelRecord, self._model_id(model))
+    def _require_model(self, model: QSARModelRef | int) -> QSARModelRecord:
+        model_id = self._model_id(model)
+        record = self.runtime.workspace.project_db.first(QSARModelRecord, filters={"id": model_id})
         if record is None:
-            raise ValueError(f"Unknown QSAR model id: {self._model_id(model)}")
-        fitted = load_model(self._model_file(record))
-        return record, fitted
+            raise ValueError(f"Unknown QSAR model id: {model_id}")
+        return record
+
+    def _load_fitted(self, model: QSARModelRef | int) -> tuple[QSARModelRecord, FittedModel]:
+        record = self._require_model(model)
+        return record, load_model(self._model_file(record))
 
     def _model_file(self, record: QSARModelRecord) -> Path:
-        return self._project_root() / record.model_path
+        return model_entrypoint(self.runtime.workspace.project_db, record)
 
     def _ligand_mol(self, session, rec):
         """An RDKit mol for a ligand: from its stored structure, else its canonical SMILES."""

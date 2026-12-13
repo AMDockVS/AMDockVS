@@ -9,7 +9,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from sqlalchemy import func
 from ms_flow.table import Expr, coalesce, col, lookup
-from sqlmodel import select
 
 from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
@@ -73,8 +72,7 @@ def member_scope(model_id: int, subset: str) -> StrataScope:
 class ModelAnalysisMixin:
     def list_models(self) -> list[QSARModelRecord]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return list(session.exec(select(QSARModelRecord).order_by(QSARModelRecord.id)))
+        return self.runtime.workspace.project_db.select(QSARModelRecord, order=("id",))
 
     def model_subsets(self, *, model: QSARModelRef | int) -> dict[int, str]:
         """{ligand_id: 'train'|'test'} for the molecules a model was trained/tested on (empty for an
@@ -91,11 +89,7 @@ class ModelAnalysisMixin:
             raise ValueError(f"subset must be one of {', '.join(SUBSETS)}.")
         self.runtime._require_active_project()
         db = self.runtime.workspace.project_db
-        model_id = self._model_id(model)
-        with db.get_session() as session:
-            record = session.get(QSARModelRecord, model_id)
-            if record is None:
-                raise ValueError(f"Unknown QSAR model id: {model_id}")
+        record = self._require_model(model)
         role = mode if mode in {"train", "test"} else ("train" if mode == "cv" else None)
         rows = QSARModelMemberStore(db).list_records(model_id=int(record.id), role=role)
         if mode == "cv":
@@ -206,8 +200,7 @@ class ModelAnalysisMixin:
         """
         self.runtime._require_active_project()
         ligands = self._ligands(molecule_set)
-        with self.runtime.workspace.project_db.get_session() as session:
-            record, fitted = self._load_fitted(session, model)
+        record, fitted = self._load_fitted(model)
         endpoint_text = str(endpoint or record.target or "").strip()
         if not endpoint_text:
             raise ValueError("evaluate needs an endpoint (model has no target).")
@@ -309,8 +302,7 @@ class ModelAnalysisMixin:
         self.runtime._require_active_project()
         db = self.runtime.workspace.project_db
         wanted = {int(str(b).removeprefix("bit_")) for b in bits}
-        with db.get_session() as session:
-            record, fitted = self._load_fitted(session, model)
+        record, fitted = self._load_fitted(model)
         if fitted.feature_kind != "ecfp4":
             raise ValueError("Bit fragments are for ECFP4 models.")
         member_rows = QSARModelMemberStore(db).list(model_id=int(record.id))[: int(max_molecules)]
@@ -351,8 +343,7 @@ class ModelAnalysisMixin:
         from rdkit.Chem.Draw import SimilarityMaps
 
         db = self.runtime.workspace.project_db
-        with db.get_session() as session:
-            _record, fitted = self._load_fitted(session, model)
+        _record, fitted = self._load_fitted(model)
         if fitted.feature_kind != "ecfp4":
             raise ValueError("Glowing molecule needs an ECFP4 (fingerprint) model.")
         rec = StrataMoleculeStore(db).get(int(ligand_id))

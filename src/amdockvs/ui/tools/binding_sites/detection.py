@@ -28,6 +28,7 @@ from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.binding_sites.jobs import MISSING_STRUCTURE_HINT, missing_structure_message, p2rank_prediction_job
 from amdockvs.binding_sites.p2rank import B_FACTOR_CONSTANT, B_FACTOR_PREDICTED, B_FACTOR_VARIES
 from amdockvs.core.configuration import DEFAULT_P2RANK_PROFILE, app_config
+from amdockvs.core.payloads import payload_store
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.widgets import help_button, set_widget_value
 from amdockvs.project.submitted import last_params, project_root, restoring
@@ -297,15 +298,19 @@ class BindingSitesWidget(QWidget):
             data, kind = molecules.structure(receptor) if receptor is not None else (None, "")
             if data is None:
                 raise FileNotFoundError(f"Receptor {focus.molecule_id} has no stored structure.")
-            return {"receptor": (data, kind)}
+            ids = {site.extra_data["points_payload_id"] for site in sites
+                   if self._site_extra(site).get("points_payload_id")}
+            points = payload_store(self.runtime.workspace.project_db).get_many(ids) if ids else {}
+            return {"receptor": (data, kind), "points": points}
 
         run_async(
             read,
-            lambda found: self._draw_sites_in_pymol(sites, focus, found["receptor"]),
+            lambda found: self._draw_sites_in_pymol(sites, focus, found["receptor"], found["points"]),
             lambda exc: self._show_error("Could not display P2Rank pockets", exc),
         )
 
-    def _draw_sites_in_pymol(self, sites: list[BindingSite], focus: BindingSite, receptor: tuple) -> None:
+    def _draw_sites_in_pymol(self, sites: list[BindingSite], focus: BindingSite, receptor: tuple,
+                             points: dict[int, bytes] | None = None) -> None:
         dock, cmd = self._pymol_command()
         if cmd is None:
             return
@@ -325,20 +330,26 @@ class BindingSitesWidget(QWidget):
                 id(site): palette_indices[index]
                 for index, site in enumerate(self._sites)
             }
-            by_points_path: dict[Path, list[BindingSite]] = {}
+            by_points: dict[int | Path, list[BindingSite]] = {}
             for site in sites:
+                if blob := self._site_extra(site).get("points_payload_id"):
+                    by_points.setdefault(int(blob), []).append(site)
+                    continue
                 points_path = Path(
                     str(self._site_extra(site).get("points_path") or "")
                 ).expanduser()
                 if not points_path.is_file():
                     raise FileNotFoundError(f"Points file not found: {points_path}")
-                by_points_path.setdefault(points_path.resolve(), []).append(site)
+                by_points.setdefault(points_path.resolve(), []).append(site)
 
             selections: list[str] = []
             site_number = 0
-            for index, (points_path, path_sites) in enumerate(by_points_path.items(), start=1):
+            for index, (reference, path_sites) in enumerate(by_points.items(), start=1):
                 points_obj = f"amdock_p2rank_points_{index}"
-                cmd.load(str(points_path), points_obj)
+                if isinstance(reference, int):
+                    load_structure(cmd, ((points or {})[reference], "pdb"), points_obj)
+                else:
+                    cmd.load(str(reference), points_obj)
                 # P2Rank encodes pocket markers as H atoms. They are visualization points,
                 # so keep them out of the viewer's session-wide hydrogen hiding policy.
                 cmd.alter(f"{points_obj} and resn STP", "elem='C'")

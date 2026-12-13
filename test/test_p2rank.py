@@ -4,6 +4,7 @@ import csv
 import gzip
 import hashlib
 import io
+import json
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,6 +119,7 @@ def test_prediction_command_runs_the_resolved_profile(tmp_path, monkeypatch, pro
         assert entries == ["receptor_7.pdb", "receptor_8.pdb"]
         for name in entries:
             _write_outputs(Path(args[args.index("-o") + 1]), name)
+        return "", ""
 
     monkeypatch.setattr("amdockvs.binding_sites.p2rank._run_managed", predict_dataset)
     payload = {
@@ -164,6 +166,57 @@ def test_parse_p2rank_outputs_builds_binding_site_rows(tmp_path):
     assert row["extra_data"]["probability"] == 0.7
     assert row["extra_data"]["residue_ids"] == ["A_10", "A_11"]
     assert Path(row["extra_data"]["points_path"]).is_file()
+
+
+def test_p2rank_publishes_shared_points_and_run_metadata(tmp_path, monkeypatch):
+    from ms_flow.core.database.project_models import ProjectOperationRun
+    from ms_flow.strata import resolve_path
+
+    from amdockvs.binding_sites.jobs import _prediction_handler
+    from amdockvs.project.deletion import delete_binding_sites
+    from amdockvs.project.strata_store import BlobStore
+
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    strata_add(store, MoleculeRecord(id=7, name="rec", is_receptor=True, has_3d=True))
+    command, java, receptor = (tmp_path / name for name in ("prank", "java", "input.pdb"))
+    for file in (command, java, receptor):
+        file.touch()
+
+    def predict(args, **_):
+        output = Path(args[args.index("-o") + 1])
+        _write_outputs(output, "receptor_7.pdb")
+        with (output / "receptor_7.pdb_predictions.csv").open("a") as stream:
+            stream.write("pocket2,2,8,0.6,3,4,2,3,4,A_20,7\n")
+        (output / "params.txt").write_text("profile=default\n")
+        (output / "run.log").write_text("completed\n")
+        return "", ""
+
+    monkeypatch.setattr("amdockvs.binding_sites.p2rank.java_major_version", lambda _: 17)
+    monkeypatch.setattr("amdockvs.binding_sites.p2rank._run_managed", predict)
+    result = run_p2rank_prediction({
+        "receptor_path": str(receptor), "p2rank_command": str(command), "java_command": str(java),
+        "receptor_id": 7, "run_id": "strata-run", "profile": "default", "strata_outputs": True,
+    })
+    handler = _prediction_handler({}, {"project_db": store})
+    handler.write_batch("p2rank-job", [("batch", result)])
+    handler.write_batch("p2rank-job", [("batch", result)])
+
+    first, second = BindingSiteStore(store).list_records(source="p2rank")
+    points_id = first.extra_data["points_payload_id"]
+    assert second.extra_data["points_payload_id"] == points_id
+    assert "points_path" not in first.extra_data
+    blobs = BlobStore(store)
+    assert blobs.get(points_id).startswith(b"HETATM")
+    assert not list(tmp_path.rglob("*_predictions.csv"))
+    run, = store.select(ProjectOperationRun, filters={"operation_name": "p2rank"})
+    assert run.job_id == "p2rank-job"
+    assert json.loads(run.params_json)["effective"] == "profile=default\n"
+    assert Path(resolve_path(store, json.loads(run.output_ref_json)["log"])).read_text() == "completed\n"
+    assert _pocket_api(store).plan_prediction(receptor_ids=[7], profile="default").reused_receptor_ids == (7,)
+    delete_binding_sites(store, [first.id])
+    assert blobs.kinds([points_id]) == {points_id: "pdb"}
+    delete_binding_sites(store, [second.id])
+    assert not blobs.kinds([points_id])
 
 
 def _pocket_api(project_store: ProjectStore) -> BindingSiteAPI:

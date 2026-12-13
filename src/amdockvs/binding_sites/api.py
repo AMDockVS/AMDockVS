@@ -15,7 +15,7 @@ from uuid import uuid4
 from ms_flow.selection import Selection
 
 from amdockvs.core.configuration import DEFAULT_P2RANK_BATCH_SIZE, DEFAULT_P2RANK_PROFILE, app_config
-from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_POCKET_PREDICTIONS
+from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.core.vocab import ComplexPurpose
 from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.models.docking import box_error
@@ -36,6 +36,7 @@ from amdockvs.binding_sites.scopes import BindingSiteScope
 from amdockvs.project.strata_store import (
     ROLE_RECEPTOR,
     BindingSiteStore,
+    BlobStore,
     ComplexStore,
     StrataMoleculeStore,
 )
@@ -246,6 +247,18 @@ class BindingSiteAPI:
             for row in BindingSiteStore(db).list_records(source="p2rank", molecule_ids=normalized_ids):
                 by_receptor.setdefault(int(row.molecule_id), []).append(row)
 
+        latest = {mid: _latest_run(sites) for mid, sites in by_receptor.items()}
+        payload_ids = {site.extra_data["points_payload_id"] for sites in latest.values() for site in sites
+                       if site.extra_data.get("points_payload_id")}
+        points = BlobStore(db).kinds(payload_ids) if payload_ids else {}
+
+        def available(site):
+            extra = dict(site.extra_data or {})
+            if payload_id := extra.get("points_payload_id"):
+                return points.get(payload_id) == "pdb"
+            return Path(str(extra.get("predictions_path") or "")).is_file() and Path(
+                str(extra.get("points_path") or "")).is_file()
+
         recalculate: list[int] = []
         reused: list[int] = []
         for receptor_id in normalized_ids:
@@ -253,19 +266,14 @@ class BindingSiteAPI:
                 continue
             # Prediction is additive, so a receptor can accumulate runs. Consistency is judged
             # only on the latest one: the earlier ones are history the user keeps.
-            sites = _latest_run(by_receptor.get(receptor_id, []))
+            sites = latest[receptor_id]
             ranks = [str(site.source_ref or "") for site in sites]
             coherent = bool(sites) and len(ranks) == len(set(ranks))
             coherent = coherent and all(
                 _profile_matches(dict(site.extra_data or {}), requested_profiles[receptor_id])
                 and str(dict(site.extra_data or {}).get("version") or "")
                 == P2RANK_VERSION
-                and Path(
-                    str(dict(site.extra_data or {}).get("predictions_path") or "")
-                ).is_file()
-                and Path(
-                    str(dict(site.extra_data or {}).get("points_path") or "")
-                ).is_file()
+                and available(site)
                 for site in sites
             )
             if force or not coherent:
@@ -289,18 +297,7 @@ class BindingSiteAPI:
         return list(self.select(molecule_id=receptor_id, source="p2rank", run_id=run_id))
 
     def _reject_overwriting_run_id(self, run_id: str, receptor_ids: Iterable[int]) -> None:
-        """Refuse a named run that would predict a receptor it has already predicted.
-
-        A run's P2Rank outputs live in one directory per receptor named after the run
-        (``pockets/<run_id>/receptor_<id>``), while sites are only ever appended. Predicting
-        the same receptor under the same run id therefore wrote the new CSV and points over
-        the files the first batch of sites was parsed from, leaving two batches claiming the
-        same run and rank with different scores, all pointing at whichever ran last.
-
-        Only the receptors being recalculated are checked: adding further receptors to a named
-        run writes its own directory and collides with nothing. Leaving ``run_id`` unset keeps
-        its own fresh run, so this never stands in the way of a plain re-prediction.
-        """
+        """Keep pocket ranks unique within a run and receptor."""
         pending = {int(value) for value in receptor_ids}
         clashing = sorted({
             int(site.molecule_id)
@@ -390,7 +387,6 @@ class BindingSiteAPI:
             if count > 1 and batch_size > 1 and executor != "thread":
                 budget = self._prediction_cpu_budget(executor, target, settings)
                 threads = min(128, count, batch_size, max(1, budget // 2))
-        output_dir = self.runtime.get_project_resource_path(RESOURCE_POCKET_PREDICTIONS)
         params = P2RankPredictionParams(
             receptor_ids=normalized_receptor_ids,
             profile=profile,
@@ -400,7 +396,7 @@ class BindingSiteAPI:
             threads_auto=threads_auto,
             batch_size=batch_size,
             run_id=resolved_run_id,
-            output_dir=str(output_dir),
+            strata_outputs=True,
             p2rank_command=str(installation.command) if installation else "",
             java_command=str(installation.java_command or "") if installation else "",
             version=P2RANK_VERSION,

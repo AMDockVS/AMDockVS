@@ -366,10 +366,8 @@ class AMDockVSRuntime(AppRuntime):
         self._migrate_legacy_app_settings(self.amdock_configuration)
 
     def _check_qsar_models_schema(self) -> None:
-        db = self.workspace.project_db
-        with db.engine.connect() as conn:
-            columns = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_QSAR_MODELS});").fetchall()
-        if columns and "task" not in {row[1] for row in columns}:
+        columns = self.workspace.project_db.table_columns(TABLE_QSAR_MODELS)
+        if columns and "task" not in columns:
             self.close_project()
             raise ValueError("The project's QSAR registry uses an older format. Open it with its original AMDockVS version.")
 

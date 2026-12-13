@@ -100,25 +100,6 @@ def is_entity_id(value: int) -> bool:
     return int(value) >= (1 << _ENTITY_ID_SHIFT)
 
 
-# ---------------------------------------------------------------------------
-# Sequence allocator in ms_project_meta (zero extra SQLite tables)
-# ---------------------------------------------------------------------------
-
-def next_ids(project_db, seq_name: str, count: int = 1) -> int:
-    """Atomically allocate ``count`` sequential positive int64 IDs using ``ms_project_meta``."""
-    count = max(1, int(count))
-    store = resolve_project_store(project_db)
-    meta_key = f"seq:{seq_name}"
-    with store.engine.begin() as conn:
-        end = conn.exec_driver_sql(
-            "INSERT INTO ms_project_meta (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value "
-            "RETURNING value",
-            (meta_key, count),
-        ).scalar_one()
-    return int(end) - count + 1
-
-
 def _opt_int(value: Any) -> int | None:
     if value is None or value == "":
         return None
@@ -1923,6 +1904,7 @@ BLOB_FOLDERS = {  # a series' own container (its rows' lifetime and size differ)
     "prepared": "preparation/structures",
     "poses": "docking/poses",
     "references": "molecules/structures/references",
+    "p2rank_points": "annotations/p2rank/points",
     "properties": "properties/imported",
     "default": "assets",
 }
@@ -1944,7 +1926,7 @@ class BlobStore:
         """Store ``(data, kind, series)`` items; their ids, in order."""
         if not items:
             return []
-        first = next_ids(self.db, "blobs", len(items))
+        first = self.db.allocate_sequence("blobs", len(items))
         by: dict[str, list] = {}
         for at, (data, kind, series) in enumerate(items):
             by.setdefault(series if series in self.tables else "default", []).append((first + at, bytes(data), kind or ""))
@@ -2728,6 +2710,13 @@ PAYLOAD_COLUMNS = {
 }
 
 
+def binding_site_payload_ids(rows: pa.Table | None) -> set[int]:
+    if rows is None:
+        return set()
+    return {int(blob) for value in rows["extra_data_json"].drop_null().to_pylist()
+            if (blob := (_json_load(value, {}) or {}).get("points_payload_id"))}
+
+
 def referenced_strata_payload_ids(project) -> set[int]:
     """Every blob id (`BlobStore`) a live row holds."""
     store = resolve_project_store(getattr(project, "project", project))
@@ -2745,6 +2734,9 @@ def referenced_strata_payload_ids(project) -> set[int]:
         table = rows(store).table(names)
         for k in names:
             refs.update(pc.unique(table[k].drop_null()).to_pylist())
+    refs.update(binding_site_payload_ids(BindingSiteStore(store).table(
+        ["extra_data_json"], where=col("source") == "p2rank",
+    )))
     return refs
 
 
@@ -2801,6 +2793,5 @@ __all__ = [
     "StrataMoleculeStore",
     "has_sql_table",
     "is_entity_id",
-    "next_ids",
     "referenced_strata_payload_ids",
 ]

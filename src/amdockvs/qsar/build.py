@@ -26,6 +26,7 @@ from amdockvs.project.strata_store import (
     StrataMoleculeStore,
 )
 from amdockvs.qsar.activities import _structural_keys_from_row
+from amdockvs.qsar.artifacts import register_model
 from amdockvs.qsar.features import fingerprint_matrix, rdkit2d_blocks
 from amdockvs.qsar.jobs import TrainJobParams, train_models_job
 from amdockvs.qsar.modeling import load_model, model_bytes, require_sklearn, supported_algorithms
@@ -280,18 +281,6 @@ class BuildMixin:
                 return record
         raise ValueError("The training job finished without storing the model.")
 
-    def _store_artifact(self, session, record: QSARModelRecord, fitted) -> QSARModelRecord:
-        from amdockvs.qsar.modeling import model_file
-
-        record.model_path = model_file(record.metrics.get("identity") if record.metrics else None)
-        path = self._project_root() / record.model_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(model_bytes(fitted))
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-        return record
-
     def load_external_model(
         self,
         *,
@@ -305,23 +294,20 @@ class BuildMixin:
         self.runtime._require_active_project()
         source_path = Path(path).expanduser().resolve()
         fitted = load_model(source_path)  # validates format
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = QSARModelRecord(
-                name=str(name or source_path.stem),
-                algorithm=fitted.algorithm,
-                target=str(endpoint or ""),
-                feature_type=feature_type_of(fitted.feature_kind),
-                source="external",
-                task=fitted.task,
-                engine="sklearn",
-                metrics={"features": f"{fitted.feature_kind}:{len(fitted.feature_names)}",
-                         "feature_kind": fitted.feature_kind,
-                         "classes": [int(c) for c in fitted.classes],
-                         "positive_class": int(max(fitted.classes)) if len(fitted.classes) == 2 else None},
-            )
-            session.add(record)
-            session.flush()
-            return self._store_artifact(session, record, fitted)
+        record = QSARModelRecord(
+            name=str(name or source_path.stem),
+            algorithm=fitted.algorithm,
+            target=str(endpoint or ""),
+            feature_type=feature_type_of(fitted.feature_kind),
+            source="external",
+            task=fitted.task,
+            engine="sklearn",
+            metrics={"features": f"{fitted.feature_kind}:{len(fitted.feature_names)}",
+                     "feature_kind": fitted.feature_kind,
+                     "classes": [int(c) for c in fitted.classes],
+                     "positive_class": int(max(fitted.classes)) if len(fitted.classes) == 2 else None},
+        )
+        return register_model(self.runtime.workspace.project_db, record, source_path)
 
     def export_model(self, *, model: QSARModelRef | int, path: PathLike) -> Path:
         """One model as a zip bundle: the fitted model, its registry row and its members keyed by
@@ -329,15 +315,11 @@ class BuildMixin:
         import zipfile
 
         self.runtime._require_active_project()
-        model_id = self._model_id(model)
         out = Path(path).expanduser()
         db = self.runtime.workspace.project_db
-        with db.get_session() as session:
-            record = session.get(QSARModelRecord, model_id)
-            if record is None:
-                raise ValueError(f"Unknown QSAR model id: {model_id}")
-            row = record.model_dump(exclude={"id", "model_path", "created_at"})
-        members = QSARModelMemberStore(db).list_records(model_id=model_id)
+        record = self._require_model(model)
+        row = record.model_dump(exclude={"id", "model_path", "created_at"})
+        members = QSARModelMemberStore(db).list_records(model_id=int(record.id))
         member_ids = [int(m.molecule_id) for m in members]
         keys: dict[int, str | None] = (
             {
@@ -385,18 +367,16 @@ class BuildMixin:
                 return {"model": record, "members": 0, "unmatched": 0, "existing": True}
         db = self.runtime.workspace.project_db
         found = self._structural_ligand_index()[0]
-        with db.get_session() as session:
+        matched = {found[m["inchikey"]]: m for m in members if m.get("inchikey") in found}
+        with db.publish():
             record = QSARModelRecord(**{**row, "name": str(name or row.get("name") or Path(path).stem)})
-            session.add(record)
-            session.flush()
-            record = self._store_artifact(session, record, fitted)
-        matched = {found[m["inchikey"]]: m for m in members if m.get("inchikey") in found}  # one row a molecule
-        if matched:
-            QSARModelMemberStore(db).upsert([
-                {**{k: v for k, v in m.items() if k != "inchikey"},
-                 "model_id": int(record.id), "molecule_id": int(mid)}
-                for mid, m in matched.items()
-            ])
+            record = register_model(db, record, model_bytes(fitted))
+            if matched:
+                QSARModelMemberStore(db).upsert([
+                    {**{k: v for k, v in m.items() if k != "inchikey"},
+                     "model_id": int(record.id), "molecule_id": int(mid)}
+                    for mid, m in matched.items()
+                ])
         return {"model": record, "members": len(matched), "unmatched": len(members) - len(matched), "existing": False}
 
     def correlation_matrix(

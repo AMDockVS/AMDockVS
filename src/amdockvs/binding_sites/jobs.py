@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any, Iterator
+from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
+from ms_flow.artifacts import ArtifactRegistry
 from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import job
 from amdockvs.binding_sites.tasks import p2rank_prediction_task
@@ -26,7 +28,8 @@ from amdockvs.core.paths import set_default_project_root
 from amdockvs.chemistry.structures import structure_file
 from amdockvs.binding_sites.p2rank import P2RANK_PROFILES, P2RANK_VERSION
 from amdockvs.project.strata_query import strata_pages
-from amdockvs.project.strata_sinks import strata_table_handler
+from amdockvs.project.strata_sinks import StrataTableHandler
+from amdockvs.project.strata_store import BlobStore
 
 
 def normalize_run_id(value: str) -> str:
@@ -60,6 +63,7 @@ class P2RankPredictionParams(BaseModel):
     batch_size: int | None = Field(default=None, ge=1)
     run_id: str
     output_dir: str = ""
+    strata_outputs: bool = False  # older journals use their original output-directory payload
     p2rank_command: str
     java_command: str
     version: str = P2RANK_VERSION
@@ -187,13 +191,7 @@ def p2rank_prediction_finalize(
     _payload: dict[str, Any],
     context: dict[str, Any],
 ) -> dict[str, Any]:
-    """Leave prediction outputs alongside the rows already committed by the sink.
-
-    Results are committed per receptor. A canceled or failed batch can therefore contain
-    successful predictions whose points files the UI still needs. Keep the run directory,
-    including partial files, rather than deleting outputs referenced by persisted sites.
-    Prediction is additive; no row or active receptor site is changed here.
-    """
+    """Report completion without changing predictions already published by the sink."""
     raw_params = context.get("job_params")
     if not isinstance(raw_params, dict):
         raise ValueError("P2Rank finalization requires job_params in the MolSuite context.")
@@ -204,13 +202,46 @@ def p2rank_prediction_finalize(
     return {"predicted_receptors": 0, "status": "skipped_failed_job"}
 
 
+class _P2RankResults(StrataTableHandler):
+    def _write(self, results, job_id=""):
+        rows = []
+        registry = ArtifactRegistry(self.db)
+        blobs = BlobStore(self.db)
+        for result in results:
+            if not isinstance(result, dict) or "runs" not in result:
+                rows.append(result)
+                continue
+            for run in result["runs"]:
+                predictions = run["predictions"]
+                ready = [prediction for prediction in predictions if prediction["sites"]]
+                ids = blobs.put([(prediction["points"], "pdb", "p2rank_points") for prediction in ready])
+                for prediction, blob_id in zip(ready, ids, strict=True):
+                    for site in prediction["sites"]:
+                        rows.append({**site, "extra_data": {**site["extra_data"], "points_payload_id": blob_id}})
+                run_id = normalize_run_id(run["run_id"])
+                log = registry.write_file(f"pockets/{run_id}/logs/{uuid4().hex}.log", run["log"])
+                registry.record_operation_run(
+                    operation_name="p2rank", job_id=job_id, status="completed",
+                    input_ref={"receptor_ids": [prediction["receptor_id"] for prediction in predictions]},
+                    output_ref={"run_id": run_id, "log": log}, params=run["params"],
+                )
+        super()._write(rows)
+
+    def write_batch(self, job_key, pairs):
+        self.db.publish_results(job_key, pairs, lambda results: self._write(results, job_key))
+
+
+def _prediction_handler(_params, config):
+    return _P2RankResults(config["project_db"], model=BindingSite)
+
+
 @job(
     task=p2rank_prediction_task,
     name="amdock_pocket_prediction_job",
     params_model=P2RankPredictionParams,
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-    result_handler_factory=strata_table_handler(model=BindingSite),
+    result_handler_factory=_prediction_handler,
     finalize=p2rank_prediction_finalize,
     store_results=False,
 )
@@ -225,7 +256,7 @@ def p2rank_prediction_job(params: dict, config: dict | None = None) -> Iterator[
         raise ValueError("p2rank_prediction_job requires project_db.db_path.")
     project_root = Path(db_path).expanduser().resolve().parent
     set_default_project_root(project_root)
-    output_root = _output_root(parsed, config_map)
+    output_root = None if parsed.strata_outputs else _output_root(parsed, config_map)
 
     recalculate_ids = set(parsed.recalculate_receptor_ids)
     # The executor decides each receptor's profile from the structure itself; this is the half
@@ -236,6 +267,8 @@ def p2rank_prediction_job(params: dict, config: dict | None = None) -> Iterator[
         "threads": parsed.threads, "run_id": parsed.run_id, "version": parsed.version,
         "p2rank_command": parsed.p2rank_command, "java_command": parsed.java_command,
     }
+    if parsed.strata_outputs:
+        common["strata_outputs"] = True
     batch = []
     emitted = False
     in_scope = False
@@ -254,14 +287,15 @@ def p2rank_prediction_job(params: dict, config: dict | None = None) -> Iterator[
             "receptor_path": worker_file(receptor_path, cache=True),
             "profile": _profile_for(parsed, receptor_id),
             "predicted": receptor_id in predicted_ids,
-            "output_dir": worker_output_dir(
+        }
+        if output_root is not None:
+            item["output_dir"] = worker_output_dir(
                 _prediction_output_dir(
                     output_root,
                     run_id=parsed.run_id,
                     receptor_id=receptor_id,
                 )
-            ),
-        }
+            )
         if parsed.batch_size is None:
             yield {**item, **common}
         else:

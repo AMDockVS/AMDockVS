@@ -43,29 +43,11 @@ from amdockvs.project.strata_store import (
 STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure", "structure"})
 
 
-def _write_files(project_db, rows: Iterable[dict[str, Any]]) -> None:
-    """Write each ``ProjectFile`` value under the project root; the row keeps its relative path."""
-    from amdockvs.core.payloads import ProjectFile
-    from amdockvs.project.deletion import _project_root
-
-    for row in rows:
-        for key, value in row.items():
-            if isinstance(value, ProjectFile):
-                path = _project_root(project_db) / value.path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                part = path.with_name(path.name + ".part")
-                part.write_bytes(value.data)
-                part.replace(path)
-                row[key] = value.path
-
-
 def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
-    """Replace inline ``Payload`` / ``PayloadPart`` values with stored `BlobStore` ids (and
-    ``ProjectFile`` values with their written path)."""
+    """Replace inline ``Payload`` / ``PayloadPart`` values with stored `BlobStore` ids."""
     from amdockvs.project.strata_store import BlobStore
 
     rows = list(rows)
-    _write_files(project_db, rows)
     found = [
         (row, key)
         for row in rows
@@ -255,7 +237,21 @@ def _write_node(
         QSARPredictionStore(project_db).upsert(rows)
         return [r.get("id") for r in rows]
 
-    # SQLite control table (e.g. amd_qsar_models)
+    if canonical == "amd_qsar_models":
+        from amdockvs.models import QSARModelRecord
+        from amdockvs.qsar.artifacts import register_model
+
+        ids = []
+        for row in rows:
+            if "artifact_bytes" in row:
+                data = row["artifact_bytes"]
+            else:
+                data = row["model_path"].data  # serialized result of an older training worker
+            record = QSARModelRecord(**{**row, "model_path": ""})
+            ids.append(register_model(project_db, record, data).id)
+        return ids
+
+    # SQLite control table
     if model is not None and getattr(model, "__table__", None) is not None:
         return _write_sql_control_rows(project_db, model=model, rows=rows, pk_field=pk_field)
 

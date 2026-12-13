@@ -4,7 +4,6 @@ from __future__ import annotations
 from typing import Any
 
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
-from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
 from amdockvs.project.strata_store import QSARPredictionStore
@@ -25,14 +24,10 @@ class PredictMixin:
         features come from each structure. Scoring again replaces a
         molecule's prediction. Returns the job id."""
         self.runtime._require_active_project()
-        model_id = self._model_id(model)
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = session.get(QSARModelRecord, model_id)
-            if record is None:
-                raise ValueError(f"Unknown QSAR model id: {model_id}")
+        record = self._require_model(model)
         scope = self._qsar_scope(molecule_set)
         params = PredictRowsJobParams(
-            batch_size=batch_size, only_missing=False, model_id=model_id,
+            batch_size=batch_size, only_missing=False, model_id=int(record.id),
             model_path=str(self._model_file(record)),
             molecule_filters={**dict(scope.filters or {}), "excluded": False},
             molecule_set_id=scope.source_set_id,
