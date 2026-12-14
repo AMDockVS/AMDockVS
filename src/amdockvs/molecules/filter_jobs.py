@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from ms_flow.strata import Table, decode_shard, pack_table
+from ms_flow.strata import Table, decode_shard
 from ms_flow.strata_layout import store_path
 from pydantic import BaseModel
 
@@ -66,7 +66,7 @@ class FilterPreview:
 
     def ready(self):
         index = self.index
-        return (index.is_file() and (index.suffix == ".db" or Table.file(index).sidecar.is_file())
+        return (index.is_file() and Table.file(index).sidecar.is_file()
                 and (self.directory / "summary.json").is_file() and not self._applied_exists())
 
     def _applied_exists(self):
@@ -86,9 +86,7 @@ class FilterPreview:
             stale = self.directory / f"work-{previous}"
             if stale.is_dir():
                 shutil.rmtree(stale)
-            index = _outcomes(self.directory, previous)
-            index.unlink(missing_ok=True)
-            Table.file(index).sidecar.unlink(missing_ok=True)
+            Table.file(_outcomes(self.directory, previous)).unlink()
             (self.directory / f"outcomes-{previous}.partial.db").unlink(missing_ok=True)
         for name in ("summary.json", "applied.json", "progress.json", "cancelled", "outcomes.db", "members.db"):
             (self.directory / name).unlink(missing_ok=True)
@@ -218,7 +216,8 @@ class _PreviewWriter:
         has its descriptors saved, and saving again only fills what is still missing."""
         pending, self.held = self.held, {}
         if self.persist:
-            tables = {part: decode_shard(OUTCOME_SCHEMA, data) for part, (attrs, data) in pending.items()
+            tables = {part: decode_shard(OUTCOME_SCHEMA, data, ["id", "payload", "properties"])
+                      for part, (attrs, data) in pending.items()
                       if json.loads(attrs["meta"])["computed"]}
             saved = (persist_outcome_properties(self.project, pa.concat_tables(tables.values()))
                      if tables else pa.array([], type=pa.int64()))
@@ -237,8 +236,7 @@ class _PreviewWriter:
                 if all(part in self.done for part in range(start, min(start + PREPARE_WINDOW, self.expected))):
                     if self.prepared is not None and self.prepared.path == staged:
                         self.prepared = None
-                    staged.unlink(missing_ok=True)
-                    Table.file(staged).sidecar.unlink(missing_ok=True)
+                    Table.file(staged).unlink()
 
     def _stage(self, part):
         number = part[0]["base_id"]
@@ -415,11 +413,11 @@ def _preview_chunks(params, config, scope, criteria, work, check, plan):
                 if len(inflight) >= outstanding:
                     sleep(0.05)
             check()
-            parts = [(staged[number], pack_table(file.read([staged[number]])))
+            parts = [(staged[number], file.read_encoded(staged[number]))
                      for number in group]
             inflight.append(set(group))
             plan.scoring_left -= 1
-            yield {"_key": f"{params.generation}:pains:{group[0]}", "pains_parts": parts,
+            yield {"_key": f"{params.generation}:pains:{group[0]}", "pains_shards": parts,
                    "pains_ops": operators, "use_gpu": True, "_gpu_required": 1,
                    **({"_ray_nodes": list(gpu_nodes)} if ray else {})}
 

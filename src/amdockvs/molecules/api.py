@@ -4,7 +4,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping
 
 import pyarrow as pa
-from sqlmodel import select
 from ms_flow.query import QuerySpec
 from ms_flow.selection import Selection
 from ms_flow.strata import IdSet, read_entity_set_bits
@@ -255,8 +254,7 @@ class MoleculeAPI:
     def list_sets(self) -> list[SetRecord]:
         """List saved molecule sets newest first."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return list(session.exec(select(SetRecord).order_by(SetRecord.id.desc())).all())
+        return self.runtime.workspace.project_db.select(SetRecord, order=("-id",))
 
     def resolve_set(self, source: MoleculeSetRef | SetRecord | int) -> MoleculeSetRef:
         self.runtime._require_active_project()
@@ -590,16 +588,6 @@ class MoleculeAPI:
         resolved = as_molecule_scope(scope) if scope is not None else as_molecule_scope(self.all())
         assert resolved is not None
         spec = replace(_molecule_spec(resolved), fields=("id",))
-        if tuple(spec.order) in ((), ("id",)):
-            from amdockvs.molecules import scope_ids
-
-            try:
-                ids = scope_ids.spec_ids(self.runtime.workspace.project_db, spec).ids()
-            except (scope_ids.Unsupported, ValueError):
-                pass
-            else:
-                yield from map(int, ids[:spec.limit])
-                return
         for row in strata_pages(self.runtime.workspace.project_db, spec):
             yield int(row.get("id") or 0)
 

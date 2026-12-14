@@ -60,13 +60,12 @@ def pains_alerts(graphs):
     if not argv:
         return None
     try:
-        source = pa.BufferOutputStream()
-        inputs = pa.table({"graph": pa.array(graphs, type=pa.binary())})
-        with pa.ipc.new_stream(source, inputs.schema) as writer:
-            writer.write_table(inputs, max_chunksize=GPU_BATCH)
-        result = subprocess.run(argv, input=source.getvalue().to_pybytes(), capture_output=True,
+        from ms_flow.strata import pack_table, unpack_table
+
+        inputs = pa.table({"graph": graphs}, schema=pa.schema([("graph", pa.binary())]))
+        result = subprocess.run(argv, input=pack_table(inputs, max_chunksize=GPU_BATCH), capture_output=True,
                                 check=True, timeout=180)
-        alerts = pa.ipc.open_stream(result.stdout).read_all()["alerts"].to_pylist()
+        alerts = unpack_table(result.stdout)["alerts"].to_pylist()
         if len(alerts) != len(graphs) or any(row is None for row in alerts):
             raise ValueError("nvMolKit did not return an alert list for every molecule")
         return alerts

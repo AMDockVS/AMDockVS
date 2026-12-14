@@ -28,7 +28,6 @@ from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.binding_sites.jobs import MISSING_STRUCTURE_HINT, missing_structure_message, p2rank_prediction_job
 from amdockvs.binding_sites.p2rank import B_FACTOR_CONSTANT, B_FACTOR_PREDICTED, B_FACTOR_VARIES
 from amdockvs.core.configuration import DEFAULT_P2RANK_PROFILE, app_config
-from amdockvs.core.payloads import payload_store
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.widgets import help_button, set_widget_value
 from amdockvs.project.submitted import last_params, project_root, restoring
@@ -300,7 +299,7 @@ class BindingSitesWidget(QWidget):
                 raise FileNotFoundError(f"Receptor {focus.molecule_id} has no stored structure.")
             ids = {site.extra_data["points_payload_id"] for site in sites
                    if self._site_extra(site).get("points_payload_id")}
-            points = payload_store(self.runtime.workspace.project_db).get_many(ids) if ids else {}
+            points = binding_sites.pocket_points(ids) if ids else {}
             return {"receptor": (data, kind), "points": points}
 
         run_async(

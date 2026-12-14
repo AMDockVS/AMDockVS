@@ -27,7 +27,7 @@ from amdockvs.models.screening import (
 from amdockvs.models.qsar import QSARModel, QSARModelMember, QSARPrediction, LigandActivity
 from amdockvs.models.sets import MoleculeSet, MoleculeSetMember, SetRecord, SetItemRecord
 
-from ms_flow.core.database import ensure_project_tables, register_lazy_tables, resolve_project_store
+from ms_flow.api import resolve_project_store
 
 # Small, O(operations) app-level metadata tables (the ONLY amd_* SQL tables in project.db).
 CONTROL_MODELS = (
@@ -63,7 +63,9 @@ CONTENT_MODELS = (
 
 def ensure_control_tables(project) -> None:
     """Ensure all 6 AMDockVS control tables exist in ``project``."""
-    ensure_project_tables(resolve_project_store(project).engine, *CONTROL_MODELS)
+    store = resolve_project_store(project)
+    store.ensure_tables(*CONTROL_MODELS)
+    ensure_codes(store)
 
 
 # Temporary compatibility aliases while callers migrate to the new schema.

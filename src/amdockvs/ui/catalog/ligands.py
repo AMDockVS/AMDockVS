@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import QApplication
 
-from amdockvs.models import MoleculeRecord
 from amdockvs.io.shards import SHARD_RECORDS
 from amdockvs.ui.resources.icons import icon
 from amdockvs.ui.catalog.common import batch_columns
@@ -35,7 +34,7 @@ def _ligand_table_config(*, runtime, window=None) -> TableConfig:
     return molecule_table_config(
         [
             usage_column(),
-            *batch_columns(MoleculeRecord, source_width=320, format_width=115),
+            *batch_columns(source_width=320, format_width=115),
             # Of the current structure: Build rewrites it when protonation changes the charge.
             ColumnDef("formal_charge", label="Charge", width=125, sortable=True, filterable=True,
                       align=AlignHint.LEFT, kind=ColumnKind.INTEGER, formatter=_signed_charge),

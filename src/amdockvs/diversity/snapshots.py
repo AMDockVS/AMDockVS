@@ -21,19 +21,22 @@ def exists(db, run_id: str) -> bool:
 
 
 def _arrow(frame) -> pa.Table:
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    return _with_attrs(pa.Table.from_pandas(frame, preserve_index=False), frame.attrs)
+
+
+def _with_attrs(table, attrs):
     meta = {
         **(table.schema.metadata or {}),
-        b"amdock:evr": json.dumps(frame.attrs.get("evr") or []).encode(),
+        b"amdock:evr": json.dumps(attrs.get("evr") or []).encode(),
     }
     for key in ("method", "fp_type"):
-        if frame.attrs.get(key):
-            meta[f"amdock:{key}".encode()] = str(frame.attrs[key]).encode()
+        if attrs.get(key):
+            meta[f"amdock:{key}".encode()] = str(attrs[key]).encode()
     return table.replace_schema_metadata(meta)
 
 
-def stage(folder, frame):
-    return Table.stage_snapshot(folder, _arrow(frame))
+def stage(folder, table, **attrs):
+    return Table.stage_snapshot(folder, _with_attrs(table, attrs))
 
 
 def publish(db, run_id: str, parts) -> None:

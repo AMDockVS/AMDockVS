@@ -6,7 +6,7 @@ from datetime import datetime
 from itertools import count
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 from ms_components.ms_table import (
     AlignHint, ColumnDef, ColumnKind, FilterOperator, TableConfig, TableLoadMode, choices_from_class,
@@ -139,7 +139,7 @@ class _CatalogQuery(StrataQueryBuilder):
                        for v in (value if isinstance(value, tuple) else (value,))):
                 return None  # a subquery, an expression: the table plan
             filters[key] = value
-        if any(col.field not in {"source", "format"} or repr(col.expr) != repr(batch_field(MoleculeRecord, col.field))
+        if any(col.field not in {"source", "format"} or repr(col.expr) != repr(batch_field(col.field))
                for col in self._expr_columns()):
             return None
         drops = tuple(tuple(clause.not_in_all) for clause in clauses)
@@ -150,6 +150,12 @@ class _CatalogQuery(StrataQueryBuilder):
             if (total := table_reads.read(self._db, table_reads.native_total, *key)) is not None:
                 return total
         return super().count()
+
+    def all_ids(self):
+        if (key := self._native_key()) is not None:
+            if (ids := table_reads.read(self._db, table_reads.native_ids, *key)) is not None:
+                return ids
+        return super().all_ids()
 
     def _native_rows(self, key, offset, after=None):
         expressions = self._expr_columns()
@@ -190,6 +196,8 @@ class _CatalogQuery(StrataQueryBuilder):
 
 
 class StrataMoleculeTable(StrataSmartTableView):
+    query_changed = Signal()
+
     def _make_builder(self, db, config):
         if config.model_class is MoleculeRecord:
             return _CatalogQuery(db, config)
@@ -211,12 +219,14 @@ class StrataMoleculeTable(StrataSmartTableView):
         # The first page and its count are read off the GUI thread, whatever the library's size.
         # The rows on screen stay until that page replaces them; a strip over them says how far
         # the scan of a column filter is.
+        self._clear_marks()
         builder.set_page(1)
         self._new_generation()
         reader = copy(builder)
         reader._external = {key: list(filters) for key, filters in builder._external.items()}
         reader._external_clauses = dict(builder._external_clauses)
         generation = self._generation
+        self.query_changed.emit()
 
         def show(page):
             self._loading_overlay.setText("Loading…")
@@ -256,11 +266,11 @@ class StrataMoleculeTable(StrataSmartTableView):
                             # What the scan found so far, while it goes on: the page that lands replaces it.
                             found[0] = True
                             self._model.load_data(rows, len(rows), 1, window_start=0, total_is_exact=False)
-                    QTimer.singleShot(300, poll)
+                    QTimer.singleShot(300, self, poll)
 
             self._run_async(lambda: reader.scan_progress(token), shown)
 
-        QTimer.singleShot(300, poll)
+        QTimer.singleShot(300, self, poll)
 
     def ensure_viewport_filled(self, force=False):
         if self._loading_more:

@@ -114,8 +114,7 @@ def list_set_ids(project_db, set_ref: SetRef | MoleculeSetRef | ComplexSetRef | 
 
 def get_set(project_db, set_ref: SetRef | MoleculeSetRef | ComplexSetRef | int) -> SetRecord | None:
     set_id = int(set_ref.id if hasattr(set_ref, "id") else set_ref)
-    with project_db.get_session() as session:
-        return session.get(SetRecord, set_id)
+    return project_db.first(SetRecord, filters={"id": set_id})
 
 
 def _as_complex(ref: SetRef) -> ComplexSetRef:

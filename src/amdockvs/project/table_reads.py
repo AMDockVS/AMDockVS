@@ -24,6 +24,12 @@ def plan_ids(workspace, table, plan):
     return plan_rows(workspace.project_db, table, **plan, ids_only=True)
 
 
+def scan_scope_ids(workspace, where):
+    from amdockvs.project.strata_query import scan_molecule_ids
+
+    return list(scan_molecule_ids(workspace.project_db, where))
+
+
 def plan_count(workspace, table, where):
     from amdockvs.project.strata_query import plan_count
 
@@ -66,7 +72,9 @@ def _index(project, filters, drops, token):
         if not rest:
             return index
         try:
-            keep = None
+            keep, drop, rest = scope_ids.narrowing(project, rest)
+            if drop:
+                index = index.without(drop)
             for name in [key for key, value in rest.items() if scope_ids.is_flag_term(key, value)]:
                 bits = scope_ids.flag_ids(project, name, bool(rest.pop(name)))
                 keep = bits if keep is None else keep & bits
@@ -74,7 +82,7 @@ def _index(project, filters, drops, token):
         except scope_ids.Unsupported:
             return None
         if predicate is None:
-            return index.within(keep)
+            return index if keep is None else index.within(index.ids(keep=keep))
 
         def index_for(found):
             return index.within(found if keep is None else found & keep)
@@ -104,6 +112,11 @@ def native_total(workspace, filters, drops, token):
     """Rows of the index, or None when no index answers (the table falls back to SQL)."""
     index = _index(workspace.project_db, filters, drops, token)
     return None if index is None else index.total
+
+
+def native_ids(workspace, filters, drops, token):
+    index = _index(workspace.project_db, filters, drops, token)
+    return None if index is None else index.ids().ids().tolist()
 
 
 def native_page(workspace, filters, drops, token, offset, size, after, batch_fields):

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import QApplication
 
-from amdockvs.models import MoleculeRecord
 from amdockvs.ui.catalog.common import batch_columns
 from amdockvs.ui.catalog.strata_molecules import (
     StrataMoleculeWidget, molecule_table_config, usage_column, create_molecule_set, import_molecules,
@@ -23,7 +22,7 @@ def _receptor_table_config(runtime, window=None) -> TableConfig:
     return molecule_table_config(
         [
             usage_column(visible=False),
-            *batch_columns(MoleculeRecord),
+            *batch_columns(),
         ],
         default_filters=[
             FilterSpec("is_receptor", FilterOperator.EQ, True, label="is_receptor"),

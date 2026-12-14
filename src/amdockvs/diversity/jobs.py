@@ -1,11 +1,4 @@
-"""Diversity-selection job — cluster the library's fingerprints and persist assignments.
-
-Async over the project DB via MolSuite: the job function reads fingerprints through the
-MolSuite query API (``db_rows``) on the orchestrator side (where project_db lives), hands
-one payload to a pure-compute task, and the task's rows land in the ``clustering_results`` table
-through a MolSuite ``table_sink``. No worker-side DB connections — input and output both go
-through MolSuite, so there is no direct project.db access from inside a task.
-"""
+"""Stage fingerprints for clustering and publish the worker's Strata snapshot."""
 from __future__ import annotations
 
 import shutil
@@ -31,7 +24,6 @@ from amdockvs.core.constants import (
 from amdockvs.models.descriptors import FingerprintType
 from amdockvs.docking.repository import molecule_set_spec
 from amdockvs.core.paths import set_default_project_root
-from amdockvs.diversity.clustering import fp_matrix_from_bitstrings
 from amdockvs.project.strata_query import strata_count, strata_pages, strata_rows
 
 
@@ -106,17 +98,19 @@ def activity_values(project_db, endpoint: str) -> dict[int, float]:
 def stored_fingerprints_for_ids(project_db, molecule_ids: list[int], *, radius: int, nbits: int) -> dict[int, bytes]:
     """Stored fingerprints of a bounded id list (read by id from their container: no full scan).
     Used by the interactive preview so it stays cheap even when the library has millions of rows."""
+    from amdockvs.chemistry.fingerprints import packed_fingerprint
     from amdockvs.project.strata_store import FingerprintStore
 
     t = FingerprintStore(project_db).table(molecule_ids=[int(i) for i in molecule_ids],
                                            fp_type=_fp_type_for_radius(radius), nbits=int(nbits), radius=int(radius))
-    return {int(m): b for m, b in zip(t["molecule_id"].to_pylist(), t["fp_binary"].to_pylist()) if b}
+    return {int(mid): fp for mid, data in zip(t["molecule_id"].to_pylist(), t["fp_binary"].to_pylist())
+            if (fp := packed_fingerprint(data, nbits)) is not None}
 
 
 def fingerprints_for_rows(project_db, rows: list[dict[str, Any]], *, radius: int, nbits: int) -> list[tuple[int, bytes]]:
-    """`(id, bitstring)` of `rows` in order: the stored fingerprint, else one computed from the
+    """`(id, packed fingerprint)` of `rows` in order: the stored fingerprint, else one computed from the
     structure (read in one pass for the batch). A row without a usable one is left out."""
-    from amdockvs.chemistry.fingerprints import morgan_fingerprint
+    from amdockvs.chemistry.fingerprints import morgan_fingerprint, pack_fingerprint
     from amdockvs.chemistry.structures import mol_from_bytes, with_structures
 
     stored = stored_fingerprints_for_ids(project_db, [int(r["id"]) for r in rows], radius=radius, nbits=nbits)
@@ -124,54 +118,36 @@ def fingerprints_for_rows(project_db, rows: list[dict[str, Any]], *, radius: int
     for row in with_structures(project_db, [r for r in rows if int(r["id"]) not in stored]):
         mol = mol_from_bytes(row.get("structure"), row.get("structure_kind"))
         if mol is not None:
-            computed[int(row["id"])] = morgan_fingerprint(mol, radius=int(radius), n_bits=int(nbits)).ToBitString().encode("ascii")
+            computed[int(row["id"])] = pack_fingerprint(morgan_fingerprint(mol, radius=radius, n_bits=nbits))
     out = []
     for row in rows:
         fp = stored.get(int(row["id"])) or computed.get(int(row["id"]))
-        if fp is not None and len(fp) == int(nbits):
+        if fp is not None:
             out.append((int(row["id"]), fp))
     return out
 
 
-def _write_packed_fingerprints(
-    project_db, params: SelectionClusterJobParams, *, out_dir: Path
-) -> tuple[Path, Path, int]:
-    """Dumps the scope to ``fingerprints.npy`` (bit-packed) + ``ids.npy``, in batches.
+def _stage_fingerprints(project_db, params: SelectionClusterJobParams, *, path: Path) -> int:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from ms_flow.strata import Table
 
-    The files are preallocated from the scope COUNT and filled through a memmap, so only one
-    batch lives in RAM at a time: usage does not depend on library size. Returns
-    ``(fp_path, ids_path, written)``; rows without a usable fingerprint are skipped, which is
-    why the counter can end below the COUNT and the leftover tails are never read.
-    """
-    import numpy as np
+    staged = Table.file(path)
+    if path.is_file() and staged.sidecar.is_file():
+        # Resume from the same ordered inputs already sent to the worker.
+        return int(pc.sum(staged.index["n_records"]).as_py() or 0)
 
-    total = scope_molecule_count(project_db, params)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    fp_path, ids_path = out_dir / "fingerprints.npy", out_dir / "ids.npy"
-    if not total:
-        return fp_path, ids_path, 0
+    schema = pa.schema([("id", pa.int64()), ("fingerprint", pa.binary((params.fp_nbits + 7) // 8))])
 
-    nbits = int(params.fp_nbits)
-    packed = np.lib.format.open_memmap(fp_path, mode="w+", dtype=np.uint8, shape=(total, (nbits + 7) // 8))
-    ids_out = np.lib.format.open_memmap(ids_path, mode="w+", dtype=np.int64, shape=(total,))
-    written = 0
-    try:
+    def batches():
         for batch in batched(scope_molecule_rows(project_db, params), int(params.batch_size)):
-            pairs = fingerprints_for_rows(project_db, list(batch), radius=params.fp_radius, nbits=nbits)
-            keep_ids = [key for key, _ in pairs]
-            bitstrings = [fp for _, fp in pairs]
-            if not keep_ids or written >= total:
-                continue
-            keep_ids = keep_ids[: total - written]
-            block = fp_matrix_from_bitstrings(bitstrings[: len(keep_ids)])
-            packed[written:written + len(keep_ids)] = np.packbits(block, axis=-1)
-            ids_out[written:written + len(keep_ids)] = keep_ids
-            written += len(keep_ids)
-    finally:
-        packed.flush()
-        ids_out.flush()
-        del packed, ids_out
-    return fp_path, ids_path, written
+            pairs = fingerprints_for_rows(project_db, list(batch), radius=params.fp_radius, nbits=params.fp_nbits)
+            if pairs:
+                ids, fingerprints = zip(*pairs)
+                yield pa.record_batch([pa.array(ids, schema[0].type), pa.array(fingerprints, schema[1].type)],
+                                      schema=schema)
+
+    return Table.write_batches(path, schema, batches())
 
 
 def _assignments(params, project):
@@ -188,8 +164,7 @@ def _assignments(params, project):
 
 
 def _drop_fingerprints(params: dict, config: dict) -> None:
-    """The packed fingerprints of the run: the worker deletes the ones it read, which on another
-    disk are copies."""
+    """Remove the staged fingerprint inputs and any output parts left by the run."""
     run_id, project_db = str(dict(params).get("cluster_run_id") or ""), config.get("project_db")
     if run_id and getattr(project_db, "db_path", None):
         shutil.rmtree(_run_dir(project_db, run_id), ignore_errors=True)
@@ -220,16 +195,15 @@ def cluster_molecules_job(params: dict, config: dict | None = None) -> Iterator[
 
     run_id = parsed.cluster_run_id or uuid.uuid4().hex
     run_dir = Path(project_root or ".") / "clustering_runs" / run_id
-    # ponytail: fingerprints are packed serially here; a parallel per-chunk job is step 2 of the
-    # one-granular-mode plan.
-    fp_path, ids_path, count = _write_packed_fingerprints(project_db, parsed, out_dir=run_dir)
+    from ms_flow.strata import Table
+
+    path = run_dir / "fingerprints.arrows"
+    count = _stage_fingerprints(project_db, parsed, path=path)
     if not count:
         return
-    # A single chunk (BitBIRCH is single-pass and clustering is global) but the payload is a
-    # ~300 B reference, not the library: what scales lives on disk, not in the message or RAM.
     yield {
-        "fp_path": worker_file(fp_path),
-        "ids_path": worker_file(ids_path),
+        "fingerprints": worker_file(path),
+        "fingerprints_index": worker_file(Table.file(path).sidecar),
         "count": count,
         "nbits": int(parsed.fp_nbits),
         "method": parsed.method,

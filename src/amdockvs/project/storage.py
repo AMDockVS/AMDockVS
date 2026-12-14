@@ -8,9 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import batched
-from pathlib import Path
 
-from ms_flow.strata import declare_relations, tidy_tables
+from ms_flow.strata import container_usage, declare_relations, tidy_groups, tidy_tables
 
 from amdockvs.core.payloads import payload_store
 from amdockvs.models.molecules import molecule_indexes_ready
@@ -49,16 +48,14 @@ LAYOUT = "tables-1"  # bump when stored data changes shape; older projects are r
 def open_strata_storage(project_db) -> None:
     """Register the Strata collections of ``project_db``; a project made by an older layout is refused
     (no migrations: the user re-imports it). A project with no data yet takes the current layout."""
-    from ms_flow.core.database import resolve_project_store
+    from ms_flow.api import LayoutMismatch, resolve_project_store
 
     store = resolve_project_store(project_db)
-    with store.engine.begin() as conn:
-        layout = conn.exec_driver_sql("SELECT value FROM ms_project_meta WHERE key='amdockvs.layout'").scalar()
-        if layout != LAYOUT:
-            if layout is not None or next(Path(store.db_path).parent.rglob("*.arrows"), None):
-                raise ValueError("This project was made by an older AMDockVS and its data is stored another way. "
-                                 "Create a new project and re-import its molecules.")
-            conn.exec_driver_sql("INSERT INTO ms_project_meta (key, value) VALUES ('amdockvs.layout', ?)", (LAYOUT,))
+    try:
+        store.claim_layout("amdockvs", LAYOUT)
+    except LayoutMismatch as error:
+        raise ValueError("This project was made by an older AMDockVS and its data is stored another way. "
+                         "Create a new project and re-import its molecules.") from error
     configure_strata_storage(project_db)
 
 
@@ -98,20 +95,20 @@ def storage_stats(store: BlobStore, full: bool = False, project=None) -> Storage
     (`deletion.row_orphans`: every relation's child column read)."""
     rows = 0
     if project is not None:
-        from ms_flow.core.database import resolve_project_store
+        from ms_flow.api import resolve_project_store
 
         from amdockvs.project.deletion import row_orphans
 
         rows = sum(len(values) for values in row_orphans(resolve_project_store(project)).values())
-    files = list(Path(store.db.db_path).parent.rglob("*.arrows"))  # grouped tables sit beside data/
+    files, size = container_usage(store.db)
     broken = 0
     if full:
-        for batch in batched(store.ids().ids().tolist(), 512):
+        for batch in batched(store.ids().ids(), 512):
             try:
                 store.get_many(batch)
             except Exception:  # noqa: BLE001 - a damaged container: count what it holds
                 broken += len(batch)
-    return StorageStats(files=len(files), size=sum(path.stat().st_size for path in files),
+    return StorageStats(files=files, size=size,
                         unreferenced=len(store.unreferenced()), broken=broken, rows=rows)
 
 
@@ -159,12 +156,11 @@ def compact_if_idle(project_db, *, busy: bool) -> dict | None:
 
     released = payload_store(project_db).collect()
     deltas = tidy_tables(project_db, ROW_TABLES)
-    for table in (StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups,
-                  LigandPrepStore(project_db).groups, StructureStore(project_db).groups,
-                  MoleculeModelStore(project_db).bytes, *BlobStore(project_db).tables.values()):
-        # ponytail: a fixed count of writes kept apart; a group is rewritten whole, so not after every small write.
-        folded = table.repack([group for group in table.groups if table.deltas(group) > 8])
-        deltas += [f"{table.name}:{group}" for group in folded]
+    deltas += tidy_groups((
+        StrataMoleculeStore(project_db).state, DescriptorBlockStore(project_db).groups,
+        LigandPrepStore(project_db).groups, StructureStore(project_db).groups,
+        MoleculeModelStore(project_db).bytes, *BlobStore(project_db).tables.values(),
+    ))
     return {"released": released, "deltas": deltas} if released or deltas else None
 
 

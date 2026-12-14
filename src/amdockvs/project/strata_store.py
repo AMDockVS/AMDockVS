@@ -26,10 +26,8 @@ from uuid import uuid4
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from sqlmodel import select
 
-from ms_flow.core.data.idset import is_dense
-from ms_flow.core.database import resolve_project_store
+from ms_flow.api import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
 from ms_flow.strata_layout import for_project
 from ms_flow.table import Expr, all_of, col
@@ -43,6 +41,7 @@ from ms_flow.strata import (
     add_to_entity_set,
     allocate,
     delete_entity_set,
+    is_dense,
     pack_entity_id,
     read_entity_set,
     remove_from_entity_set,
@@ -140,17 +139,6 @@ def _json_load(value: Any, default: Any) -> Any:
         return json.loads(text)
     except (TypeError, ValueError):
         return default
-
-
-def has_sql_table(project_db, table_name: str) -> bool:
-    """Return True if ``table_name`` exists in ``project_db``'s SQLite catalog."""
-    store = resolve_project_store(project_db)
-    with store.engine.connect() as conn:
-        return bool(
-            conn.exec_driver_sql(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (str(table_name),)
-            ).first()
-        )
 
 
 def _normalize_mol_type(molecule_type: str | None) -> str:
@@ -693,8 +681,8 @@ class StrataMoleculeStore:
         self._route_marks([{**rec, "id": mid} for rec, mid in zip(records, seq_ids) if rec.get("excluded")])
         return seq_ids, entity_ids
 
-    def _commit_part(self, rows: list[dict], *, mtype: str, col_name: str, ver: int, folder: Path,
-                     shard_size: int, union_mask: int, scope: int | None) -> list[int]:
+    def _commit_part(self, rows: list[dict] | pa.Table, *, mtype: str, col_name: str, ver: int, folder: Path,
+                     shard_size: int, union_mask: int, scope: int | None, return_ids=True) -> list[int]:
         """``rows`` (MOLECULE_SCHEMA) as one part committed into version ``ver`` of ``col_name``;
         their physical entity ids, in order."""
         tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
@@ -709,14 +697,12 @@ class StrataMoleculeStore:
                 (res,) = writer.commit([receipt], role_mask=union_mask)
                 if res.get("error"):
                     raise RuntimeError(res["error"])
-                committed_shards = list(res.get("shards") or ())
-                for sid, count in zip(committed_shards, chunk_sizes):
-                    cid, shard_idx = split_shard_id(sid)
-                    for row_idx in range(count):
-                        entity_ids.append(pack_entity_id(cid, shard_idx, row_idx))
+                if return_ids:
+                    for sid, count in zip(res.get("shards") or (), chunk_sizes):
+                        cid, shard_idx = split_shard_id(sid)
+                        entity_ids.extend(pack_entity_id(cid, shard_idx, row_idx) for row_idx in range(count))
         finally:
-            for p in (part_path, Table.file(part_path).sidecar):
-                p.unlink(missing_ok=True)
+            Table.file(part_path).unlink()
             with suppress(OSError):
                 tmp_dir.rmdir()
         return entity_ids
@@ -764,27 +750,31 @@ class StrataMoleculeStore:
             folder = Path(folder)
             folder.mkdir(parents=True, exist_ok=True)
             names = MOLECULE_SCHEMA.names
-            rows: list[dict] = []
+            parts = []
+            n_rows = 0
 
             def flush() -> None:
-                mask = 0
-                for row in rows:
-                    mask |= int(row["role_mask"] or 0)
-                batches = {row["import_batch_id"] for row in rows}
-                scope = int(next(iter(batches)) or 0) if len(batches) == 1 else 0
-                self._commit_part(rows, mtype=mtype, col_name=col_name, ver=new_ver, folder=folder,
-                                  shard_size=MOLECULE_SHARD_SIZES[mtype], union_mask=mask, scope=scope or None)
-                rows.clear()
+                nonlocal n_rows
+                table = pa.concat_tables(parts).cast(MOLECULE_SCHEMA)
+                mask = int(np.bitwise_or.reduce(pc.unique(table["role_mask"]).drop_null().to_numpy(), initial=0))
+                batches = pc.unique(table["import_batch_id"])
+                scope = batches[0].as_py() if len(batches) == 1 else None
+                self._commit_part(table, mtype=mtype, col_name=col_name, ver=new_ver, folder=folder,
+                                  shard_size=MOLECULE_SHARD_SIZES[mtype], union_mask=mask, scope=scope or None,
+                                  return_ids=False)
+                parts.clear()
+                n_rows = 0
 
             with self.db.publish():
                 # Each row as it reads now (state and role merged in), deleted ones left out.
                 for batch in self._molecule_batches(
                         include_excluded=True, columns=names, derive_ro5=False,
                         sources=((cid, file, [entry]) for _first, cid, file, entry in shards)):
-                    rows.extend(batch.sort_by("id").select(names).to_pylist())
-                    if len(rows) >= part_rows:
+                    parts.append(batch.sort_by("id").select(names))
+                    n_rows += batch.num_rows
+                    if n_rows >= part_rows:
                         flush()
-                if rows:
+                if n_rows:
                     flush()
                 library.publish(new_ver, replace_parent=True)
             dropped[col_name] = int(dead)
@@ -1636,7 +1626,7 @@ class ComplexStore(RowStore):
             "metadata_json": _json_dump(meta, "{}"),
         }
 
-    def list(
+    def stream(
         self,
         *,
         receptor_molecule_id: int | None = None,
@@ -1644,12 +1634,17 @@ class ComplexStore(RowStore):
         ligand_molecule_id: int | None = None,
         purposes: Sequence[str] | None = None,
         ids: Sequence[int] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> Iterator[dict[str, Any]]:
         rid = receptor_molecule_id if receptor_molecule_id is not None else receptor_entity_id
         where = self._where(receptor_molecule_id=_one_or_many(rid, None),
                             ligand_molecule_id=_one_or_many(ligand_molecule_id, None),
                             purpose=None if purposes is None else list(purposes))
-        return self.table(where=where, ids=None if ids is None else IdSet.from_ids([int(i) for i in ids])).to_pylist()
+        selected = None if ids is None else IdSet.from_ids([int(i) for i in ids])
+        for batch in self.rows.scan(where=where, ids=selected):
+            yield from batch.to_pylist()
+
+    def list(self, **filters) -> list[dict[str, Any]]:
+        return list(self.stream(**filters))
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> ComplexRecord:
@@ -1761,11 +1756,15 @@ class FingerprintStore:
         return sorted(found)
 
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        from amdockvs.chemistry.fingerprints import packed_fingerprint
+
         by_kind: dict[tuple, dict[int, bytes]] = defaultdict(dict)
         for r in rows:
             rad = _opt_int(r.get("radius"))
             kind = (str(r["fp_type"]), int(r.get("nbits") or 2048), -1 if rad is None else rad)
-            by_kind[kind][int(r["molecule_id"])] = bytes(r.get("fp_binary") or b"")
+            data = bytes(r.get("fp_binary") or b"")
+            packed = packed_fingerprint(data, kind[1])
+            by_kind[kind][int(r["molecule_id"])] = data if packed is None else packed
         for kind, bits in by_kind.items():
             ids = sorted(bits)
             self._table(*kind).write("bits", {"id": ids, "fp_binary": [bits[i] for i in ids]})
@@ -1987,21 +1986,12 @@ class BlobStore:
     def materialize(self, blob_id: int, directory, suffix: str | None = None):
         """The blob as the file ``<directory>/<id><suffix>`` (the kind without `suffix`), written
         once: ids are never reused, so it is never stale."""
-        import os
-        import threading
-
-        from ms_flow.engine.files import File
+        from ms_flow.payloads import materialize_file
 
         if suffix is None:
             kind = self.kinds([blob_id]).get(int(blob_id))
             suffix = f".{kind}" if kind else ""
-        path = Path(directory) / f"{int(blob_id)}{suffix}"
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
-            part.write_bytes(self.get(blob_id))
-            os.replace(part, path)
-        return File(path)
+        return materialize_file(Path(directory) / f"{int(blob_id)}{suffix}", lambda: self.get(blob_id))
 
     def release(self, ids: Iterable[int]) -> int:
         """Delete the blobs of `ids` no row holds any more (after the rows went); how many."""
@@ -2570,12 +2560,8 @@ class MoleculeSetStore:
     def _create_header(self, name, purpose, description="") -> int:
         from amdockvs.models import MoleculeSet
 
-        with self.db.get_session() as session:
-            row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
-            session.add(row)
-            session.commit()
-            session.refresh(row)
-            return int(row.id)
+        row = MoleculeSet(name=str(name), purpose=str(purpose or SetPurpose.CUSTOM), description=str(description or ""))
+        return int(self.db.insert(row).id)
 
     def create_filter_set(self, name: str, members) -> int:
         """Publish a new filter set whose members are the ``IdSet`` ``members``."""
@@ -2587,16 +2573,15 @@ class MoleculeSetStore:
     def replace(self, set_id: int, entity_ids: Iterable[int]) -> int:
         return write_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
 
+    def member_ids(self, set_id: int) -> np.ndarray:
+        return read_entity_set(self.db, self._set_key(set_id))
+
     def members(self, set_id: int) -> list[int]:
-        return read_entity_set(self.db, self._set_key(set_id)).tolist()
+        return self.member_ids(set_id).tolist()
 
     def all_member_ids(self) -> set[int]:
-        from amdockvs.models import MoleculeSet
-
-        with self.db.get_session() as session:
-            set_ids = [int(r) for r in session.exec(select(MoleculeSet.id)).all() if r is not None]
         out: set[int] = set()
-        for sid in set_ids:
+        for sid in self._set_ids():
             out.update(int(x) for x in read_entity_set(self.db, self._set_key(sid)).tolist())
         return out
 
@@ -2613,8 +2598,7 @@ class MoleculeSetStore:
     def _set_ids(self) -> list[int]:
         from amdockvs.models import MoleculeSet
 
-        with self.db.get_session() as session:
-            return [int(r) for r in session.exec(select(MoleculeSet.id)).all() if r is not None]
+        return [int(row["id"]) for row in self.db.select_rows(MoleculeSet, fields=("id",))]
 
     def add(self, set_id: int, entity_ids: Iterable[int]) -> int:
         return add_to_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
@@ -2623,31 +2607,23 @@ class MoleculeSetStore:
         return remove_from_entity_set(self.db, self._set_key(set_id), self._ids(entity_ids))
 
     def remove_from_all(self, entity_ids: Iterable[int]) -> None:
-        from amdockvs.models import MoleculeSet
-
         targets = [int(x) for x in entity_ids]
         if not targets:
             return
-        with self.db.get_session() as session:
-            set_ids = [int(r) for r in session.exec(select(MoleculeSet.id)).all() if r is not None]
-        for sid in set_ids:
+        for sid in self._set_ids():
             remove_from_entity_set(self.db, self._set_key(sid), targets)
 
     def delete(self, set_id: int) -> None:
         from amdockvs.models import MoleculeSet
 
-        delete_entity_set(self.db, self._set_key(set_id))
-        with self.db.get_session() as session:
-            row = session.get(MoleculeSet, int(set_id))
-            if row is not None:
-                session.delete(row)
-                session.commit()
+        with self.db.publish():
+            delete_entity_set(self.db, self._set_key(set_id))
+            self.db.delete(MoleculeSet, filters={"id": int(set_id)})
 
     def list_sets(self) -> list[dict[str, Any]]:
         from amdockvs.models import MoleculeSet
 
-        with self.db.get_session() as session:
-            rows = list(session.exec(select(MoleculeSet).order_by(MoleculeSet.id)).all())
+        rows = self.db.select(MoleculeSet, order=("id",))
         return [
             {
                 "id": int(r.id),
@@ -2791,7 +2767,6 @@ __all__ = [
     "SCREENING_TARGET_SCHEMA",
     "ScreeningTargetStore",
     "StrataMoleculeStore",
-    "has_sql_table",
     "is_entity_id",
     "referenced_strata_payload_ids",
 ]

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from ms_flow.strata_layout import resolve_path
 from pydantic import BaseModel
 
@@ -47,9 +48,7 @@ def _saved_index(directory):
     from amdockvs.molecules.filter_index import OUTCOMES
 
     marker = directory / "generation"
-    path = _outcomes(directory, marker.read_text()) if marker.is_file() else directory / OUTCOMES
-    legacy = directory / "outcomes.db"
-    return legacy if not path.exists() and legacy.exists() else path
+    return _outcomes(directory, marker.read_text()) if marker.is_file() else directory / OUTCOMES
 
 
 def _outcomes(directory, generation):
@@ -80,9 +79,9 @@ def _scope_and_criteria(params):
 def preview_filter_part(payload, progress_cb):
     if "relay" in payload:
         return payload["relay"]
-    if "pains_parts" in payload:
+    if "pains_shards" in payload or "pains_parts" in payload:
         return _finish_pains(payload, progress_cb)
-    from ms_flow.core.database.project import ProjectStore
+    from ms_flow.api import ProjectStore
 
     from ms_flow.strata import Table, encode_shard
 
@@ -120,51 +119,56 @@ def preview_filter_part(payload, progress_cb):
 
 
 def _finish_pains(payload, progress):
-    from ms_flow.strata import encode_shard, unpack_table
+    from ms_flow.strata import decode_shard, encode_shard, unpack_table
 
-    from amdockvs.molecules.filter_index import OUTCOME_SCHEMA
+    from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, PREPARED_SCHEMA
 
-    parts = [(attrs, unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
-    graphs = [graph for _, table in parts for graph in table["graph"].to_pylist() if graph is not None]
+    if "pains_shards" in payload:
+        parts = [(attrs, decode_shard(PREPARED_SCHEMA, raw)) for attrs, raw in payload["pains_shards"]]
+    else:  # already-journaled inputs contain a complete IPC stream
+        parts = [(attrs, unpack_table(raw)) for attrs, raw in payload["pains_parts"]]
+    graphs = pa.chunked_array([chunk for _, table in parts for chunk in table["graph"].chunks],
+                              type=pa.binary()).drop_null()
     alerts = nvmolkit.pains_alerts(graphs) if payload["use_gpu"] else None
     backend = "nvMolKit" if alerts is not None else "RDKit"
     if alerts is None:
         from rdkit import Chem
 
-        alerts = (molecule_pains_matches(Chem.Mol(graph)) for graph in graphs)
+        alerts = (molecule_pains_matches(Chem.Mol(graph.as_py())) for graph in graphs)
 
     matches = iter(alerts)
     operators = payload["pains_ops"]
     out = []
     for attrs, table in parts:
         counts = json.loads(attrs["meta"])
-        rows = table.to_pylist()
-        for row in rows:
-            graph = row.pop("graph")
-            if graph is None:
-                continue
-            hits = next(matches)
-            if row["properties"] is None:
-                counts["computed"] += 1
-                row["properties"] = {}
-            row["properties"]["pains_matches_json"] = json.dumps(list(hits))
-            verdict = row["verdict"]
-            if verdict == -2:
-                row["verdict"] = -1
-                continue
-            passed = all(bool(hits) == (operation == OP.HAS_ANY) for operation in operators)
-            row["verdict"] = verdict if passed else 0
-            counts["matched"] += row["verdict"] == 1
-            counts["nonmatched"] += row["verdict"] == 0
+        has_graph = pc.is_valid(table["graph"]).combine_chunks()
+        hits = [next(matches) for _ in range(table.num_rows - table["graph"].null_count)]
+        passed = pa.array([all(bool(row) == (op == OP.HAS_ANY) for op in operators) for row in hits], pa.bool_())
+        passed = pc.replace_with_mask(pa.repeat(pa.scalar(False), table.num_rows), has_graph, passed)
+        verdict = table["verdict"]
+        evaluated = pc.and_(has_graph, pc.fill_null(pc.not_equal(verdict, -2), True))
+        verdict = pc.if_else(evaluated, pc.if_else(passed, verdict, pa.scalar(0, pa.int8())),
+                             pc.if_else(has_graph, pa.scalar(-1, pa.int8()), verdict))
+        properties = table["properties"]
+        counts["computed"] += pc.sum(pc.and_(has_graph, pc.is_null(properties))).as_py() or 0
+        fields = {field.name: pc.struct_field(properties, field.name) for field in properties.type}
+        updates = pa.array([json.dumps(list(row)) for row in hits], pa.string())
+        fields["pains_matches_json"] = pc.replace_with_mask(fields["pains_matches_json"], has_graph, updates)
+        properties = pa.StructArray.from_arrays([value.combine_chunks() for value in fields.values()],
+                                                fields=list(properties.type),
+                                                mask=pc.and_(pc.is_null(properties), pc.invert(has_graph)).combine_chunks())
+        counts["matched"] += pc.sum(pc.and_(evaluated, pc.equal(verdict, 1))).as_py() or 0
+        counts["nonmatched"] += pc.sum(pc.and_(evaluated, pc.equal(verdict, 0))).as_py() or 0
         counts["pains_backend"] = backend
-        out.append(encode_shard(pa.Table.from_pylist(rows, schema=OUTCOME_SCHEMA), base_id=attrs["base_id"], meta=counts))
+        result = pa.Table.from_arrays([table["id"], verdict, table["payload"], properties], schema=OUTCOME_SCHEMA)
+        out.append(encode_shard(result, base_id=attrs["base_id"], meta=counts))
         progress(100.0 * len(out) / len(parts))
     return {"finished": out}
 
 
 @task(executor="thread")
 def run_filter_application(payload):
-    from ms_flow.core.database.project import ProjectStore
+    from ms_flow.api import ProjectStore
     from ms_flow.strata import Table
 
     from amdockvs.molecules.filtering import apply_preview
@@ -199,7 +203,6 @@ def run_filter_application(payload):
                                exclusion_reason_prefix=params.exclusion_reason_prefix,
                                action=params.action, reason=params.reason, set_name=params.set_name)
         _write_json(directory / "applied.json", result)
-        index.unlink()
-        Table.file(index).sidecar.unlink(missing_ok=True)
+        Table.file(index).unlink()
     finally:
         store.dispose()

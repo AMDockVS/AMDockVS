@@ -207,7 +207,7 @@ def _bb_cluster_labels(
         # Pack and write one shard at a time: packing the whole matrix first would hold a second
         # full copy alongside x_matrix, and the packed form is all bb ever reads (256 B/mol at
         # 2048 bits vs 2 kB/mol unpacked).
-        # If the input is already packed (PackedFingerprints over a .npy) it is copied as-is:
+        # If the input is already packed (PackedFingerprints) it is copied as-is:
         # unpacking only to repack would be the one full in-RAM copy on this path.
         packed_rows = getattr(x_matrix, "packed_rows", None)
         for k, rows in enumerate(np.array_split(np.arange(n), max(1, min(int(num_files), n)))):

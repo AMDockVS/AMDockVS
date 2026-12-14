@@ -131,8 +131,7 @@ def calculate_alert_rows(items: list[dict]) -> list[dict]:
 
 def calculate_descriptor_rows(items: list[dict], *, fingerprint: dict | None = None, rdkit2d: bool = False) -> list[dict]:
     """Compute physchem descriptors per item. When ``fingerprint`` ({"radius","nbits"}) is given,
-    also attach a Morgan fingerprint as ``row["fp_binary"]`` (the bitstring as ascii bytes — a
-    later np.frombuffer unpacks it without RDKit) plus fp_type/fp_nbits/fp_radius. With
+    also attach a packed Morgan fingerprint as ``row["fp_binary"]`` plus fp_type/fp_nbits/fp_radius. With
     ``rdkit2d`` the full RDKit 2D block goes in ``row["rdkit2d"]``."""
     fp_radius = int((fingerprint or {}).get("radius", 2))
     fp_nbits = int((fingerprint or {}).get("nbits", 2048))
@@ -158,11 +157,11 @@ def calculate_descriptor_rows(items: list[dict], *, fingerprint: dict | None = N
             else:
                 row.update(calculate_filter_properties(mol, missing))
             if fingerprint is not None:
-                from amdockvs.chemistry.fingerprints import morgan_fingerprint
+                from amdockvs.chemistry.fingerprints import morgan_fingerprint, pack_fingerprint
                 from amdockvs.models.descriptors import FingerprintType
 
                 fp = morgan_fingerprint(mol, radius=fp_radius, n_bits=fp_nbits)
-                row["fp_binary"] = fp.ToBitString().encode("ascii")
+                row["fp_binary"] = pack_fingerprint(fp)
                 row["fp_type"] = FingerprintType.ECFP6 if fp_radius >= 3 else FingerprintType.ECFP4
                 row["fp_nbits"] = fp_nbits
                 row["fp_radius"] = fp_radius

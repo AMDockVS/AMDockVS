@@ -255,10 +255,9 @@ def test_saved_q2_matches_independent_training_only_oof_predictions(qsar_runtime
     train = {m.molecule_id: m for m in _members(qsar_runtime, model, "train")}
     records = [r for r in qsar_runtime.molecules.stream(qsar_runtime.molecules.select(role="ligand"))
                if r.id in train]
-    with qsar_runtime.workspace.project_db.get_session() as session:
-        _, fitted = api._load_fitted(session, model)
-        ids, x, _names, _missing = api._design_matrix(session, records, feature_kind="rdkit2d",
-                                                     features=fitted.feature_names, fp_radius=2, fp_nbits=2048)
+    _, fitted = api._load_fitted(model)
+    ids, x, _names, _missing = api._design_matrix(records, feature_kind="rdkit2d",
+                                                 features=fitted.feature_names, fp_radius=2, fp_nbits=2048)
     y = np.array([train[i].observed for i in ids])
     folds = np.array([train[i].fold for i in ids])
     predicted = cross_val_predict(clone(fitted.estimator), np.asarray(x, dtype=float), y, cv=PredefinedSplit(folds))

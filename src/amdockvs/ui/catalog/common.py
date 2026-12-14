@@ -27,7 +27,7 @@ _JOB_BAR_LINGER_MS = 4000
 PREVIEW_2D_COLUMN_FIELD = "__preview_2d__"
 
 
-def batch_columns(model, *, source_width: int = 360, format_width: int = 115) -> list[ColumnDef]:
+def batch_columns(*, source_width: int = 360, format_width: int = 115) -> list[ColumnDef]:
     """Source and Format of the file a row was imported from, read from its import batch.
 
     ponytail: not filterable — an expression filter has no QuerySpec form, so a tool scoped to
@@ -35,14 +35,11 @@ def batch_columns(model, *, source_width: int = 360, format_width: int = 115) ->
     """
     return [
         ColumnDef("source", label="Source", width=source_width, sortable=True, filterable=False,
-                  expr=batch_field(model, "source")),
+                  expr=batch_field("source")),
         ColumnDef("format", label="Format", width=format_width, sortable=True, filterable=False,
-                  expr=batch_field(model, "format")),
-        # A catalog file holds the shards of many import batches: their ids, as the file lists them.
-        *([ColumnDef("scopes", label="Imports", width=70, sortable=True, visible=False)]
-          if model.__tablename__ == "ms_containers" else
-          [ColumnDef("import_batch_id", label="Import", width=70, sortable=True, visible=False,
-                     kind=ColumnKind.INTEGER)]),
+                  expr=batch_field("format")),
+        ColumnDef("import_batch_id", label="Import", width=70, sortable=True, visible=False,
+                  kind=ColumnKind.INTEGER),
     ]
 
 
@@ -186,7 +183,7 @@ class StrataSmartTableView(SmartTableView):
         from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
         from ms_components.ms_table.query_builder import QueryBuilder
 
-        if is_strata_model(getattr(config, "model_class", None)):
+        if is_strata_model(config.model_class) or getattr(config.model_class, "__tablename__", None) == "amd_qsar_models":
             return StrataQueryBuilder(db, config)
         return QueryBuilder(db, config)
 
@@ -370,11 +367,9 @@ class BoundTableWidget(QWidget):
         ids = sorted({int(getattr(obj, "id", 0) or 0) for obj in objects or ()} - {0})
         if not ids or self._table is None:
             return
-        role = type(self).selection_role
-        store = self._store() if role and not self.selection_role else None
+        role = self.selection_role or type(self).selection_role
+        store = self._store() if role else None
         if store is not None:
-            # Lent to a tool that set the selection aside (bind_selection(None)): the rows still
-            # become the role's selection; whether it narrows this table is the tool's call.
             store.set(role, ids)
             return
         self._table.set_filter(FilterSpec("id", FilterOperator.IN, ids))

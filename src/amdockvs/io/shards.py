@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from ms_flow.core.data.shard import SUFFIX
+from ms_flow.strata_layout import SHARD_SUFFIX
 from amdockvs.core.constants import ShardKind
 
 from amdockvs.io.import_stats import (FILTERED_PREFILTER, IMPORTED, MULTI_MODEL_PDBQT, TOO_MANY_FRAGMENTS,
@@ -34,8 +34,6 @@ from amdockvs.io.loaders import verify_source_version
 from amdockvs.io.payloads import ImportBatchPayload
 from amdockvs.io.rows import cull_mol, htp_mol_filter
 from amdockvs.core.vocab import FileFormat
-
-SHARD_SUFFIX = SUFFIX  # an Arrow container: X.arrows with X.arrows.index beside it
 
 # Records per shard. Not a setting: the shard is the unit of retry and of the smallest task an
 # engine is handed (a GPU engine stacks several per task), and storage cost is flat across sizes

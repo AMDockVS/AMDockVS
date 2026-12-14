@@ -10,13 +10,13 @@ rollback never loses data that is still referenced.
 """
 from __future__ import annotations
 
-import os
 import shutil
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Iterable
 
 import pyarrow as pa
+from ms_flow.payloads import prune_materialized
 from ms_flow.strata import IdSet, cascade_delete, orphans, relations
 from ms_flow.table import Expr, col
 
@@ -85,16 +85,7 @@ def release(project_db, payload_ids: Iterable[int]) -> None:
 def _release_now(project_db, ids: set[int]) -> None:
     store = payload_store(project_db)
     store.release(ids)
-    cached: dict[int, list[str]] = {}
-    with suppress(OSError):
-        for entry in os.scandir(Path(project_db.db_path).parent / PAYLOAD_CACHE):
-            head = entry.name.split(".", 1)[0]
-            if head.isdigit() and int(head) in ids:
-                cached.setdefault(int(head), []).append(entry.path)
-    for pid in cached.keys() - store.kinds(cached).keys():
-        for path in cached[pid]:
-            with suppress(OSError):
-                os.unlink(path)
+    prune_materialized(Path(project_db.db_path).parent / PAYLOAD_CACHE, ids, store.kinds)
 
 
 @transactional

@@ -103,8 +103,9 @@ class ComplexAPI:
             allowed_ids = list_complex_set_ids(db, complex_set)
             if not allowed_ids:
                 return
-        for row in ComplexStore(db).list_records(purposes=purposes, ids=allowed_ids):
-            yield row
+        store = ComplexStore(db)
+        for row in store.stream(purposes=purposes, ids=allowed_ids):
+            yield store.to_record(row)
 
     def list(
         self,

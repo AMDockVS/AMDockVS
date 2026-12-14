@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from amdockvs.models import MoleculeRecord
 from amdockvs.ui.catalog.common import batch_columns
 from amdockvs.ui.catalog.strata_molecules import (
     StrataMoleculeWidget, molecule_table_config, usage_column,
@@ -23,7 +22,7 @@ def _molecule_table_config(*, runtime) -> TableConfig:
                       kind=ColumnKind.CHOICE, choices=choices_from_class(MoleculeType)),
             usage_column(),
             ColumnDef("n_atoms", label="Atoms", width=105, sortable=True, align=AlignHint.RIGHT),
-            *batch_columns(MoleculeRecord, source_width=320),
+            *batch_columns(source_width=320),
         ],
         runtime=runtime,
         page_size=25,

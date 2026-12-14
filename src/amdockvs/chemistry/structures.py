@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from itertools import batched
 from pathlib import Path
-from uuid import uuid4
 from typing import Any, Iterable
 
 from amdockvs.core.constants import SERIES_MOLECULES
@@ -122,7 +121,8 @@ def structure_file(project: Any, row: Any) -> Path | None:
     later Build writes a new file and a cached path is never stale; its stem is also a change key."""
     import hashlib
 
-    from ms_flow.core.database import resolve_project_store
+    from ms_flow.api import resolve_project_store
+    from ms_flow.payloads import materialize_file
 
     data, kind = molecule_structure(project, row)
     if data is None:
@@ -130,12 +130,7 @@ def structure_file(project: Any, row: Any) -> Path | None:
     get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
     digest = hashlib.sha1(data).hexdigest()[:12]
     path = Path(resolve_project_store(project).db_path).parent / STRUCTURE_CACHE / f"{get('id')}-{digest}.{kind or 'pdb'}"
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + f".{uuid4().hex}.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
-    return path
+    return Path(materialize_file(path, lambda: data))
 
 
 def sdf_payload(mol, *, conf_id: int = -1, series: str = SERIES_MOLECULES):

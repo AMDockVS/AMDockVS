@@ -7,7 +7,6 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from sqlalchemy import func
 from ms_flow.table import Expr, coalesce, col, lookup
 
 from amdockvs.models import QSARModelRecord
@@ -34,8 +33,7 @@ class EmptySubsetError(ValueError):
 def model_scores():
     """(test score, cross-validation score) expressions for the models table: a model is
     regression (R², Q²) or classification (MCC, ROC AUC), so one column per role reads both."""
-    model = QSARModelRecord
-    return func.coalesce(model.test_r2, model.test_mcc), func.coalesce(model.q2, model.test_roc_auc)
+    return coalesce(col("test_r2"), col("test_mcc")), coalesce(col("q2"), col("test_roc_auc"))
 
 
 def members_table(project_db, model_id: str) -> pa.Table:
@@ -204,7 +202,7 @@ class ModelAnalysisMixin:
         endpoint_text = str(endpoint or record.target or "").strip()
         if not endpoint_text:
             raise ValueError("evaluate needs an endpoint (model has no target).")
-        activity_by_ligand = self._latest_activity_by_ligand(None, endpoint_text)
+        activity_by_ligand = self._latest_activity_by_ligand(endpoint_text)
         features = self._features_for(fitted)
         threshold = (record.metrics or {}).get("class_threshold")
         labeled = [r for r in ligands if int(r.id or 0) in activity_by_ligand]
@@ -215,7 +213,7 @@ class ModelAnalysisMixin:
             roles = self.model_subsets(model=record.id)
             labeled = [r for r in labeled if roles.get(int(r.id or 0)) == mode]
         used_ids, x_rows, _names, _missing = self._design_matrix(
-            None, labeled, feature_kind=fitted.feature_kind, features=features,
+            labeled, feature_kind=fitted.feature_kind, features=features,
             fp_radius=int(fitted.fp_radius or 2), fp_nbits=int(fitted.fp_nbits or 2048),
         )
         if not x_rows:
@@ -274,7 +272,7 @@ class ModelAnalysisMixin:
                 del stored[mid]
         missing = [mid for mid in names if mid not in stored]
         if missing:
-            fp_map = self._fingerprint_matrix(None, train_ids + missing, radius=fp_radius, nbits=fp_nbits)
+            fp_map = self._fingerprint_matrix(train_ids + missing, radius=fp_radius, nbits=fp_nbits)
             kept = [i for i in train_ids if i in fp_map]
             train = [fp_map[i] for i in kept]
             row_of = {mid: row for row, mid in enumerate(kept)}
@@ -313,7 +311,7 @@ class ModelAnalysisMixin:
         found: dict[str, dict] = {}
         for molecule_id in member_ids:
             rec = mols_by_id.get(molecule_id)
-            mol = None if rec is None else self._ligand_mol(None, rec)
+            mol = None if rec is None else self._ligand_mol(rec)
             if mol is None:
                 continue
             output = rdFingerprintGenerator.AdditionalOutput()
@@ -349,7 +347,7 @@ class ModelAnalysisMixin:
         rec = StrataMoleculeStore(db).get(int(ligand_id))
         if rec is None:
             raise ValueError(f"Unknown ligand id: {ligand_id}")
-        mol = self._ligand_mol(None, rec)
+        mol = self._ligand_mol(rec)
         if mol is None:
             raise ValueError("No structure available for this ligand.")
         radius, nbits = int(fitted.fp_radius or 2), int(fitted.fp_nbits or 2048)

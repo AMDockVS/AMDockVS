@@ -9,7 +9,7 @@ import re
 from typing import Any, Mapping
 
 from ms_components.ms_table.table_config import ColumnDef, FilterOperator, FilterSpec, SortSpec, TableConfig
-from ms_flow.core.database import resolve_project_store
+from ms_flow.api import resolve_project_store
 from ms_flow.strata import IdSet
 from ms_flow.table import Expr, all_of, any_of, col, lit
 
@@ -319,7 +319,7 @@ class StrataQueryBuilder:
         rows, _has_more = self.fetch_window_at(self._page - 1)
         return rows, total
 
-    def to_query_spec(self) -> dict:
+    def to_query_spec(self, *, exact_text: bool = False) -> dict:
         filters: dict[str, Any] = {}
         for f in self._all_filters():
             col_def = self._config.column_by_field(f.field)
@@ -328,6 +328,8 @@ class StrataQueryBuilder:
             if "." in f.field:
                 raise ValueError(f"Filter on joined field '{f.field}' has no QuerySpec equivalent.")
             if f.op in (FilterOperator.LIKE, FilterOperator.ILIKE):
+                if exact_text:
+                    raise ValueError("The table expression preserves the exact text predicate.")
                 filters[f"{f.field}__contains"] = str(f.value).strip("%")
                 continue
             suffix = self._SPEC_OPS.get(f.op)

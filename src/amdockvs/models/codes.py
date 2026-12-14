@@ -8,8 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Integer, UniqueConstraint, event
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import Integer, UniqueConstraint
 from sqlalchemy.types import TypeDecorator
 from sqlmodel import Field, SQLModel
 
@@ -30,30 +29,18 @@ def _code_rows() -> list[dict[str, Any]]:
     return [{"id": i, "domain": d, "name": n} for d, names in CODES.items() for n, i in names.items()]
 
 
-@event.listens_for(CodeRecord.__table__, "after_create")
-def _seed(target, connection, **_kw) -> None:
-    connection.execute(target.insert(), _code_rows())
-
-
 def ensure_codes(project) -> None:
     """Add the codes appended to `CODES` since the project was made (no-op when none)."""
-    from ms_flow.core.database import resolve_project_store
+    from ms_flow.api import resolve_project_store
 
     store = resolve_project_store(project)
     store.ensure_tables(CodeRecord)
-    with store.get_session() as session:
-        session.exec(insert(CodeRecord.__table__).on_conflict_do_nothing(), params=_code_rows())
-        session.commit()
+    store.insert_rows(CodeRecord, _code_rows(), ignore_conflicts=True)
 
 
 def code_id(domain: str, name: str) -> int:
     """`name`'s id for raw SQL; 0 (no row has it) when the name is not a code."""
     return CODES[domain].get(str(name or "").strip(), 0)
-
-
-def code_name_sql(column: str) -> str:
-    """A SQL expression reading the coded `column` back as its name ('' for NULL)."""
-    return f"COALESCE((SELECT name FROM {TABLE_CODES} WHERE id = {column}), '')"
 
 
 class CodeType(TypeDecorator):

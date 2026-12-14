@@ -77,14 +77,14 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
         return list(self.runtime.molecules.stream(self._qsar_scope(molecule_set)))
 
     def _design_matrix(
-        self, session, ligands, *, feature_kind: str, features, fp_radius: int, fp_nbits: int
+        self, ligands, *, feature_kind: str, features, fp_radius: int, fp_nbits: int
     ) -> tuple[list[int], list[list[float]], tuple[str, ...], int]:
         """(used_ids, x_rows, feature_names, n_missing) from the stored features: the rdkit2d
         block or the Morgan fingerprint. Only reads; the descriptor job computes them."""
         ids = [int(r.id or 0) for r in ligands]
-        used, rows, names = design_matrix(session, ids, kind=feature_kind, names=features,
-                                          fp_radius=fp_radius, fp_nbits=fp_nbits,
-                                          project_db=self.runtime.workspace.project_db)
+        used, rows, names = design_matrix(self.runtime.workspace.project_db, ids,
+                                          kind=feature_kind, names=features,
+                                          fp_radius=fp_radius, fp_nbits=fp_nbits)
         return used, rows, names, len(ids) - len(used)
 
     @staticmethod
@@ -94,7 +94,7 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
 
     _score = staticmethod(score)
 
-    def _latest_activity_by_ligand(self, session, endpoint: str) -> dict[int, float]:
+    def _latest_activity_by_ligand(self, endpoint: str) -> dict[int, float]:
         rows = ActivityStore(self.runtime.workspace.project_db).list(activity_type=str(endpoint))
         # ActivityStore.list returns rows ordered by id ascending -> later rows overwrite earlier.
         return {int(row["molecule_id"]): float(row["value"]) for row in rows}
@@ -186,9 +186,8 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
             fp_nbits=nbits,
         )
 
-    def _fingerprint_matrix(self, session, ligand_ids, *, radius: int, nbits: int) -> dict[int, np.ndarray]:
-        return fingerprint_matrix(session, ligand_ids, radius=radius, nbits=nbits,
-                                  project_db=self.runtime.workspace.project_db)
+    def _fingerprint_matrix(self, ligand_ids, *, radius: int, nbits: int) -> dict[int, np.ndarray]:
+        return fingerprint_matrix(self.runtime.workspace.project_db, ligand_ids, radius=radius, nbits=nbits)
 
     def list_descriptors(self) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
@@ -215,7 +214,7 @@ class QSARAPI(BuildMixin, PredictMixin, ModelAnalysisMixin, ResultsMixin, Activi
     def _model_file(self, record: QSARModelRecord) -> Path:
         return model_entrypoint(self.runtime.workspace.project_db, record)
 
-    def _ligand_mol(self, session, rec):
+    def _ligand_mol(self, rec):
         """An RDKit mol for a ligand: from its stored structure, else its canonical SMILES."""
         from rdkit import Chem
 

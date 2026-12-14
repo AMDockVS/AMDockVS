@@ -56,6 +56,32 @@ def fingerprint_to_bitstring(fp) -> str:
     return fp.ToBitString()
 
 
+def pack_fingerprint(fp) -> bytes:
+    import numpy as np
+
+    return np.packbits(np.frombuffer(fp.ToBitString().encode("ascii"), dtype=np.uint8) == ord("1")).tobytes()
+
+
+def packed_fingerprint(data: bytes | None, nbits: int) -> bytes | None:
+    """Read packed bits or convert the ASCII rows written by older projects."""
+    if not data:
+        return None
+    if len(data) == nbits and not data.strip(b"01"):
+        import numpy as np
+
+        return np.packbits(np.frombuffer(data, dtype=np.uint8) == ord("1")).tobytes()
+    if len(data) == (nbits + 7) // 8:
+        return data
+    return None
+
+
+def unpack_fingerprints(rows, nbits: int):
+    import numpy as np
+
+    packed = np.frombuffer(b"".join(rows), dtype=np.uint8).reshape(-1, (nbits + 7) // 8)
+    return np.unpackbits(packed, count=nbits, axis=1)
+
+
 def tanimoto_similarity(fp_a, fp_b) -> float:
     from rdkit import DataStructs
 

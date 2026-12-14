@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 from uuid import UUID, uuid4
 
-from ms_flow.core.database import resolve_project_store
+from ms_flow.api import resolve_project_store
 from ms_flow.runtime import AppRuntime
 from ms_flow.table_reads import readers
 
@@ -29,7 +29,6 @@ from amdockvs.core.configuration import (
     create_contact_map_configuration,
 )
 import amdockvs.models  # noqa: F401  # Ensure SQLModel metadata is registered before project DB setup.
-from amdockvs.models.codes import ensure_codes
 from amdockvs.core.jobs import STATUS as JOB_STATUS
 from amdockvs.core.jobs import configs as job_configs
 from amdockvs.core.job_titles import job_title
@@ -356,7 +355,6 @@ class AMDockVSRuntime(AppRuntime):
         except ValueError:
             self.close_project()
             raise
-        ensure_codes(self.workspace.project_db)
         # the tables of this project read where the engine runs
         readers[resolve_project_store(self.workspace.project_db)] = weakref.WeakMethod(self.read)
         set_default_project_root(Path(context.path).expanduser().resolve())
@@ -433,13 +431,12 @@ class AMDockVSRuntime(AppRuntime):
     def bring_from(self, executor: str) -> list[int]:
         """Every container the project has only on the queue `executor`, brought here as far as it is
         made; the catalog ids brought. The executor must be active."""
-        from sqlmodel import select
-
-        from ms_flow.core.database.project_models import CatalogFile
+        from ms_flow.query import db_rows
 
         self._require_active_project()
-        with self.workspace.project_db.get_session() as session:
-            ids = [int(i) for i in session.exec(select(CatalogFile.id).where(CatalogFile.location == str(executor)))]
+        rows = db_rows(self.workspace.project_db, "ms_containers", fields=("id",),
+                       filters={"location": str(executor)})
+        ids = [int(row["id"]) for row in rows]
         return self.workspace.bring_there(str(executor), ids) if ids else []
 
     def clean_host(self, executor: str, *, dry: bool = False, confirm: bool = False) -> list[dict]:

@@ -328,6 +328,11 @@ class BindingSiteAPI:
             raise ValueError(f"Receptor {receptor_id} does not exist.")
         return row
 
+    def pocket_points(self, references: Iterable[int]) -> dict[int, bytes]:
+        """Read the stored PDB points for a group of predicted pockets."""
+        self.runtime._require_active_project()
+        return BlobStore(self.runtime.workspace.project_db).get_many(references)
+
     def predict(
         self,
         *,

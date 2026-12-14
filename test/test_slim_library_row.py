@@ -287,30 +287,49 @@ def test_filter_preview_short_circuits_atom_count_and_ro5_before_pains(tmp_path,
         rt.close_project()
 
 
-def test_gpu_pains_failure_finishes_the_same_part_on_cpu(monkeypatch):
+@pytest.mark.parametrize("encoded", [False, True])
+def test_gpu_pains_failure_finishes_the_same_part_on_cpu(tmp_path, monkeypatch, encoded):
     import pyarrow as pa
     from rdkit import Chem
-    from ms_flow.core.data import container
+    from ms_flow.strata import Table, decode_shard, encode_shard, pack_table
 
-    from amdockvs.molecules.filter_index import PREPARED_SCHEMA
+    from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, PREPARED_SCHEMA
     from amdockvs.molecules.filter_tasks import _finish_pains, nvmolkit
 
     table = pa.Table.from_pylist([
         {"id": 1, "verdict": 1, "graph": Chem.MolFromSmiles("CCO").ToBinary()},
         {"id": 2, "verdict": 1, "graph": Chem.MolFromSmiles("Oc1ccccc1O").ToBinary()},
         {"id": 3, "verdict": -1, "graph": Chem.MolFromSmiles("Oc1ccccc1O").ToBinary()},
+        {"id": 4, "verdict": -2, "graph": Chem.MolFromSmiles("CCO").ToBinary(), "properties": {"n_atoms": 3}},
+        {"id": 5, "verdict": 1},
     ], schema=PREPARED_SCHEMA)
     monkeypatch.setattr(nvmolkit, "pains_alerts", lambda _graphs: None)
-    meta = {"visited": 3, "scanned": 3, "matched": 0, "nonmatched": 0, "computed": 0}
-    result = _finish_pains({"pains_parts": [({"base_id": 7, "meta": json.dumps(meta)}, container.pack_table(table))],
-                            "use_gpu": True, "pains_ops": [SmallMoleculeFilterOperator.IS_EMPTY]}, lambda _: None)
-    attrs, _ = result["finished"][0]
+    meta = {"visited": 5, "scanned": 5, "matched": 1, "nonmatched": 0, "computed": 1}
+    if encoded:
+        path = tmp_path / "prepared.arrows"
+        attrs, raw = encode_shard(table, base_id=7, meta=meta)
+        writer = Table.part_writer(path, PREPARED_SCHEMA)
+        writer.commit([(attrs, raw)])
+        staged = Table.file(path)
+        (entry,) = staged.index.to_pylist()
+        assert staged.read_encoded(entry) == raw
+        parts = {"pains_shards": [(entry, staged.read_encoded(entry))]}
+    else:
+        parts = {"pains_parts": [({"base_id": 7, "meta": json.dumps(meta)}, pack_table(table))]}
+    result = _finish_pains({**parts, "use_gpu": True,
+                            "pains_ops": [SmallMoleculeFilterOperator.IS_EMPTY]}, lambda _: None)
+    attrs, raw = result["finished"][0]
     assert attrs["base_id"] == 7
     meta = json.loads(attrs["meta"])
-    assert (meta["pains_backend"], meta["matched"], meta["nonmatched"], meta["computed"]) == ("RDKit", 1, 2, 3)
+    assert (meta["pains_backend"], meta["matched"], meta["nonmatched"], meta["computed"]) == ("RDKit", 2, 2, 4)
+    decoded = decode_shard(OUTCOME_SCHEMA, raw, ["properties", "verdict"])
+    assert decoded.column_names == ["properties", "verdict"]
+    assert decoded["verdict"].to_pylist() == [1, 0, 0, -1, 1]
+    assert decoded["properties"][3].as_py()["n_atoms"] == 3
+    assert decoded["properties"][4].as_py() is None
 
 
-def test_filter_can_apply_a_saved_sqlite_preview(tmp_path, monkeypatch):
+def test_filter_regenerates_a_saved_sqlite_preview_in_strata(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing
 
@@ -338,7 +357,10 @@ def test_filter_can_apply_a_saved_sqlite_preview(tmp_path, monkeypatch):
             db.execute("INSERT INTO failed VALUES (?)", (mid,))
         (preview.directory / "summary.json").write_text('{"nonmatched": 1}')
         reused, job = rt.molecules.submit_filter_preview(scope, criteria)
-        assert job is None and reused.index == legacy
+        assert job is not None and reused.index.suffix == ".arrows"
+        status = rt.wait_for_job(job)
+        assert status.status == "completed", status.error
+        assert reused.ready() and not legacy.exists()
         status = rt.wait_for_job(rt.molecules.submit_filter_application(reused, action="enrich"))
         assert status.status == "completed", status.error
         assert reused.applied() == (0, 1)

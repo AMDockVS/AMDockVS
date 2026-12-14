@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import wraps
 from typing import Callable
 
-from ms_flow.core.database import resolve_project_store
+from ms_flow.api import resolve_project_store
 
 
 def atomic(project_db):

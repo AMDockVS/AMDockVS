@@ -19,7 +19,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ms_flow.core.database import resolve_project_store
+from ms_flow.query import db_arrow
 from ms_flow.strata import IdSet, Table, read_entity_set_bits
 
 from amdockvs.core.constants import TABLE_MOLECULE_SET_MEMBERS
@@ -64,9 +64,7 @@ def relation_values(project_db, spec):
         raise Unsupported(spec.table or "query")
     field = str(spec.fields[0]).split(".")[-1]
     if spec.table in SQLITE_CONTROL_TABLES:  # docking runs: compile() encodes coded values (engine)
-        sql, params = spec.compile()
-        with resolve_project_store(project_db).engine.connect() as conn:
-            return pa.array([row[0] for row in conn.exec_driver_sql(sql, tuple(params)).all()])
+        return db_arrow(project_db, spec).column(0)
     if spec.table not in STRATA_TABLES or spec.table == "amd_molecules":
         raise Unsupported(spec.table)
     subs = {key: value for key, value in spec.filters.items() if str(key).endswith("_subquery")}
@@ -255,9 +253,10 @@ def spec_ids(project_db, spec) -> IdSet:
     keep, drop, filters = narrowing(project_db, spec.filters)
     if keep is not None and not keep:
         return keep
-    for key in [k for k in filters if is_flag_term(k, filters[k])]:
-        bits = flag_ids(project_db, key, bool(filters.pop(key)))
-        keep = bits if keep is None else keep & bits
+    if keep is None and not filters.get("is_receptor"):
+        for key in [k for k in filters if is_flag_term(k, filters[k])]:
+            bits = flag_ids(project_db, key, bool(filters.pop(key)))
+            keep = bits if keep is None else keep & bits
     page = {key: filters.pop(key) for key in list(filters) if key in PAGE_FIELDS}
     # A type list is one page index per type (types pick collections): the union of their ids.
     types = [None]
@@ -274,9 +273,14 @@ def spec_ids(project_db, spec) -> IdSet:
         if index is None:
             raise Unsupported("page index")
         found = found | index.ids(keep=keep, columns=columns, predicate=predicate)
-    return (found & keep if keep is not None else found) - drop
+    return found - drop
 
 
 def count(project_db, spec) -> int:
-    n = len(spec_ids(project_db, spec))
+    from amdockvs.project.molecule_pages import MoleculePageIndex, PAGE_FILTER_FIELDS
+
+    filters = spec.filters
+    plain = filters.keys() <= PAGE_FILTER_FIELDS and all(value is not None for value in filters.values())
+    index = MoleculePageIndex.open(project_db, filters) if plain else None
+    n = index.total if index is not None else len(spec_ids(project_db, spec))
     return n if spec.limit is None else min(n, int(spec.limit))

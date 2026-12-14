@@ -15,12 +15,11 @@ from typing import Iterable
 import numpy as np
 import pyarrow as pa
 
-from ms_flow.core.data import exclusions
+from ms_flow import strata
 from ms_flow.strata import IdSet
 
 SCOPE = 0  # molecule ids
 MARK_FIELDS = frozenset(("excluded", "exclusion_reason", "in_set"))
-_SETS: dict = {}  # (project root, active set artifacts) -> union of their members
 _JOB: ContextVar[str] = ContextVar("amdock_cutting_job", default="")
 
 
@@ -45,24 +44,24 @@ def exclude(project_db, ids, reason: str) -> int:
     if not bits:
         return 0
     job = _JOB.get()
-    exclusions.exclude(project_db, {SCOPE: bits}, reason=str(reason or ""), refresh=False,
-                       producer_job_id=job, grow=bool(job))
+    strata.exclude(project_db, {SCOPE: bits}, reason=str(reason or ""), refresh=False,
+                   producer_job_id=job, grow=bool(job))
     return len(bits)
 
 
 def include(project_db, ids) -> int:
     """Bring ``ids`` back from whichever cuts hold them; how many came back."""
-    return exclusions.restore(project_db, {SCOPE: _bits(ids)}, refresh=False)
+    return strata.restore(project_db, {SCOPE: _bits(ids)}, refresh=False)
 
 
 def cuts(project_db) -> list[tuple[int, str, IdSet]]:
     """Active molecule cuts, newest first: (cut id, reason, ids)."""
     return [(cut, str(meta.get("reason") or ""), sets[SCOPE])
-            for cut, meta, sets in exclusions.active_exclusions(project_db).parts if SCOPE in sets]
+            for cut, meta, sets in strata.active_exclusions(project_db).parts if SCOPE in sets]
 
 
 def excluded(project_db) -> IdSet:
-    return exclusions.active_exclusions(project_db).ids(SCOPE)
+    return strata.active_exclusions(project_db).ids(SCOPE)
 
 
 def by_reason(project_db) -> dict[str, IdSet]:
@@ -90,20 +89,7 @@ def undo(project_db, reason: str) -> int:
 
 def members(project_db) -> IdSet:
     """Every molecule some set holds."""
-    from ms_flow.artifacts import ArtifactRegistry
-    from ms_flow.core.data.overlays import ACTIVE, ENTITY_SET_KIND
-    from ms_flow.strata import read_entity_set_bits
-
-    rows = [row for row in ArtifactRegistry(project_db).find(entity_kind=ENTITY_SET_KIND, status=ACTIVE)
-            if str(row.artifact_kind).startswith("set:")]
-    key = (str(exclusions._root(project_db)), tuple(sorted(int(row.id) for row in rows)))
-    if key not in _SETS:
-        out = IdSet()
-        for row in rows:
-            out = out | read_entity_set_bits(project_db, str(row.artifact_kind))
-        _SETS.clear()  # ponytail: one project's union kept
-        _SETS[key] = out
-    return _SETS[key]
+    return strata.read_entity_set_union(project_db, prefix="set:")
 
 
 class Marks:

@@ -145,12 +145,11 @@ def _predict(items, model_path, parse=None):
 )
 def train_model_task(payload: dict) -> dict:
     """Fit one model from the design matrix of the job and return its serialized state."""
-    import numpy as np
-
+    from amdockvs.qsar.job_data import read_inputs
     from amdockvs.qsar.modeling import model_bytes
     from amdockvs.qsar.training import train_on_arrays
 
-    data = np.load(str(payload["data_path"]), allow_pickle=False)
+    data = read_inputs(payload["data_path"], sidecar=payload.get("data_index"))
     spec = dict(payload["spec"])
     groups = data["groups"].tolist() if data["groups"].size else None
     names = data["names"].tolist() if data["names"].size else [f"bit_{i}" for i in range(data["x"].shape[1])]

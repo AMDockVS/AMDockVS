@@ -137,7 +137,7 @@ def payload_file(project: Any, payload_id: int | None) -> Path | None:
     are never reused."""
     if not payload_id:
         return None
-    from ms_flow.core.database import resolve_project_store
+    from ms_flow.api import resolve_project_store
 
     root = Path(resolve_project_store(project).db_path).parent
     return Path(payload_store(project).materialize(int(payload_id), root / PAYLOAD_CACHE))

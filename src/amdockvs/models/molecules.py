@@ -187,12 +187,7 @@ RETIRED_INDEXES = (
 
 
 def _has_molecules_table(store) -> bool:
-    with store.engine.connect() as conn:
-        return bool(
-            conn.exec_driver_sql(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE_MOLECULES,)
-            ).first()
-        )
+    return bool(store.table_columns(TABLE_MOLECULES))
 
 
 def ensure_molecule_indexes(project) -> None:
@@ -216,7 +211,7 @@ def drop_deferred_indexes(project) -> None:
 
 
 def _store(project):
-    from ms_flow.core.database import resolve_project_store
+    from ms_flow.api import resolve_project_store
 
     return resolve_project_store(project)
 

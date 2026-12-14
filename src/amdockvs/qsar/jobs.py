@@ -340,40 +340,45 @@ def train_models_job(params: dict, config: dict | None = None) -> Iterator[dict]
     here, once, and handed to every model by file; a molecule still without them is left out."""
     import numpy as np
 
-    from amdockvs.qsar.features import design_matrix, fingerprint_matrix
+    from ms_flow.strata import Table
+
+    from amdockvs.qsar.features import design_matrix, fingerprint_bytes
+    from amdockvs.qsar.job_data import read_inputs, stage_design
 
     parsed = TrainJobParams(**params)
     project_db = dict(config or {}).get("project_db")
     if project_db is None:
         raise ValueError("train_models_job requires project_db in config.")
-    split = dict(np.load(parsed.data_path, allow_pickle=False))
-    kept, rows, names = design_matrix(
-        project_db, split["ids"].tolist(), kind=parsed.feature_kind, names=parsed.feature_names,
-        fp_radius=parsed.fp_radius, fp_nbits=parsed.fp_nbits, project_db=project_db,
-    )
-    is_test = dict(zip(split["ids"].tolist(), split["is_test"].tolist()))
-    train_ids = [mid for mid in kept if not is_test[mid]]
-    # the applicability domain is measured in the model's own bits, else in ECFP4
-    ad_radius, ad_nbits = (parsed.fp_radius, parsed.fp_nbits) if parsed.feature_kind == "ecfp4" else (2, 2048)
-    ad_fps = fingerprint_matrix(project_db, train_ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db)
-    if len(kept) < 2:
-        raise ValueError(f"Only {len(kept)} of {split['ids'].size} labeled molecules have {parsed.feature_kind} "
-                         "features; a model needs at least two.")
-    at = {int(mid): i for i, mid in enumerate(split["ids"].tolist())}
-    index = np.asarray([at[mid] for mid in kept], dtype=int)
-    data_path = Path(parsed.data_path).with_name(Path(parsed.data_path).stem + "_design.npz")
-    np.savez(
-        data_path, x=np.asarray(rows, dtype=float if parsed.feature_kind == "rdkit2d" else np.uint8),
-        ids=split["ids"][index], y=split["y"][index], is_test=split["is_test"][index],
-        folds=split["folds"][index], groups=split["groups"][index] if split["groups"].size else split["groups"],
-        names=np.asarray(names if parsed.feature_kind == "rdkit2d" else [], dtype=str),
-        # ponytail: a training molecule without a stored fingerprint is left out of the domain
-        ad_fp=np.packbits(np.asarray([ad_fps[mid] for mid in train_ids if mid in ad_fps], dtype=np.uint8)
-                          .reshape(-1, ad_nbits), axis=1),
-        ad_radius=ad_radius, ad_nbits=ad_nbits,
-    )
+    split_path = Path(parsed.data_path)
+    design_path = split_path.with_name(split_path.stem + "_design.arrows")
+    legacy_design = split_path.with_name(split_path.stem + "_design.npz")
+    if split_path.suffix == ".npz" and legacy_design.is_file():
+        design_path = legacy_design  # keep the already-journaled work item on resume
+    else:
+        sidecar = Table.file(design_path).sidecar
+        if not (design_path.is_file() and sidecar.is_file()):
+            split = read_inputs(split_path)
+            kept, rows, names = design_matrix(
+                project_db, split["ids"].tolist(), kind=parsed.feature_kind, names=parsed.feature_names,
+                fp_radius=parsed.fp_radius, fp_nbits=parsed.fp_nbits,
+            )
+            if len(kept) < 2:
+                raise ValueError(f"Only {len(kept)} of {split['ids'].size} labeled molecules have "
+                                 f"{parsed.feature_kind} features; a model needs at least two.")
+            at = {int(mid): i for i, mid in enumerate(split["ids"].tolist())}
+            index = np.asarray([at[mid] for mid in kept], dtype=int)
+            train_ids = [mid for mid, i in zip(kept, index) if not split["is_test"][i]]
+            ad_radius, ad_nbits = (parsed.fp_radius, parsed.fp_nbits) if parsed.feature_kind == "ecfp4" else (2, 2048)
+            ad_fps = fingerprint_bytes(project_db, train_ids, radius=ad_radius, nbits=ad_nbits)
+            stage_design(design_path, split=split, index=index, rows=rows,
+                         names=names if parsed.feature_kind == "rdkit2d" else [],
+                         ad_fps=ad_fps, ad_radius=ad_radius, ad_nbits=ad_nbits)
+    source = {"data_path": worker_file(design_path)}
+    if design_path.suffix == ".arrows":
+        source["data_index"] = worker_file(Table.file(design_path).sidecar)
     for spec in parsed.specs:
-        yield {"data_path": worker_file(data_path), "spec": spec}
+        yield {**source, "spec": spec}
+
 
 
 class PredictRowsJobParams(DescriptorJobParams):

@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections import deque
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from ms_flow.core.database import resolve_project_store
+from ms_flow.api import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
 
 from amdockvs.project import molecule_marks
@@ -117,22 +117,11 @@ def _write_sql_control_rows(
     rows: list[dict[str, Any]],
     pk_field: str = "id",
 ) -> list[Any]:
-    """Insert rows into one of the 6 SQLite control tables (e.g. ``amd_qsar_models``)."""
-    inserted_ids: list[Any] = []
-    with project_db.get_session() as session:
-        objs = []
-        for raw in rows:
-            # Strip unknown keys (like $ref or relation ref fields) before constructing SQLModel
-            model_fields = getattr(model, "model_fields", {})
-            clean = {k: v for k, v in raw.items() if k in model_fields}
-            obj = model(**clean)
-            session.add(obj)
-            objs.append(obj)
-        session.flush()
-        for obj in objs:
-            inserted_ids.append(getattr(obj, pk_field, None))
-        session.commit()
-    return inserted_ids
+    """Insert catalog rows through the project store, applying the model defaults."""
+    model_fields = model.model_fields
+    records = [model(**{k: v for k, v in raw.items() if k in model_fields}) for raw in rows]
+    return project_db.insert_rows(model, [record.model_dump(exclude_none=True) for record in records],
+                                  returning=pk_field)
 
 
 def _write_node(

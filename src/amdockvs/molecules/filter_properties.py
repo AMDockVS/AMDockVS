@@ -111,14 +111,48 @@ def merge_values(batch, calculated):
             fillers.append(replacement)
         updates = pa.array(fillers, type=field.type)
         batch = batch.set_column(batch.schema.get_field_index(name), field, pc.coalesce(updates, batch[name]))
-    if changed and {"pains_any", "pains_matches_json"} <= set(batch.column_names):
+    return (_refresh_derived(batch) if changed else batch), changed
+
+
+def merge_cached_values(project, batch, outcomes):
+    """Fill missing properties when the cached outcome still names the current structure."""
+    at = pc.index_in(batch["id"], value_set=outcomes["id"])
+    properties = pc.take(outcomes["properties"], at)
+    changed = pa.repeat(pa.scalar(False), batch.num_rows)
+    names = set()
+    if properties.null_count == batch.num_rows:
+        return batch, changed, names
+
+    versions = pa.array(list(structure_versions(project, batch).values()), type=pa.int64())
+    cached = pc.take(outcomes["payload"], at)
+    same = pc.or_(pc.fill_null(pc.equal(versions, cached), False), pc.and_(pc.is_null(versions), pc.is_null(cached)))
+    for field in properties.type:
+        name = field.name
+        known = batch[name]
+        if name == "n_atoms":
+            missing = pc.invert(pc.fill_null(pc.greater(known, 0), False))
+        elif name == "pains_matches_json":
+            missing = pc.invert(pc.fill_null(pc.starts_with(pc.utf8_ltrim_whitespace(known), "["), False))
+        else:
+            missing = pc.is_null(known)
+        value = pc.struct_field(properties, name)
+        fill = pc.and_(pc.and_(same, missing), pc.is_valid(value))
+        if pc.any(fill).as_py():
+            batch = batch.set_column(batch.schema.get_field_index(name), field, pc.if_else(fill, value, known))
+            changed = pc.or_(changed, fill)
+            names.add(name)
+    return (_refresh_derived(batch) if names else batch), changed, names
+
+
+def _refresh_derived(batch):
+    if {"pains_any", "pains_matches_json"} <= set(batch.column_names):
         from amdockvs.project.strata_store import pains_any_column
 
         flag = pc.coalesce(batch["pains_any"], pains_any_column(batch["pains_matches_json"]))
         batch = batch.set_column(batch.schema.get_field_index("pains_any"), "pains_any", flag)
-    if changed and "ro5_violations" in batch.column_names:
+    if "ro5_violations" in batch.column_names:
         from amdockvs.project.strata_store import ro5_violations_column
 
         batch = batch.set_column(batch.schema.get_field_index("ro5_violations"),
                                  "ro5_violations", ro5_violations_column(batch))
-    return batch, changed
+    return batch

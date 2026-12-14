@@ -15,25 +15,11 @@ from amdockvs.models import BindingSite
 from amdockvs.project.strata_store import BindingSiteStore
 
 
-def _resolve_db(db_or_session):
-    if hasattr(db_or_session, "db_path") or hasattr(db_or_session, "engine"):
-        return db_or_session
-    bind = getattr(db_or_session, "get_bind", None)
-    if callable(bind):
-        engine = bind()
-        db_path = getattr(getattr(engine, "url", None), "database", None)
-        if db_path:
-            from ms_flow.core.database.project import ProjectStore
-
-            return ProjectStore.open_cached(db_path)
-    return db_or_session
-
-
 def active_sites(project_db, molecule_id: int) -> list[BindingSite]:
     """Every site of the molecule flagged `is_active`, oldest first: the sites it docks into.
 
     A receptor with three of them is docked three times, once per site."""
-    return BindingSiteStore(_resolve_db(project_db)).list_records(
+    return BindingSiteStore(project_db).list_records(
         molecule_id=int(molecule_id),
         is_active=True,
     )
@@ -48,7 +34,7 @@ def active_site(project_db, receptor) -> BindingSite | None:
 
 def set_active(project_db, molecule_id: int, site_id: int | None) -> None:
     """Make `site_id` the molecule's only active site (None: none active)."""
-    BindingSiteStore(_resolve_db(project_db)).set_active(
+    BindingSiteStore(project_db).set_active(
         int(molecule_id),
         None if site_id is None else int(site_id),
     )
@@ -57,7 +43,7 @@ def set_active(project_db, molecule_id: int, site_id: int | None) -> None:
 def set_site_active(project_db, site_id: int, active: bool) -> None:
     """Turn one site on or off, leaving the molecule's other sites alone: a checkbox, not a
     radio button."""
-    BindingSiteStore(_resolve_db(project_db)).set_site_active(int(site_id), bool(active))
+    BindingSiteStore(project_db).set_site_active(int(site_id), bool(active))
 
 
 def site_payload(site: BindingSite | None) -> dict[str, Any] | None:

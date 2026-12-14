@@ -21,8 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from ms_flow import table as table_protocol
 from ms_flow.strata import IdSet, Table, is_dense
-from ms_flow.core.database import resolve_project_store
-from ms_flow.query import QuerySpec
+from ms_flow.query import QuerySpec, db_arrow
 
 from amdockvs.models import (
     BindingSite,
@@ -161,7 +160,7 @@ def _load_strata_arrow_table(project_db, table_name: str, columns: Iterable[str]
         names = store.SCHEMA.names
         if columns is not None:
             names = [n for n in names if n in set(columns)] or names[:1]
-        return store(project_db).table(names, ids=None if ids is None else IdSet.from_ids(list(ids)))
+        return store(project_db).table(names, ids=None if ids is None else IdSet.from_ids(ids))
     stores = {
         "amd_molecule_representations": MoleculeRepresentationStore, "amd_fingerprint_records": FingerprintStore,
         "amd_descriptor_blocks": DescriptorBlockStore, "amd_ligand_preps": LigandPrepStore,
@@ -171,47 +170,21 @@ def _load_strata_arrow_table(project_db, table_name: str, columns: Iterable[str]
     if table_name in stores:
         return stores[table_name](project_db).table()
     if table_name == "amd_molecule_set_members":
-        sids: list[int] = []
-        mids: list[int] = []
+        schema = pa.schema([("set_id", pa.int64()), ("molecule_id", pa.int64())])
+        batches = []
         ms = MoleculeSetStore(project_db)
         for srow in ms.list_sets():
-            sid = int(srow["id"])
-            for mid in ms.members(sid):
-                sids.append(sid)
-                mids.append(int(mid))
-        return pa.table({"set_id": pa.array(sids, type=pa.int64()), "molecule_id": pa.array(mids, type=pa.int64())})
+            sid = srow["id"]
+            members = pa.array(ms.member_ids(sid), pa.int64())
+            if len(members):
+                batches.append(pa.record_batch([pa.repeat(pa.scalar(sid, pa.int64()), len(members)), members],
+                                               schema=schema))
+        return pa.Table.from_batches(batches, schema=schema)
     raise KeyError(f"Unknown Strata table '{table_name}'.")
 
 
-def _load_sqlite_control_table(project_db, table_name: str) -> pa.Table:
-    """Read a small SQLite control table from ``project.db`` into an Arrow table."""
-    store = resolve_project_store(project_db)
-    with store.engine.connect() as conn:
-        cols_info = conn.exec_driver_sql(f'PRAGMA table_info("{table_name}")').fetchall()
-        col_names = [str(r[1]) for r in cols_info]
-        col_types = [str(r[2] or "").upper() for r in cols_info]
-        rows = conn.exec_driver_sql(f'SELECT * FROM "{table_name}"').fetchall()
-    if not col_names:
-        return pa.table({})
-    arrays: dict[str, pa.Array] = {}
-    for idx, (cname, ctype) in enumerate(zip(col_names, col_types)):
-        vals = [r[idx] for r in rows]
-        if "INT" in ctype:
-            pa_type: pa.DataType = pa.int64()
-        elif any(k in ctype for k in ("REAL", "FLOA", "DOUB")):
-            pa_type = pa.float64()
-        elif "BOOL" in ctype:
-            pa_type = pa.bool_()
-        elif "BLOB" in ctype:
-            pa_type = pa.binary()
-        else:
-            pa_type = pa.string()
-            vals = [None if v is None else str(v) for v in vals]
-        try:
-            arrays[cname] = pa.array(vals, type=pa_type)
-        except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
-            arrays[cname] = pa.array([None if v is None else str(v) for v in vals], type=pa.string())
-    return pa.table(arrays)
+def _load_sqlite_control_table(project_db, table_name: str, columns=None) -> pa.Table:
+    return db_arrow(project_db, QuerySpec(table=table_name, fields=tuple(sorted(columns or ()))))
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +297,7 @@ def _arrow_tables(project_db, table_name: str, columns: set[str] | None) -> Iter
     elif table_name in STRATA_TABLES:
         yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name, columns))
     elif table_name in SQLITE_CONTROL_TABLES:
-        yield _load_sqlite_control_table(project_db, table_name)
+        yield _load_sqlite_control_table(project_db, table_name, columns)
     else:
         raise KeyError(f"Unknown table '{table_name}'.")
 
@@ -336,10 +309,9 @@ def _order(spec: QuerySpec) -> list[tuple[str, str]]:
 def _filtered(project_db, spec: QuerySpec, fields: Sequence[str]) -> Iterator[pa.Table]:
     """The tables of ``spec.table`` whose rows match ``spec.filters``, holding at least ``fields``,
     the filtered and the ordered columns (all of them when ``fields`` is empty)."""
-    from ms_flow.core.database.sqlite_utils import converting_types
     from ms_flow.query import filters_expr
 
-    where = filters_expr(spec.filters, types=converting_types(spec.table),
+    where = filters_expr(spec.filters, table=spec.table,
                          subquery=lambda sub: _subquery_values(project_db, sub))
     columns = None if not fields else {*fields, *(where.columns if where is not None else ()),
                                        *(name for name, _ in _order(spec))}
@@ -421,6 +393,8 @@ def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
             include_excluded=True, columns=wanted, ids={int(i) for i in ids}))
     if name in _ROW_STORES and ids is not None:
         return _with_aliases(name, _load_strata_arrow_table(project_db, name, None, ids))
+    if name == "amd_qsar_models":
+        return db_arrow(project_db, QuerySpec(table=name, fields=tuple(sorted(columns or ()))), decode=True)
     tables = list(_arrow_tables(project_db, name, None if columns is None else set(columns)))
     if not tables:
         return MOLECULE_TABLE_SCHEMA.empty_table() if name == "amd_molecules" else pa.table({})
@@ -454,18 +428,23 @@ def _by_id(table: str) -> bool:
 _planner = Table.query_plan(arrow_table, by_id=_by_id, lookup=_lookup, narrow=("amd_molecules",))
 plan_frame = _planner.frame
 plan_rows = _planner.rows
+
+
+def scan_molecule_ids(project_db, where):
+    columns = {"id", *(where.columns if where is not None else ())}
+    for table in _planner.scan(project_db, _arrow_tables(project_db, "amd_molecules", columns), ["id"], where=where):
+        yield from table["id"].to_pylist()
+
+
 plan_count = _planner.count
 plan_columns = _planner.columns
 
 
-# ponytail: by-id reads up to this many rows; a larger scope still scans (a job's work, not a check's).
-BY_ID_ROWS = 100_000
-
-
 def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]] | None:
-    """The rows of a molecule spec the bitsets answer, read by id: shards holding none of its ids
-    are not opened and the state is looked up for those ids only (5 receptors of 3.9M molecules:
-    17 s and 600 MB through the whole-library scan). None when SQL has to answer."""
+    """Read a molecule scope answered by bitsets in bounded ID windows.
+
+    Each window loads only its shards and looks up state for its matching IDs.
+    """
     from amdockvs.molecules import scope_ids
 
     fields = tuple(spec.fields or ())
@@ -476,24 +455,31 @@ def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]
         ids = scope_ids.spec_ids(project_db, spec)
     except (scope_ids.Unsupported, ValueError):
         return None
-    wanted = ids.ids()[:spec.limit] if spec.limit is not None else ids.ids()
-    if fields == ("id",):  # the bitset is the answer: no row is read, however many
-        return ({"id": int(i)} for i in wanted)
-    if len(wanted) > BY_ID_ROWS:
-        return None
-    if not len(wanted):
-        return []
     columns = [_MOLECULE_ALIASES[n][0] if n in _MOLECULE_ALIASES else n for n in fields] or None
-    table = StrataMoleculeStore(project_db).table(include_excluded=True, columns=columns,
-                                                  ids={int(i) for i in wanted})
-    for alias, (src, _expr) in _MOLECULE_ALIASES.items():
-        if src in table.schema.names and alias not in table.schema.names:
-            values = table[src] if alias == "extra_data" else pc.fill_null(table[src], "null")
-            table = table.append_column(alias, values)
-    table = table.sort_by("id")
-    if fields:
-        table = table.select(list(dict.fromkeys(fields)))
-    return table.to_pylist()
+
+    def stream():
+        store = StrataMoleculeStore(project_db)
+        remaining = spec.limit
+        for ids_batch in ids.batches():
+            if remaining is not None and remaining <= 0:
+                break
+            wanted = ids_batch[:remaining]
+            if fields == ("id",):
+                yield from ({"id": int(identifier)} for identifier in wanted)
+            else:
+                table = store.table(include_excluded=True, columns=columns, ids=set(map(int, wanted)))
+                for alias, (src, _expr) in _MOLECULE_ALIASES.items():
+                    if src in table.schema.names and alias not in table.schema.names:
+                        values = table[src] if alias == "extra_data" else pc.fill_null(table[src], "null")
+                        table = table.append_column(alias, values)
+                table = table.sort_by("id")
+                if fields:
+                    table = table.select(list(dict.fromkeys(fields)))
+                yield from table.to_pylist()
+            if remaining is not None:
+                remaining -= len(wanted)
+
+    return stream()
 
 
 def strata_ids(project_db, spec: QuerySpec, *, key: str = "id") -> list[int]:
@@ -540,6 +526,12 @@ def _hydrate_dto(model_class: type, row: Mapping[str, Any]) -> Any:
         return QSARPredictionStore.to_record(row)
     fields = getattr(model_class, "model_fields", {})
     clean = {k: v for k, v in row.items() if k in fields}
+    if tname == "amd_qsar_models":
+        import json
+
+        if isinstance(clean.get("metrics"), str):
+            clean["metrics"] = json.loads(clean["metrics"])
+        return model_class.model_validate(clean)
     return model_class(**clean)
 
 

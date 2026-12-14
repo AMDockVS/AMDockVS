@@ -37,3 +37,20 @@ def test_kinds_are_apart_and_follow_the_molecule(tmp_path):
         assert reps.list() == [{"molecule_id": 3, "repr_type": "inchikey", "value": "K3"}]
     finally:
         db.dispose()
+
+
+def test_legacy_and_packed_fingerprints_can_share_a_table(tmp_path):
+    from amdockvs.qsar.features import fingerprint_matrix
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        store = FingerprintStore(db)
+        store._table("ecfp4", 9, 2).write("bits", {"id": [1], "fp_binary": [b"100000001"]})
+        store.upsert([{"molecule_id": 2, "fp_type": "ecfp4", "radius": 2, "nbits": 9,
+                       "fp_binary": b"100000001"}])
+        saved = store.list(fp_type="ecfp4", radius=2, nbits=9)
+        assert [row["fp_binary"] for row in saved] == [b"100000001", b"\x80\x80"]
+        matrix = fingerprint_matrix(db, [1, 2], radius=2, nbits=9)
+        assert [bits.tolist() for bits in matrix.values()] == [[1, 0, 0, 0, 0, 0, 0, 0, 1]] * 2
+    finally:
+        db.dispose()

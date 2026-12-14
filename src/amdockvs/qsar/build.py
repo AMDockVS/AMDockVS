@@ -11,6 +11,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -27,7 +28,8 @@ from amdockvs.project.strata_store import (
 )
 from amdockvs.qsar.activities import _structural_keys_from_row
 from amdockvs.qsar.artifacts import register_model
-from amdockvs.qsar.features import fingerprint_matrix, rdkit2d_blocks
+from amdockvs.qsar.features import fingerprint_bytes, rdkit2d_blocks
+from amdockvs.qsar.job_data import stage_split
 from amdockvs.qsar.jobs import TrainJobParams, train_models_job
 from amdockvs.qsar.modeling import load_model, model_bytes, require_sklearn, supported_algorithms
 from amdockvs.qsar.splitters import NEEDS_STRUCTURES, SPLITTERS, assign_split, molecule_groups
@@ -57,18 +59,18 @@ class BuildMixin:
     def supported_algorithms(task: str = "regression") -> tuple[str, ...]:
         return supported_algorithms(task)
 
-    def _labeled(self, session, molecule_set, endpoint: str):
+    def _labeled(self, molecule_set, endpoint: str):
         """(activity by ligand id, the labeled ligand records) for an endpoint."""
         ligands = self._ligands(molecule_set)
-        activity_by_ligand = self._latest_activity_by_ligand(session, endpoint)
+        activity_by_ligand = self._latest_activity_by_ligand(endpoint)
         return activity_by_ligand, [r for r in ligands if int(r.id or 0) in activity_by_ligand]
 
-    def _split_groups(self, session, split: str, records, used_ids, seed: int):
+    def _split_groups(self, split: str, records, used_ids, seed: int):
         """Group labels for the grouped splitters, aligned to ``used_ids``; None otherwise."""
         if split not in NEEDS_STRUCTURES:
             return None
         by_id = {int(r.id or 0): r for r in records}
-        return molecule_groups(split, [self._ligand_mol(session, by_id[mid]) for mid in used_ids], seed=seed)
+        return molecule_groups(split, [self._ligand_mol(by_id[mid]) for mid in used_ids], seed=seed)
 
     def split_preview(
         self,
@@ -90,11 +92,11 @@ class BuildMixin:
         endpoint_text = str(endpoint or "").strip()
         if not endpoint_text:
             raise ValueError("split_preview requires endpoint.")
-        activity_by_ligand, labeled = self._labeled(None, molecule_set, endpoint_text)
+        activity_by_ligand, labeled = self._labeled(molecule_set, endpoint_text)
         used_ids = [int(r.id or 0) for r in labeled]
         if len(used_ids) < 2:
             raise ValueError(f"Only {len(used_ids)} labeled ligand(s) for '{endpoint_text}'.")
-        groups = self._split_groups(None, split, labeled, used_ids, seed)
+        groups = self._split_groups(split, labeled, used_ids, seed)
         y = np.asarray([activity_by_ligand[mid] for mid in used_ids], dtype=float)
         kind = self.endpoint_kinds().get(endpoint_text, "")
         is_class = kind == "categorical" or class_threshold is not None or set(np.unique(y).tolist()) <= {0.0, 1.0}
@@ -164,11 +166,11 @@ class BuildMixin:
             raise ValueError("test_size must be >=0 and <1; use 0 to disable the holdout.")
         algorithms = [algorithm] if isinstance(algorithm, str) else list(algorithm)
         kind = feature_kind_of(feature_source)
-        activity_by_ligand, labeled = self._labeled(None, molecule_set, endpoint_text)
+        activity_by_ligand, labeled = self._labeled(molecule_set, endpoint_text)
         ids = [int(r.id or 0) for r in labeled]
         if len(ids) < 2:
             raise ValueError(f"train needs >=2 labeled ligands for '{endpoint_text}'; got {len(ids)}.")
-        groups = self._split_groups(None, split, labeled, ids, seed)
+        groups = self._split_groups(split, labeled, ids, seed)
         y = _labels(np.asarray([activity_by_ligand[mid] for mid in ids], dtype=float), task, class_threshold)
         if task == "classification" and np.unique(y).size < 2:
             raise ValueError(
@@ -224,9 +226,9 @@ class BuildMixin:
         # every model stores its applicability domain in ECFP bits (its own, or ECFP4 for rdkit2d)
         ad_radius, ad_nbits = (fp_radius, fp_nbits) if kind == "ecfp4" else (2, 2048)
         project_db = self.runtime.workspace.project_db
-        have = set(fingerprint_matrix(project_db, ids, radius=ad_radius, nbits=ad_nbits, project_db=project_db))
+        have = set(fingerprint_bytes(project_db, ids, radius=ad_radius, nbits=ad_nbits))
         if kind == "rdkit2d":
-            have &= set(rdkit2d_blocks(project_db, ids, project_db=project_db))
+            have &= set(rdkit2d_blocks(project_db, ids))
         missing = [mid for mid in ids if mid not in have]
         if missing:
             request["descriptor_job_id"] = self.runtime.qsar.compute_descriptors(
@@ -234,11 +236,8 @@ class BuildMixin:
                 rdkit2d=kind == "rdkit2d", compute_fingerprints=True,
                 fp_radius=ad_radius, fp_nbits=ad_nbits, executor_name=executor_name,
             )
-        # ponytail: the split file stays in tmp/qsar; a few KB per training.
-        data_path = self._project_root() / "tmp" / "qsar" / f"split_{specs[0]['identity'][:16]}.npz"
-        data_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(data_path, ids=np.asarray(ids, dtype=np.int64), y=y, is_test=is_test, folds=folds,
-                 groups=np.asarray([] if groups is None else [str(g) for g in groups], dtype=str))
+        data_path = self._project_root() / "tmp" / "qsar" / f"split-{uuid4().hex}.arrows"
+        stage_split(data_path, ids=ids, y=y, is_test=is_test, folds=folds, groups=groups)
         if kind == "rdkit2d":
             from amdockvs.chemistry.descriptors import rdkit2d_descriptor_names
 
@@ -399,7 +398,7 @@ class BuildMixin:
 
         ligands = self._ligands(molecule_set)
         _ids, x_rows, names, _missing = self._design_matrix(
-            None, ligands, feature_kind="rdkit2d", features=tuple(rdkit2d_descriptor_names()),
+            ligands, feature_kind="rdkit2d", features=tuple(rdkit2d_descriptor_names()),
             fp_radius=2, fp_nbits=2048,
         )
         if len(x_rows) < 2:

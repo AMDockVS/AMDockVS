@@ -11,15 +11,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from sqlalchemy import String, case, cast, func, insert, literal, or_, select, update
-from sqlmodel import col
-
 from amdockvs.core.normalize import resolved_path
 from amdockvs.core.vocab import CODES, FileFormat, ImportKind
 from amdockvs.io.parsers.readers import count_import_records
 from amdockvs.io.formats import normalized_suffix
-from amdockvs.models.molecules import ImportBatch, MoleculeRecord
-from ms_flow.core.database.project_models import CatalogFile
+from amdockvs.models.molecules import ImportBatch
+from ms_flow.query import db_rows
 
 _EDGE = 64 << 10  # bytes hashed at each end: a whole PDB fits in 1 MB, a proteome is 25k of them
 _SMILES_SUFFIXES = {".smi", ".smiles", ".txt", ".csv", ".tsv"}
@@ -67,26 +64,13 @@ def duplicate_imports(project_db, files: Iterable[str | Path]) -> list[str]:
     digests = {f: quick_hash(f) for f in map(resolved_path, files)}
     if not digests:
         return []
-    unique_hashes = list(set(digests.values()))
-    batches: list[ImportBatch] = []
-    shard_batches: set[int] = set()
-    with project_db.get_session() as session:
-        for part in _chunks(unique_hashes):
-            batches.extend(
-                session.execute(
-                    select(ImportBatch).where(col(ImportBatch.quick_hash).in_(part))
-                ).scalars().all()
-            )
-        if batches:
-            # Find which batch IDs are still referenced by any ms_containers.scopes
-            scope_rows = session.execute(select(CatalogFile.scopes)).scalars().all()
-            for raw_scopes in scope_rows:
-                for token in str(raw_scopes or "").split(","):
-                    token = token.strip()
-                    if token.isdigit():
-                        shard_batches.add(int(token))
+    batches = [batch for part in _chunks(list(set(digests.values())))
+               for batch in project_db.select(ImportBatch, filters={"quick_hash__in": part})]
     if not batches:
         return []
+    # A shard can keep an import batch alive even if it has no projected molecule rows.
+    shard_batches = {int(token) for row in db_rows(project_db, "ms_containers", fields=("scopes",))
+                     for raw in str(row["scopes"] or "").split(",") if (token := raw.strip()).isdigit()}
 
     batch_ids = [int(b.id) for b in batches if b.id is not None]
     by_batch = {bid: bool(r["is_receptor_any"])
@@ -121,12 +105,6 @@ def _per_batch(project_db, batch_ids, aggregates) -> dict[int, dict]:
     return {int(r["import_batch_id"]): r for r in rows if r["import_batch_id"] is not None}
 
 
-def _holds_batch(batch_id):
-    """A catalog file with a shard of `batch_id`: its `scopes` list names it."""
-    return (literal(",") + CatalogFile.scopes + literal(",")).like(
-        literal("%,") + cast(batch_id, String) + literal(",%"))
-
-
 def set_imported(project_db, batch_ids: Iterable[int], *, role: str, generation_id: int | None = None) -> None:
     """Each batch's `n_imported` = the rows its committed shards of ``role`` hold: read from the
     containers' indexes (no data block), so it is the same however often it is set."""
@@ -145,10 +123,9 @@ def set_imported(project_db, batch_ids: Iterable[int], *, role: str, generation_
         for scope, n in zip(index["scope"].to_pylist(), index["n_records"].to_pylist()):
             if scope in counts:
                 counts[scope] += int(n or 0)
-    with project_db.get_session() as session:
+    with project_db.publish():
         for batch_id, n in counts.items():
-            session.execute(update(ImportBatch).where(ImportBatch.id == batch_id).values(n_imported=int(n)))
-        session.commit()
+            project_db.update_where(ImportBatch, filters={"id": batch_id}, values={"n_imported": n})
 
 
 def _chunks(values: list, size: int = 30_000):
@@ -180,27 +157,22 @@ def register_batches(
         for f in files
     ]
     ids: list[int] = []
-    with project_db.get_session() as session:
+    with project_db.publish():
         for part in _chunks(rows, 5_000):
-            ids += session.execute(
-                insert(ImportBatch).returning(ImportBatch.id, sort_by_parameter_order=True), part
-            ).scalars().all()
-        session.commit()
+            ids.extend(project_db.insert_rows(ImportBatch, part, returning="id"))
     return dict(zip(files, map(int, ids)))
 
 
 def library_names(project_db) -> dict[int, str]:
     """batch id → the name its hits are called by (`<name>:<record id>`): the file stem."""
-    with project_db.get_session() as session:
-        rows = session.execute(select(ImportBatch.id, ImportBatch.source)).all()
-    return {int(i): Path(str(source)).stem or "library" for i, source in rows}
+    rows = project_db.select_rows(ImportBatch, fields=("id", "source"))
+    return {int(row["id"]): Path(str(row["source"])).stem or "library" for row in rows}
 
 
 def stamp_job(project_db, batch_ids: Iterable[int], job_id: str) -> None:
-    with project_db.get_session() as session:
+    with project_db.publish():
         for part in _chunks(list(batch_ids)):
-            session.execute(update(ImportBatch).where(col(ImportBatch.id).in_(part)).values(job_id=str(job_id)))
-        session.commit()
+            project_db.update_where(ImportBatch, filters={"id__in": part}, values={"job_id": str(job_id)})
 
 
 def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool) -> None:
@@ -210,45 +182,38 @@ def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool)
     if not bmap:
         return
     ids = [int(bid) for bid in bmap.values() if bid is not None]
-    counts_by_batch: dict[int, tuple[int, int | None]] = {}
-    if ids:
-        for bid, row in _per_batch(project_db, ids, [("id", "count"), ("source_index", "max")]).items():
-            counts_by_batch[bid] = (int(row["id_count"] or 0), row["source_index_max"])
+    batches = {row.id: row for part in _chunks(ids)
+               for row in project_db.select(ImportBatch, filters={"id__in": part})}
+    row_batches = [bid for bid, batch in batches.items() if batch.kind != ImportKind.SHARDS]
+    counts_by_batch = {
+        bid: (int(row["id_count"] or 0), row["source_index_max"])
+        for bid, row in _per_batch(project_db, row_batches, [("id", "count"), ("source_index", "max")]).items()
+    } if row_batches else {}
+    updates = {}
+    for path, batch_id in bmap.items():
+        batch = batches.get(batch_id)
+        if batch is None:
+            continue
+        if batch.kind == ImportKind.SHARDS:
+            written, last = batch.n_imported, None
+        else:
+            written, last = counts_by_batch.get(int(batch.id), (0, None))
+        values = {"n_imported": int(written or 0)}
+        if completed and Path(path).is_file():
+            values["n_records"] = count_import_records(path)
+        elif last is not None:
+            values["n_records"] = int(last) + 1
+        updates[batch.id] = values
+    with project_db.publish():
+        for batch_id, values in updates.items():
+            project_db.update_where(ImportBatch, filters={"id": batch_id}, values=values)
 
-    with project_db.get_session() as session:
-        for path, batch_id in bmap.items():
-            batch = session.get(ImportBatch, int(batch_id))
-            if batch is None:
-                continue
-            if batch.kind == ImportKind.SHARDS:
-                written, last = batch.n_imported, None  # counted from the catalog (`set_imported`)
-            else:
-                written, last = counts_by_batch.get(int(batch.id), (0, None))
-            batch.n_imported = int(written or 0)
-            if completed and Path(path).is_file():
-                batch.n_records = count_import_records(path)
-            elif last is not None:
-                batch.n_records = int(last) + 1
-        session.commit()
 
+def batch_field(name: str):
+    """Look up a molecule's import metadata in the project catalog."""
+    from ms_flow.table import col, lookup
 
-def batch_field(model, name: str):
-    """A column of the row's import batch, as a table expression (for Strata models) or a
-    correlated SQLAlchemy scalar subquery (for SQLite CatalogFile).
-    """
-    if model is not CatalogFile:
-        from ms_flow.table import col, lookup
-
-        return lookup(col("import_batch_id"), "amd_import_batches", "id",
-                      "source" if name == "source" else "format")
-    scopes = model.scopes
-    listed = scopes + literal(",")
-    first = cast(func.substr(listed, 1, func.instr(listed, ",") - 1), String)
-    value = select(getattr(ImportBatch, name)).where(cast(ImportBatch.id, String) == first).scalar_subquery()
-    if name != "source":
-        return value
-    more = func.length(scopes) - func.length(func.replace(scopes, ",", ""))
-    return value + case((more > 0, literal(" (+") + cast(more, String) + literal(")")), else_=literal(""))
+    return lookup(col("import_batch_id"), "amd_import_batches", "id", name)
 
 
 __all__ = [

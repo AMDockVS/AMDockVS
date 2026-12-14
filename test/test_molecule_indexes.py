@@ -155,7 +155,6 @@ def test_catalog_pages_read_only_the_requested_shards_and_apply_overlays(tmp_pat
     from ms_flow.core.data import container
     from ms_flow.core.database import ProjectStore
 
-    from amdockvs.models import MoleculeRecord
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.ui.catalog.common import batch_columns
     from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
@@ -167,7 +166,7 @@ def test_catalog_pages_read_only_the_requested_shards_and_apply_overlays(tmp_pat
         for start in range(0, 3072, 1024):
             store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
         config = molecule_table_config(
-            batch_columns(MoleculeRecord), page_size=20,
+            batch_columns(), page_size=20,
             default_filters=[
                 FilterSpec("is_ligand", FilterOperator.EQ, True),
                 FilterSpec("excluded", FilterOperator.EQ, False),
@@ -249,7 +248,6 @@ def test_flag_filter_as_integer_is_a_bitset_and_its_short_page_reads_only_its_sh
     from ms_flow.core.data import container
     from ms_flow.core.database import ProjectStore
 
-    from amdockvs.models import MoleculeRecord
     from amdockvs.molecules import scope_ids
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.ui.catalog.common import batch_columns
@@ -262,7 +260,7 @@ def test_flag_filter_as_integer_is_a_bitset_and_its_short_page_reads_only_its_sh
         for start in range(0, 4096, 1024):
             store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
         store.update([{"id": 5, "has_3d": True}, {"id": 3000, "has_3d": True}])
-        config = molecule_table_config(batch_columns(MoleculeRecord), page_size=20, default_filters=[
+        config = molecule_table_config(batch_columns(), page_size=20, default_filters=[
             FilterSpec("excluded", FilterOperator.EQ, False), FilterSpec("has_3d", FilterOperator.EQ, 1),
         ])
         builder = _CatalogQuery(db, config)
@@ -325,7 +323,6 @@ def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, m
     from ms_flow.strata import IdSet
 
     from amdockvs.core.constants import TABLE_MOLECULES
-    from amdockvs.models import MoleculeRecord
     from amdockvs.molecules import scope_ids
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.project.strata_query import StrataScope
@@ -349,7 +346,7 @@ def test_type_filter_and_a_bitset_clause_keep_the_catalog_off_duckdb(tmp_path, m
         relations = {"a": IdSet.from_ids([5, 6, 7, 2000]), "b": IdSet.from_ids([6, 7, 2000, 2001])}
         monkeypatch.setattr(scope_ids, "relation_ids", lambda _db, spec: relations[spec])
 
-        builder = _CatalogQuery(db, molecule_table_config(batch_columns(MoleculeRecord), page_size=20))
+        builder = _CatalogQuery(db, molecule_table_config(batch_columns(), page_size=20))
         builder.set_filters([
             FilterSpec("is_ligand", FilterOperator.EQ, True),
             FilterSpec("excluded", FilterOperator.EQ, False),
@@ -402,7 +399,6 @@ def test_a_column_scan_gives_the_rows_it_found_before_it_ends(tmp_path):
     from ms_components.ms_table import FilterOperator, FilterSpec
     from ms_flow.core.database import ProjectStore
 
-    from amdockvs.models import MoleculeRecord
     from amdockvs.project.molecule_pages import MoleculePageIndex
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.ui.catalog.common import batch_columns
@@ -414,7 +410,7 @@ def test_a_column_scan_gives_the_rows_it_found_before_it_ends(tmp_path):
         store = StrataMoleculeStore(db)
         for start in range(0, 4096, 1024):
             store.append_records([{"name": f"mol-{i}"} for i in range(start, start + 1024)])
-        config = molecule_table_config(batch_columns(MoleculeRecord), page_size=20, default_filters=[
+        config = molecule_table_config(batch_columns(), page_size=20, default_filters=[
             FilterSpec("excluded", FilterOperator.EQ, False), FilterSpec("name", FilterOperator.EQ, "mol-3000"),
         ])
         builder = _CatalogQuery(db, config)

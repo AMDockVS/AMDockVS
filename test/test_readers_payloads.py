@@ -36,7 +36,7 @@ def _project(tmp_path):
 
 
 def test_diversity_scope_skips_molecules_without_a_structure_and_fingerprints_the_current_one(tmp_path):
-    from amdockvs.chemistry.fingerprints import morgan_fingerprint
+    from amdockvs.chemistry.fingerprints import morgan_fingerprint, unpack_fingerprints
     from amdockvs.diversity.jobs import (
         SelectionClusterJobParams,
         fingerprints_for_rows,
@@ -48,9 +48,9 @@ def test_diversity_scope_skips_molecules_without_a_structure_and_fingerprints_th
     assert [row["id"] for row in rows] == [1, 2]  # a row with no payload may hold its record inline
 
     [(molecule_id, fp)] = fingerprints_for_rows(store, rows, radius=2, nbits=1024)  # id 2 has neither
-    assert molecule_id == 1 and len(fp) == 1024
-    propane = morgan_fingerprint(Chem.MolFromSmiles("CCC"), radius=2, n_bits=1024).ToBitString().encode()
-    assert fp == propane  # the current structure, not the imported ethanol
+    assert molecule_id == 1 and len(fp) == 128
+    propane = morgan_fingerprint(Chem.MolFromSmiles("CCC"), radius=2, n_bits=1024).ToBitString()
+    assert "".join(map(str, unpack_fingerprints([fp], 1024)[0])) == propane
     store.dispose()
 
 
@@ -63,7 +63,7 @@ def test_qsar_readers_parse_the_payload_bytes(tmp_path):
     runtime = SimpleNamespace(workspace=SimpleNamespace(project_db=store), _require_active_project=lambda: None)
     api = QSARAPI(runtime)
     record = StrataMoleculeStore(store).get(1)
-    mol = api._ligand_mol(None, record)
+    mol = api._ligand_mol(record)
     inchikey_to_id, smiles_to_id = ActivitiesMixin._structural_ligand_index(api)
     assert scaffold_groups([mol]) == [""]  # propane has no ring: parsed, scaffold empty
     assert mol.GetNumHeavyAtoms() == 3  # the current structure (propane), not the imported ethanol

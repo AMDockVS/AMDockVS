@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
-from sqlalchemy import update as sql_update
-from sqlmodel import select
 
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.models import ClusteringRun
@@ -34,6 +32,7 @@ from amdockvs.diversity.clustering import (
     pick_representatives,
 )
 from amdockvs.diversity import snapshots
+from amdockvs.chemistry.fingerprints import unpack_fingerprints
 from amdockvs.diversity.jobs import (
     SelectionClusterJobParams,
     fingerprints_for_rows,
@@ -253,7 +252,7 @@ class DiversityAPI:
         overlay in one comparable space; otherwise fits a new basis and returns it. Heavy (DB read +
         PCA); call off the GUI thread. ``with_activity`` restricts the scope to ligands measured
         for that endpoint, as in ``cluster_job``. Cheap re-clustering then uses ``cluster_loaded``."""
-        from amdockvs.diversity.clustering import fit_project_2d, fp_matrix_from_bitstrings, project_2d_onto
+        from amdockvs.diversity.clustering import fit_project_2d, project_2d_onto
 
         self.runtime._require_active_project()
         params = SelectionClusterJobParams(
@@ -275,8 +274,7 @@ class DiversityAPI:
         sampled = eligible > int(sample_limit)
         pairs = fingerprints_for_rows(project_db, list(rows), radius=fp_radius, nbits=fp_nbits)
         ordered_ids = [key for key, _ in pairs]
-        bitstrings = [fp for _, fp in pairs]
-        x_matrix = fp_matrix_from_bitstrings(bitstrings)
+        x_matrix = unpack_fingerprints((fp for _, fp in pairs), fp_nbits)
         if basis is None:
             projection, evr, basis = fit_project_2d(x_matrix)
         else:
@@ -390,8 +388,7 @@ class DiversityAPI:
 
         from amdockvs.diversity.clustering import (
             fit_project_2d,
-            fp_matrix_from_bitstrings,
-            project_2d_onto,
+                    project_2d_onto,
         )
 
         self.runtime._require_active_project()
@@ -414,8 +411,7 @@ class DiversityAPI:
         total = len(rows)
         pairs = fingerprints_for_rows(project_db, list(rows), radius=fp_radius, nbits=fp_nbits)
         ordered_ids = [key for key, _ in pairs]
-        bitstrings = [fp for _, fp in pairs]
-        x_matrix = fp_matrix_from_bitstrings(bitstrings)
+        x_matrix = unpack_fingerprints((fp for _, fp in pairs), fp_nbits)
         universe = UniverseMatrix(
             molecule_ids=ordered_ids, x_matrix=x_matrix, projection=[],
             projection_variance=[0.0, 0.0], total_in_scope=total, sampled=False,
@@ -465,9 +461,7 @@ class DiversityAPI:
             n_molecules=n_molecules, n_clusters=n_clusters, n_reps=n_reps,
             snapshot_path="", evr=evr,
         )
-        with self.runtime.workspace.project_db.get_session() as session:
-            session.add(row)
-            session.commit()
+        self.runtime.workspace.project_db.insert(row, refresh=False)
         return cluster_run_id
 
     def _run_id_in_use(self, cluster_run_id: str) -> bool:
@@ -475,24 +469,14 @@ class DiversityAPI:
         run_id = str(cluster_run_id)
         if snapshots.exists(self.runtime.workspace.project_db, run_id):
             return True
-        with self.runtime.workspace.project_db.get_session() as session:
-            return (
-                session.exec(
-                    select(ClusteringRun.id).where(ClusteringRun.run_id == run_id).limit(1)
-                ).first()
-                is not None
-            )
+        return self.runtime.workspace.project_db.first(ClusteringRun, filters={"run_id": run_id}) is not None
 
     # --- reading persisted runs ----------------------------------------------
     def list_runs(self) -> list[dict[str, Any]]:
         """Persisted clustering runs, newest first: run id, method, cluster/centroid counts."""
         self.runtime._require_active_project()
         db = self.runtime.workspace.project_db
-        with db.get_session() as session:
-            saved_meta = {
-                str(r.run_id): r
-                for r in session.exec(select(ClusteringRun).order_by(ClusteringRun.id)).all()
-            }
+        saved_meta = {str(row.run_id): row for row in db.select(ClusteringRun, order=("id",))}
         run_ids = snapshots.list_run_ids(db)
         for rid in saved_meta:
             if rid not in run_ids:
@@ -574,9 +558,7 @@ class DiversityAPI:
         flags[picks] = True
         frame["is_centroid"] = flags
         snapshots.write(db, run_id, frame)
-        with db.get_session() as session:
-            session.exec(sql_update(ClusteringRun).where(ClusteringRun.run_id == run_id).values(n_reps=len(picks)))
-            session.commit()
+        db.update_where(ClusteringRun, filters={"run_id": run_id}, values={"n_reps": len(picks)})
         return {"n_molecules": len(frame), "n_clusters": int(len(np.unique(labels))), "n_reps": len(picks)}
 
     def centroid_ids(self, cluster_run_id: str) -> list[int]:
@@ -600,8 +582,7 @@ class DiversityAPI:
         Returns how many were marked."""
         self.runtime._require_active_project()
         project_db = self.runtime.workspace.project_db
-        with project_db.get_session() as session:
-            run = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(cluster_run_id))).first()
+        run = project_db.first(ClusteringRun, filters={"run_id": str(cluster_run_id)})
         detail = f"{run.method}, t={run.threshold}" if run is not None else str(cluster_run_id)[:8]
         reason = f"diversity: non-representative ({detail})"
         non_reps = [r["molecule_id"] for r in self.get_run(cluster_run_id) if not r["is_centroid"]]
@@ -682,16 +663,13 @@ class DiversityAPI:
             n_reps=int(n_reps if n_reps is not None else (frame["is_centroid"].sum() if len(frame) else 0)),
             evr=list(evr or [0.0, 0.0]),
         )
-        with self.runtime.workspace.project_db.get_session() as session:
-            session.add(row)
-            session.commit()
+        self.runtime.workspace.project_db.insert(row, refresh=False)
         return run_id
 
     def list_clustering_results(self) -> list[dict[str, Any]]:
         """Saved runs, newest first — for the results table."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(select(ClusteringRun).order_by(ClusteringRun.id.desc())).all()
+        rows = self.runtime.workspace.project_db.select(ClusteringRun, order=("-id",))
         return [
             {"run_id": r.run_id, "created_at": r.created_at, "method": r.method, "threshold": r.threshold,
              "scope_label": r.scope_label, "n_molecules": r.n_molecules, "n_clusters": r.n_clusters,
@@ -705,8 +683,7 @@ class DiversityAPI:
         import pandas as pd
 
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            row = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(run_id))).first()
+        row = self.runtime.workspace.project_db.first(ClusteringRun, filters={"run_id": str(run_id)})
         if row is None:
             raise ValueError(f"Unknown clustering run: {run_id}")
         frame = snapshots.read(self.runtime.workspace.project_db, run_id)
@@ -726,13 +703,13 @@ class DiversityAPI:
 
     def delete_clustering_result(self, run_id: str) -> None:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            row = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(run_id))).first()
+        db = self.runtime.workspace.project_db
+        with db.publish():
+            row = db.first(ClusteringRun, filters={"run_id": str(run_id)})
             if row is None:
                 return
             snapshot = row.snapshot_path
-            session.delete(row)
-            session.commit()
+            db.delete(ClusteringRun, filters={"id": row.id})
         snapshots.remove(self.runtime.workspace.project_db, run_id)
         if snapshot:
             Path(snapshot).unlink(missing_ok=True)
