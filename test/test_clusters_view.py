@@ -4,16 +4,18 @@ What is worth a test is the contract the redesign rests on: the tool's scope is 
 Ligands table, a run changes nothing by itself, and its ligands become the shared selection (or
 get excluded) only when asked.
 """
+import gc
 import sys
 import time
 from pathlib import Path
 from unittest import mock
+from weakref import ref
 
 import pytest
 
 pytest.importorskip("PySide6")
 pytest.importorskip("rdkit")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication
 from sqlmodel import select
 
@@ -259,6 +261,17 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
             if m.excluded
         )
         assert excluded == [ids[1], ids[3]]
+
+        view_ref, members_ref = ref(view), ref(view.members)
+        del view
+        window.central_widget.close_view(CLUSTERS_VIEW_ID)
+
+        def released():
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            gc.collect()
+            return view_ref() is None and members_ref() is None
+
+        _wait(app, released)
     finally:
         if window is not None:
             window.close()

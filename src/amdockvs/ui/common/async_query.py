@@ -157,6 +157,8 @@ class _Task(QRunnable):
         except Exception as exc:  # surfaced to on_error on the GUI thread
             self._signals.error.emit(exc)
             return
+        finally:
+            self._fn = None
         self._signals.done.emit(result)
 
 
@@ -190,21 +192,23 @@ def run_async(
         overlay = _ensure_spinner(busy) if compact else _ensure_overlay(busy)
         overlay.start() if compact else overlay.start(busy_text)
 
-    def _finish() -> bool:
-        """Clean up and say whether the result still has somewhere to go."""
+    def _finish(callback, value) -> None:
+        nonlocal owner, overlay, on_result, on_error
         _ACTIVE_TASKS.pop(task, None)
         if overlay is not None and isValid(overlay):
             overlay.stop()
+        deliver = owner is None or isValid(owner)
+        # Qt can keep the signal wrapper around after delivery. The callbacks can own a view.
+        owner = overlay = on_result = on_error = None
         signals.deleteLater()
-        return owner is None or isValid(owner)
+        if deliver and callback is not None:
+            callback(value)
 
     def _done(result: Any) -> None:
-        if _finish():
-            on_result(result)
+        _finish(on_result, result)
 
     def _err(exc: Any) -> None:
-        if _finish() and on_error is not None:
-            on_error(exc)
+        _finish(on_error, exc)
 
     signals.done.connect(_done)
     signals.error.connect(_err)
