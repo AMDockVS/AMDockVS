@@ -9,12 +9,14 @@ DENIED = re.compile(
     r"pq\.write_table|ParquetWriter|\.to_parquet\(|write_to_dataset|write_feather"
     r"|pyarrow\.ipc|ipc\.new_(file|stream)|RecordBatch(File|Stream)Writer"
     r"|\bShardWriter\b|\b(add_file|update_file|finish_file)\("
+    r"|\b(exec_driver_sql|get_session|savez|open_memmap)\("
+    r"|\bsqlite3\.connect\("
+    r"|^\s*(?:from|import) ms_flow\.core\.(?:data|database)\b"
 )
 
 # Files allowed to match, and why. Each one is argued here; a new match fails the test.
 NOT_STORAGE = {
-    "chemistry/nvmolkit.py": "Arrow IPC over the stdin pipe of the nvMolKit process, in memory, never on disk.",
-    "chemistry/tools/nvmolkit_runner.py": "the other end of that pipe: reads stdin, answers on stdout.",
+    "chemistry/tools/nvmolkit_runner.py": "isolated nvMolKit process: reads Arrow from stdin and answers on stdout.",
 }
 
 

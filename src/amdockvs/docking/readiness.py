@@ -130,25 +130,39 @@ class DockingReadinessService:
         receptor_ids: Iterable[int],
         protocols: Iterable[DockingProtocol],
         skip_existing: bool,
+        ligand_scope: MoleculeScope | None = None,
+        program: str | None = None,
     ) -> PairReadiness:
         receptors = tuple(sorted({int(value) for value in receptor_ids if int(value) > 0}))
         selected_protocols = tuple(protocols)
-        total = max(0, int(ligand_count)) * len(receptors) * max(1, len(selected_protocols))
-        each = max(0, int(ligand_count)) * len(receptors)
+        count = max(0, int(ligand_count))
+        total = count * len(receptors) if not selected_protocols else 0
+        if program:
+            primary = get_docking_program(program)
+            ready_counts = {(primary.requires_ligand_preparation, primary.preparation_engine): count}
+        else:
+            ready_counts = {}
         already, by_program = 0, []
         for protocol in selected_protocols:
+            spec = get_docking_program(protocol.program)
+            key = spec.requires_ligand_preparation, spec.preparation_engine
+            if ligand_scope is not None and key not in ready_counts:
+                ready_counts[key] = (self.preparation(ligand_scope, role_type="ligand", engine=str(key[1])).ready
+                                     if key[0] else self.runtime.molecules.count(ligand_scope))
+            each = ready_counts.get(key, count) * len(receptors)
+            total += each
             docked = 0
-            if receptors and total:
-                engine = str(get_docking_program(protocol.program).docking_engine)
+            if each:
                 # Under the hash the run will skip with: an older project's, for an unchanged
                 # configuration (`check_protocol`), not the one the editor computes.
                 stored = self.runtime.docking.stored_protocol_hash(
                     program=protocol.program, protocol_hash=protocol.hash) if protocol.hash else ""
                 docked = min(each, self.runtime.docking.count_docked_pairs(
-                    engine=engine,
+                    engine=str(spec.docking_engine),
                     receptor_ids=list(receptors),
                     protocol_hash=stored or None,
                     program=protocol.program,
+                    **({"ligand_scope": ligand_scope} if ligand_scope is not None else {}),
                 ))
             already += docked
             by_program.append((protocol.program, each - docked if skip_existing else each))
@@ -198,6 +212,8 @@ class DockingReadinessService:
             receptor_ids=() if receptors.needs_selection else receptors.ready_ids,
             protocols=selected_protocols,
             skip_existing=skip_existing,
+            ligand_scope=None if ligands.needs_selection else ligand_scope,
+            program=program,
         )
         return DockingReadiness(
             mode="docking",
@@ -220,7 +236,7 @@ class DockingReadinessService:
         picked_ligands = {int(value) for value in ligand_ids}
         picked_receptors = {int(value) for value in receptor_ids}
         complexes = tuple(
-            row for row in self.runtime.complexes.list(purpose="redocking,reference")
+            row for row in self.runtime.complexes.stream(purpose="redocking,reference")
             if (not picked_ligands or int(getattr(row, "ligand_molecule_id", 0) or 0) in picked_ligands)
             and (not picked_receptors or int(getattr(row, "receptor_molecule_id", 0) or 0) in picked_receptors)
         )

@@ -174,39 +174,41 @@ class RunPanel:
         return panel
 
     def _refresh_requirement_preview(self) -> None:
-        # Debounced entry point — just (re)dispatches the off-thread aggregate.
+        if not self.isVisible():
+            return
         self._dispatch_refresh()
+        self._check_requirements()
 
     def _dispatch_refresh(self, *, force: bool = False) -> None:
         # Single-flight: coalesce while a worker is running so the threadpool never floods.
-        if self._refresh_inflight:
-            self._refresh_pending = True
-            self._refresh_pending_force = self._refresh_pending_force or force
+        if not self.isVisible():
             return
         # Capture ALL widget state here (GUI thread), then do every DB read in a worker so
         # entering the step / changing selection never blocks the UI on large molecule sets.
         step = self.stepper.current_index
         inputs = {
+            **self._scope_inputs(),
             "step": step,
             "program": self._program(),
-            "run_kind": self._run_kind(),
-            "receptor_type": self._receptor_type(),
-            "ligand_type": self._ligand_type(),
-            "sel_lig": self._selected_ligand_ids,
-            "sel_rec": self._selected_receptor_ids,
             "focused": self._focused_receptor_id,
             "prep_engines": self._selected_prep_engines(),
             "force_prep": bool(getattr(self, "force_prepare_ligands", None) and self.force_prepare_ligands.isChecked()),
             "programs_chosen": bool(self._selected_protocols()),
+            "prep_clause": self._prep_clause_request({1: "ligand", 2: "receptor"}.get(step, "")),
         }
-        sig = (
-            step, inputs["program"], inputs["run_kind"], inputs["receptor_type"], inputs["ligand_type"],
-            tuple(inputs["sel_lig"]), tuple(inputs["sel_rec"]),
-            inputs["focused"], inputs["programs_chosen"], tuple(inputs["prep_engines"]), inputs["force_prep"],
-        )
+        sig = inputs
+        if force:
+            self._last_refresh_sig = None
+        if self._refresh_inflight:
+            # A timer or table refresh can ask for the same scope while a fresh read is running.
+            # Keep that read's result unless the inputs changed or the project was updated.
+            if force or sig != self._refresh_inputs:
+                self._refresh_pending = True
+            return
         if not force and sig == self._last_refresh_sig:
             return
         self._refresh_inflight = True
+        self._refresh_inputs = sig
         self._refresh_token += 1
         token = self._refresh_token
         # The scope value is what visibly lags on huge libraries — a small inline spinner on it
@@ -223,28 +225,29 @@ class RunPanel:
 
     def _on_refresh_done(self, data: dict | None, token: int, sig) -> None:
         self._refresh_inflight = False
-        if data is not None:
+        if data is not None and not self._refresh_pending and self.isVisible():
             self._last_refresh_sig = sig
             self._apply_refresh(data, token)
         if self._refresh_pending:
             self._refresh_pending = False
-            force, self._refresh_pending_force = self._refresh_pending_force, False
-            self._dispatch_refresh(force=force)
+            self._dispatch_refresh()
 
     def _compute_refresh(self, inp: dict) -> dict:
         # Worker thread: only DB reads + pure helpers, never widget access. The Ligands and
-        # Receptors check marks follow the data, not the last visit to their step, so both are
-        # computed whatever step is on screen: SQL COUNTs, and receptor sets are small. The
-        # full requirement check (pairs, docked counts) stays on Preview & Run.
+        # Update the Ligands and Receptors badges from the current scopes on every step.
+        # Preview & Run also checks the docking pairs and the prior results.
         data: dict = {"step": inp["step"], "programs_chosen": inp["programs_chosen"]}
         self._fill_ligand_data(inp, data)
-        self._fill_receptor_data(inp, data)
-        data["preview"] = self._compute_receptor_preview(inp, self._resolve_receptor_ids(inp["sel_rec"]))
+        receptor_scope = self._run_receptor_scope(inp)
+        self._fill_receptor_data(inp, data, receptor_scope)
+        data["preview"] = self._compute_receptor_preview(inp, receptor_scope)
+        if request := inp.get("prep_clause"):
+            data["prep_clause"] = request, self._read_prep_clause(request)
         return data
 
     def _fill_ligand_data(self, inp: dict, data: dict) -> None:
         lig_scope = self._resolve_ligand_scope(
-            inp["sel_lig"], run_kind=inp.get("run_kind", "docking")
+            inp["sel_lig"], run_kind=inp.get("run_kind", "docking"), molecule_kind=inp["ligand_type"],
         )
         # One summary per family of the selected programs (K is today 1).
         summaries = {
@@ -263,44 +266,29 @@ class RunPanel:
         # need no preparation take the ligands as they are.
         data["ligands_prepared"] = min(by_engine.values()) if by_engine else data["ligands_total"]
 
-    def _fill_receptor_data(self, inp: dict, data: dict) -> None:
-        # receptors_total is used only as a presence/gate signal + scope label; prep/grid
-        # readiness comes from the check_receptors preview, so no extra prepared-count query here.
-        data["receptors_total"] = self.runtime.molecules.count(self._receptor_scope())
-        rec_label_scope = self._resolve_receptor_scope(inp["sel_rec"])
-        data["rec_scope_total"] = self.runtime.molecules.count(rec_label_scope)
+    def _fill_receptor_data(self, inp: dict, data: dict, scope) -> None:
         program = get_docking_program(inp["program"])
         if program.requires_receptor_preparation:
             prep_engine = str(program.preparation_engine)
-            data["rec_scope_prepared"] = self.runtime.molecules.count(
-                self.runtime.molecules.filter(
-                    rec_label_scope, filters={"prepared": True, "prepared_engine_key": prep_engine}
-                )
-            )
-            data["rec_scope_failed"] = self._count_failed_preparations(
-                rec_label_scope, role_type="receptor", engine=prep_engine
-            )
-            data["rec_prepared_by_engine"] = {prep_engine: data["rec_scope_prepared"]}
+            summary = self.runtime.docking.preparation_summary(scope, role_type="receptor", engine=prep_engine)
+            data.update(rec_scope_total=summary["total"], rec_scope_prepared=summary["ready"],
+                        rec_scope_failed=summary["failed"], rec_prepared_by_engine={prep_engine: summary["ready"]})
         else:
-            data["rec_scope_prepared"] = data["rec_scope_total"]
-            data["rec_scope_failed"] = 0
-            data["rec_prepared_by_engine"] = {}
+            total = self.runtime.molecules.count(scope)
+            data.update(rec_scope_total=total, rec_scope_prepared=total,
+                        rec_scope_failed=0, rec_prepared_by_engine={})
 
-    def _compute_receptor_preview(self, inp: dict, receptor_ids: list[int]) -> dict:
-        if not receptor_ids:
-            focused = int(inp.get("focused") or 0)
-            return {
-                "kind": "no_receptors",
-                "flex_reason": self._flex_block_reason(inp, [focused]) if focused else _FLEX_NEEDS_RECEPTOR,
-            }
+    def _compute_receptor_preview(self, inp: dict, scope) -> dict:
         try:
-            status = self.runtime.docking.check_receptors(
-                program=inp["program"],
-                receptor_set=self._resolve_receptor_scope(receptor_ids),
-            )
+            status = self.runtime.docking.check_receptors(program=inp["program"], receptor_set=scope)
         except Exception as exc:
             return {"kind": "error", "message": str(exc),
                     "flex_reason": f"The receptor status could not be read: {exc}"}
+        receptor_ids = status.get("receptor_ids") or []
+        if not receptor_ids:
+            focused = int(inp.get("focused") or 0)
+            return {"kind": "no_receptors", "flex_reason": (
+                self._flex_block_reason(inp, [focused]) if focused else _FLEX_NEEDS_RECEPTOR)}
         counts = dict(status.get("counts") or {})
         rec_ready = int(counts.get("receptors_ready") or 0)
         rec_total = int(counts.get("receptors_total") or 0)
@@ -320,7 +308,7 @@ class RunPanel:
         size — is displayed by the PyMOL Grid Box panel, so only the verdict is needed here.
         """
         focused_id = inp["focused"] if inp["focused"] in receptor_ids else receptor_ids[0]
-        if not self._rows_for_ids_scoped(self._receptor_scope(), [focused_id]):
+        if not self._rows_for_ids_scoped(self._receptor_scope(inp["receptor_type"]), [focused_id]):
             return _FLEX_NEEDS_RECEPTOR
         program = get_docking_program(inp["program"])
         if not program.requires_binding_site:
@@ -338,6 +326,12 @@ class RunPanel:
         # current step computed are present, so apply defensively.
         if token != self._refresh_token:
             return
+        if clause := data.get("prep_clause"):
+            self._prep_clause = clause
+            if self.stepper.current_index == 1:
+                self._sync_ligand_table_filter()
+            elif self.stepper.current_index == 2 and (widget := self._catalog_receptor_widget()) is not None:
+                self._push_receptor_scope(widget)
         self.step_programs.set_done(bool(data.get("programs_chosen")))
         self._sync_programs_summary()
         self.prepare_ligands_button.setEnabled(True)
@@ -354,7 +348,7 @@ class RunPanel:
                 data.get("ligands_prepared_by_engine") or {}, int(data["ligands_total"])
             )
             self.step_ligands.set_done(done)
-        if "receptors_total" not in data:
+        if "rec_scope_total" not in data:
             return
         receptor_failed = int(data.get("rec_scope_failed") or 0)
         failed_text = f" · {receptor_failed} failed" if receptor_failed else ""
@@ -422,12 +416,8 @@ class RunPanel:
         # Capture the run scope (not the per-step mode) so the check matches the run and never
         # collapses to an empty "selected" scope after preparation cleared the table selection.
         return {
+            **self._scope_inputs(),
             "program": self._program(),
-            "run_kind": self._run_kind(),
-            "receptor_type": self._receptor_type(),
-            "ligand_type": self._ligand_type(),
-            "sel_lig": self._selected_ligand_ids,
-            "sel_rec": self._selected_receptor_ids,
             # For the pair count: one docking per (ligand, receptor, protocol).
             "protocols": [(str(p.get("program") or ""), str(p.get("hash") or "")) for p in self._selected_protocols()],
             "skip_existing": bool(self.skip_existing_check.isChecked()),
@@ -439,10 +429,14 @@ class RunPanel:
         }
 
     def _compute_redocking_requirement_counts(self, inp: dict) -> dict:
+        ligand_ids = self._redocking_ligand_ids(inp)
+        receptor_ids = ()
+        if not inp["sel_lig"] and inp["sel_rec"]:
+            receptor_ids = list(self.runtime.molecules.stream_ids(self._run_receptor_scope(inp))) or [0]
         return self.readiness_service.evaluate_redocking(
             program=inp["program"],
-            ligand_ids=inp.get("sel_lig") or (),
-            receptor_ids=inp.get("sel_rec") or (),
+            ligand_ids=ligand_ids,
+            receptor_ids=receptor_ids,
             ligand_type=inp.get("ligand_type") or MoleculeType.SMALL_MOLECULE,
             receptor_type=inp.get("receptor_type") or MoleculeType.PROTEIN,
         ).as_mapping()
@@ -450,8 +444,9 @@ class RunPanel:
     def _compute_requirement_counts(self, inp: dict) -> dict:
         if inp.get("run_kind") == "redocking":
             return self._compute_redocking_requirement_counts(inp)
-        ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp.get("run_kind", "docking"))
-        receptor_scope = self._resolve_receptor_scope(inp["sel_rec"])
+        ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp["run_kind"],
+                                                  molecule_kind=inp["ligand_type"])
+        receptor_scope = self._run_receptor_scope(inp)
         protocols = tuple(
             DockingProtocol(program=str(program), label=str(program), hash=str(hash_value))
             for program, hash_value in (inp.get("protocols") or ())
@@ -475,18 +470,21 @@ class RunPanel:
             names.append((int(receptor_id), "" if receptor is None else str(receptor.name)))
         return names
 
-    def _check_requirements(self) -> None:
+    def _check_requirements(self, *, force: bool = False) -> None:
         # Automatic + off-thread. Triggered on entering the step, whenever a run-scope combo
         # changes, and by the live poll. No busy overlay: the status line below says "Checking…",
         # and the counts on screen stay valid while the new ones are computed.
         if self.stepper.current_index != 3:
             return
         self._sync_prep_note()  # the live poll ticks while jobs run: the note climbs with it
-        if self._check_inflight:
-            return  # single-flight: on a big set one count can outlast the poll interval
-        self._check_inflight = True
-        self.check_status_label.setText("Checking…")
         inputs = self._requirement_inputs()
+        if self._check_inflight:
+            if force or inputs != self._checking_inputs:
+                self._check_pending = True
+            return
+        self._check_inflight = True
+        self._checking_inputs = inputs
+        self.check_status_label.setText("Checking…")
         run_async(
             # The selection rides with the counts, so the status line reads only its result.
             lambda: {**self._compute_requirement_counts(inputs), "no_program": not inputs["protocols"]},
@@ -497,6 +495,12 @@ class RunPanel:
 
     def _apply_check(self, result: dict) -> None:
         self._check_inflight = False
+        if getattr(self, "_check_pending", False):
+            self._check_pending = False
+            self._check_requirements()
+            return
+        if getattr(self, "stepper", None) is not None and self.stepper.current_index != 3:
+            return
         if "error" in result:  # only a genuine exception blanks everything
             for counter in (self.req_ligands_count, self.req_receptors_count):
                 counter.setText("—")
@@ -579,9 +583,7 @@ class RunPanel:
             )
 
     def _run_docking(self) -> None:
-        # Off the GUI thread: the readiness counts (over the whole ligand set) and docking.run
-        # (materializes pairs + writes complexes) are heavy and were freezing the UI. Capture all
-        # widget state here, then check for a duplicate job, then submit — each step off-thread.
+        # Capture widget state here. Readiness, duplicate checks and submission run off-thread.
         inp, params = self._docking_params()
         if not params["protocols"]:
             self._warn("Run Docking", NO_PROGRAM_SELECTED)
@@ -599,7 +601,6 @@ class RunPanel:
         try:
             programs = [protocol["program"] for protocol in params["protocols"]]
             needs_box = self._needs_search_box(programs)
-            receptor_scope = self._resolve_receptor_scope(inp["sel_rec"]) if needs_box else None
         except Exception as exc:
             self._error("Run Docking", exc)
             return
@@ -616,7 +617,7 @@ class RunPanel:
             self.run_button.setEnabled(True)
             self._error("Run Docking", exc)
 
-        run_async(lambda: self._receptor_gaps(receptor_scope, needs_3d=False, needs_box=True),
+        run_async(lambda: self._receptor_gaps(self._run_receptor_scope(inp), needs_3d=False, needs_box=True),
                   checked, on_error=failed, owner=self)
 
     def _run_docking_checked(self, inp: dict, params: dict, gaps: dict) -> None:
@@ -717,7 +718,6 @@ class RunPanel:
         protocols = self._selected_protocols()
         params = {
             "run_kind": inp["run_kind"],
-            "sel_lig": inp["sel_lig"],
             "protocols": protocols,
             "hit_threshold": float(self.hit_threshold.value()),
             "hit_cap": int(self.hit_cap.value()),
@@ -799,13 +799,13 @@ class RunPanel:
             # "selected" vs "all" is now just "is the table scoped?" — docking_signature only
             # keeps the ids in the selected case.
             ligand_mode="selected" if inp.get("sel_lig") else "all",
-            ligand_ids=tuple(sorted(int(value) for value in (inp.get("sel_lig") or ()))),
+            ligand_ids=(),
             receptor_mode="selected" if inp.get("sel_rec") else "all",
-            receptor_ids=tuple(sorted(int(value) for value in (inp.get("sel_rec") or ()))),
+            receptor_ids=(),
         )
         return (
             f"{docking_signature(request, identity)}:offtarget="
-            f"{params.get('offtarget_reference_id') or 'none'}"
+            f"{params.get('offtarget_reference_id') or 'none'}:{inp.get('sel_lig')!r}:{inp.get('sel_rec')!r}"
         )
 
     def _check_docking_conflict(self, signature: str, programs: list[str]) -> tuple[str, str]:
@@ -825,9 +825,7 @@ class RunPanel:
             if answer != QMessageBox.StandardButton.Yes:
                 self.run_button.setEnabled(True)
                 return
-        # Submit materializes every receptor×ligand pair before the job exists, so on a large set
-        # this takes seconds. Feedback is the status line + the disabled Run button, not an
-        # overlay over counts that stay valid the whole time.
+        # Keep the status visible while readiness checks and submission run off-thread.
         self.check_status_label.setText("Submitting docking job…")
         self.docking_submission_started.emit()
         run_async(
@@ -910,8 +908,9 @@ class RunPanel:
                 if not ready_receptor_ids:
                     missing.append("prepared receptors (with a grid)")
                 return {"warning": f"No {' or '.join(missing)} in scope - nothing to dock."}
-            ligand_scope = self._resolve_ligand_scope(params["sel_lig"], run_kind=params.get("run_kind", "docking"))
-            receptor_scope = self._resolve_receptor_scope(list(ready_receptor_ids))
+            ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp["run_kind"],
+                                                      molecule_kind=inp["ligand_type"])
+            receptor_scope = self._resolve_receptor_scope(ready_receptor_ids, molecule_kind=inp["receptor_type"])
         reference_id = params.get("offtarget_reference_id") if params.get("run_kind") != "redocking" else None
         if reference_id is not None and int(reference_id) not in ready_receptor_ids:
             return {"warning": "The selected off-target reference receptor is no longer ready."}

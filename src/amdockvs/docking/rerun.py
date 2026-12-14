@@ -1,7 +1,6 @@
 """One current screening configuration per program; redocking keeps its comparisons."""
 from __future__ import annotations
 
-from sqlmodel import select
 
 from amdockvs.docking.protocols import DockingProtocolMetadata
 from amdockvs.docking.results.repository import _decode_metadata
@@ -33,13 +32,7 @@ def resolved_protocol(program, config: dict, metadata: dict | None) -> dict:
 
 
 def _program_runs(project_db, program, *, with_results: bool = True) -> list[DockingRun]:
-    with project_db.get_session() as session:
-        runs = list(session.exec(
-            select(DockingRun).where(
-                DockingRun.engine == program.docking_engine,
-                DockingRun.run_kind == "screening",
-            )
-        ).all())
+    runs = project_db.select(DockingRun, filters={"engine": program.docking_engine, "run_kind": "screening"})
     runs = [run for run in runs if (_decode_metadata(run.protocol).get("program") or program.key) == program.key]
     if not with_results or not runs:
         return runs

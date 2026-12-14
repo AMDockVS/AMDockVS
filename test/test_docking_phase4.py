@@ -223,7 +223,7 @@ def test_redocking_readiness_counts_distinct_receptors_and_keeps_picked_pairs_wh
                                                  if not scope.get("prepared") or i in prepared])
 
     runtime = SimpleNamespace(molecules=_Molecules(),
-                              complexes=SimpleNamespace(list=lambda purpose: list(pairs)))
+                              complexes=SimpleNamespace(stream=lambda purpose: iter(pairs)))
     service = DockingReadinessService(runtime)
     service.receptors = lambda scope, program: SimpleNamespace(
         ready_ids=tuple(i for i in scope["id__in"] if i in (20, 21)), failed=0)

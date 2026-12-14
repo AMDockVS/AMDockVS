@@ -7,15 +7,16 @@ stats, off-target grids, pivots. The write side lives in the jobs; this module o
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from ms_flow.query import QuerySpec
+from ms_flow.query import db_rows
+from ms_flow.strata import IdSet
 from ms_flow.table import Expr, all_of, coalesce, col, concat, if_else, lookup, sort_indices
-from sqlalchemy.dialects.sqlite import insert
-from sqlmodel import select
 
 from amdockvs.core.constants import (
     TABLE_CODES,
@@ -48,37 +49,33 @@ def docking_run_id(project_db, *, run_id: str, engine: str, run_kind: str, proto
     """The `docking_runs` row a job's results point to, created the first time it is asked for."""
     values = {"run_id": str(run_id or ""), "engine": str(engine).strip().lower(),
               "run_kind": str(run_kind or "screening"), "protocol_hash": str(protocol.get("hash") or "")}
-    with project_db.get_session() as session:
-        session.exec(insert(DockingRun).values(
-            **values, protocol=dict(protocol),
-            protocol_label=str(protocol.get("label") or protocol.get("program") or values["engine"]),
-        ).on_conflict_do_nothing())
-        found = session.exec(select(DockingRun.id).filter_by(**values)).one()
-        session.commit()
-        return int(found)
+    with project_db.publish():
+        project_db.insert_rows(DockingRun, [{
+            **values, "protocol": dict(protocol),
+            "protocol_label": str(protocol.get("label") or protocol.get("program") or values["engine"]),
+        }], ignore_conflicts=True)
+        return int(project_db.first(DockingRun, filters=values).id)
 
 
 def find_docking_run(project_db, *, run_id: str, engine: str, run_kind: str, protocol_hash: str) -> int | None:
     """The `docking_runs` row a job created, or None when it never got to create one."""
     values = {"run_id": str(run_id or ""), "engine": str(engine).strip().lower(),
               "run_kind": str(run_kind or "screening"), "protocol_hash": str(protocol_hash or "")}
-    with project_db.get_session() as session:
-        return session.exec(select(DockingRun.id).filter_by(**values)).first()
+    found = project_db.first(DockingRun, filters=values)
+    return found.id if found is not None else None
 
 
-def runs_where(*, run_id: str | None = None, engine: str | None = None,
-               run_kind: str | None = None, protocol_hash: str | None = None):
-    """The ids of the docking runs that match, as a subquery for `docking_run_id IN (...)`."""
-    statement = select(DockingRun.id)
+def _matching_runs(project_db, *, run_id=None, engine=None, run_kind=None, protocol_hash=None) -> list[int]:
+    filters = {}
     if run_id is not None:
-        statement = statement.where(DockingRun.run_id == str(run_id))
+        filters["run_id"] = str(run_id)
     if engine:
-        statement = statement.where(DockingRun.engine == str(engine).strip().lower())
+        filters["engine"] = str(engine).strip().lower()
     if run_kind:
-        statement = statement.where(DockingRun.run_kind == str(run_kind))
+        filters["run_kind"] = str(run_kind)
     if protocol_hash:
-        statement = statement.where(DockingRun.protocol_hash == str(protocol_hash))
-    return statement
+        filters["protocol_hash"] = str(protocol_hash)
+    return [int(row["id"]) for row in project_db.select_rows(DockingRun, fields=("id",), filters=filters)]
 
 
 # --- "already computed" guard ------------------------------------------------
@@ -94,13 +91,8 @@ def existing_result_pairs(
 ) -> set[tuple[int, int, str]]:
     """`(receptor, ligand, input_key)` of the results there are: the key says what each was
     docked against, for the caller to compare with what it would dock now."""
-    with project_db.get_session() as session:
-        run_ids = [
-            int(r)
-            for r in session.exec(
-                runs_where(engine=engine, run_kind=run_kind, protocol_hash=str(protocol_hash or "").strip())
-            ).all()
-        ]
+    run_ids = _matching_runs(project_db, engine=engine, run_kind=run_kind,
+                             protocol_hash=str(protocol_hash or "").strip())
     if not run_ids:
         return set()
     rows = DockingResultStore(project_db).list(docking_run_ids=run_ids)
@@ -139,13 +131,9 @@ def has_docking_results(project_db) -> bool:
     """Check for a result row or a completed screening fragment without counting the library."""
     if plan_count(project_db, TABLE_DOCKING_RESULTS):
         return True
-    with project_db.get_session() as session:
-        from ms_flow.core.database.project_models import CatalogFile
-
-        # A campaign's rows live in its keys' files, not in the table.
-        return session.exec(
-            select(CatalogFile.id).where(CatalogFile.role.like("table:dock-%")).limit(1)
-        ).first() is not None
+    # Campaign outputs can also be registered as fragments.
+    return bool(db_rows(project_db, "ms_containers", fields=("id",),
+                        filters={"role__startswith": "table:dock-"}, limit=1))
 
 
 def count_docking_results(project_db, *, run_id: str = "", score_lte: float | None = None) -> int:
@@ -174,8 +162,7 @@ def list_docking_result_rows(
     """Poses with a structure and a score, for the interaction and diagram jobs."""
     run_ids: list[int] | None = None
     if str(run_id).strip():
-        with project_db.get_session() as session:
-            run_ids = [int(r) for r in session.exec(runs_where(run_id=str(run_id).strip())).all()]
+        run_ids = _matching_runs(project_db, run_id=str(run_id).strip())
         if not run_ids:
             return []
     rows = DockingResultStore(project_db).list(
@@ -627,27 +614,49 @@ def count_docked_pairs(
     protocol_hash: str | None = None,
     run_kind: str | None = "screening",
     input_keys: Mapping[int, Iterable[str]] | None = None,
+    ligand_query: QuerySpec | None = None,
 ) -> int:
     """How many receptor-ligand pairs already have a result. A COUNT, not the pair set:
     the run's skip-existing guard materializes the pairs because it has to compare them
     one by one; a preview only needs the number. `input_keys` (receptor -> keys) counts only
     the results docked against those inputs, as the run's skip does."""
-    clauses = [_run("id").is_valid()]  # the docking runs that count
-    if str(engine or "").strip():
-        clauses.append(_run("engine") == code_id("engine", str(engine).strip().lower()))
-    if run_kind:
-        clauses.append(_run("run_kind") == code_id("run_kind", run_kind))
-    if protocol_hash:
-        clauses.append(_run("protocol_hash") == str(protocol_hash))
+    run_ids = _matching_runs(project_db, engine=engine, run_kind=run_kind, protocol_hash=protocol_hash)
+    if not run_ids or receptor_ids == [] or input_keys == {}:
+        return 0
+    clauses = [col("docking_run_id").isin(run_ids)]
     if receptor_ids is not None:
         # An explicit selection that resolves to nothing means "no receptors", not "all of them".
         clauses.append(col("receptor_molecule_id").isin([int(v) for v in receptor_ids if int(v) > 0]))
     if input_keys is not None:
         clauses.append(concat(col("receptor_molecule_id"), "\t", col("input_key")).isin(
             [f"{int(receptor)}\t{key}" for receptor, keys in input_keys.items() for key in keys]))
-    frame = plan_frame(project_db, TABLE_DOCKING_RESULTS, all_of(clauses),
-                       need=("receptor_molecule_id", "ligand_molecule_id"))[0]
-    return pc.count_distinct(_pair(frame)).as_py() if frame.num_rows else 0
+    if ligand_query is not None:
+        from amdockvs.molecules import scope_ids
+
+        if ligand_query.limit is None:
+            try:
+                ligands = scope_ids.spec_ids(project_db, ligand_query)
+            except scope_ids.Unsupported:
+                ligands = IdSet.from_ids(strata_ids(project_db, ligand_query))
+        else:
+            ligands = IdSet.from_ids(strata_ids(project_db, ligand_query))
+        if not ligands:
+            return 0
+        clauses.append(col("ligand_molecule_id").in_ids(ligands))
+    seen = defaultdict(IdSet)
+    columns = ("receptor_molecule_id", "ligand_molecule_id")
+    for batch in DockingResultStore(project_db).rows.scan(columns, where=all_of(clauses)):
+        if not batch.num_rows:
+            continue
+        receptors = batch[columns[0]].to_numpy()
+        ligands = batch[columns[1]].to_numpy()
+        order = np.argsort(receptors)
+        sorted_receptors = receptors[order]
+        boundaries = np.flatnonzero(sorted_receptors[1:] != sorted_receptors[:-1]) + 1
+        for positions in np.split(order, boundaries):
+            receptor = int(receptors[positions[0]])
+            seen[receptor] |= IdSet.from_ids(ligands[positions])
+    return sum(map(len, seen.values()))
 
 
 def list_receptor_result_summaries(project_db) -> list[ReceptorDockingSummary]:
@@ -689,7 +698,6 @@ __all__ = [
     "count_docked_pairs",
     "docking_run_id",
     "find_docking_run",
-    "runs_where",
     "supersede_results",
     "docked_ligands_spec",
     "existing_result_pairs",

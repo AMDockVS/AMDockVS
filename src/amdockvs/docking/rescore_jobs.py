@@ -55,11 +55,10 @@ def _boxes(project_db, rows: list[dict[str, Any]]) -> dict[tuple[int, int], dict
 def _rescoring_run(project_db, source_run_id: int, *, function: str, run_id: str) -> int:
     """The run the new rows point to: the source run's program and config with the rescoring
     function appended, which makes a protocol hash of its own."""
-    with project_db.get_session() as session:
-        source = session.get(DockingRun, int(source_run_id))
-        protocol = DockingProtocolMetadata.from_mapping(dict(getattr(source, "protocol", None) or {}))
-        engine = str(getattr(source, "engine", "") or protocol.program or "vina")
-        kind = str(getattr(source, "run_kind", "") or "screening")
+    source = project_db.first(DockingRun, filters={"id": int(source_run_id)})
+    protocol = DockingProtocolMetadata.from_mapping(dict(getattr(source, "protocol", None) or {}))
+    engine = str(getattr(source, "engine", "") or protocol.program or "vina")
+    kind = str(getattr(source, "run_kind", "") or "screening")
     rescoring = [*protocol.rescoring, {"program": str(function)}]
     payload = protocol.as_metrics_payload()
     payload["rescoring"] = rescoring

@@ -14,10 +14,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from itertools import batched
+from tempfile import TemporaryDirectory
 from typing import Iterable, Iterator
 
 from ms_flow.campaign import From, Stage, campaign
 from ms_flow.runner import plain, unplain
+from ms_flow.strata import Table
 
 from amdockvs.core.jobs import configs, handler_output
 from amdockvs.core.vocab import TargetState
@@ -45,11 +48,38 @@ def pack_rows(chunks: Iterable[dict], folder: Path, cpu: int) -> Path:
     manifest under `folder` (returned) named by its sha256: the same pairs, the same name, so a
     campaign submitted again is found. Read by the campaign each time it is submitted; removed when
     it completes, kept for Resume when it is stopped."""
+    import pyarrow as pa
+
     folder.mkdir(parents=True, exist_ok=True)
-    text = json.dumps({"elements": plain(list(_elements(chunks, cpu)), "a docking chunk")}, sort_keys=True)
-    manifest = folder / f"{hashlib.sha256(text.encode()).hexdigest()[:16]}.json"
-    manifest.write_text(text, encoding="utf-8")
-    return manifest
+    schema = pa.schema([("payload", pa.large_binary())])
+    digest = hashlib.sha256()
+
+    def batches():
+        for block in batched(_elements(chunks, cpu), 256):
+            payloads = [json.dumps(plain(item, "a docking chunk"), sort_keys=True).encode() for item in block]
+            for payload in payloads:
+                digest.update(payload)
+                digest.update(b"\n")
+            yield pa.record_batch([pa.array(payloads, type=schema[0].type)], schema=schema)
+
+    with TemporaryDirectory(dir=folder) as scratch:
+        staged = Path(scratch) / "elements.arrows"
+        count = Table.write_batches(staged, schema, batches())
+        if not count:
+            raise RuntimeError("Nothing to dock: every pair in scope already has a result.")
+        manifest = folder / f"{digest.hexdigest()[:16]}.arrows"
+        if not (manifest.is_file() and Table.file(manifest).sidecar.is_file()):
+            Table.file(staged).move(manifest)
+        return manifest
+
+
+def read_elements(path: Path) -> Iterator[dict]:
+    if path.suffix == ".json":
+        yield from unplain(json.loads(path.read_text(encoding="utf-8"))["elements"])
+        return
+    for batch in Table.file(path).batches(["payload"]):
+        for payload in batch.column(0).to_pylist():
+            yield unplain(json.loads(payload))
 
 
 def transport_folder(project_db) -> Path:
@@ -86,22 +116,21 @@ def _rows_ended(params: DockRowsCampaignParams, project, snapshot) -> None:
     # Canceled or failed, Resume submits it again from the same manifest: it stays until it completes.
     # One never resumed leaves its files in cache/transport until they are cleared (`clear_transport`).
     if status == "completed":
-        Path(params.elements).unlink(missing_ok=True)
+        Table.file(params.elements).unlink()
 
 
 @campaign(name="amdock_dock_rows_campaign", params_model=DockRowsCampaignParams,
           output=handler_output(DockingJobSpec), finalize=_rows_ended)
 def dock_rows_campaign(params: DockRowsCampaignParams, project) -> list[Stage]:
-    try:
-        manifest = json.loads(Path(params.elements).read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    path = Path(params.elements)
+    if not path.is_file() or (path.suffix == ".arrows" and not Table.file(path).sidecar.is_file()):
         raise RuntimeError("Its ligands were packed for the queue and those files are gone (cleared, or "
-                           "it ended before they were kept for Resume). Dock it again: what is docked is skipped.") from None
+                           "it ended before they were kept for Resume). Dock it again: what is docked is skipped.")
     project_db = configs[project]["project_db"]
     reopen_run(project_db, docking_run_id=find_docking_run(
         project_db, run_id=params.run_id, engine=params.engine, run_kind="screening",
         protocol_hash=str(params.protocol_metadata.hash or "")))
-    elements = unplain(manifest["elements"])
+    elements = read_elements(path)
     if not params.top_n:
         return [Stage("vs", dock_rows, elements)]
     # The poses of the best ligands come in a second stage, from the files the first one left there.

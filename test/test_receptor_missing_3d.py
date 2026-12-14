@@ -202,6 +202,11 @@ def test_prepared_receptors_stay_selectable_until_their_box_is_ready(receptor_st
     elif box_state == "undefined":
         site.size_x = None
         bs_store.upsert([site.model_dump(mode="python")])
+    scene.studio.refresh()
+    deadline = time.monotonic() + 5
+    while scene.studio._unprepared_clause("receptor") is None and time.monotonic() < deadline:
+        scene.app.processEvents()
+        time.sleep(0.01)
     clause = scene.studio._unprepared_clause("receptor")
     assert clause is not None
     shown = plan_rows(store, "amd_molecules", where=clause.expr, pk="id", ids_only=True)
@@ -225,6 +230,7 @@ def test_box_activation_updates_the_visible_grid_count_without_changing_selectio
     site_id = scene.runtime.binding_sites.active_site_id(scene.ids[0])
     scene.runtime.binding_sites.set_active_site(molecule_id=scene.ids[0], binding_site_id=None)
     scene.studio.on_binding_site_changed(scene.ids[0])
+    scene.studio._dispatch_refresh()  # a second request with unchanged selection
     wait_for_grid_count(0)
     scene.runtime.binding_sites.set_active_site(molecule_id=scene.ids[0], binding_site_id=site_id)
     scene.studio.on_binding_site_changed(scene.ids[0])

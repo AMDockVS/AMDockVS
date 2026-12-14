@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from html import escape
+from weakref import ref
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
@@ -535,21 +536,17 @@ class PreparationPanel:
         so off the GUI thread), then show or hide the note under "Include cofactors"."""
         if not hasattr(self, "cofactor_notice"):
             return
-        try:
-            scope = self._selected_receptor_scope()
-        except Exception:  # noqa: BLE001 - no scope yet (no project, nothing selected): no note
-            return
+        inputs = self._scope_inputs()
         self._cofactor_reads = getattr(self, "_cofactor_reads", 0) + 1
         read = self._cofactor_reads
 
-        def apply(result) -> None:
+        def apply(answer) -> None:
             if read == self._cofactor_reads:  # a later scope's answer is the one that counts
-                self._cofactor_receptors, self._cofactor_total = result
+                self._cofactor_receptors, self._cofactor_total = answer
                 self._show_cofactor_notice()
 
         def work():
-            found = self.runtime.docking.receptor_cofactors(scope)
-            return found, (self.runtime.molecules.count(scope) if found else 0)
+            return self.runtime.docking.receptor_cofactor_summary(self._run_receptor_scope(inputs))
 
         run_async(work, apply,
                   on_error=lambda _exc: None, owner=self)
@@ -667,41 +664,36 @@ class PreparationPanel:
     # is the current one; the other steps work on the whole scope.
     _PREP_STEP = {"ligand": 1, "receptor": 2}
 
-    def _unprepared_clause(self, role: str):
-        """On its own step the table shows what preparation will actually touch: with
-        `Force re-prepare` off that's only the rows still missing preparation. Receptors
-        also stay visible while their selected programs need a defined, active search box.
-
-        One NOT EXISTS per family, OR-ed: a row is worth showing while ANY selected family
-        still lacks it. With K=1 (today) that's a single anti-join on the unique
-        (molecule_id, role_type, engine) index — ~1 index probe per candidate row.
-
-        A selection obeys it too: once every picked row is prepared the table is empty and
-        says so. The selection is dropped from its status-bar chip, not from the table.
-        """
+    def _prep_clause_request(self, role: str):
+        """Capture the preparation view's filter without reading the project."""
         force = getattr(self, f"force_prepare_{role}s", None)
         if force is None or force.isChecked() or self.stepper.current_index != self._PREP_STEP[role]:
             return None
-        engines = self._selected_prep_engines()
+        engines = tuple(self._selected_prep_engines())
         if not engines:
             return None
-        if role == "receptor" and self._needs_search_box(self._selected_programs()):
-            # A prepared receptor still needs to be selectable to define or activate its box.
+        return role, engines, role == "receptor" and self._needs_search_box(self._selected_programs())
+
+    def _read_prep_clause(self, request):
+        role, engines, needs_box = request
+        if needs_box:
             return self.runtime.docking.receptor_setup_clause(engines=engines)
-        return self.runtime.docking.unprepared_molecules_clause(
-            role_type=role,
-            engines=engines,
-        )
+        return self.runtime.docking.unprepared_molecules_clause(role_type=role, engines=engines)
+
+    def _unprepared_clause(self, role: str):
+        cached = getattr(self, "_prep_clause", None)
+        request = self._prep_clause_request(role)
+        return cached[1] if cached is not None and request == cached[0] else None
 
     def _bind_ligand_table_signals(self, widget) -> None:
         # The catalog tab outlives this step and can be closed/reopened, so bind per widget
         # instance and only once.
         table = getattr(widget, "table", None)
-        if table is None or table is self._bound_ligand_table:
+        if table is None or (self._bound_ligand_table is not None and self._bound_ligand_table() is table):
             return
-        table.selection_changed.connect(self._on_ligand_selection_changed)
+        table.query_changed.connect(self._req_preview_timer.start)
         table.refresh_clicked.connect(self.refresh)
-        self._bound_ligand_table = table
+        self._bound_ligand_table = ref(table)
 
     def _release_ligand_table(self) -> None:
         """Hand the catalog Ligands table back, so closing the step doesn't leave it
@@ -733,27 +725,35 @@ class PreparationPanel:
         if widget is None or not self.isVisible():
             return  # hideEvent hands the table back; built hidden (warm_up), there is no hide
         self._push_receptor_scope(widget)
+        if self.stepper.current_index != self._PREP_STEP["receptor"]:
+            return
         self._refresh_cofactor_notice()  # the scope may have changed: so may its cofactors
         # Receptors whose box does not fit the method are hidden; reading their structures
         # happens off the GUI thread, then the scope is pushed again if the set changed.
         method = self._method()
+        if method == getattr(self, "_misfit_pending", None):
+            return
+        self._misfit_pending = method
 
         def apply(ids: list[int]) -> None:
-            if not self.isVisible():
+            if self._misfit_pending == method:
+                self._misfit_pending = None
+            if not self.isVisible() or self.stepper.current_index != self._PREP_STEP["receptor"]:
                 return  # closed while the structures were read
             if method == self._method() and (method, ids) != getattr(self, "_misfit_receptors", None):
                 self._misfit_receptors = (method, ids)
                 self._push_receptor_scope(widget)
 
+        def failed(_exc):
+            if self._misfit_pending == method:
+                self._misfit_pending = None
+
         run_async(lambda: self.runtime.docking.method_misfit_receptor_ids(method=method), apply,
-                  on_error=lambda _exc: None, owner=self)
+                  on_error=failed, owner=self)
 
     def _push_receptor_scope(self, widget) -> None:
         clause = self._unprepared_clause("receptor")
         filters = [FilterSpec("molecule_type", FilterOperator.EQ, self._receptor_type(), label="receptor_type")]
-        method, misfits = getattr(self, "_misfit_receptors", (None, []))
-        if method == self._method() and misfits:
-            filters.append(FilterSpec("id", FilterOperator.NOT_IN, misfits, label=f"method={method}"))
         widget.push_scope(
             self._SCOPE_KEY,
             filters=filters,
@@ -761,24 +761,34 @@ class PreparationPanel:
             empty_message="Every receptor in this scope is ready" if clause is not None else None,
             show_action=clause is None,
         )
+        method, misfits = getattr(self, "_misfit_receptors", (None, []))
+        table = widget.table
+        scope_key = f"{self._SCOPE_KEY}-method"
+        hidden = ([FilterSpec("id", FilterOperator.NOT_IN, misfits, label=f"method={method}")]
+                  if method == self._method() and misfits else [])
+        if table._builder._external.get(scope_key, []) != hidden:
+            table.set_external_filters(scope_key, hidden)
         self._bind_receptor_table_signals(widget)
 
     def _bind_receptor_table_signals(self, widget) -> None:
         # Flexible residues follow the row clicked in the catalog table, exactly as they did
         # with the table this step used to embed.
         table = getattr(widget, "table", None)
-        if table is None or table is self._bound_receptor_table:
+        if table is None or (self._bound_receptor_table is not None and self._bound_receptor_table() is table):
             return
         table.row_clicked.connect(self._on_receptor_clicked)
         table.selection_changed.connect(self._on_receptor_selection_changed)
+        table.query_changed.connect(self._req_preview_timer.start)
         table.refresh_clicked.connect(self.refresh)
-        self._bound_receptor_table = table
+        self._bound_receptor_table = ref(table)
 
     def _release_receptor_table(self) -> None:
         self._reset_receptor_focus()
         widget = self._catalog_receptor_widget()
         if widget is not None:
             widget.pop_scope(self._SCOPE_KEY)
+            if widget.table._builder._external.get(f"{self._SCOPE_KEY}-method"):
+                widget.table.clear_external_filters(f"{self._SCOPE_KEY}-method")
 
     def _reset_receptor_focus(self) -> None:
         """Leaving the step drops the focused receptor: its binding site and the residues
@@ -793,11 +803,6 @@ class PreparationPanel:
         self.flex_box.setEnabled(not reason)
         self.flex_box.setToolTip(reason)
 
-    def _on_ligand_selection_changed(self, objects: list[object]) -> None:
-        # Highlighting rows does not change the scope - narrowing the table does (right-click > Select).
-        # This only keeps the preview honest while the user works in the table.
-        self._req_preview_timer.start()
-
     def _prepare_ligands(self) -> None:
         if not self._selected_programs():
             self._warn("Prepare Ligands", NO_PROGRAM_SELECTED)
@@ -806,7 +811,7 @@ class PreparationPanel:
         target = self._selected_prep_target()
         programs = self._distinct_prep_programs() if target is None else [target]
         job_ids: dict[str, str] = {}
-        ligand_scope = self._prep_ligand_scope()
+        inputs = self._scope_inputs()
         # Read on the GUI thread; the submits run off it (each is a round trip to the engine).
         options = dict(
             force=self.force_prepare_ligands.isChecked(),
@@ -815,8 +820,13 @@ class PreparationPanel:
             add_hs=self.add_hs_ligands.isChecked(),
             **self._build_methods(),
         )
+        excluded_before = None
 
         def submit() -> None:
+            nonlocal excluded_before
+            excluded_before = self.runtime.molecules.excluded_ids()
+            ligand_scope = self._resolve_ligand_scope(inputs["sel_lig"], run_kind=inputs["run_kind"],
+                                                      molecule_kind=inputs["ligand_type"])
             for program in programs:
                 if program not in job_ids:
                     job_ids[program] = self.runtime.docking.prepare_ligands(
@@ -824,7 +834,7 @@ class PreparationPanel:
 
         def failed(exc: Exception) -> None:
             self.prepare_ligands_button.setEnabled(True)
-            self._follow_prep(self.ligand_prep_jobs, job_ids)
+            self._follow_prep(self.ligand_prep_jobs, job_ids, excluded_before)
             if isinstance(exc, MissingLigand3DError):
                 self._warn("Prepare Ligands", f"{exc.count} ligand(s) have no 3D coordinates: check "
                            "\"Generate missing 3D\", or build them in Compute.")
@@ -833,20 +843,20 @@ class PreparationPanel:
 
         def submitted(_result) -> None:
             self.prepare_ligands_button.setEnabled(True)
-            self._follow_prep(self.ligand_prep_jobs, job_ids)
+            self._follow_prep(self.ligand_prep_jobs, job_ids, excluded_before)
             self.stepper.set_current_index(2)
 
         self.prepare_ligands_button.setEnabled(False)
         run_async(submit, submitted, on_error=failed, owner=self)
 
-    def _follow_prep(self, follower, job_ids: dict[str, str], unit: str = "batches", before=()) -> None:
+    def _follow_prep(self, follower, job_ids: dict[str, str], excluded_before) -> None:
         # ponytail: one entry per program; they run side by side, so "step i of n" only
         # means "job i". Fine while every selected program shares one prep family (K=1).
-        if job_ids or before:
+        if job_ids:
             # What the engine can't prepare gets excluded: the failures are the ids excluded since now.
-            self._prep_started[follower.noun] = self.runtime.molecules.excluded_ids()
+            self._prep_started[follower.noun] = excluded_before
             # The noun says ligand/receptor; the program is noise (families share one prep).
-            follower.follow([*before, *((follower.noun, job_id) for job_id in job_ids.values())], unit=unit)
+            follower.follow([(follower.noun, job_id) for job_id in job_ids.values()], unit="batches")
 
     def _report_prep_failures(self, follower) -> None:
         since = self._prep_started.pop(follower.noun, None)
@@ -867,7 +877,7 @@ class PreparationPanel:
         target = self._selected_receptor_prep_target()
         programs = self._distinct_prep_programs(role="receptor") if target is None else [target]
         try:
-            receptor_scope = self._selected_receptor_scope()
+            inputs = self._scope_inputs()
             needs_box = self._needs_search_box(programs)
         except Exception as exc:
             self._error("Prepare Receptor", exc)
@@ -878,15 +888,17 @@ class PreparationPanel:
         engines = () if self.force_prepare_receptors.isChecked() else tuple(
             {self.runtime.docking.get_program_spec(p).preparation_engine for p in programs})
 
-        def gaps_of_run() -> dict:
+        def gaps_of_run() -> tuple:
+            receptor_scope = self._run_receptor_scope(inputs)
             gaps = self._receptor_gaps(receptor_scope, needs_3d=True, needs_box=needs_box)
             gaps["cofactors"] = (self.runtime.docking.receptor_cofactors(receptor_scope, unprepared_for=engines)
                                  if ask_cofactors else {})
             gaps["receptors"] = self.runtime.molecules.count(receptor_scope) if gaps["cofactors"] else 0
-            return gaps
+            return receptor_scope, gaps
 
-        def checked(gaps: dict) -> None:
+        def checked(result: tuple) -> None:
             self.prepare_receptor_button.setEnabled(True)
+            receptor_scope, gaps = result
             self._prepare_receptors_checked(programs, receptor_scope, gaps)
 
         def failed(exc: Exception) -> None:
@@ -915,14 +927,17 @@ class PreparationPanel:
             ion_charges=self.ion_charges_receptors.isChecked(),
             executor_name=self.receptor_prep_destination.executor_name(),
         )
+        excluded_before = None
 
         def submit() -> None:  # off the GUI thread: each submit is a round trip to the engine
+            nonlocal excluded_before
+            excluded_before = self.runtime.molecules.excluded_ids()
             for program in programs:
                 job_ids[program] = self.runtime.docking.prepare_receptors(program=program, **options)
 
         def done(exc: Exception | None) -> None:
             self.prepare_receptor_button.setEnabled(True)
-            self._follow_prep(self.receptor_prep_jobs, job_ids)
+            self._follow_prep(self.receptor_prep_jobs, job_ids, excluded_before)
             if isinstance(exc, ValueError):
                 self._warn("Prepare Receptor", str(exc))
             elif exc is not None:
@@ -1052,7 +1067,7 @@ class PreparationPanel:
 
         # Capture current config now (widget-free submit). check_required=False: in a workflow this
         # waits for the 3D step, so the submit-time has_3d gate would always fail.
-        scope = self._prep_ligand_scope()
+        inputs = self._scope_inputs()
         target = self._selected_prep_target()
         programs = self._distinct_prep_programs() if target is None else [target]
         force = self.force_prepare_ligands.isChecked()
@@ -1061,7 +1076,9 @@ class PreparationPanel:
         build = dict(build_3d=self.build_3d_ligands.isChecked(), add_hs=self.add_hs_ligands.isChecked(),
                      **self._build_methods())
 
-        def submit(rt, programs=programs, scope=scope, force=force, executor=executor, build=build):
+        def submit(rt, programs=programs, force=force, executor=executor, build=build):
+            scope = self._resolve_ligand_scope(inputs["sel_lig"], run_kind=inputs["run_kind"],
+                                               molecule_kind=inputs["ligand_type"])
             return [rt.docking.prepare_ligands(program=p, ligand_set=scope, force=force,
                                                executor_name=executor, check_required=False, **build)
                     for p in programs]
@@ -1071,7 +1088,7 @@ class PreparationPanel:
     def _save_prepare_receptors_to_workflow(self) -> None:
         from amdockvs.ui.tools.workflow_panel import save_to_workflow
 
-        scope = self._selected_receptor_scope()
+        inputs = self._scope_inputs()
         target = self._selected_receptor_prep_target()
         programs = self._distinct_prep_programs(role="receptor") if target is None else [target]
         batch = max(1, int(self.prepare_receptor_batch_size.value()))
@@ -1081,8 +1098,9 @@ class PreparationPanel:
         ions = self.ion_charges_receptors.isChecked()
         executor = self.receptor_prep_destination.executor_name()
 
-        def submit(rt, programs=programs, scope=scope, batch=batch, force=force, executor=executor,
+        def submit(rt, programs=programs, batch=batch, force=force, executor=executor,
                    waters=waters, cofactors=cofactors, ions=ions):
+            scope = self._run_receptor_scope(inputs)
             return [
                 rt.docking.prepare_receptors(
                     program=p, receptor_set=scope, batch_size=batch, force=force, executor_name=executor,

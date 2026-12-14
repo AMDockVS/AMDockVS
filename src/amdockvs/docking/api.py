@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import contextlib
-import json
+from hashlib import blake2b
 from dataclasses import dataclass
-from itertools import islice
+from itertools import batched, islice
 from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
@@ -23,9 +23,11 @@ from amdockvs.docking.repository import (
     top_ligands_spec,
     entity_ids,
     get_molecule_rows_by_ids,
+    iter_entity_rows,
     list_complex_rows,
     list_entity_rows,
     list_receptor_ids_in_set,
+    molecule_scope_spec,
 )
 
 
@@ -82,7 +84,7 @@ from amdockvs.molecules import scope_ids
 from amdockvs.molecules.scopes import MoleculeScope, is_molecule_scope, scope_payload
 from amdockvs.binding_sites.repository import active_sites, site_payload
 from amdockvs.docking.residues import residues_in_box
-from amdockvs.chemistry.structures import structure_file
+from amdockvs.chemistry.structures import molecule_structure, structure_file
 from amdockvs.io.formats import as_pdb
 from amdockvs.molecules.api import ensure_molecule_set_ref
 from amdockvs.models import MoleculeRecord
@@ -609,40 +611,53 @@ class DockingAPI:
         """Receptors whose active box does not fit the docking `method` (methods.py).
         Receptors without a box are not judged: the user still has to define one. The source
         structure is read: preparation keeps its metals."""
-        from amdockvs.docking.methods import atoms_in_box, get_method
+        import numpy as np
+        from ms_flow.strata import Table
+
+        from amdockvs.docking.methods import get_method
 
         zinc_site = get_method(method).zinc_site
         project_db = self._project_db()
+        return Table.cached_read(
+            project_db, ("receptor_method_misfits", zinc_site),
+            lambda: np.asarray(self._method_misfits(project_db, zinc_site), dtype=np.int64),
+        ).tolist()
+
+    def _method_misfits(self, project_db, zinc_site: bool) -> list[int]:
+        from amdockvs.docking.methods import atoms_in_box
+
         active = BindingSiteStore(project_db).list_records(is_active=True)
-        receptors = StrataMoleculeStore(project_db).get_many([int(s.molecule_id) for s in active])
+        store = StrataMoleculeStore(project_db)
         misfits: list[int] = []
-        for site in active:
-            receptor = receptors.get(int(site.molecule_id))
-            if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
-                continue
-            box = site_payload(site)
-            if box is None:
-                continue
-            atoms = self._receptor_zinc_atoms(project_db, receptor)
-            if atoms is not None and atoms_in_box(atoms, box["center"], box["size"]) != zinc_site:
-                misfits.append(int(receptor.id))
+        for group in batched(active, 256):
+            receptors = store.get_many([int(site.molecule_id) for site in group])
+            for site in group:
+                receptor = receptors.get(int(site.molecule_id))
+                if receptor is None or not receptor.is_receptor:
+                    continue
+                box = site_payload(site)
+                if box is None:
+                    continue
+                atoms = self._receptor_zinc_atoms(project_db, receptor)
+                if atoms is not None and atoms_in_box(atoms, box["center"], box["size"]) != zinc_site:
+                    misfits.append(int(receptor.id))
         return misfits
 
     def _receptor_zinc_atoms(self, project_db, receptor):
-        """The Zn atoms of a receptor's source structure, or None when it has none. Read once
-        per structure: its cached file is named by its content, so what was read is never stale."""
+        """The Zn atoms of a receptor's source structure, cached by content."""
         from amdockvs.docking.methods import zinc_atoms
+        from ms_flow.payloads import scratch_file
 
-        path = structure_file(project_db, receptor)
-        if path is None:
+        data, kind = molecule_structure(project_db, receptor)
+        if data is None:
             return None
-        key = str(path)
+        key = kind, blake2b(data, digest_size=16).digest()
         cache = self.__dict__.setdefault("_zinc_by_payload", {})
         if key not in cache:
-            if b"zn" not in path.read_bytes().lower():
+            if b"zn" not in data.lower():
                 cache[key] = ()  # no Zn anywhere: skip the PDB rendering, the cost of this check
             else:
-                with as_pdb(path) as readable:
+                with scratch_file(data, f".{kind or 'pdb'}") as path, as_pdb(path) as readable:
                     cache[key] = zinc_atoms(readable)  # mmCIF too: the Zn check reads PDB columns
         return cache[key]
 
@@ -688,18 +703,32 @@ class DockingAPI:
                 found[int(receptor.id)] = (str(receptor.name or f"#{receptor.id}"), codes)
         return found
 
+    def receptor_cofactor_summary(
+            self, scope: MoleculeScope | Selection[MoleculeRecord],
+    ) -> tuple[dict[int, tuple[str, tuple[str, ...]]], int]:
+        """Cofactors and the size of the receptor scope, cached until the project changes."""
+        stamp = self._project_db().change_stamp()
+        signature = stamp, scope_payload(scope)
+        cached = getattr(self, "_cofactor_summary", None)
+        if stamp is not None and cached is not None and cached[0] == signature:
+            return cached[1]
+        found = self.receptor_cofactors(scope)
+        summary = found, self.runtime.molecules.count(scope) if found else 0
+        self._cofactor_summary = signature, summary
+        return summary
+
     def _receptor_cofactor_codes(self, project_db, receptor) -> tuple[str, ...]:
         """`cofactor_codes` of a receptor's stored structure. Read once per payload, as
         `_receptor_zinc_atoms` is."""
         from amdockvs.docking.preparation.entities import cofactor_codes
 
-        path = structure_file(project_db, receptor)
-        if path is None:
+        data, kind = molecule_structure(project_db, receptor)
+        if data is None:
             return ()
-        key = str(path)
+        key = kind, blake2b(data, digest_size=16).digest()
         cache = self.__dict__.setdefault("_cofactors_by_payload", {})
         if key not in cache:
-            cache[key] = cofactor_codes(path.read_text(errors="replace"), path.suffix.lstrip("."))
+            cache[key] = cofactor_codes(data.decode(errors="replace"), kind or "pdb")
         return cache[key]
 
     def check_required(
@@ -859,12 +888,7 @@ class DockingAPI:
             program: str = VINA_PROGRAM.key,
             receptor_set: MoleculeSetRef | MoleculeScope | int | None = None,
     ) -> dict[str, Any]:
-        """Receptor-only half of check_required: preparation + grid status, no ligand scan.
-
-        check_required materializes the full ligand set to report missing ligands; that's
-        the expensive part. The Receptors step only shows receptor prep/grid status, so this
-        skips ligands entirely (receptor sets are small).
-        """
+        """Count receptor preparations and grids as their rows arrive in batches."""
         self.runtime._require_active_project()
         program_spec = self.get_program_spec(program)
         receptor_set_ref = (
@@ -874,7 +898,7 @@ class DockingAPI:
         )
         receptor_scope = scope_payload(receptor_set) if is_molecule_scope(receptor_set) else {}
         receptor_filters = self._program_scope_filters(receptor_scope, role="receptor", program=program_spec)
-        receptor_rows = list_entity_rows(
+        receptor_rows = iter_entity_rows(
             self.runtime.workspace.project_db,
             entity_kind="receptor",
             engine=program_spec.preparation_engine,
@@ -883,27 +907,25 @@ class DockingAPI:
             fields=("id", "prepared_engine", "grid_engine"),
             order=("id",),
         )
-        receptor_ids = [int(row.get("id") or 0) for row in receptor_rows if int(row.get("id") or 0) > 0]
-        ready_prepared = {
-            int(row.get("id") or 0)
-            for row in receptor_rows
-            if not program_spec.requires_receptor_preparation or bool(row.get("prepared_engine"))
-        }
-        ready_grid = {
-            int(row.get("id") or 0)
-            for row in receptor_rows
-            if not program_spec.requires_binding_site or bool(row.get("grid_engine"))
-        }
+        receptor_ids, missing_prepared, missing_grid = [], [], []
+        for row in receptor_rows:
+            receptor_id = int(row["id"])
+            receptor_ids.append(receptor_id)
+            if program_spec.requires_receptor_preparation and not row["prepared_engine"]:
+                missing_prepared.append(receptor_id)
+            if program_spec.requires_binding_site and not row["grid_engine"]:
+                missing_grid.append(receptor_id)
+        total = len(receptor_ids)
         return {
             "receptor_ids": receptor_ids,
             "missing": {
-                "receptors_prepared": [rid for rid in receptor_ids if rid not in ready_prepared],
-                "receptor_binding_sites": [rid for rid in receptor_ids if rid not in ready_grid],
+                "receptors_prepared": missing_prepared,
+                "receptor_binding_sites": missing_grid,
             },
             "counts": {
-                "receptors_total": len(receptor_rows),
-                "receptors_ready": len(ready_prepared),
-                "receptor_grids_ready": len(ready_grid),
+                "receptors_total": total,
+                "receptors_ready": total - len(missing_prepared),
+                "receptor_grids_ready": total - len(missing_grid),
             },
         }
 
@@ -1166,9 +1188,6 @@ class DockingAPI:
         config = {"project_db": project_db, "ligand_refs": True,
                   "project_resources": self.runtime.workspace.get_project_resource_map()}
         manifest = pack_rows(DockingJobSpec.build_chunks(values, config), transport_folder(project_db), cpu=cpu)
-        if not json.loads(manifest.read_text(encoding="utf-8"))["elements"]:
-            manifest.unlink(missing_ok=True)
-            raise RuntimeError("Nothing to dock: every pair in scope already has a result.")
         return self.runtime.submit_campaign(
             dock_rows_campaign, params={**values, "elements": str(manifest), "top_n": int(top_n)},
             executor_name=executor_name)
@@ -1605,6 +1624,7 @@ class DockingAPI:
             protocol_hash: str | None = None,
             run_kind: str | None = "screening",
             program: str | None = None,
+            ligand_scope: MoleculeScope | Selection[MoleculeRecord] | None = None,
     ) -> int:
         """`program` counts only the pairs docked against what its run would dock now: each
         receptor's current preparation and stored grid (skip_existing docks the others again).
@@ -1613,8 +1633,8 @@ class DockingAPI:
         site always carries one, so the fallback here is only reached where there is no grid —
         and then there is nothing docked to count, every program requiring a site."""
         input_keys = None
+        spec = self.get_program_spec(program) if program else None
         if program and receptor_ids is not None:
-            spec = self.get_program_spec(program)
             rows = get_molecule_rows_by_ids(self._project_db(), list(receptor_ids), engine=spec.preparation_engine)
             # Every site of every receptor, merged back per receptor: this counts distinct
             # (receptor, ligand) pairs, so a ligand docked into two sites is one docked pair.
@@ -1626,6 +1646,15 @@ class DockingAPI:
             input_keys = {}
             for (receptor_id, _site_id), keys in per_target.items():
                 input_keys.setdefault(receptor_id, []).extend(keys)
+        ligand_query = None
+        if ligand_scope is not None:
+            scope = scope_payload(ligand_scope)
+            filters = dict(scope["filters"])
+            if spec and spec.requires_ligand_preparation:
+                filters["prepared"] = True
+            ligand_query = molecule_scope_spec(
+                entity_kind="ligand", engine=spec.preparation_engine if spec else "ad4",
+                set_id=scope["source_set_id"], filters=filters, limit=scope["limit"])
         return results_repo.count_docked_pairs(
             self._project_db(),
             engine=engine,
@@ -1633,6 +1662,7 @@ class DockingAPI:
             protocol_hash=protocol_hash,
             run_kind=run_kind,
             input_keys=input_keys,
+            ligand_query=ligand_query,
         )
 
     def receptor_summaries(self):

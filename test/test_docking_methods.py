@@ -161,14 +161,20 @@ def test_receptor_table_hides_the_misfits():
     panel._receptor_type = lambda: "protein"
     panel._unprepared_clause = lambda _role: None
     panel._bind_receptor_table_signals = lambda _widget: None
-    widget = type("W", (), {"push_scope": lambda _self, _key, **kw: pushed.update(kw)})()
+    external = {}
+    table = type("Table", (), {
+        "_builder": type("Builder", (), {"_external": external})(),
+        "set_external_filters": lambda _self, key, filters: external.update({key: filters}),
+    })()
+    widget = type("W", (), {"push_scope": lambda _self, _key, **kw: pushed.update(kw), "table": table})()
 
     panel._misfit_receptors = ("standard", [7])  # computed for another method: not applied
     panel._push_receptor_scope(widget)
     assert [f.field for f in pushed["filters"]] == ["molecule_type"]
     panel._misfit_receptors = ("zinc", [7, 8])
     panel._push_receptor_scope(widget)
-    hidden = pushed["filters"][-1]
+    assert [f.field for f in pushed["filters"]] == ["molecule_type"]
+    hidden = external[f"{panel._SCOPE_KEY}-method"][0]
     assert (hidden.field, hidden.op, hidden.value) == ("id", FilterOperator.NOT_IN, [7, 8])
 
 

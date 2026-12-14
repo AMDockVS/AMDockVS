@@ -1,16 +1,29 @@
 from __future__ import annotations
 
+from copy import copy
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Callable
+
 from amdockvs.docking.engines.programs import VINA_PROGRAM
+from amdockvs.project import table_reads
 from amdockvs.ui.view_ids import LIGANDS_VIEW_ID
 
-class ScopePanel:
-    """Molecule-scope resolver for the docking tool.
 
-    There is no scope selector and no scope object: the step acts on the rows its catalog
-    table is showing. The user narrows that table (filter a column, or right-click >
-    Select) and this reads it back. None = the table narrows nothing, so the step's own
-    scope already is the answer.
-    """
+@dataclass(frozen=True)
+class CatalogSelection:
+    """A catalog filter captured on the GUI thread and resolved by the consumer."""
+
+    filters: dict = field(default_factory=dict)
+    expression: str = ""
+    read_ids: Callable[[], list[int]] | None = field(default=None, compare=False, repr=False)
+
+    def resolve(self) -> dict:
+        return self.filters if self.read_ids is None else {"id__in": self.read_ids()}
+
+
+class ScopePanel:
+    """Resolve the catalog selection or filter within the docking step's molecule scope."""
 
     def _ligand_usage_class(self, run_kind: str) -> str:
         """Docking reads the general rows, redocking the reference ones — whatever else is stored.
@@ -29,77 +42,93 @@ class ScopePanel:
         """The catalog table that holds this experiment's ligands."""
         return LIGANDS_VIEW_ID
 
-    @property
-    def _selected_ligand_ids(self) -> list[int]:
-        widget = self._catalog_ligand_widget()
-        return (widget.scope_ids() if widget is not None else None) or []
+    def _catalog_selection(self, role: str) -> CatalogSelection | None:
+        widget = self._catalog_ligand_widget() if role == "ligand" else self._catalog_receptor_widget()
+        store = getattr(self.window(), "selection", None)
+        picked = store.get(role) if store is not None else None
+        if widget is None or widget.table is None:
+            return CatalogSelection({"id__in": picked}) if picked else None
+        reader = copy(widget.table._builder)
+        # Read the user's scope including its ID filter. The step's "left to prepare"
+        # clause only changes the visible rows, since the counts include prepared rows.
+        pushed = widget._scopes.get(self._SCOPE_KEY, set()) - {"id"}
+        reader._filters = [item for item in reader.active_filters
+                           if item.field not in pushed and widget._default_filters.get(item.field) != item]
+        reader._external = {key: list(values) for key, values in reader._external.items()}
+        reader._external_clauses = {key: value for key, value in reader._external_clauses.items()
+                                    if key != self._SCOPE_KEY}
+        if picked and not widget._selection_adopted and not any(item.field == "id" for item in reader.active_filters):
+            from ms_components.ms_table import FilterOperator, FilterSpec
 
-    @property
-    def _selected_receptor_ids(self) -> list[int]:
-        ligand_ids = set(self._selected_ligand_ids) if self._run_kind() == "redocking" else set()
-        if ligand_ids:
-            # Redocking runs original pairs: picked ligands bring exactly their own receptors
-            # ([0] = none of them is in a pair, so no receptor rather than every receptor).
-            return sorted({
-                int(row.receptor_molecule_id)
-                for row in self.runtime.complexes.list(purpose="redocking,reference")
-                if int(row.ligand_molecule_id) in ligand_ids
+            reader.add_filter(FilterSpec("id", FilterOperator.IN, picked))
+        try:
+            filters = reader.to_query_spec(exact_text=True)["filters"]
+        except ValueError:
+            where = reader._arrow_where()
+            return CatalogSelection(expression=repr(where),
+                                    read_ids=partial(table_reads.read, reader._db, table_reads.scan_scope_ids, where))
+        return CatalogSelection(dict(sorted(filters.items()))) if filters else None
+
+    def _scope_inputs(self) -> dict:
+        return {
+            "run_kind": self._run_kind(),
+            "ligand_type": self._ligand_type(),
+            "receptor_type": self._receptor_type(),
+            "sel_lig": self._catalog_selection("ligand"),
+            "sel_rec": self._catalog_selection("receptor"),
+        }
+
+    @staticmethod
+    def _selection_filters(selection) -> dict:
+        if isinstance(selection, CatalogSelection):
+            return selection.resolve()
+        return {"id__in": list(selection)} if selection else {}
+
+    def _redocking_ligand_ids(self, inp: dict) -> list[int]:
+        if not inp["sel_lig"]:
+            return []
+        scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind="redocking",
+                                           molecule_kind=inp["ligand_type"])
+        return list(self.runtime.molecules.stream_ids(scope)) or [0]
+
+    def _run_receptor_scope(self, inp: dict):
+        selected = inp["sel_rec"]
+        if inp["run_kind"] == "redocking" and inp["sel_lig"]:
+            ligands = set(self._redocking_ligand_ids(inp))
+            selected = sorted({
+                int(pair.receptor_molecule_id)
+                for pair in self.runtime.complexes.stream(purpose="redocking,reference")
+                if int(pair.ligand_molecule_id) in ligands
             }) or [0]
-        widget = self._catalog_receptor_widget()
-        return (widget.scope_ids() if widget is not None else None) or []
+        return self._resolve_receptor_scope(selected, molecule_kind=inp["receptor_type"])
 
-    def _ligand_scope(self):
-        # Single source of truth for both preparation and docking. Reads the scope here, then
-        # hands off to the pure resolver so a worker thread can rebuild the same scope from
-        # captured ids without touching widgets.
-        return self._resolve_ligand_scope(self._selected_ligand_ids, run_kind=self._run_kind())
-
-    def _resolve_ligand_scope(self, scope_ids: list[int], *, run_kind: str = "docking"):
+    def _resolve_ligand_scope(self, selection, *, run_kind: str = "docking", molecule_kind=None):
         # Docking uses general ligands, redocking uses reference ones; the table scope narrows
         # within that, it does not cross it.
         scope = self.runtime.molecules.select(
             role="ligand",
-            molecule_kind=self._ligand_type(),
+            molecule_kind=self._ligand_type() if molecule_kind is None else molecule_kind,
             workflow=VINA_PROGRAM.workflow_key,
             excluded=False,
             usage_class=self._ligand_usage_class(run_kind),
         )
-        if scope_ids:
-            scope = self.runtime.molecules.filter(scope, filters={"id__in": list(scope_ids)})
+        if filters := self._selection_filters(selection):
+            scope = self.runtime.molecules.filter(scope, filters=filters)
         return scope
 
-    # Preparation shares the docking scope (there is only one).
-    def _prep_ligand_scope(self):
-        return self._ligand_scope()
-
-    def _receptor_scope(self):
+    def _receptor_scope(self, molecule_kind=None):
         return self.runtime.molecules.select(
             role="receptor",
-            molecule_kind=self._receptor_type(),
+            molecule_kind=self._receptor_type() if molecule_kind is None else molecule_kind,
             workflow=VINA_PROGRAM.workflow_key,
             excluded=False,
         )
 
-    def _resolve_receptor_scope(self, receptor_ids: list[int]):
-        scope = self._receptor_scope()
-        if receptor_ids:
-            scope = self.runtime.molecules.filter(
-                scope, filters={"id__in": [int(value) for value in receptor_ids]}
-            )
+    def _resolve_receptor_scope(self, selection, *, molecule_kind=None):
+        scope = self._receptor_scope(molecule_kind)
+        if filters := self._selection_filters(selection):
+            scope = self.runtime.molecules.filter(scope, filters=filters)
         return scope
-
-    def _selected_receptor_scope(self):
-        return self._resolve_receptor_scope(self._selected_receptor_ids)
-
-    def _effective_receptor_ids(self) -> list[int]:
-        return self._resolve_receptor_ids(self._selected_receptor_ids)
-
-    def _resolve_receptor_ids(self, scope_ids: list[int]) -> list[int]:
-        if scope_ids:
-            return sorted({int(value) for value in scope_ids if int(value) > 0})
-        return sorted(
-            {int(value) for value in self.runtime.molecules.stream_ids(self._receptor_scope()) if int(value) > 0}
-        )
 
     def _rows_for_ids_scoped(self, scope, ids: list[int]) -> list[object]:
         # Pure: caller supplies an already-built scope (no widget access).

@@ -193,6 +193,15 @@ def test_the_preview_counts_only_results_for_the_current_inputs(tmp_path, monkey
     receptor = _results(store)[0].receptor_molecule_id
     count = lambda: api.count_docked_pairs(engine="vina", receptor_ids=[receptor], program="vina")  # noqa: E731
     assert count() == N_LIGANDS
+    from amdockvs.molecules.scopes import MoleculeScope
+
+    ligand_id = _results(store)[0].ligand_molecule_id
+    assert api.count_docked_pairs(
+        engine="vina", receptor_ids=[receptor], program="vina",
+        ligand_scope=MoleculeScope(filters={"id__in": [ligand_id]})) == 1
+    assert api.count_docked_pairs(
+        engine="vina", receptor_ids=[receptor], program="vina",
+        ligand_scope=MoleculeScope(filters={"id__in": []})) == 0
     _move_site(store, 100.0)
     assert count() == 0
     assert api.count_docked_pairs(engine="vina", receptor_ids=[receptor]) == N_LIGANDS  # without a program: any

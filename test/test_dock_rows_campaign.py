@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ms_flow.engine import Dir, File
-from ms_flow.runner import unplain
+from ms_flow.runner import plain
 
 
 def _chunks(receptor: File, out: Dir, refs: dict[int, tuple] | None = None) -> list[dict]:
@@ -53,7 +53,7 @@ def test_rows_travel_as_references_and_read_the_same_bytes_there(tmp_path, monke
 
     manifest = campaign.pack_rows(chunks(), tmp_path / "transport", cpu=2)
     assert campaign.pack_rows(chunks(), tmp_path / "transport", cpu=2) == manifest  # found again
-    elements = unplain(json.loads(manifest.read_text())["elements"])
+    elements = list(campaign.read_elements(manifest))
     assert all(element["_cpu_required"] == 2 for element in elements)
     assert "receptor_path" in elements[0]["common"]  # what the pairs share is said once
     assert isinstance(elements[0]["pairs"][0]["ligand"][0], File)  # its container travels
@@ -89,6 +89,17 @@ def test_a_stopped_campaign_keeps_its_manifest_for_resume(tmp_path, monkeypatch)
         assert manifest.exists()  # Resume reads it again
     campaign._rows_ended(params, project, SimpleNamespace(status="completed"))
     assert not list((tmp_path / "t").iterdir())
+
+
+def test_queued_jobs_can_still_read_a_json_manifest(tmp_path):
+    from amdockvs.docking.campaign import read_elements
+
+    path = tmp_path / "old.json"
+    chunks = _chunks(File("/inputs/receptor.pdbqt"), Dir("/outputs"))
+    path.write_text(json.dumps({"elements": plain(chunks, "test queue")}))
+    restored = list(read_elements(path))
+    assert restored == chunks
+    assert isinstance(restored[0]["pairs"][0]["receptor_path"], File)
 
 
 def test_clearing_the_queue_files_by_hand_frees_what_a_stopped_campaign_kept(tmp_path, monkeypatch):

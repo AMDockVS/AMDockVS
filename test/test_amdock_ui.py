@@ -465,7 +465,7 @@ def test_amdock_ui_domain_views_show_docking_summaries(tmp_path, monkeypatch):
         monkeypatch.setattr(docking_view.runtime.molecules, "excluded_ids", lambda: set())
         monkeypatch.setattr(docking_view.runtime.molecules, "excluded_since", lambda since, role=None: [
             (1454, "LIG_1454", "Docking preparation (ad4): Gasteiger charges are NaN")])
-        docking_view._follow_prep(docking_view.ligand_prep_jobs, {"vina": "job-z"})
+        docking_view._follow_prep(docking_view.ligand_prep_jobs, {"vina": "job-z"}, set())
         docking_view.ligand_prep_jobs.on_finished("job-z", "completed")
         assert docking_view.failures_dialog.windowTitle() == "Ligand preparation: 1 molecules failed"
         docking_view.failures_dialog.close()
@@ -730,6 +730,8 @@ def test_tool_buttons_are_flat_and_keep_result_views_available(tmp_path, monkeyp
         prepared = seed_payload(project_db, "REMARK\n", "pdbqt")
         ready = strata_add(project_db, MoleculeRecord(name="ready", is_ligand=True))
         strata_add(project_db, LigandPrep(molecule_id=ready.id, prepared=True))
+        studio.refresh()
+        _pump_until(app, lambda: studio._unprepared_clause("ligand") is not None)
         assert studio._unprepared_clause("ligand") is not None
         chip.clicked.emit()
         assert window.selection.get("ligand") is None and not chip.isVisible()
@@ -746,6 +748,87 @@ def _pump_until(app, condition, timeout_s: float = 30.0) -> None:
     while not condition() and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(0.01)
+
+
+def test_studio_updates_the_open_step_when_scope_changes(tmp_path, monkeypatch):
+    import gc
+    from weakref import ref
+
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    from amdockvs.models import LigandPrep, MoleculeRecord
+    from amdockvs.ui.catalog.strata_molecules import _CatalogQuery
+    from ms_components.ms_table import FilterOperator, FilterSpec
+    from strata_seed import strata_add
+
+    _patch_fake_home(monkeypatch, tmp_path)
+    app = QApplication.instance() or QApplication(["amdockvs-ui"])
+    runtime = AMDockVSRuntime()
+    window = None
+    try:
+        runtime.create_project(name="live_scope", folder=tmp_path / "project")
+        db = runtime.workspace.project_db
+        first, second = strata_add(db, MoleculeRecord(name="ready", is_ligand=True),
+                                   MoleculeRecord(name="pending", is_ligand=True))
+        strata_add(db, LigandPrep(molecule_id=first.id, prepared=True))
+        receptor, _other = strata_add(
+            db, MoleculeRecord(name="receptor A", molecule_type="protein", is_receptor=True),
+            MoleculeRecord(name="receptor B", molecule_type="protein", is_receptor=True))
+        monkeypatch.setattr(_CatalogQuery, "all_ids", lambda _self: pytest.fail("ID selection must stay a query"))
+        window = AMDockVSMainWindow(runtime=runtime)
+        window.show()
+        studio = window.tools.open_tool(DOCKING_VIEW_ID)
+
+        def expect(read, expected):
+            _pump_until(app, lambda: read() == expected, timeout_s=6)
+            assert read() == expected
+
+        studio.stepper.set_current_index(1)
+        expect(studio.ligand_bar.headline.text, "2 ligand(s) in scope")
+        ligand_view = window.central_widget.open_view(LIGANDS_VIEW_ID)
+        ligand_view._select_rows([second])
+        assert window.selection.get("ligand") == [second.id]
+        expect(studio.ligand_bar.headline.text, "1 ligand(s) in scope")
+        assert studio.ligand_bar.detail.text() == "0 prepared"
+        window.selection.set("ligand", [first.id])
+        expect(studio.ligand_bar.detail.text, "1 prepared")
+        assert studio.stepper.current_index == 1
+
+        studio.stepper.set_current_index(2)
+        expect(studio.receptor_bar.headline.text, "2 receptor(s) in scope")
+        window.selection.set("receptor", [receptor.id])
+        expect(studio.receptor_bar.headline.text, "1 receptor(s) in scope")
+        assert studio.stepper.current_index == 2
+
+        studio.stepper.set_current_index(3)
+        expect(studio.req_ligands_count.text, "1 / 1 prepared")
+        window.selection.set("ligand", [second.id])
+        expect(studio.req_ligands_count.text, "0 / 1 prepared")
+        window.selection.set("ligand", [max(first.id, second.id) + 100])
+        expect(studio.req_ligands_count.text, "0 / 0 prepared")
+        window.selection.set("ligand", [])
+        expect(studio.req_ligands_count.text, "1 / 2 prepared")
+        ligand_table = window.central_widget.open_view(LIGANDS_VIEW_ID).table
+        ligand_table.set_filter(FilterSpec("name", FilterOperator.ILIKE, "%PENDING%"))
+        expect(studio.req_ligands_count.text, "0 / 1 prepared")
+        assert studio.stepper.current_index == 3
+
+        closed_tables = (ref(ligand_table), ref(window.central_widget.open_view(RECEPTOR_VIEW_ID).table))
+        del ligand_table, ligand_view
+        window.central_widget.close_view(LIGANDS_VIEW_ID)
+        window.central_widget.close_view(RECEPTOR_VIEW_ID)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        def tabs_released():
+            gc.collect()
+            return all(table() is None for table in closed_tables)
+
+        _pump_until(app, tabs_released, timeout_s=5)
+        assert tabs_released()
+    finally:
+        if window is not None:
+            window.close()
+        runtime.shutdown()
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")

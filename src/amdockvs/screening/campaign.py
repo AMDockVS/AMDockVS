@@ -12,7 +12,6 @@ from typing import Any, Iterable, Mapping
 
 
 
-from sqlmodel import select
 
 from amdockvs.models import DockingRun
 from amdockvs.core.vocab import TargetState
@@ -125,11 +124,9 @@ def stop_run(project_db, *, docking_run_id: int | None, state: str) -> None:
 
 def list_targets(project_db, *, run_id: str | None = None, active_only: bool = False) -> list[dict[str, Any]]:
     """The campaign as rows for a table: receptor, ligands done of total, hits."""
-    with project_db.get_session() as session:
-        run_stmt = select(DockingRun.id, DockingRun.run_id)
-        if run_id:
-            run_stmt = run_stmt.where(DockingRun.run_id == str(run_id))
-        run_map = {int(rid): str(submit) for rid, submit in session.exec(run_stmt).all() if rid is not None}
+    filters = {"run_id": str(run_id)} if run_id else {}
+    runs = project_db.select_rows(DockingRun, fields=("id", "run_id"), filters=filters)
+    run_map = {int(row["id"]): str(row["run_id"]) for row in runs if row["id"] is not None}
     if not run_map:
         return []
     rows = ScreeningTargetStore(project_db).list(

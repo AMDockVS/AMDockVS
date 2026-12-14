@@ -80,7 +80,8 @@ def test_continue_counts_missing_inactive_and_undefined_boxes_but_prepares_all_3
             scene.ids[0], scene.no_box, scene.inactive, scene.undefined,
         }
     _mark_prepared(scene)
-    readiness = scene.studio.readiness_service.receptors(scene.studio._selected_receptor_scope(), program="vina")
+    scope = scene.studio._run_receptor_scope(scene.studio._scope_inputs())
+    readiness = scene.studio.readiness_service.receptors(scope, program="vina")
     assert readiness.ready_ids == (scene.ids[0],)
     assert scene.window.selection.get("receptor") == scene.selected
     assert all(not scene.runtime.molecules.get(i).excluded for i in scene.selected)
@@ -130,7 +131,7 @@ def test_escape_keeps_preparation_available_when_no_receptor_has_a_box(box_scene
     assert "no box and inactive box" in seen[0][0]
     _mark_prepared(scene)
     assert scene.studio.readiness_service.receptors(
-        scene.studio._selected_receptor_scope(), program="vina").ready_ids == ()
+        scene.studio._run_receptor_scope(scene.studio._scope_inputs()), program="vina").ready_ids == ()
 
 
 @pytest.mark.parametrize("action,launches", [("Continue and skip", True), ("Define or activate box…", False)])
@@ -139,7 +140,7 @@ def test_run_checks_boxes_even_when_preparation_is_already_done(box_scene, monke
 
     scene = box_scene
     scene.studio.stepper.set_current_index(3)
-    inp = {"sel_rec": scene.selected}
+    inp = {**scene.studio._scope_inputs(), "sel_rec": scene.selected}
     params = {"run_kind": "docking", "protocols": [{"program": "vina"}]}
     monkeypatch.setattr(scene.studio, "_docking_params", lambda: (inp, params))
     monkeypatch.setattr(scene.studio, "_preparing", lambda: [])
