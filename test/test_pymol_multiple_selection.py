@@ -126,6 +126,23 @@ def test_multiple_pose_selections_keep_their_own_structures_and_contact_targets(
     assert set(cmd.get_names("objects")) == set(viewer._pose_objects(hits[0]))
 
 
+def test_removing_a_receptor_keeps_the_surviving_additive_selection(viewer_scene, capfd):
+    from ms_components.ms_pymol import set_additive
+
+    _, window, cmd = viewer_scene
+    dock = window.pymol_dock
+    set_additive(dock, True)
+    for obj in ("receptor_6171", "receptor_6428", "receptor_6500"):
+        cmd.fragment("gly", obj)
+    set_pymol_scene_context(dock, "receptor", selections={"receptor": "receptor_6171 or receptor_6428"})
+    cmd.delete("receptor_6171")
+    capfd.readouterr()
+    set_pymol_scene_context(dock, "receptor", selections={"receptor": "receptor_6500"})
+    captured = capfd.readouterr()
+    assert "Selector-Error" not in captured.out + captured.err
+    assert dock.scene_context.selections["receptor"] == "receptor_6428 or receptor_6500"
+
+
 @pytest.mark.parametrize("reset", ["clear", "other_table", "other_view"])
 def test_multiple_reads_survive_each_other_but_not_a_scene_change(viewer_scene, monkeypatch, reset):
     viewer, window, cmd = viewer_scene
