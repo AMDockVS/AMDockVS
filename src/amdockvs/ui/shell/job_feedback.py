@@ -405,7 +405,7 @@ class JobFeedbackController:
 
     def on_job_finished(self, job_id: str, status: str) -> None:
         if status == "interrupted" and job_id in self._running_jobs:  # not one an earlier session left
-            self.post_notification("Job interrupted", "Its process ended. Double-click to resume it.", WARNING,
+            self.post_notification("Job interrupted", "Double-click to review and resume interrupted jobs.", WARNING,
                                    open=self.w._offer_resume)
         # One that ended before this session (the first snapshot lists them all) changed nothing
         # the views did not already read when they opened.

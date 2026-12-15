@@ -74,8 +74,10 @@ For the selected job, the detail panel provides:
 
 - **ETA** — An estimate of the remaining time based on recent throughput.
   It shows **calculating** until enough information is available.
-- **Progress** — Completed work and the distribution of pending, running,
-  done, and failed chunks.
+- **Progress** — Completed work and the distribution of pending, assigned,
+  computed, done, and failed chunks. **Computed** chunks have finished
+  calculating and are waiting for their results to be published. They count
+  as **done** once publication completes.
 - **Throughput** — The rate at which chunks are processed.
 - **Failures** — Failed chunks and reported job errors.
 
