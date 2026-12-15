@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S
 from amdockvs.chemistry.protonation import gpu_check_failed
 from amdockvs.core.user_env import is_remembered, remember_env_var, shell_profile
 from amdockvs.ui.viewers.molecular_viewer import _molecule_ref
@@ -230,8 +231,13 @@ class MoleculeBuildWidget(QWidget):
         self.ligand_embed_method.addItem("ETKDGv3", "etkdgv3")
         self.ligand_embed_method.addItem("srETKDGv3 (small rings)", "sretkdgv3")
         self.ligand_embed_attempts = _spinbox(minimum=1, maximum=50, value=1)
+        self.ligand_embed_timeout = _spinbox(minimum=0, maximum=3600, value=DEFAULT_EMBED_TIMEOUT_S)
+        self.ligand_embed_timeout.setSuffix(" s")
+        self.ligand_embed_timeout.setSpecialValueText("Unlimited")
+        self.ligand_embed_timeout.setToolTip("Time shared by all 3D embedding strategies for each ligand.")
         self.ligand_3d_section.add_row("Method", self.ligand_embed_method)
         self.ligand_3d_section.add_row("Attempts", self.ligand_embed_attempts)
+        self.ligand_3d_section.add_row("Time limit per ligand", self.ligand_embed_timeout)
         self.ligand_3d_section.add_row(hint_label(
             "More than one attempt optimizes each (MMFF, UFF fallback) and keeps the lowest energy.", small
         ))
@@ -440,7 +446,7 @@ class MoleculeBuildWidget(QWidget):
             "protonate": {"method": self.ligand_protonation_method, "ph": self.ligand_protonation_ph,
                           "model": self.pkasso_model, "threads": self.pkasso_threads, "gpu": self.pkasso_gpu},
             "generate_3d": {"random_seed": self.ligand_random_seed, "method": self.ligand_embed_method,
-                            "attempts": self.ligand_embed_attempts},
+                            "attempts": self.ligand_embed_attempts, "timeout_s": self.ligand_embed_timeout},
             "minimize": {"forcefield": self.ligand_forcefield, "max_iters": self.ligand_max_iters},
         }
         for name, widgets in values.items():
@@ -930,6 +936,7 @@ class MoleculeBuildWidget(QWidget):
                 random_seed=seed,
                 method=str(self.ligand_embed_method.currentData() or "etkdgv3"),
                 attempts=int(self.ligand_embed_attempts.value()),
+                timeout_s=self.ligand_embed_timeout.value(),
                 fragment_mode="keep",
                 filter_metals=False,
                 filter_simple_ions=False,

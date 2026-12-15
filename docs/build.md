@@ -57,6 +57,10 @@ hydrogens are added during embedding. With multiple attempts, each candidate
 is optimized using MMFF, with UFF as a fallback, and the lowest-energy
 candidate is retained.
 
+**Time limit per ligand** defaults to 30 seconds for all embedding strategies
+combined. A ligand that times out is excluded and the batch continues. Choose
+**Unlimited** to disable the embedding limit. Energy minimization runs separately.
+
 ### Conformer ensemble
 
 Set **Num conformers** and **Prune RMS** to generate an ensemble and remove

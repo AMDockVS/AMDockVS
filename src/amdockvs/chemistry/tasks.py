@@ -49,7 +49,7 @@ def _chemistry_graph_payload(
     failed = [
         # One cut per failing step, not per message: the messages are in the job's failure samples.
         {"id": int(f["entity_id"]), "excluded": True,
-         "exclusion_reason": f"Failed: {str(f.get('error') or 'error').split(': ', 1)[0]}"}
+         "exclusion_reason": f.get("exclusion_reason") or f"Failed: {str(f.get('error') or 'error').split(': ', 1)[0]}"}
         for f in failures
         if int(f.get("entity_id") or 0) > 0
     ]
@@ -70,15 +70,17 @@ def ligand_chemistry_task(payload: dict, progress_cb=None):
         progress_cb=progress_cb,
     )
     updates = list(result.get("updates") or [])
+    failures = list(result.get("failures") or [])
     failure_count = int(result.get("failure_count") or 0)
     processed_count = int(result.get("processed_count") or len(updates) + failure_count)
-    if processed_count > 0 and not updates and failure_count > 0:
+    # An all-failed chunk still delivers molecule-specific embedding exclusions to Strata.
+    if processed_count > 0 and not updates and failures and not any(f.get("exclusion_reason") for f in failures):
         sample = list(result.get("failure_samples") or [])
         raise RuntimeError(
             "Ligand chemistry batch failed for every molecule. "
             f"processed={processed_count} failed={failure_count} samples={sample[:3]}"
         )
-    return _chemistry_graph_payload(updates, list(result.get("failures") or []))
+    return _chemistry_graph_payload(updates, failures)
 
 
 @task(

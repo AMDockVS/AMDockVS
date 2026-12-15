@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ms_flow.payloads import PayloadGroup, scratch_file
 
+from amdockvs.chemistry.conformers import EmbeddingError, EmbeddingTimeout
 from amdockvs.chemistry.descriptors import calculate_basic_descriptors
 from amdockvs.chemistry.pipeline import LIGAND_STEPS, normalize_steps, run_pipeline
 from amdockvs.chemistry.state import mol_has_3d, mol_has_explicit_hs
@@ -151,11 +152,15 @@ def transform_ligand_rows(
         if ligand_id <= 0:
             continue
         if result is None or isinstance(result, Exception):
-            failed_rows.append({
+            step = getattr(result, "step", "load")
+            failure = {
                 "entity_id": ligand_id,
-                "error": f"{getattr(result, 'step', 'load')}: {result}" if result is not None
-                else "No structure was produced.",
-            })
+                "error": f"{step}: {result}" if result is not None else "No structure was produced.",
+            }
+            if isinstance(result, EmbeddingError):
+                suffix = " (3D time limit)" if isinstance(result, EmbeddingTimeout) else ""
+                failure["exclusion_reason"] = f"Failed: {step}{suffix}"
+            failed_rows.append(failure)
             continue
         try:
             model_rows: list[dict[str, Any]] = []

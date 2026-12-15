@@ -1,5 +1,6 @@
 """The pipeline must equal the hand-chained calls, and must not lose anyone's position."""
 
+import pytest
 from rdkit import Chem
 
 from amdockvs.chemistry.pipeline import LIGAND_STEPS, normalize_steps, run_pipeline
@@ -206,6 +207,40 @@ def test_a_failed_molecule_is_excluded_with_the_step_it_failed_at():
     [failed] = payload["molecule_failures"]
     assert failed["id"] == 2 and failed["excluded"] is True
     assert failed["exclusion_reason"] in {"Failed: standardize", "Failed: generate_3d"}  # one cut per step
+
+
+@pytest.mark.parametrize("with_success", [True, False])
+def test_3d_time_budget_is_shared_and_timeout_is_excluded(monkeypatch, with_success):
+    from rdkit.Chem import AllChem
+
+    from amdockvs.chemistry import conformers
+    from amdockvs.chemistry.tasks import ligand_chemistry_task
+
+    now = 0.0
+    calls = []
+    real_embed = AllChem.EmbedMultipleConfs
+    monkeypatch.setattr(conformers, "monotonic", lambda: now)
+
+    def embed(mol, *, numConfs, params):
+        nonlocal now
+        calls.append((params.timeout, params.useRandomCoords, params.enforceChirality))
+        if mol.GetNumHeavyAtoms() == 4:
+            now += 1.2
+            return [] if params.enforceChirality else [-1]
+        return real_embed(mol, numConfs=numConfs, params=params)
+
+    monkeypatch.setattr(AllChem, "EmbedMultipleConfs", embed)
+    rows = [_row(1, "CCCC")]
+    if with_success:
+        rows.append(_row(2, "CCO"))
+    outcome = ligand_chemistry_task({"operation": "generate_3d", "params": {"timeout_s": 4}, "rows": rows})
+
+    fallbacks = [(4, False, True), (3, True, True), (2, True, False)]
+    assert calls == fallbacks + ([(4, False, True)] if with_success else [])
+    assert [row["id"] for row in outcome["molecules"]] == ([2] if with_success else [])
+    assert outcome["molecule_failures"] == [
+        {"id": 1, "excluded": True, "exclusion_reason": "Failed: generate_3d (3D time limit)"},
+    ]
 
 
 def test_3d_builds_fused_rings_etkdg_rejects_and_refuses_impossible_stereo():

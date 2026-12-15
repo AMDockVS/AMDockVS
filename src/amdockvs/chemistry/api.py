@@ -6,6 +6,7 @@ from typing import Any, Sequence
 import math
 from uuid import uuid4
 
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S, normalize_embed_timeout
 from amdockvs.chemistry.pipeline import LIGAND_STEPS, normalize_steps
 from amdockvs.chemistry.protonation import GpuSupport, known_pkasso_gpu_support, pkasso_gpu_support
 from amdockvs.project.strata_query import strata_count as db_count
@@ -319,6 +320,8 @@ class ChemistryAPI:
             return self._protonate_params(**params)
         if name == "minimize":
             return self._minimize_params(**params)
+        if name in {"generate_3d", "conformers"} and "timeout_s" in params:
+            return {**params, "timeout_s": normalize_embed_timeout(params["timeout_s"])}
         return params
 
     def generate_3d_ligands(
@@ -328,6 +331,7 @@ class ChemistryAPI:
         random_seed: int = 0xF00D,
         method: str = "etkdgv3",
         attempts: int = 1,
+        timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
         fragment_mode: str = "keep",
         filter_metals: bool = False,
         filter_simple_ions: bool = False,
@@ -337,6 +341,7 @@ class ChemistryAPI:
         depends_on: list[str] | None = None,
         wait: bool = False,
     ) -> str | JobStatus:
+        """Generate 3D models with a per-ligand embedding limit in seconds (0 disables it)."""
         return self._submit_ligand_operation(
             "generate_3d",
             ligands=ligands,
@@ -344,6 +349,7 @@ class ChemistryAPI:
                 "random_seed": random_seed,
                 "method": str(method),
                 "attempts": int(attempts),
+                "timeout_s": normalize_embed_timeout(timeout_s),
                 "fragment_mode": str(fragment_mode or "largest_organic"),
                 "filter_metals": filter_metals,
                 "filter_simple_ions": filter_simple_ions,
@@ -386,6 +392,7 @@ class ChemistryAPI:
         random_seed: int = 0xF00D,
         prune_rms_thresh: float = 0.5,
         optimize: bool = True,
+        timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
         structure_source: str = "current",
         batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
@@ -400,6 +407,7 @@ class ChemistryAPI:
                 "random_seed": int(random_seed),
                 "prune_rms_thresh": float(prune_rms_thresh),
                 "optimize": bool(optimize),
+                "timeout_s": normalize_embed_timeout(timeout_s),
             },
             structure_source=structure_source,
             batch_size=batch_size,

@@ -426,7 +426,7 @@ class DockingAPI:
         job before the engine's preparation; one that fails is excluded.
 
         `protonation`/`embedding` are the Compute settings those steps run with (method, pH,
-        seed...); unset, they are Compute's defaults (explicit Hs, ETKDGv3). Protonation runs
+        seed, timeout_s). Unset, they are Compute's defaults (explicit Hs, ETKDGv3). Protonation runs
         before the 3D, since embedding only adds generic Hs."""
         if ligands is not None:
             if ligand_set is not None:
@@ -478,7 +478,7 @@ class DockingAPI:
             add_hs=add_hs,
             # Checked here, where the external tool can still be resolved (the worker only runs it).
             protonation=self.runtime.chemistry._step_params("protonate", dict(protonation or {})),
-            embedding=dict(embedding or {}),
+            embedding=self.runtime.chemistry._step_params("generate_3d", dict(embedding or {})),
         )
         return self._submit_preparation_job(
             prepare_ligands_job,

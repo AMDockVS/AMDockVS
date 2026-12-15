@@ -71,7 +71,7 @@ def test_build_reopens_on_its_last_ligand_run(project):
     from amdockvs.chemistry.jobs import LigandChemistryJobParams, ligand_chemistry_job
 
     steps = [["protonate", {"method": "openbabel", "ph": 6.5, "model": "mixed", "threads": 3, "gpu": False}],
-             ["generate_3d", {"random_seed": 42, "method": "sretkdgv3", "attempts": 3}],
+             ["generate_3d", {"random_seed": 42, "method": "sretkdgv3", "attempts": 3, "timeout_s": 60}],
              ["minimize", {"forcefield": "uff", "max_iters": 300, "prune_rms_thresh": 0.0}]]
     _submit(project, ligand_chemistry_job,
             LigandChemistryJobParams(operation=steps, batch_size=64).model_dump(mode="python"))
@@ -81,6 +81,8 @@ def test_build_reopens_on_its_last_ligand_run(project):
     assert build.ligand_protonation_method.currentData() == "openbabel" and build.ligand_protonation_ph.value() == 6.5
     assert build.pkasso_model.currentData() == "mixed" and build.pkasso_threads.value() == 3
     assert build.ligand_embed_method.currentData() == "sretkdgv3" and build.ligand_embed_attempts.value() == 3
+    assert build.ligand_embed_timeout.value() == 60
+    assert dict(build._build_steps())["generate_3d"]["timeout_s"] == 60
     assert build.ligand_random_seed.value() == 42
     assert build.ligand_forcefield.currentData() == "uff" and build.ligand_max_iters.value() == 300
 

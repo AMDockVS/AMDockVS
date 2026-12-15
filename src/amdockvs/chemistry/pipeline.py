@@ -21,7 +21,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Callable, Iterable, Sequence
 
-from amdockvs.chemistry.conformers import generate_conformer_ensemble
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S, generate_conformer_ensemble
 from amdockvs.chemistry.protonation import protonate_molecule_batch
 from amdockvs.chemistry.tools import (
     generate_ligand_3d,
@@ -182,7 +182,9 @@ def describe_step(name: str, params) -> str:
     if name == "generate_3d":
         attempts = int(p.get("attempts") or 1)
         kept = f"best of {attempts} by MMFF energy (UFF if MMFF lacks parameters)" if attempts > 1 else "one embedding, not optimized"
-        return f"generate_3d: generate_ligand_3d (RDKit {str(p.get('method') or 'etkdgv3').upper()}, {kept})"
+        timeout = p.get("timeout_s", DEFAULT_EMBED_TIMEOUT_S)
+        limit = f"{timeout} s embedding limit per ligand" if timeout else "unlimited embedding time"
+        return f"generate_3d: generate_ligand_3d (RDKit {str(p.get('method') or 'etkdgv3').upper()}, {kept}, {limit})"
     if name == "conformers":
         return f"conformers: generate_conformer_ensemble ({p.get('num_conformers', 20)} conformers)"
     if name == "minimize":

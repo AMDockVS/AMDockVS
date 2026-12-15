@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from ms_flow.strata import IdSet
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.failures import recover_with, show_failures
 from amdockvs.ui.common.job_follower import JobFollower
@@ -374,9 +375,13 @@ class PreparationPanel:
         self.prep_embed_method = QComboBox(advanced)
         self.prep_embed_method.addItem("ETKDGv3", "etkdgv3")
         self.prep_embed_method.addItem("srETKDGv3 (small rings)", "sretkdgv3")
+        self.prep_embed_timeout = _spinbox(minimum=0, maximum=3600, value=DEFAULT_EMBED_TIMEOUT_S)
+        self.prep_embed_timeout.setSuffix(" s")
+        self.prep_embed_timeout.setSpecialValueText("Unlimited")
         advanced.add_row("Protonation", self.prep_protonation_method)
         advanced.add_row("pH", self.prep_protonation_ph)
         advanced.add_row("3D method", self.prep_embed_method)
+        advanced.add_row("3D time limit per ligand", self.prep_embed_timeout)
         # Explicit Hs predicts no states: its pH would mean nothing.
         def ph_row() -> None:
             advanced.form.setRowVisible(
@@ -390,7 +395,8 @@ class PreparationPanel:
         return dict(
             protonation={"method": str(self.prep_protonation_method.currentData() or "explicit_hs"),
                          "ph": float(self.prep_protonation_ph.value())},
-            embedding={"method": str(self.prep_embed_method.currentData() or "etkdgv3")},
+            embedding={"method": str(self.prep_embed_method.currentData() or "etkdgv3"),
+                       "timeout_s": self.prep_embed_timeout.value()},
         )
 
     def _build_family_prep_page(self, engine: str, specs: list) -> QWidget:
