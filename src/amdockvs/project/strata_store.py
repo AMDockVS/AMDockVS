@@ -1295,11 +1295,12 @@ class RowStore:
     def _row(r: Mapping[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
-    def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+    def upsert(self, rows: Sequence[Mapping[str, Any]], *, segment: str = "") -> list[int]:
         """Write whole rows; their ids, in order."""
         if not rows:
             return []
-        return self.rows.upsert(pa.Table.from_pylist([self._row(r) for r in rows], schema=self.SCHEMA)).tolist()
+        return self.rows.upsert(pa.Table.from_pylist([self._row(r) for r in rows], schema=self.SCHEMA),
+                                segment=segment).tolist()
 
     def delete(self, ids: Iterable[int]) -> int:
         return self.rows.delete([int(i) for i in ids])
@@ -1921,7 +1922,7 @@ class BlobStore:
             pa.field("data", pa.large_binary()), pa.field("kind", pa.string())]}, folder=folder)
             for series, folder in BLOB_FOLDERS.items()}
 
-    def put(self, items: Sequence[tuple[bytes, str, str]]) -> list[int]:
+    def put(self, items: Sequence[tuple[bytes, str, str]], *, pose_segment: str = "") -> list[int]:
         """Store ``(data, kind, series)`` items; their ids, in order."""
         if not items:
             return []
@@ -1931,7 +1932,8 @@ class BlobStore:
             by.setdefault(series if series in self.tables else "default", []).append((first + at, bytes(data), kind or ""))
         for series, rows in by.items():
             ids, data, kinds = zip(*rows)
-            self.tables[series].write("data", {"id": list(ids), "data": list(data), "kind": list(kinds)})
+            self.tables[series].write("data", {"id": list(ids), "data": list(data), "kind": list(kinds)},
+                                      segment=pose_segment if series == "poses" else "")
         return list(range(first, first + len(items)))
 
     def ids(self) -> IdSet:

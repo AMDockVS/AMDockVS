@@ -396,6 +396,16 @@ class ResultsPivotWidget(QWidget):
         refresh_counts = getattr(self.current_page(), "refresh_counts", None)
         return bool(refresh_counts()) if callable(refresh_counts) else True
 
+    def refresh_live_results(self) -> bool:
+        """Refresh the visible docking rows after a committed task, coalescing in-flight reads."""
+        if not self._view_visible or self._current_key != _HITS:
+            return False
+        page = self.current_page()
+        if page._receptor_refreshing or page._ligand_refreshing:
+            return False
+        page.refresh_view()
+        return True
+
     def ensure_viewport_filled(self, force: bool = False) -> bool:
         """Delegate the one permitted live row refresh: fill the initial viewport once."""
         if not self._view_visible or not self._active_jobs():

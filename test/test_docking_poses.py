@@ -173,6 +173,61 @@ def test_a_chunk_finds_the_interactions_of_its_poses_and_stores_each_pose_once(t
     store.dispose()
 
 
+def test_interactive_docking_segments_publish_resume_and_compact_when_idle(tmp_path):
+    from ms_flow.payloads import Payload
+    from ms_flow.core.data.idset import IdSet
+    from ms_flow.core.database.project import ProjectStore
+
+    from amdockvs.docking.jobs import DockingJobSpec
+    from amdockvs.models.docking import DockingRun
+    from amdockvs.models.molecules import MoleculeRecord
+    from amdockvs.project.storage import compact_if_idle
+    from amdockvs.project.strata_store import BlobStore, DockingResultStore
+    from strata_seed import strata_add
+
+    project = ProjectStore.open_at(tmp_path / "project.db")
+    receptor = MoleculeRecord(name="receptor", is_receptor=True)
+    ligands = [MoleculeRecord(name=f"ligand {i}", is_ligand=True) for i in range(4)]
+    run = DockingRun(id=1, engine="vina")
+    strata_add(project, receptor, ligands, run)
+    scores = DockingResultStore(project)
+    blobs = BlobStore(project)
+    poses = blobs.tables["poses"]
+
+    def handler():
+        return DockingJobSpec.result_handler_factory({"result_segment": "interact/1"}, {"project_db": project})
+
+    def deliver(sink, start, stop):
+        for i in range(start, stop):
+            sink.write_batch("job", [(str(i), {"docking_results": [{
+                "docking_run_id": run.id, "receptor_molecule_id": receptor.id,
+                "ligand_molecule_id": ligands[i].id, "score": -float(i), "pose_rank": 1,
+                "pose_payload_id": Payload(f"pose{i}".encode(), "sdf", "poses", "none"),
+            }]})])
+
+    sink = handler()
+    deliver(sink, 0, 2)
+    assert scores.rows.count() == 2
+    assert compact_if_idle(project, busy=True) is None
+    sink.on_job_terminal("canceled")
+    resumed = handler()
+    deliver(resumed, 0, 4)  # replayed chunks have receipts and do not append a second time
+    resumed.flush()
+    records = scores.list()
+    ids = [row["pose_payload_id"] for row in records]
+    old = poses.places("data", IdSet.from_ids(ids))
+    assert len(records) == len(set(ids)) == 4
+    assert [f[2] for f in poses._containers("data")[1]] == [2, 2]
+    result = compact_if_idle(project, busy=False)
+    assert set(result["deltas"]) >= {"blobs.poses:data", "docking_results"}
+    assert [f[2] for f in poses._containers("data")[1]] == [1, 1]
+    assert [f[2] for f in scores.rows.store._containers("rows")[1]] == [1, 1]
+    assert scores.list() == records
+    assert blobs.get_many(ids) == {pose_id: f"pose{i}".encode() for i, pose_id in enumerate(ids)}
+    assert all(Path(location[0]).is_file() for location in old.values())
+    project.dispose()
+
+
 def test_a_project_with_interactions_keyed_by_result_gets_the_table_keyed_by_structures(tmp_path):
     """In Strata-only mode, interaction results are natively keyed by (receptor_payload_id, pose_payload_id)."""
     from ms_flow.core.database.project import ProjectStore

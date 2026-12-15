@@ -43,7 +43,7 @@ from amdockvs.project.strata_store import (
 STRUCTURE_KEYS = frozenset({"stored_structure", "current_structure", "structure"})
 
 
-def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
+def _put_payloads(project_db, rows: Iterable[dict[str, Any]], *, pose_segment: str = "") -> None:
     """Replace inline ``Payload`` / ``PayloadPart`` values with stored `BlobStore` ids."""
     from amdockvs.project.strata_store import BlobStore
 
@@ -61,7 +61,7 @@ def _put_payloads(project_db, rows: Iterable[dict[str, Any]]) -> None:
     stored = BlobStore(project_db).put([
         (value.raw(), value.kind, value.series) if isinstance(value, Payload)
         else (bytes(value.data), value.group.kind, value.group.series)
-        for _, value in unique])
+        for _, value in unique], pose_segment=pose_segment)
     ids = {key: blob for (key, _), blob in zip(unique, stored)}
     for row, key in found:
         value = row[key]
@@ -133,6 +133,7 @@ def _write_node(
     write_mode: str = "insert",
     columns: Sequence[str] | None = None,
     pk_field: str = "id",
+    docking_segment: str = "",
 ) -> list[Any]:
     """Persist ``rows`` for one target table into its Strata store (or SQLite control table).
 
@@ -213,7 +214,7 @@ def _write_node(
     if canonical == "amd_docking_results":
         store = DockingResultStore(project_db)
         # `poses`: the rows are already there and only their pose is new (`attach_poses`).
-        return store.attach_poses(rows) if mode == "poses" else store.upsert(rows)
+        return store.attach_poses(rows) if mode == "poses" else store.upsert(rows, segment=docking_segment)
 
     if canonical == "amd_interaction_results":
         return InteractionStore(project_db).upsert(rows)
@@ -256,6 +257,7 @@ class StrataGraphHandler:
         *,
         nodes: Sequence[Mapping[str, Any]],
         relations: Sequence[Mapping[str, Any]] = (),
+        docking_segment: str = "",
     ):
         self.db = resolve_project_store(project_db)
         self.nodes: dict[str, dict[str, Any]] = {
@@ -269,6 +271,7 @@ class StrataGraphHandler:
                 self.relations_by_source[src].append(rel)
         self.order = _topo_order(list(self.nodes.keys()), self.relations)
         self._batch_counter = 0
+        self._segment = docking_segment
 
     def _merge_results(self, results: Sequence[Any]) -> dict[str, list[dict[str, Any]]]:
         """Merge a batch of chunk graph dicts while namespacing ``$ref`` per chunk item."""
@@ -309,7 +312,7 @@ class StrataGraphHandler:
         if not all_rows:
             return
         # Materialize all inline Payload / PayloadPart objects in one deduplicated transaction
-        _put_payloads(self.db, all_rows)
+        _put_payloads(self.db, all_rows, pose_segment=self._segment)
 
         ref_maps: dict[str, dict[str, Any]] = {name: {} for name in self.nodes}
         for node_name in self.order:
@@ -347,6 +350,7 @@ class StrataGraphHandler:
                 write_mode=str(cfg.get("write_mode") or "insert"),
                 columns=cfg.get("columns"),
                 pk_field=str(cfg.get("pk_field") or "id"),
+                docking_segment=self._segment,
             )
             for rref, pk in zip(row_refs, pks):
                 if rref is not None and pk is not None:
@@ -356,10 +360,19 @@ class StrataGraphHandler:
         self.write([result])
 
     def flush(self) -> None:
-        pass
+        self._seal_segment()
 
     def on_job_terminal(self, _status: str) -> None:
-        pass
+        self._seal_segment()
+
+    def _seal_segment(self) -> None:
+        if self._segment:
+            from amdockvs.project.strata_store import BlobStore
+
+            with self.db.publish():
+                DockingResultStore(self.db).rows.store.seal_segment("rows", self._segment)
+                BlobStore(self.db).tables["poses"].seal_segment("data", self._segment)
+            self._segment = ""
 
     def close(self) -> None:
         pass
@@ -434,16 +447,18 @@ def strata_graph_handler(
     *,
     nodes: Sequence[Mapping[str, Any]],
     relations: Sequence[Mapping[str, Any]] = (),
+    interactive_docking: bool = False,
 ) -> Callable[[dict, dict], StrataGraphHandler]:
     """Build a ``result_handler_factory`` for a multi-node Strata graph job."""
     node_list = tuple(dict(n) for n in nodes)
     rel_list = tuple(dict(r) for r in relations)
 
-    def _factory(_params: dict, config: dict) -> StrataGraphHandler:
+    def _factory(params: dict, config: dict) -> StrataGraphHandler:
         project_db = (config or {}).get("project_db")
         if project_db is None:
             raise ValueError("strata_graph_handler requires project_db in config.")
-        return StrataGraphHandler(project_db, nodes=node_list, relations=rel_list)
+        return StrataGraphHandler(project_db, nodes=node_list, relations=rel_list,
+                                  docking_segment=str(params.get("result_segment") or "") if interactive_docking else "")
 
     return _factory
 

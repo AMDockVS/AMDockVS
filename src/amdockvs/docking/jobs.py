@@ -284,6 +284,7 @@ class DockingJobParams(BaseModel):
     energy_range: float = Field(default=3.0, ge=0.0)
     min_rmsd: float = Field(default=1.0, ge=0.0)
     run_id: str = ""
+    result_segment: str = ""
     protocol_metadata: DockingProtocolMetadata = Field(default_factory=DockingProtocolMetadata)
     engine_config: dict[str, Any] = Field(default_factory=dict)
     skip_existing: bool = True
@@ -817,6 +818,7 @@ class DockingJobSpec(JobSpec):
     # is a campaign's second stage (`docking.tasks.fetch_poses`): a pose for a row already stored.
     result_handler_factory = staticmethod(
         strata_graph_handler(
+            interactive_docking=True,
             nodes=(
                 {"name": "docking_results", "model": DockingResultRecord},
                 {"name": "interaction_results", "model": InteractionsResult},

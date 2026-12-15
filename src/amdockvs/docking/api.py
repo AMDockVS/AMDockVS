@@ -966,6 +966,17 @@ class DockingAPI:
             return None
         return ensure_molecule_set_ref(self.runtime, value, name=name)
 
+    def supports_interactive_results(self, executor_name: str) -> bool:
+        """Whether the destination is a local executor supported by segmented docking."""
+        executors = self.runtime.workspace.settings_manager.settings.executors
+        resolved = executor_name
+        if resolved != "thread" and resolved not in executors:
+            resolved = self.runtime._run_on(docking_job, executor_name)
+        if resolved == "thread":
+            return True
+        destination = executors.get(resolved)
+        return bool(destination and destination.kind == "loky" and destination.hosts == ["local"])
+
     def run(
             self,
             *,
@@ -1002,11 +1013,14 @@ class DockingAPI:
             selected_max_score: float | None = None,
             replace_existing: bool = False,
             queue_top_n: int = 0,
+            interactive_results: bool = False,
     ) -> str:
         """Run docking over ligands (None = every ligand) against receptors.
 
         ``hit_threshold``/``hit_cap`` optionally stop the run once that many hits are found.
         ``compute_interactions`` finds each pose's interactions in the chunk that docked it.
+        ``interactive_results`` gives a local job its own result segments. Idle project
+        maintenance compacts the sealed segments. Each task uses the engine's fixed pairs per task.
         An off-target stage sets ``selected_from_receptor_id``/``selected_top_n``: the other
         receptors dock only that receptor's Top-N ligands, read when the job starts — so it
         `depends_on` the target's job. ``selected_max_score`` keeps only those at or below it.
@@ -1024,6 +1038,8 @@ class DockingAPI:
                 raise ValueError("Pass either receptors or receptor_set, not both.")
             receptor_set = receptors
         self.runtime._require_active_project()
+        if interactive_results and not self.supports_interactive_results(executor_name):
+            raise ValueError("Interactive docking results require a local executor.")
         knobs = dict(
             exhaustiveness=exhaustiveness,
             num_modes=num_modes,
@@ -1136,6 +1152,7 @@ class DockingAPI:
             box_size=box_size,
             **_engine_fields(resolved_engine_config, knobs),
             run_id=str(run_id or uuid4().hex),
+            result_segment=uuid4().hex if interactive_results else "",
             protocol_metadata=dict(protocol_metadata or {}),
             engine_config=resolved_engine_config,
             skip_existing=skip_existing,
@@ -1165,7 +1182,7 @@ class DockingAPI:
             cpu_required=cpu,
             # Declare the real chunk total so progress = processed/total (not processed/emitted).
             total_chunks=total_chunks,
-            autobatch=self.autobatch(program_spec, batch_size),
+            autobatch=0 if interactive_results else self.autobatch(program_spec, batch_size),
         )
         if total_chunks:
             single = int(run_counts.get("receptors_ready") or 0) == 1

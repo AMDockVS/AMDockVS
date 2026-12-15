@@ -143,6 +143,7 @@ class AMDockVSRuntime(AppRuntime):
         self._job_items: dict[str, tuple] = {}
         # job_id -> what the monitor and the notices call it, titled when it is submitted.
         self._job_titles: dict[str, str] = {}
+        self.interactive_docking_jobs: set[str] = set()
         self._molecule_api: MoleculeAPI | None = None
         self._complex_api: ComplexAPI | None = None
         self._chemistry_api: ChemistryAPI | None = None
@@ -601,6 +602,8 @@ class AMDockVSRuntime(AppRuntime):
         if queue_behind:
             self._lanes()[job_id] = (queue_behind, executor, priority)
         self._job_titles[job_id] = job_title(str(getattr(job, "name", "") or ""), job_params)
+        if job.name == "amdock_docking_job" and job_params.get("result_segment"):
+            self.interactive_docking_jobs.add(job_id)
         # Single funnel for "a job just started" UI feedback (the main window plugs a toast in
         # here). May fire from a worker thread, so the hook must be thread-safe (a Qt signal).
         hook = getattr(self, "on_job_submitted", None)
@@ -643,7 +646,7 @@ class AMDockVSRuntime(AppRuntime):
         return job_configs[self.workspace.project_db]
 
     def _recorded_job(self, job_id: str):
-        """The declaration of a job on record and its submission options. Raises for one
+        """The declaration of a job on record and its submission. Raises for one
         that cannot be submitted again (a declaration that is not module-level, or params that are
         not JSON)."""
         from ms_flow.engine.flow import named
@@ -652,7 +655,7 @@ class AMDockVSRuntime(AppRuntime):
         if _is_legacy_filter_job(origin):
             raise ValueError("This job uses the previous filter workflow. Open Filter and request a preview.")
         # a campaign (`ms_flow.campaign`) is a function, not a job declaration: None for it
-        return getattr(named(origin["job"]), "definition", None), origin["options"]
+        return getattr(named(origin["job"]), "definition", None), origin
 
     def interrupted_jobs_to_resume(self):
         """Jobs to offer at startup. Legacy filter calculations remain in the journal."""
@@ -673,10 +676,13 @@ class AMDockVSRuntime(AppRuntime):
         """`run_destinations` for a job on record: where it may be continued now. Nowhere for one
         that cannot be submitted again; a campaign, only to an active queue."""
         try:
-            job, _ = self._recorded_job(job_id)
+            job, origin = self._recorded_job(job_id)
             if job is None:
                 return [(name, label) for name, label in self.run_destinations() if self.is_queue(name)]
-            return self.run_destinations(job)
+            destinations = self.run_destinations(job)
+            if job.name == "amdock_docking_job" and origin["params"].get("result_segment"):
+                return [(name, label) for name, label in destinations if self.docking.supports_interactive_results(name)]
+            return destinations
         except Exception:  # noqa: BLE001 - not on record, or its declaration is gone
             return []
 
@@ -689,7 +695,8 @@ class AMDockVSRuntime(AppRuntime):
         """
         self._require_active_project()
         job_id = str(job_id)
-        job, options = self._recorded_job(job_id)
+        job, origin = self._recorded_job(job_id)
+        options = origin["options"]
         was_on = options.get("executor")
         if job is None:  # a campaign: back to its queue, where what it has there is found again by its key
             executor = executor_name or was_on
@@ -699,6 +706,9 @@ class AMDockVSRuntime(AppRuntime):
             self._engine_ids()[job_id] = self.workspace.move(job_id, executor, **self._asks(executor))
             return job_id
         executor = self._run_on(job, executor_name or was_on)
+        interactive = job.name == "amdock_docking_job" and origin["params"].get("result_segment")
+        if interactive and not self.docking.supports_interactive_results(executor):
+            raise ValueError("Interactive docking results require a local executor.")
         if job.name == "amdock_docking_job" and self.is_queue(executor):
             return self.docking.move_to_queue(job_id, executor)  # one job of the queue, not a task per chunk
         self._job_config()
@@ -707,6 +717,8 @@ class AMDockVSRuntime(AppRuntime):
                  if dep in engine_ids and dep != job_id]
         task_batch = job.task_batch_options(executor, options.get("window"))
         engine_ids[job_id] = self.workspace.move(job_id, executor, after=waits, **task_batch)
+        if interactive:
+            self.interactive_docking_jobs.add(job_id)
         return job_id
 
     def _lanes(self) -> dict[str, tuple[str, str, int]]:

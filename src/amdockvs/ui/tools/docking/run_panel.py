@@ -132,8 +132,6 @@ class RunPanel:
         )
         advanced.add_row("Poses brought back", self.queue_top_n)
         self._advanced_form = advanced.form
-        self._sync_queue_top_n()
-        self.run_destination.currentIndexChanged.connect(lambda _index: self._sync_queue_top_n())
         self.skip_existing_check = QCheckBox("Skip pairs already docked", run_box)
         self.skip_existing_check.setChecked(True)
         self.skip_existing_check.setToolTip(
@@ -148,6 +146,13 @@ class RunPanel:
             "lists them and draws their 2D diagram."
         )
         run_layout.addRow(self.compute_interactions_check)
+        self.interactive_results_check = QCheckBox("Show results during docking", run_box)
+        self.interactive_results_check.setToolTip(
+            "Refresh results as local docking tasks finish and consolidate this run's files when idle."
+        )
+        run_layout.addRow(self.interactive_results_check)
+        self._sync_queue_top_n()
+        self.run_destination.currentIndexChanged.connect(lambda _index: self._sync_queue_top_n())
 
         self.run_bar = bar = panel.action_bar
         # Idle, the headline is the Dockings count and the detail mirrors the preparations the
@@ -730,6 +735,8 @@ class RunPanel:
             "executor_name": self.run_destination.executor_name(),
             "skip_existing": bool(self.skip_existing_check.isChecked()),
             "compute_interactions": bool(self.compute_interactions_check.isChecked()),
+            "interactive_results": (inp["run_kind"] == "docking" and self.interactive_results_check.isEnabled()
+                                    and self.interactive_results_check.isChecked()),
             "run_id": uuid4().hex,
         }
         return inp, params
@@ -839,6 +846,18 @@ class RunPanel:
         """"Poses brought back" means something on a cluster's queue only."""
         resources = getattr(self.run_destination, "resources", None)
         self._advanced_form.setRowVisible(self.queue_top_n, bool(resources is not None and resources.queue()))
+        self._sync_interactive_results()
+
+    def _sync_interactive_results(self) -> None:
+        check = getattr(self, "interactive_results_check", None)
+        if check is None:
+            return
+        support = getattr(self.runtime.docking, "supports_interactive_results", None)
+        try:
+            enabled = bool(support and support(self.run_destination.executor_name()))
+        except (ValueError, RuntimeError):
+            enabled = False
+        check.setEnabled(enabled and self._run_kind() == "docking")
 
     def _sync_hit_cap_label(self) -> None:
         reference_id = self.offtarget_reference_combo.currentData()
@@ -930,6 +949,7 @@ class RunPanel:
             offtarget_max_score=float(params["hit_threshold"]),
             replace_existing=bool(params.get("replace_existing")),
             queue_top_n=int(params.get("queue_top_n") or 0),
+            interactive_results=bool(params.get("interactive_results")),
         )
         try:
             submission = self.submission_service.submit(

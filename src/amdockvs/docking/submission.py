@@ -97,6 +97,8 @@ class DockingSubmissionService:
                     replace_existing=request.replace_existing,
                     queue_top_n=int(request.queue_top_n or 0),
                 )
+                if request.interactive_results:
+                    common["interactive_results"] = True
                 key = protocol_job_key(protocol, index)
                 reference_id = request.offtarget_reference_id
                 if reference_id is None or len(ready_receptor_ids) < 2:

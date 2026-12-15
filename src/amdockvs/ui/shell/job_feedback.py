@@ -23,7 +23,7 @@ from amdockvs.ui.shell.notifications import (
     NotificationLog,
 )
 from amdockvs.ui.common.async_query import run_async
-from amdockvs.ui.view_ids import MOLECULES_VIEW_ID
+from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, MOLECULES_VIEW_ID
 from amdockvs.ui.resources.icons import icon as load_icon
 
 # ms_flow's error for a job whose prerequisite did not complete (`Engine._on_dependency_end`).
@@ -39,6 +39,7 @@ class JobFeedbackController:
     # a full viewport after this long (show whatever exists).
     FIRST_FILL_TICK_MS = 250
     FIRST_FILL_MAX_WAIT_S = 1.0
+    INTERACTIVE_REFRESH_MS = 500
 
     def _live_refresh_interval_ms(self) -> int:
         elapsed = max(0.0, time.monotonic() - self._run_started_at)
@@ -60,6 +61,9 @@ class JobFeedbackController:
         # ticking and the user pulls new rows by scrolling.
         self.rows_loaded_views: set[str] = set()
         self._run_started_at = 0.0
+        self._interactive_progress: dict[str, int] = {}
+        self._interactive_dirty = False
+        self._interactive_refreshed_at = 0.0
         self._shown_failure_jobs: set[str] = set()
         self._persisted_seen_failure_jobs: set[str] = set()
         self._running_jobs: set[str] = set()  # seen unfinished in this session: see `on_job_finished`
@@ -196,6 +200,8 @@ class JobFeedbackController:
         if snapshot is None or not getattr(snapshot, "has_project", False):
             self.jobs_status = (0, 0.0)
             self.jobs_active = self._catalog_jobs_active = False
+            self._interactive_progress.clear()
+            self._interactive_dirty = False
             self.view_refresh_timer.stop()
             self.update_jobs_statusbar(snapshot)
             return
@@ -215,6 +221,15 @@ class JobFeedbackController:
             self._refresh_counts_only()  # final total once the run is over
             if not self.jobs_active:
                 self._compact_storage()
+        interactive = getattr(self.w.runtime, "interactive_docking_jobs", ())
+        progress_by_job = {job.job_id: job.chunks_done for job in active_jobs if job.job_id in interactive}
+        if any(done > self._interactive_progress.get(job_id, 0) for job_id, done in progress_by_job.items()):
+            self._interactive_dirty = True
+            if self.view_refresh_timer.remainingTime() > self.INTERACTIVE_REFRESH_MS:
+                self.view_refresh_timer.start(self.INTERACTIVE_REFRESH_MS)
+        self._interactive_progress = progress_by_job
+        if not progress_by_job:
+            self._interactive_dirty = False
         # Global progress = mean progress over the non-terminal (active) jobs.
         progress = (
             sum(float(job.progress or 0.0) for job in active_jobs) / len(active_jobs)
@@ -296,6 +311,8 @@ class JobFeedbackController:
         if not project_id or project_id == self._monitor_project_id:
             return
         self._monitor_project_id = project_id
+        self._interactive_progress.clear()
+        self._interactive_dirty = False
         self._filter_job_ids.clear()
         self._check_storage()
         self._shown_failure_jobs.clear()
@@ -484,6 +501,16 @@ class JobFeedbackController:
         view_id, widget = self.w.views.current_view()
         if widget is None:
             self.view_refresh_timer.start(self.FIRST_FILL_TICK_MS)
+            return
+        if view_id == COMPLEXES_VIEW_ID and self._interactive_dirty:
+            refresh = getattr(widget, "refresh_live_results", None)
+            now = time.monotonic()
+            if (callable(refresh) and now - self._interactive_refreshed_at >= self.INTERACTIVE_REFRESH_MS / 1000
+                    and refresh()):
+                self._interactive_dirty = False
+                self._interactive_refreshed_at = now
+                self.rows_loaded_views.add(view_id)
+            self.view_refresh_timer.start(self.INTERACTIVE_REFRESH_MS)
             return
         if view_id in self.rows_loaded_views:
             # Rows are the user's now: only the totals tick, scrolling pulls new pages.

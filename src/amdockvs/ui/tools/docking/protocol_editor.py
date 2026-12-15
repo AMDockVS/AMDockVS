@@ -1038,6 +1038,8 @@ class ProtocolEditorWidget:
         self._focus_ligand_view()
         if hasattr(self, "run_button"):
             self.run_button.setText("Run Redocking" if redocking else "Run Docking")
+        if hasattr(self, "interactive_results_check"):
+            self._sync_interactive_results()
         if hasattr(self, "check_status_label"):
             self._check_requirements()
 

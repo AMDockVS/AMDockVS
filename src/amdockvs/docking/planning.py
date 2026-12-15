@@ -95,6 +95,7 @@ class DockingRunRequest:
     replace_existing: bool = False
     # On a cluster's queue: the poses of this many best ligands come back (0 = every pose).
     queue_top_n: int = 0
+    interactive_results: bool = False
 
 
 @dataclass(frozen=True)
