@@ -169,7 +169,8 @@ class JobFeedbackController:
 
         run_async(self.w.runtime.check_storage, done,
                   on_error=lambda exc: self.post_notification("Storage check failed", str(exc), ERROR,
-                                                                open=self.w._show_project_summary))
+                                                                open=self.w._show_project_summary),
+                  owner=self.notification_log)
 
     def _compact_storage(self) -> None:
         """When the last job ends, release the structures no row uses and fold the containers."""
@@ -180,7 +181,8 @@ class JobFeedbackController:
 
         run_async(self.w.runtime.compact_storage_if_due, done,
                   on_error=lambda exc: self.post_notification("Storage compaction failed", str(exc), WARNING,
-                                                                open=self.w._show_project_summary))
+                                                                open=self.w._show_project_summary),
+                  owner=self.notification_log)
 
     def open_notifications(self) -> None:
         self.notification_log.popup_at(self.notification_bell)

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from amdockvs.runtime import AMDockVSRuntime
 
 pytest.importorskip("PySide6")
+from ms_components.ms_monitor.models import JobMonitorState
 from PySide6.QtWidgets import QApplication
 
 from amdockvs.ui.main_window import AMDockVSMainWindow
@@ -72,9 +73,7 @@ def test_dialog_on_submit_and_single_row_load_per_job_run(tmp_path, monkeypatch)
         assert not window.jobs.view_refresh_timer.isActive()
         assert calls["counts"] == 4
 
-        filter_job = SimpleNamespace(
-            name="amdock_preview_molecule_filter_job", is_terminal=False, progress=0.0,
-        )
+        filter_job = JobMonitorState(job_id="filter", name="amdock_preview_molecule_filter_job", status="running")
         window.jobs.on_project_snapshot_updated(SimpleNamespace(has_project=True, jobs_active=1, jobs=[filter_job]))
         assert not window.jobs.view_refresh_timer.isActive()
         monkeypatch.setattr(window.views, "refresh_open_views_once", lambda: pytest.fail("filter refreshed the catalog"))
