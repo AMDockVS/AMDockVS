@@ -57,6 +57,12 @@ def open_strata_storage(project_db) -> None:
         raise ValueError("This project was made by an older AMDockVS and its data is stored another way. "
                          "Create a new project and re-import its molecules.") from error
     configure_strata_storage(project_db)
+    # No job writes yet: seal what an interrupted job left open (idle tidying compacts it) and free
+    # the files compaction replaced, which only a reader of the previous session could still hold.
+    from ms_flow.strata import release_retained_segments, seal_open_segments
+
+    seal_open_segments(project_db)
+    release_retained_segments(project_db)
 
 
 @dataclass
