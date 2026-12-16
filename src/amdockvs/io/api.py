@@ -118,6 +118,15 @@ class LoaderAPI:
         self.runtime._require_active_project()
         return duplicate_imports(self.runtime.workspace.project_db, files)
 
+    def import_project_ligands(self, source: PathLike, *, mode: str, molecule_ids=None,
+                               include_preparations: bool = True) -> int:
+        """Bring ligands from another project into the active project."""
+        from amdockvs.project.interchange import import_project_ligands
+
+        self.runtime._require_active_project()
+        return self.runtime.read(import_project_ligands, source, mode=mode, molecule_ids=molecule_ids,
+                                 include_preparations=include_preparations)
+
     def _batches(self, files, *, force: bool, kind: str = ImportKind.ROWS, labels=None, **extra) -> dict:
         """One import batch per file, registered before the job exists (the job carries the ids).
         Raises `DuplicateImportError` for a file imported completely before, unless `force`."""

@@ -61,6 +61,7 @@ from amdockvs.core.vocab import (
     TargetState,
 )
 from amdockvs.project import molecule_marks
+from amdockvs.project.input_links import input_links, linked_places, read_input_places
 from amdockvs.project.molecule_marks import MARK_FIELDS
 from amdockvs.project.molecule_schema import (
     DESCRIPTOR_COLUMNS,
@@ -649,9 +650,10 @@ class StrataMoleculeStore:
                 "role_mask": mask,
                 "format": str(rec.get("format") or ""),
                 "record": bytes(raw or b""),
-                "has_stored": rec.get("stored_structure") is not None,
-                "has_current": rec.get("current_structure") is not None,
+                "has_stored": rec.get("stored_structure") is not None or "stored" in rec.get("linked_slots", ()),
+                "has_current": rec.get("current_structure") is not None or "current" in rec.get("linked_slots", ()),
                 "properties_payload_id": _opt_int(rec.get("properties_payload_id")),
+                "properties_json": rec.get("properties_json"),
                 "import_batch_id": batch_val,
                 "source_index": int(rec.get("source_index") or 0),
                 "n_atoms": int(rec.get("n_atoms") or 0),
@@ -2067,10 +2069,13 @@ class StructureStore:
             rest = [i for i in want if i not in out]
             if not rest:
                 break
-            t = self.groups.read([name, f"{name}_kind"], ids=IdSet.from_ids(rest))
+            ids = IdSet.from_ids(rest)
+            t = self.groups.read([name, f"{name}_kind"], ids=ids)
             for i, data, kind in zip(t["id"].to_pylist(), t[name].to_pylist(), t[f"{name}_kind"].to_pylist()):
                 if data is not None:
                     out[i] = (data, kind or "")
+            linked = linked_places(self.db, name, ids - self.groups.presence(name))
+            out.update({i: (data, linked[i][2]) for i, data in read_input_places(linked).items()})
         return out
 
     def places(self, molecule_ids: Iterable[int], slot: str | None = None) -> dict[int, tuple[tuple, str, str]]:
@@ -2088,6 +2093,7 @@ class StructureStore:
             for i, place in self.groups.places(name, ids).items():
                 if kinds.get(i) is not None:
                     out[i] = (place, name, kinds[i])
+            out.update(linked_places(self.db, name, ids - self.groups.presence(name)))
         return out
 
     def versions(self, molecule_ids: Iterable[int]) -> dict[int, int]:
@@ -2103,6 +2109,10 @@ class StructureStore:
         held = sorted({int(i) for slot in STRUCTURE_SLOTS for i in ids[self.groups.presence(slot).contains(ids)]})
         if held:
             self.groups.delete(held)
+        for slot in STRUCTURE_SLOTS:
+            links = input_links(self.db, slot)
+            if linked := IdSet.from_ids(ids) & links.presence(slot):
+                links.delete(linked.ids())
 
 
 def _structure_pair(value: Any) -> tuple[bytes | None, str | None]:
@@ -2173,6 +2183,11 @@ class LigandPrepStore:
         ids = list(molecule_ids)
         if held := sorted({i for family in LIGAND_FAMILIES for i in self._held(ids, family)}):
             self.groups.delete(held)
+        for family in LIGAND_FAMILIES:
+            group = f"{family}_pdbqt"
+            links = input_links(self.db, group)
+            if linked := IdSet.from_ids(ids) & links.presence(group):
+                links.delete(linked.ids())
 
     def table(self, *, molecule_ids: Sequence[int] | None = None,
               families: Sequence[str] | None = None) -> pa.Table:
@@ -2207,13 +2222,35 @@ class LigandPrepStore:
         """The prepared PDBQT of each prepared molecule of ``molecule_ids``."""
         family = self._family(family)
         ids = IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
-        t = self.groups.read([f"{family}_pdbqt"], ids=ids)
-        return {i: b for i, b in zip(t["id"].to_pylist(), t[f"{family}_pdbqt"].to_pylist()) if b is not None}
+        group = f"{family}_pdbqt"
+        t = self.groups.read([group], ids=ids)
+        found = {i: b for i, b in zip(t["id"].to_pylist(), t[group].to_pylist()) if b is not None}
+        found.update(read_input_places(linked_places(self.db, group, ids - self.groups.presence(group))))
+        return found
+
+    def inputs(self, molecule_ids: Iterable[int], family: str = "ad4") -> dict:
+        """Locations and column names for prepared inputs, local or linked."""
+        family = self._family(family)
+        ids = IdSet.from_ids(sorted({int(m) for m in molecule_ids}))
+        group = f"{family}_pdbqt"
+        found = {mid: (place, group, "pdbqt") for mid, place in self.groups.places(group, ids).items()}
+        found.update(linked_places(self.db, group, ids - self.groups.presence(group)))
+        return found
 
     def places(self, molecule_ids: Iterable[int], family: str = "ad4") -> dict[int, tuple]:
-        """Where each molecule's PDBQT is (`Table.grouped(...).places`): a worker reads it there."""
+        """Where each molecule's PDBQT is stored, for callers that already know the column."""
+        return {mid: place for mid, (place, _column, _kind) in self.inputs(molecule_ids, family).items()}
+
+    def link_preparations(self, family: str, states, entries, retained) -> None:
+        """Keep source preparation status next to the local IDs and link its bytes."""
+        from amdockvs.project.input_links import write_links
+
         family = self._family(family)
-        return self.groups.places(f"{family}_pdbqt", IdSet.from_ids(sorted({int(m) for m in molecule_ids})))
+        if states:
+            self.groups.write(family, {"id": list(states),
+                                       f"{family}_ok": [s["prepared"] for s in states.values()],
+                                       f"{family}_error": [s["error"] for s in states.values()]})
+        write_links(self.db, f"{family}_pdbqt", entries, retained)
 
     @staticmethod
     def to_record(row: Mapping[str, Any]) -> LigandPrep:

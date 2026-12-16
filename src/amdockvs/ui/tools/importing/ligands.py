@@ -283,6 +283,9 @@ class LigandImportDialog(QDialog):
         self.download_action = tool_action(
             toolbar, "cloud.svg", "Download", "Download from PubChem, ChEMBL, eMolecules, ZINC22 or a vendor link", self._on_download
         )
+        if not self._defer:
+            tool_action(toolbar, "folder-plus.svg", "Import from project", "Import ligands from another AMDockVS project",
+                        self._on_import_project)
         toolbar.addSeparator()
         self.remove_action = tool_action(toolbar, "shredder.svg", "Remove", "Remove the selected files", self.table.remove_selected)
         self.table.placeholder.clicked.connect(self._on_add)
@@ -330,6 +333,30 @@ class LigandImportDialog(QDialog):
         self._sync_tabs_enabled()
 
     # ---- helpers ----
+
+    def _on_import_project(self) -> None:
+        from amdockvs.ui.common.async_query import run_async
+
+        source, _ = QFileDialog.getOpenFileName(self, "Choose an AMDockVS project catalog",
+                                                self.file_dialog_directory, "Project catalog (project.db)")
+        if not source:
+            return
+        options = {"Copy data": "copy", "Link to source project": "reference"}
+        choice, accepted = QInputDialog.getItem(self, "Import project ligands", "Import mode",
+                                                list(options), editable=False)
+        if not accepted:
+            return
+
+        def imported(count: int) -> None:
+            QMessageBox.information(self, "Import project ligands", f"Imported {count:,} ligands.")
+            if count:
+                land_on_view(self.parent(), LIGANDS_VIEW_ID)
+                if not self.table.rows():
+                    self.reject()
+
+        run_async(lambda: self.runtime.loader.import_project_ligands(source, mode=options[choice]), imported,
+                  lambda error: QMessageBox.critical(self, "Import project ligands", str(error)),
+                  busy=self, busy_text="Importing project ligands…", owner=self)
     def _placeholder_tab(self, message: str) -> QLabel:
         label = QLabel(message, self)
         label.setWordWrap(True)

@@ -107,7 +107,8 @@ def with_input_references(project_db, rows: Iterable[Mapping[str, Any]], family:
     its ligands there (`docking.tasks.dock_pairs`)."""
     return _ligand_inputs(
         project_db, rows, family,
-        lambda store, ids, fam: {i: placed_column(place, f"{fam}_pdbqt") for i, place in store.places(ids, fam).items()},
+        lambda store, ids, fam: {i: placed_column(place, column)
+                                 for i, (place, column, _kind) in store.inputs(ids, fam).items()},
         lambda rest: _as_ligand(with_structures(project_db, rest, places=True)))
 
 
