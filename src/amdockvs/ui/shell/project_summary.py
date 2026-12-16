@@ -32,7 +32,8 @@ def _muted_label(text: str = "") -> QLabel:
     return label
 
 
-def _count_box(label: str, value: Optional[int]) -> QFrame:
+def _count_box(label: str, count: Callable[[], Any]) -> QFrame:
+    """A figure that reads `count` off the GUI thread: "…" until it lands, "—" if it fails."""
     box = QFrame()
     box.setObjectName("summaryCountBox")
     box.setStyleSheet(
@@ -42,7 +43,7 @@ def _count_box(label: str, value: Optional[int]) -> QFrame:
     lay = QVBoxLayout(box)
     lay.setContentsMargins(10, 8, 10, 8)
     lay.setSpacing(2)
-    num = QLabel("—" if value is None else f"{value:,}")
+    num = QLabel("…")
     num.setObjectName("summaryCountValue")
     num.setAlignment(Qt.AlignCenter)
     num.setStyleSheet("font-size:18px; font-weight:600;")
@@ -51,6 +52,11 @@ def _count_box(label: str, value: Optional[int]) -> QFrame:
     cap.setStyleSheet("color:palette(placeholder-text); font-size:11px;")
     lay.addWidget(num)
     lay.addWidget(cap)
+
+    def show(value) -> None:
+        num.setText("—" if value is None else f"{value:,}")
+
+    run_async(lambda: _safe_count(count), show, owner=num)
     return box
 
 
@@ -268,20 +274,31 @@ def show_project_summary(window) -> None:
     root.addWidget(line)
 
     mols = runtime.molecules
+
+    # Every figure is read off the GUI thread: during a big job one count can take a second.
     counts = [
-        ("Molecules", _safe_count(mols.count)),
-        ("Receptors", _safe_count(lambda: mols.count(mols.select(role="receptor")))),
-        ("Ligands", _safe_count(lambda: mols.count(mols.select(role="ligand")))),
-        ("Complexes", _safe_count(runtime.complexes.count)),
+        ("Molecules", mols.count),
+        ("Ligands", lambda: mols.count(mols.select(role="ligand"))),
+        ("Prepared ligands", lambda: mols.count(mols.select(role="ligand", prepared=True))),
+        ("Excluded ligands", lambda: mols.count(mols.select(role="ligand", excluded=True))),
+        ("Receptors", lambda: mols.count(mols.select(role="receptor"))),
+        ("Docking results", runtime.docking.count_results),
+        ("Complexes", runtime.complexes.count),
     ]
     grid = QGridLayout()
     grid.setSpacing(8)
-    for col, (label, value) in enumerate(counts):
-        grid.addWidget(_count_box(label, value), 0, col)
+    for n, (label, count) in enumerate(counts):
+        grid.addWidget(_count_box(label, count), n // 4, n % 4)
     root.addLayout(grid)
-    if _safe_count(lambda: len(runtime.queue_copies())):
-        root.addSpacing(6)
-        root.addLayout(_queues_section(dlg, runtime))
+    queues = QVBoxLayout()  # filled when the read says the project has queue copies
+    root.addLayout(queues)
+
+    def show_queues(n) -> None:
+        if n:
+            queues.addSpacing(6)
+            queues.addLayout(_queues_section(dlg, runtime))
+
+    run_async(lambda: _safe_count(lambda: len(runtime.queue_copies())), show_queues, owner=dlg)
     root.addSpacing(6)
     root.addLayout(_storage_section(dlg, runtime))
 

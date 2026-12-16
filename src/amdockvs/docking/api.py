@@ -1633,6 +1633,9 @@ class DockingAPI:
     def interaction_stats(self, *, result_ids: list[int] | None = None):
         return results_repo.interaction_stats(self._project_db(), result_ids=result_ids)
 
+    def count_results(self) -> int:
+        return results_repo.count_docking_results(self._project_db())
+
     def count_docked_pairs(
             self,
             *,
