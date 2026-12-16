@@ -207,6 +207,10 @@ class PreparationConfiguration(BaseModel):
 class ImportConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    ligand_shard_rows: Optional[int] = Field(
+        None, ge=1, le=65_536, title="Ligands per shard",
+        description="Target shard size for small-molecule imports. Empty uses the collection policy or the default.",
+    )
     max_inflight: Optional[int] = Field(
         None,
         ge=1,
@@ -474,7 +478,7 @@ _LEGACY_KEYS = {
     "batch_sizes.import_max_inflight": "imports.max_inflight",
     "batch_sizes.output_flush_every": None,
     "batch_sizes.shard": None,
-    "shards.records_per_shard": None,  # fixed: io.shards.SHARD_RECORDS
+    "shards.records_per_shard": "imports.ligand_shard_rows",
     "binding_sites.cavity_max_burial": "binding_sites.residues.max_burial",
     "external_tools.tools_home": "tools_home",
     "external_tools.vina_path": "docking.vina.path",

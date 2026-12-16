@@ -48,8 +48,7 @@ def molecule_structure(project: Any, row: Any, *, original: bool = False) -> tup
 
 
 def molecule_structures(project: Any, rows: Iterable[Any]) -> dict[int, tuple[bytes | None, str]]:
-    """`molecule_structure` for many rows at once: one `StructureStore` read and one record read
-    for the lot (a page of 2D previews), instead of one of each per row."""
+    """Read one preview page in batches, using prepared coordinates for ligands without a structure."""
     from amdockvs.project.strata_store import StructureStore
 
     def get(row, key):
@@ -69,7 +68,18 @@ def molecule_structures(project: Any, rows: Iterable[Any]) -> dict[int, tuple[by
                 out[mid] = (data, kind)
     if missing:
         out.update(inline_records(project, missing))
+        out.update(prepared_ligand_structures(project, [mid for mid in missing if not out.get(mid, (None, ""))[0]]))
     return out
+
+
+def prepared_ligand_structures(project: Any, ids: Iterable[int]) -> dict[int, tuple[bytes, str]]:
+    """Display coordinates for ligands whose only stored structure is the docking input."""
+    from amdockvs.project.strata_store import LigandPrepStore
+
+    wanted = list(ids)
+    if not wanted:
+        return {}
+    return {mid: (data, "pdbqt") for mid, data in LigandPrepStore(project).pdbqt(wanted).items() if data}
 
 
 def molecule_mol(project: Any, row: Any, **options: Any):

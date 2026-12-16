@@ -41,6 +41,7 @@ from amdockvs.ui.tools.importing.ligand_forms import (
     ImportActivityForm,
     ImportFilterCriteriaForm,
     ImportPrepareForm,
+    ProjectLigandSelectionForm,
     finalize_import_prefilter_policy,
 )
 
@@ -84,8 +85,14 @@ class _FileRowsModel(QAbstractTableModel):
         return None
 
     def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
         path, kind, reference = self.entries[index.row()]
         column = index.column()
+        if self.is_project(path):
+            if role == Qt.DisplayRole:
+                return (Path(path).parent.name, "Project", "Strata", path, None)[column]
+            return path if role == Qt.ToolTipRole else None
         if role == Qt.CheckStateRole and column == self.REFERENCE:
             return Qt.Checked if reference else Qt.Unchecked
         if role == Qt.EditRole and column == self.TYPE:
@@ -99,6 +106,8 @@ class _FileRowsModel(QAbstractTableModel):
 
     def flags(self, index):
         flags = super().flags(index)
+        if not index.isValid() or self.is_project(self.entries[index.row()][0]):
+            return flags
         if index.column() == self.TYPE:
             return flags | Qt.ItemIsEditable
         if index.column() == self.REFERENCE:
@@ -106,6 +115,8 @@ class _FileRowsModel(QAbstractTableModel):
         return flags
 
     def setData(self, index, value, role=Qt.EditRole) -> bool:
+        if not index.isValid() or self.is_project(self.entries[index.row()][0]):
+            return False
         entry = self.entries[index.row()]
         if index.column() == self.TYPE and role == Qt.EditRole and value in _TYPE_LABELS:
             entry[1] = value
@@ -115,6 +126,10 @@ class _FileRowsModel(QAbstractTableModel):
             return False
         self.dataChanged.emit(index, index, [role])
         return True
+
+    @staticmethod
+    def is_project(path: str) -> bool:
+        return Path(path).name == "project.db"
 
     def append(self, paths: list[str]) -> None:
         start = len(self.entries)
@@ -219,6 +234,9 @@ class FileDropTable(QTableView):
         """Paths ticked 'As Reference'."""
         return {path for path, _kind, reference in self.model().entries if reference}
 
+    def project_paths(self) -> list[str]:
+        return [path for path, _kind in self.rows() if self.model().is_project(path)]
+
     def has_small_molecule(self) -> bool:
         return any(kind == MoleculeType.SMALL_MOLECULE for _, kind in self.rows())
 
@@ -272,7 +290,7 @@ class LigandImportDialog(QDialog):
 
         self._source_labels: dict[str, str] = {}  # temp carrier path → real origin ("user input")
         self._downloaded: set[str] = set()  # temporary ones not imported are deleted in done()
-        toolbar = side_toolbar(self)
+        toolbar = self.toolbar = side_toolbar(self)
         self.add_action = tool_action(toolbar, "file-plus.svg", "Add files", "Add ligand files", self._on_add)
         self.add_folder_action = tool_action(
             toolbar, "folder-plus.svg", "Add folder", "Add every ligand file in a folder (and its subfolders)", self._on_add_folder
@@ -283,9 +301,8 @@ class LigandImportDialog(QDialog):
         self.download_action = tool_action(
             toolbar, "cloud.svg", "Download", "Download from PubChem, ChEMBL, eMolecules, ZINC22 or a vendor link", self._on_download
         )
-        if not self._defer:
-            tool_action(toolbar, "folder-plus.svg", "Import from project", "Import ligands from another AMDockVS project",
-                        self._on_import_project)
+        tool_action(toolbar, "folder-plus.svg", "Add project", "Add the ligand catalog of another AMDockVS project",
+                    self._on_import_project)
         toolbar.addSeparator()
         self.remove_action = tool_action(toolbar, "shredder.svg", "Remove", "Remove the selected files", self.table.remove_selected)
         self.table.placeholder.clicked.connect(self._on_add)
@@ -294,9 +311,11 @@ class LigandImportDialog(QDialog):
 
         # --- option tabs (separate scopes) ---
         self.tabs = QTabWidget(self)
+        self.project_form = ProjectLigandSelectionForm(self)
         self.filters_form = ImportFilterCriteriaForm(self)
         self.prepare_form = ImportPrepareForm(self)
         self.activity_form = ImportActivityForm(self)
+        self.tabs.addTab(self.project_form, "Project selection")
         self.tabs.addTab(self.filters_form, "Filters")
         self.tabs.addTab(self.prepare_form, "Prepare")
         self.tabs.addTab(
@@ -322,7 +341,7 @@ class LigandImportDialog(QDialog):
         self._activity_sources: list[str] = []
 
         # --- footer ---
-        buttons = QDialogButtonBox(self)
+        buttons = self.buttons = QDialogButtonBox(self)
         self.import_button = buttons.addButton("Import", QDialogButtonBox.AcceptRole)
         buttons.addButton(QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._on_accept)
@@ -330,33 +349,26 @@ class LigandImportDialog(QDialog):
         root.addWidget(buttons)
 
         self.table.rows_changed.connect(self._sync_tabs_enabled)
+        self.table.selectionModel().currentRowChanged.connect(self._project_row_selected)
         self._sync_tabs_enabled()
 
     # ---- helpers ----
 
     def _on_import_project(self) -> None:
-        from amdockvs.ui.common.async_query import run_async
-
-        source, _ = QFileDialog.getOpenFileName(self, "Choose an AMDockVS project catalog",
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add AMDockVS projects",
                                                 self.file_dialog_directory, "Project catalog (project.db)")
-        if not source:
-            return
-        options = {"Copy data": "copy", "Link to source project": "reference"}
-        choice, accepted = QInputDialog.getItem(self, "Import project ligands", "Import mode",
-                                                list(options), editable=False)
-        if not accepted:
-            return
+        if paths:
+            self.table.add_files(paths)
+            self.project_form.select(str(Path(paths[-1]).resolve()))
+            self.tabs.setCurrentWidget(self.project_form)
 
-        def imported(count: int) -> None:
-            QMessageBox.information(self, "Import project ligands", f"Imported {count:,} ligands.")
-            if count:
-                land_on_view(self.parent(), LIGANDS_VIEW_ID)
-                if not self.table.rows():
-                    self.reject()
+    def _project_row_selected(self, index, _previous) -> None:
+        if index.isValid():
+            path = self.table.rows()[index.row()][0]
+            if self.table.model().is_project(path):
+                self.project_form.select(path)
+                self.tabs.setCurrentWidget(self.project_form)
 
-        run_async(lambda: self.runtime.loader.import_project_ligands(source, mode=options[choice]), imported,
-                  lambda error: QMessageBox.critical(self, "Import project ligands", str(error)),
-                  busy=self, busy_text="Importing project ligands…", owner=self)
     def _placeholder_tab(self, message: str) -> QLabel:
         label = QLabel(message, self)
         label.setWordWrap(True)
@@ -423,6 +435,13 @@ class LigandImportDialog(QDialog):
     def _sync_tabs_enabled(self) -> None:
         # Item 9: every option tab is off until a small-molecule candidate exists.
         self.tabs.setEnabled(self.table.has_small_molecule())
+        projects = self.table.project_paths()
+        self.project_form.set_projects(projects)
+        project_tab = self.tabs.indexOf(self.project_form)
+        was_visible = self.tabs.isTabVisible(project_tab)
+        self.tabs.setTabVisible(project_tab, bool(projects))
+        if projects and not was_visible:
+            self.tabs.setCurrentWidget(self.project_form)
         self._sync_activity_tab()
 
     def _policy_mapping(self, *, reference: bool = False):
@@ -439,11 +458,12 @@ class LigandImportDialog(QDialog):
         Captures the files + policy so the import runs later, when the workflow runs."""
         rows = self.table.rows()
         if not rows:
-            QMessageBox.information(self, "Import Ligands", "Add at least one ligand file.")
+            QMessageBox.information(self, "Import Ligands", "Add a ligand file or a project.")
             return None
         try:
             policy = self._policy_mapping()
             reference_policy = self._policy_mapping(reference=True)
+            projects = self.project_form.options()
         except ValueError as exc:  # a contradictory or unknown filter: say so instead of importing
             QMessageBox.warning(self, "Import Ligands", str(exc))
             return None
@@ -451,7 +471,8 @@ class LigandImportDialog(QDialog):
         source_labels = {path: self._source_labels[path] for path, _kind in rows if path in self._source_labels}
         groups: dict[tuple[str, bool], list[str]] = {}
         for path, kind in rows:
-            groups.setdefault((kind, path in references), []).append(path)
+            if path not in projects:
+                groups.setdefault((kind, path in references), []).append(path)
         total = len(rows)
 
         def submit(rt):
@@ -465,9 +486,14 @@ class LigandImportDialog(QDialog):
                     source_labels=source_labels, force=force,
                 )
                 job_ids.extend(res if isinstance(res, (list, tuple)) else [res])
+            for path, options in projects.items():
+                settings = dict(options)
+                project_policy = policy if settings.pop("apply_policy", False) else None
+                job_ids.append(rt.loader.submit_project_ligands(path, prefilter=project_policy,
+                                                                depends_on=list(job_ids), **settings))
             return [j for j in job_ids if j]
 
-        return submit, f"Import {total} ligand file(s)"
+        return submit, f"Import {total} ligand source(s)"
 
     def _on_accept(self) -> None:
         if self._defer:  # workflow config: capture the deferred submit, don't import now
@@ -487,12 +513,15 @@ class LigandImportDialog(QDialog):
 
     def _do_import(self) -> None:
         def submitted(job_ids) -> None:
+            if not job_ids:
+                return
             self.jobs_submitted.emit(job_ids)
             land_on_view(self.parent(), LIGANDS_VIEW_ID, job_ids)
             nudge_monitor(self.parent())
             self.accept()
 
-        files = [path for path, _kind in self.table.rows()]
+        projects = set(self.table.project_paths())
+        files = [path for path, _kind in self.table.rows() if path not in projects]
         submit_import(self, "Import Ligands", self.runtime, files, submitted)
 
 __all__ = ["FileDropTable", "LigandImportDialog"]

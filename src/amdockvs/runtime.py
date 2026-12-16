@@ -81,6 +81,7 @@ _JOB_CATEGORY_RULES = (
     ("_dock_", "docking"),         # amdock_dock_rows_campaign / future explicit dock_* jobs
     ("load_", "import"),
     ("shard_ligands", "import"),
+    ("import_project_ligands", "import"),
     ("materialize", "import"),
 )
 _JOB_PREREQS = {
@@ -548,6 +549,7 @@ class AMDockVSRuntime(AppRuntime):
         auto_depends: bool = True,
         queue_behind: Optional[str] = None,
         autobatch: int = 0,
+        progress: bool | None = None,
     ) -> str:
         """Submit a job, auto-waiting for active prerequisite jobs by default.
 
@@ -596,6 +598,7 @@ class AMDockVSRuntime(AppRuntime):
             **({} if grow_window else {"grow_window": False}),  # ms_flow's default window, never grown
             max_cpu=max_job_cpu,
             priority=priority,
+            **({} if progress is None else {"progress": progress}),
             **({"thread": True} if job.on_thread is not None and job.on_thread(job_params) else {}),
             **task_batch,
         )

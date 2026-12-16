@@ -69,8 +69,94 @@ def finalize_import_prefilter_policy(policy: dict[str, Any]) -> dict[str, Any] |
     activity_property = str(policy.get("activity_property") or "").strip()
     activity_columns = tuple(policy.get("activity_columns") or ())
     validated = validate_prefilter(policy)  # ValueError: the dialog shows it, nothing is queued
-    keep = validated.is_active() or validated.changes_import() or activity_property or activity_columns
+    keep = (validated.is_active() or validated.changes_import() or validated.identity_keys()
+            or activity_property or activity_columns)
     return policy if keep else None
+
+
+class ProjectLigandSelectionForm(QWidget):
+    """The selection and transfer options for each project in the import list."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QFormLayout(self)
+        self.source = QComboBox(self)
+        self.mode = QComboBox(self)
+        self.mode.addItem("Copy data", "copy")
+        self.mode.addItem("Link to source project", "reference")
+        self.ids = QLineEdit(self)
+        self.ids.setPlaceholderText("All ligands, or e.g. 12, 34, 100-200")
+        self.layers = {
+            "include_original": _checkbox("Original structures", checked=True),
+            "include_current": _checkbox("Current structures", checked=True),
+            "include_preparations": _checkbox("Docking preparations (PDBQT)", checked=True),
+            "include_descriptors": _checkbox("Molecular descriptors", checked=True),
+            "include_properties": _checkbox("Imported properties", checked=True),
+            "include_activities": _checkbox("Experimental activities"),
+        }
+        self.layers["include_preparations"].setToolTip(
+            "With both structure layers unchecked, import ligands that have a prepared PDBQT "
+            "or receive a new structure during import."
+        )
+        self.apply_policy = _checkbox("Apply the Filters and Prepare tabs")
+        self._current = None
+        self._settings = {}
+        self.source.currentIndexChanged.connect(self._source_changed)
+        layout.addRow("Source project", self.source)
+        layout.addRow("Import mode", self.mode)
+        layout.addRow("IDs and ranges", self.ids)
+        layout.addRow(self.apply_policy)
+        for checkbox in self.layers.values():
+            layout.addRow(checkbox)
+
+    def set_projects(self, paths: list[str]) -> None:
+        if paths == [self.source.itemData(index) for index in range(self.source.count())]:
+            return
+        self.source.blockSignals(True)
+        self.source.clear()
+        for path in paths:
+            self.source.addItem(f"{Path(path).parent.name} — {path}", path)
+        index = self.source.findData(self._current)
+        self.source.setCurrentIndex(max(0, index) if paths else -1)
+        self.source.blockSignals(False)
+        self._source_changed()
+        self._settings = {path: value for path, value in self._settings.items() if path in paths}
+
+    def select(self, path: str) -> None:
+        index = self.source.findData(path)
+        if index >= 0:
+            self.source.setCurrentIndex(index)
+
+    def _save(self) -> None:
+        if self._current is not None:
+            self._settings[self._current] = {
+                "mode": self.mode.currentData(),
+                "selection": self.ids.text(),
+                "apply_policy": self.apply_policy.isChecked(),
+                **{name: box.isChecked() for name, box in self.layers.items()},
+            }
+
+    def _source_changed(self) -> None:
+        self._save()
+        self._current = self.source.currentData()
+        settings = self._settings.get(self._current, {})
+        self.mode.setCurrentIndex(self.mode.findData(settings.get("mode", "copy")))
+        self.ids.setText(settings.get("selection", ""))
+        self.apply_policy.setChecked(settings.get("apply_policy", False))
+        for name, box in self.layers.items():
+            box.setChecked(settings.get(name, name != "include_activities"))
+
+    def options(self) -> dict[str, dict]:
+        from amdockvs.project.interchange import parse_project_selection
+
+        self._save()
+        out = {}
+        for index in range(self.source.count()):
+            path = self.source.itemData(index)
+            values = self._settings.get(path, {"mode": "copy"}).copy()
+            ids, ranges = parse_project_selection(values.pop("selection", ""))
+            out[path] = {**values, "molecule_ids": ids, "molecule_ranges": ranges}
+        return out
 
 
 class ImportFilterCriteriaForm(QWidget):

@@ -400,7 +400,7 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
     width = fan_out(ImportPrefilterPolicy.model_validate(policy) if policy else None)
     reserved, ranges = {}, {}
     molecule_kind = str(params.get("molecule_kind") or "small_molecule")
-    role, version, folder, _rows = molecule_version(db, molecule_kind)
+    role, version, folder, _rows = molecule_version(db, molecule_kind, shard_rows=int(params["batch_size"]))
     run = str(params.get("run") or uuid4().hex[:12])
     source_versions = params.get("source_versions") or {}
     params_map = {
@@ -447,6 +447,54 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
 def shard_ligands_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     """Bulk ligand import: workers write `molecules:<type>` parts with raw records (no payloads)."""
     yield from shard_ligand_chunks(params, config)
+
+
+class ImportProjectLigandsParams(BaseModel):
+    source_path: str
+    operation: str
+    options: dict[str, Any]
+
+
+def _import_project_ligands_task(payload: dict, progress) -> int:
+    if "stage_path" in payload:
+        from amdockvs.project.project_import_filters import filter_chunk
+
+        filter_chunk(payload, progress)
+        return 0
+    from ms_flow.api import ProjectStore
+
+    from amdockvs.io.import_stats import write_import_stats
+    from amdockvs.project.interchange import import_project_ligands
+
+    target = ProjectStore.open_at(payload["destination"], storage_mode="strata")
+    try:
+        tally = {}
+        count = import_project_ligands(target, payload["source_path"], operation=payload["operation"],
+                                       progress=progress, tally=tally, **payload["options"])
+        write_import_stats(payload["stats_dir"], tally)
+        return count
+    finally:
+        target.dispose()
+
+
+def _project_import_writer(params, config):
+    from amdockvs.project.project_import_filters import ProjectImportWriter
+
+    return ProjectImportWriter(params, config, _resolve_storage_dir(params=params, config=config))
+
+
+@job(name="amdock_import_project_ligands_job", task=_import_project_ligands_task,
+     params_model=ImportProjectLigandsParams, executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
+     result_handler_factory=_project_import_writer)
+def import_project_ligands_job(params: dict, config: dict) -> Iterator[dict]:
+    destination = str(config["project_store"].db_path)
+    if params["options"].get("prefilter"):
+        from amdockvs.project.project_import_filters import filter_chunks
+
+        for chunk in filter_chunks(params["source_path"], destination, params["operation"]):
+            yield {**params, **chunk}
+    else:
+        yield {**params, "destination": destination, "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
 
 
 def estimate_import_chunks(file_path: str | Path, *, batch_size: int, ramp: bool = True) -> int:

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 import math
 from collections import Counter, defaultdict
@@ -31,6 +31,7 @@ from ms_flow.payloads import Payload, PayloadPart
 from ms_flow.strata_layout import for_project
 from ms_flow.table import Expr, all_of, col
 from ms_flow.strata import (
+    MAX_FILE_BYTES,
     SET_NULL,
     Table,
     cascade_delete,
@@ -148,13 +149,13 @@ def _normalize_mol_type(molecule_type: str | None) -> str:
     return value
 
 
-def molecule_version(db, molecule_type: str) -> tuple[str, int, Path, int]:
+def molecule_version(db, molecule_type: str, *, shard_rows: int | None = None) -> tuple[str, int, Path, int]:
     """The collection of ``molecule_type`` (made on first use) and where its writes go:
     ``(collection, active version, folder, shard rows)``. The import's workers write there too."""
     mtype = _normalize_mol_type(molecule_type)
     col_name, directory = MOLECULE_COLLECTIONS[mtype]
-    shard_size = MOLECULE_SHARD_SIZES[mtype]
     library = Table.versioned(db, col_name)
+    shard_size = shard_rows or int(library.policy().get("shard_rows") or MOLECULE_SHARD_SIZES[mtype])
     ver = library.declare(directory=f"data/{directory}", step="import",
                           policy_json=json.dumps({"shard_rows": shard_size, "molecule_type": mtype}, sort_keys=True))
     # The layout's series root (configure_strata_storage): the containers land there too.
@@ -611,9 +612,10 @@ class StrataMoleculeStore:
         mtype: str,
         effective_default_mask: int,
         import_batch_id: int = 0,
+        publisher=None,
     ) -> tuple[list[int], list[int]]:
         """Write homogeneous ``mtype`` batch; returns ``(sequential_ids, physical_entity_ids)``."""
-        col_name, ver, folder, shard_size = molecule_version(self.db, mtype)
+        col_name, ver, folder, shard_size = publisher[0] if publisher else molecule_version(self.db, mtype)
 
         need_ids = sum(1 for r in records if r.get("id") is None)
         # One sequence with the library ranges (`io.jobs`): a molecule and a library record
@@ -677,13 +679,15 @@ class StrataMoleculeStore:
                                                  if rec.get(f"{slot}_structure") is not None})
         entity_ids = self._commit_part(rows, mtype=mtype, col_name=col_name, ver=ver, folder=folder,
                                        shard_size=shard_size, union_mask=union_mask,
-                                       scope=int(import_batch_id) if import_batch_id else None)
+                                       scope=int(import_batch_id) if import_batch_id else None,
+                                       writer=publisher[1] if publisher else None,
+                                       return_ids=publisher is None)
         # Rows that arrive excluded (a record copied as is) are cut like any other.
         self._route_marks([{**rec, "id": mid} for rec, mid in zip(records, seq_ids) if rec.get("excluded")])
         return seq_ids, entity_ids
 
     def _commit_part(self, rows: list[dict] | pa.Table, *, mtype: str, col_name: str, ver: int, folder: Path,
-                     shard_size: int, union_mask: int, scope: int | None, return_ids=True) -> list[int]:
+                     shard_size: int, union_mask: int, scope: int | None, return_ids=True, writer=None) -> list[int]:
         """``rows`` (MOLECULE_SCHEMA) as one part committed into version ``ver`` of ``col_name``;
         their physical entity ids, in order."""
         tmp_dir = folder / f".tmp-{uuid4().hex}"  # its own: removed once the part is in
@@ -693,9 +697,19 @@ class StrataMoleculeStore:
         try:
             chunk_sizes = write_part(part_path, rows, molecule_type=mtype, shard_size=shard_size, scope=scope)
             library = Table.versioned(self.db, col_name)
-            with library.part_writer(folder, version=ver, index_summary=_molecule_index_summary) as writer:
-                receipt = Table.part_receipt(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
-                (res,) = writer.commit([receipt], role_mask=union_mask)
+            receipt = Table.part_receipt(part_path, role=col_name, generation_id=ver, part=uuid4().hex)
+            if writer is not None and receipt["end"] > MAX_FILE_BYTES:
+                if len(rows) < 2:
+                    raise ValueError("A single molecule exceeds the Strata container size limit.")
+                split = sum(chunk_sizes[:len(chunk_sizes) // 2]) or len(rows) // 2
+                for part in (rows[:split], rows[split:]):
+                    entity_ids.extend(self._commit_part(
+                        part, mtype=mtype, col_name=col_name, ver=ver, folder=folder, shard_size=shard_size,
+                        union_mask=union_mask, scope=scope, return_ids=return_ids, writer=writer))
+                return entity_ids
+            with (nullcontext(writer) if writer is not None else
+                  library.part_writer(folder, version=ver, index_summary=_molecule_index_summary)) as publisher:
+                (res,) = publisher.commit([receipt], role_mask=union_mask)
                 if res.get("error"):
                     raise RuntimeError(res["error"])
                 if return_ids:
@@ -789,6 +803,7 @@ class StrataMoleculeStore:
         role_mask: int | None = None,
         default_role_mask: int = ROLE_LIGAND,
         import_batch_id: int = 0,
+        publisher=None,
     ) -> list[int]:
         """Append homogeneous molecules and return their sequential ``id``s (stable across repacks)."""
         if not records:
@@ -797,9 +812,19 @@ class StrataMoleculeStore:
         mtype = _normalize_mol_type(molecule_type)
         with self.db.publish():
             seq_ids, _entity_ids = self._write_typed_batch(
-                records, mtype=mtype, effective_default_mask=effective_default, import_batch_id=import_batch_id
+                records, mtype=mtype, effective_default_mask=effective_default, import_batch_id=import_batch_id,
+                publisher=publisher,
             )
         return seq_ids
+
+    @contextmanager
+    def bulk_publisher(self, molecule_type: str, *, shard_rows: int | None = None):
+        """Keep a publisher open across write batches of a single import transaction."""
+        version = molecule_version(self.db, molecule_type, shard_rows=shard_rows)
+        collection, generation, folder, _shard_size = version
+        library = Table.versioned(self.db, collection)
+        with library.part_writer(folder, version=generation, index_summary=_molecule_index_summary) as writer:
+            yield version, writer
 
     def append_records(
         self,

@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -164,3 +165,37 @@ def test_missing_coordinates_only_warn_when_a_structure_was_expected(caplog, has
     viewer.show_molecule(SimpleNamespace(id=7, has_3d=has_3d), "current")
     warnings = [record for record in caplog.records if record.levelname == "WARNING"]
     assert bool(warnings) is has_3d
+
+
+def test_prepared_ligand_reaches_pymol_without_an_original_structure(tmp_path, monkeypatch, caplog):
+    from amdockvs import AMDockVSRuntime
+    from amdockvs.project.strata_store import LigandPrepStore, StrataMoleculeStore
+    from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(["amdockvs-prepared-viewer-test"])
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project("prepared-viewer", tmp_path / "viewer")
+        db = runtime.workspace.project_db
+        mid, = StrataMoleculeStore(db).append([{"name": "prepared", "has_3d": True}])
+        pdbqt = (Path(__file__).parent / "data" / "1s63_ligand.pdbqt").read_bytes()
+        LigandPrepStore(db).upsert([{"molecule_id": mid, "pdbqt": pdbqt}])
+        cmd = _Cmd()
+        cmd.get_viewport = lambda: (400, 300)
+        viewer = MolecularViewerController(
+            SimpleNamespace(runtime=runtime, pymol_dock=SimpleNamespace(cmd=cmd, show=lambda: None)))
+        monkeypatch.setattr(viewer, "_later", lambda work, then: then(work()))
+        ligand = StrataMoleculeStore(db).get(mid)
+
+        viewer.show_molecule(ligand, "current")
+
+        data, kind, name = cmd.loaded[0]
+        assert kind == "pdb" and name == f"molecule_{mid}"
+        assert sum(line.startswith(("ATOM", "HETATM")) for line in data.splitlines()) > 0
+        assert not any("has no" in record.message for record in caplog.records)
+    finally:
+        runtime.shutdown()
+        app.processEvents()

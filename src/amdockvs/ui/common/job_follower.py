@@ -48,6 +48,13 @@ class JobFollower(QObject):
         self._states, self._outcomes, self._skipped = {}, {}, set()
         self.unit = unit or self.unit
         self.bar.start("Queued", self._step_text(0))
+        bridge = getattr(self._host.window(), "monitor_bridge", None)
+        snapshot = getattr(bridge, "current_snapshot", None)
+        for state in getattr(snapshot, "jobs", ()):
+            if state.is_terminal:
+                self.on_finished(str(state.job_id), state.status)
+            else:
+                self.on_upserted(str(state.job_id), state)
 
     def on_upserted(self, job_id: str, state) -> None:
         job_id = str(job_id)
@@ -108,6 +115,8 @@ class JobFollower(QObject):
         detail = " · ".join(filter(None, (self._step_text(index), f"{format_count(busy)} running" if busy else "")))
         if int(getattr(state, "items_total", 0) or 0):  # the job counts what it works on (ligands): say that
             done, total, unit = int(state.items_done), int(state.items_total), state.items_unit or self.unit
+        elif state.chunks_total == 1 and state.progress:
+            done, total, unit = int(state.progress), 100, "%"
         else:
             done, total, unit = int(state.chunks_done), int(state.chunks_total) or None, self._units.get(job_id, self.unit)
         self.bar.set_progress(done, total, stage=stage, unit=unit, failures=self._failures(), detail=detail)

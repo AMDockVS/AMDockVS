@@ -13,6 +13,7 @@ from ms_components.ms_pymol import clear_scene, frame, is_additive, prepare_scen
 from ms_components.ms_table import TableInteraction
 from ms_components.ms_table.table_model import COLUMN_DEF_ROLE
 
+from amdockvs.chemistry.structures import prepared_ligand_structures
 from amdockvs.core.payloads import has_structure, payload_store
 from amdockvs.project.summaries import DockingHitSummary
 from amdockvs.ui.common.async_query import run_async
@@ -72,7 +73,10 @@ def _fetch(runtime, refs: dict) -> dict:
     payloads = {name: int(ref) for name, ref in refs.items() if not isinstance(ref, tuple)}
     found = fetch_structures(payload_store(runtime), payloads) if payloads else {}
     for name, ref in refs.items():
-        if isinstance(ref, tuple) and ref[0] == "model":
+        if isinstance(ref, tuple) and ref[0] == "prepared":
+            if hit := prepared_ligand_structures(runtime, [ref[1]]).get(ref[1]):
+                found[name] = hit
+        elif isinstance(ref, tuple) and ref[0] == "model":
             data, kind = runtime.molecules.model_structure(ref[1])
             if data is not None:
                 found[name] = (data, kind)
@@ -701,6 +705,9 @@ class MolecularViewerController(QObject):
         if structure is None and not ref and not has_structure(molecule):
             data, kind = self.w.runtime.molecules.structure(molecule)  # its inline record
             structure = (data, kind) if data else None
+            if (structure is None and source != "stored" and getattr(molecule, "id", None) is not None
+                    and (getattr(molecule, "is_ligand", False) or getattr(molecule, "is_reference", False))):
+                ref = ("prepared", int(molecule.id))
         identity = ((getattr(molecule, "preview_key", None) or ("record", getattr(molecule, "id", None)))
                     if structure is not None
                     else ref or self._structure_id(molecule, str(source or "").strip().lower()))
@@ -784,7 +791,13 @@ class MolecularViewerController(QObject):
         if structure is not None:
             show({"structure": structure})
         else:
-            self._read({"structure": identity}, lambda found: show(found) if "structure" in found else None)
+            def show_if_found(found: dict) -> None:
+                if "structure" in found:
+                    show(found)
+                elif identity[0] == "prepared":
+                    _log.debug("Molecule %s has no stored coordinates or docking preparation", molecule.id)
+
+            self._read({"structure": identity}, show_if_found)
 
     def show_binding_site(self, molecule, site) -> None:
         dock = self.w.pymol_dock

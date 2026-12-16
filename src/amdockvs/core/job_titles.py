@@ -21,6 +21,7 @@ _LABELS = {
     "amdock_load_ligands_multithreaded_sdf_job": "Import ligands",
     "amdock_load_receptors_file_job": "Import receptors",
     "amdock_shard_ligands_job": "Import ligand library",
+    "amdock_import_project_ligands_job": "Import project ligands",
     "amdock_pocket_prediction_job": "Pocket prediction",
     "amdock_ligand_chemistry_job": "Ligand chemistry",
     "amdock_receptor_chemistry_job": "Receptor chemistry",

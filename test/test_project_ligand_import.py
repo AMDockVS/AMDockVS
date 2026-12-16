@@ -1,16 +1,19 @@
+import json
 from contextlib import ExitStack
+from pathlib import Path
+from random import Random
 
 import pytest
 from ms_flow.api import ProjectStore
-from ms_flow.strata import ContainerReferences
+from ms_flow.strata import ContainerReferences, Table
 from sqlalchemy.exc import OperationalError
 
-from amdockvs.chemistry.structures import molecule_structure
+from amdockvs.chemistry.structures import molecule_structure, molecule_structures, prepared_ligand_structures
 from amdockvs.core.payloads import read_placed
 from amdockvs.docking.repository import with_input_references
-from amdockvs.project.interchange import import_project_ligands
+from amdockvs.project.interchange import import_project_ligands, parse_project_selection
 from amdockvs.project.storage import open_strata_storage
-from amdockvs.project.strata_store import DockingResultStore, LigandPrepStore, StrataMoleculeStore
+from amdockvs.project.strata_store import DescriptorBlockStore, DockingResultStore, LigandPrepStore, StrataMoleculeStore
 from amdockvs.runtime import AMDockVSRuntime
 
 
@@ -112,8 +115,181 @@ def test_loader_imports_into_the_active_project(tmp_path):
         runtime = AMDockVSRuntime()
         runtime.create_project("receiving project", tmp_path / "local")
         stack.callback(runtime.close_project)
-        assert runtime.loader.import_project_ligands(origin.db_path, mode="reference", molecule_ids=[mid]) == 1
+        job_id = runtime.loader.submit_project_ligands(origin.db_path, mode="reference", molecule_ids=[mid])
+        job = runtime.wait_for_job(job_id)
+        assert job.status == "completed", job
         project = runtime.workspace.project_db
         row = next(StrataMoleculeStore(project).iter_molecules())
         assert row["name"] == "source"
         assert molecule_structure(project, row) == (b"CCO", "smi")
+
+
+def test_project_job_filters_multiple_worker_chunks(tmp_path):
+    from amdockvs.project.strata_store import molecule_version
+
+    with ExitStack() as stack:
+        source = _project(tmp_path / "origin" / "project.db", stack)
+        molecule_version(source, "small_molecule", shard_rows=2)
+        ids = StrataMoleculeStore(source).append([
+            {"name": str(index), "format": "smi", "record": b"CCO" if index % 2 else b"CC"}
+            for index in range(515)
+        ])
+        runtime = AMDockVSRuntime()
+        runtime.create_project("filter target", tmp_path / "local")
+        stack.callback(runtime.close_project)
+        job_id = runtime.loader.submit_project_ligands(source.db_path, mode="copy",
+                                                      prefilter={"include_smarts": ["[O]"]})
+        job = runtime.wait_for_job(job_id)
+        assert job.status == "completed", job
+        snapshot, = runtime.workspace.jobs()
+        assert snapshot.chunks_done == 3 and snapshot.chunks_failed == 0
+        target = runtime.workspace.project_db
+        rows = list(StrataMoleculeStore(target).iter_molecules())
+        assert {int(row["name"]) for row in rows} == set(range(1, len(ids), 2))
+        assert all(row["id"] == ids[int(row["name"])] for row in rows)
+        assert not list((target.db_path.parent / "tmp").glob("project-import-*"))
+
+        job_id = runtime.loader.submit_project_ligands(source.db_path, mode="copy", molecule_ids=[ids[1], 99999],
+                                                      prefilter={"include_smarts": ["[O]"]})
+        failed = runtime.wait_for_job(job_id)
+        assert failed.status == "failed" and "could not be found" in failed.error
+        assert StrataMoleculeStore(target).count() == len(rows)
+
+
+def test_copy_keeps_free_ids_when_some_ids_collide(tmp_path):
+    with ExitStack() as stack:
+        origin = _project(tmp_path / "origin" / "project.db", stack)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        first, second, third = StrataMoleculeStore(origin).append(
+            [{"name": name, "record": b"CCO", "format": "smi"} for name in ("first", "second", "third")])
+        store = StrataMoleculeStore(target)
+        assert store.append([{"name": "existing"}]) == [first]
+        assert import_project_ligands(target, origin.db_path, mode="copy") == 3
+        rows = {row["name"]: row["id"] for row in store.iter_molecules()}
+        assert rows["existing"] == first and rows["first"] > third
+        assert rows["second"] == second and rows["third"] == third
+        assert store.append([{"name": "next"}])[0] > rows["first"]
+
+
+def test_copy_regroups_origin_shards_into_the_target_policy(tmp_path):
+    with ExitStack() as stack:
+        origin = _project(tmp_path / "origin" / "project.db", stack)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        source = StrataMoleculeStore(origin)
+        for start in range(0, 5123, 1000):
+            source.append([{"record": b"CCO", "format": "smi"}] * min(5123 - start, 1000))
+        progress = []
+        assert import_project_ligands(target, origin.db_path, mode="copy", shard_rows=1024,
+                                      progress=progress.append) == 5123
+        library = Table.versioned(target, "molecules:small_molecule")
+        file, = library.files()
+        assert Table.file(file["path"]).index["n_records"].to_pylist() == [1024] * 5 + [3]
+        assert library.policy()["shard_rows"] == 1024
+        assert progress == sorted(progress) and progress[-1] == 100 and len(progress) > 2
+
+
+def test_copy_orders_source_shards_before_regrouping(tmp_path):
+    from ms_flow.strata import allocate
+
+    from amdockvs.project.strata_store import molecule_version
+
+    with ExitStack() as stack:
+        origin = _project(tmp_path / "origin" / "project.db", stack)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        source = StrataMoleculeStore(origin)
+        allocate(origin, 6)
+        molecule_version(origin, "small_molecule", shard_rows=2)
+        for ids in ([3, 4], [1, 2], [5, 6]):
+            source.append([{"id": mid, "record": b"CCO", "format": "smi"} for mid in ids])
+        assert import_project_ligands(target, origin.db_path, mode="copy", shard_rows=3) == 6
+        file, = Table.versioned(target, "molecules:small_molecule").files()
+        assert [bound["first_id"] for bound in map(json.loads, Table.file(file["path"]).index["meta"].to_pylist())] == [1, 4]
+
+
+def test_page_index_reads_previously_imported_overlapping_ranges(tmp_path):
+    from ms_flow.strata import IdSet, allocate
+
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+
+    with ExitStack() as stack:
+        project = _project(tmp_path / "project" / "project.db", stack)
+        allocate(project, 4)
+        store = StrataMoleculeStore(project)
+        for ids in ([1, 3], [2, 4]):
+            store.append([{"id": mid, "name": str(mid)} for mid in ids])
+        index = MoleculePageIndex.open(project, {"is_ligand": True, "excluded": False})
+        assert index.total == 4
+        assert index.offset_after(2) == 2
+        assert [row["id"] for row in index.page(1, 2)] == [2, 3]
+        assert [row["id"] for row in index.without(IdSet.from_ids([2, 3])).page(0, 2)] == [1, 4]
+
+
+def test_copy_rotates_at_the_container_byte_limit(tmp_path, monkeypatch):
+    from ms_flow.core.data import catalog
+
+    from amdockvs.project import strata_store
+
+    with ExitStack() as stack:
+        origin = _project(tmp_path / "origin" / "project.db", stack)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        rng = Random(1)
+        StrataMoleculeStore(origin).append([{"record": rng.randbytes(1800), "format": "sdf"} for _ in range(10)])
+        source, = Table.versioned(origin, "molecules:small_molecule").files()
+        limit = Table.file(source["path"]).index["offset"][0].as_py() + 7200
+        monkeypatch.setattr(catalog, "MAX_BYTES", limit)
+        monkeypatch.setattr(strata_store, "MAX_FILE_BYTES", limit)
+        assert import_project_ligands(target, origin.db_path, mode="copy", shard_rows=8) == 10
+        files = list(Table.versioned(target, "molecules:small_molecule").files())
+        assert len(files) > 1
+        assert sum(file["n_records"] for file in files) == 10
+        assert max(file["end"] for file in files) <= limit
+
+
+@pytest.mark.parametrize("mode", ["copy", "reference"])
+def test_project_selection_filters_and_selects_layers(tmp_path, mode):
+    with ExitStack() as stack:
+        origin = _project(tmp_path / "origin" / "project.db", stack)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        source = StrataMoleculeStore(origin)
+        ids = source.append([{"name": name, "format": "smi", "record": raw, "mw": 100}
+                             for name, raw in [("ethane", b"CC"), ("ethanol", b"CCO"), ("methanol", b"CO")]])
+        DescriptorBlockStore(origin).upsert([{"molecule_id": ids[1], "values_json": {"MolWt": 46.0}}])
+        LigandPrepStore(origin).upsert([{"molecule_id": ids[1], "pdbqt": b"prepared"}])
+        explicit, ranges = parse_project_selection(f"{ids[0]} - {ids[1]}")
+        assert import_project_ligands(target, origin.db_path, mode=mode, molecule_ids=explicit,
+                                      molecule_ranges=ranges, prefilter={"include_smarts": ["[O]"]},
+                                      include_original=False, include_preparations=True) == 1
+        ligand, = StrataMoleculeStore(target).iter_records()
+        assert ligand.name == "ethanol" and ligand.mw == 100
+        assert molecule_structure(target, ligand, original=True) == (None, "")
+        assert LigandPrepStore(target).pdbqt([ligand.id]) == {ligand.id: b"prepared"}
+        block, = DescriptorBlockStore(target).list(molecule_ids=[ligand.id])
+        assert block["values_json"]["MolWt"] == 46.0
+
+
+@pytest.mark.parametrize("mode", ["copy", "reference"])
+def test_prepared_only_keeps_displayable_ligands(tmp_path, mode):
+    from amdockvs.io.import_stats import IMPORTED, NO_PREPARED_INPUT
+
+    pdbqt = (Path(__file__).parent / "data" / "1s63_ligand.pdbqt").read_bytes()
+    with ExitStack() as stack:
+        origin = _project(tmp_path / "origin" / "project.db", stack)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        prepared, failed, _missing = StrataMoleculeStore(origin).append([
+            {"name": name, "record": b"CCO", "format": "smi"}
+            for name in ("prepared", "failed", "missing")
+        ])
+        LigandPrepStore(origin).upsert([{"molecule_id": prepared, "pdbqt": pdbqt},
+                                       {"molecule_id": failed, "error": "no conformer"}])
+        tally = {}
+        assert import_project_ligands(target, origin.db_path, mode=mode,
+                                      include_original=False, include_current=False, tally=tally) == 1
+        assert tally == {IMPORTED: 1, NO_PREPARED_INPUT: 2}
+        reopened = ProjectStore.open_readonly(target.db_path)
+        stack.callback(reopened.dispose)
+        ligand, = StrataMoleculeStore(reopened).iter_records()
+        assert ligand.name == "prepared"
+        assert molecule_structure(reopened, ligand, original=True)[0] is None
+        assert prepared_ligand_structures(reopened, [ligand.id]) == {ligand.id: (pdbqt, "pdbqt")}
+        assert molecule_structures(reopened, [ligand]) == {ligand.id: (pdbqt, "pdbqt")}
+        assert LigandPrepStore(reopened).pdbqt([ligand.id]) == {ligand.id: pdbqt}

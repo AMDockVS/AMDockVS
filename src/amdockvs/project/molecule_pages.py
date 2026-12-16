@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import cached_property
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ms_flow.strata import ShardPages, Table, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
+from ms_flow.strata import IdSet, ShardPages, Table, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
+from ms_flow.table_reads import PageCache
 
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import (
@@ -17,6 +19,7 @@ from amdockvs.project.strata_store import (
 
 
 _VISIBILITY: dict = {}  # (project, baseline) -> (state version, visibility_state_matches)
+_overlap_pages = PageCache()
 
 
 def visibility_state_matches(store, baseline):
@@ -83,12 +86,30 @@ class MoleculePageIndex(ShardPages):
         files = (row for mtype, (role, _) in MOLECULE_COLLECTIONS.items()
                  if wanted_type is None or mtype == wanted_type
                  for row in Table.versioned(project, role).files())
-        loaded = instance._load_shards(files, instance._count)
+        loaded = instance._load_shards(files, instance._count, allow_overlaps=True)
         if loaded is None:
             return None
         shards, facets = loaded
         instance._set_shards(instance._apply_changes(shards, facets) if facets else shards)
+        if np.any(shards["last"][:-1] >= shards["first"][1:]):
+            return _overlap_pages.index(project, project.change_stamp(), tuple(sorted(filters.items())),
+                                        lambda: _MoleculeIdPages(instance, instance.ids_for_overlapping_shards()))
         return instance
+
+    def ids_for_overlapping_shards(self):
+        """Read IDs only from ranges that cannot be represented as dense, visible shards."""
+        shards = self._shards
+        first, last = shards["first"], shards["last"]
+        n = shards["n_records"]
+        whole = (shards["count"] == n) & (last - first + 1 == n) & (shards["n_dropped"] == 0)
+        lo, hi = int(first[0]), int(last.max()) + 1
+        visible = np.zeros(hi - lo, dtype=bool)
+        for start, end in zip(first[whole], last[whole]):
+            visible[start - lo:end - lo + 1] = True
+        read = np.flatnonzero(~whole & (shards["count"] > 0))
+        for batch in self._scan(self._sources(read), columns=()):
+            visible[batch["id"].to_numpy() - lo] = True
+        return IdSet.from_mask(visible, lo)
 
     def _apply_changes(self, shards, facets):
         fields = sorted({"usage_class"} & self.filters.keys())
@@ -237,3 +258,52 @@ class MoleculePageIndex(ShardPages):
                 matches = pc.equal(table[field], value)
                 mask = matches if mask is None else pc.and_(mask, matches)
             yield table if mask is None else table.filter(mask)
+
+
+class _MoleculeIdPages:
+    """Page previously written, overlapping shards through their sorted live IDs."""
+
+    def __init__(self, source, bits):
+        self.source, self.bits = source, bits
+        self.total = len(bits)
+
+    def within(self, keep):
+        return _MoleculeIdPages(self.source, self.bits & keep)
+
+    def without(self, drop):
+        return _MoleculeIdPages(self.source, self.bits - drop)
+
+    def ids(self, keep=None, columns=(), predicate=None, progress=None):
+        bits = self.bits if keep is None else self.bits & keep
+        if predicate is None:
+            return bits
+        ids = []
+        done = 0
+        for table in self.batches(columns):
+            table = table.filter(pa.array(bits.contains(table["id"])))
+            ids.append(table.filter(predicate(table))["id"].to_numpy())
+            done += table.num_rows
+            if progress is not None:
+                progress(done, len(bits), lambda: IdSet.from_ids(np.concatenate(ids)))
+        return IdSet.from_ids(np.concatenate(ids)) if ids else IdSet()
+
+    def batches(self, columns):
+        for table in self.source.batches(columns):
+            yield table.filter(pa.array(self.bits.contains(table["id"])))
+
+    @cached_property
+    def ordered(self):
+        return self.bits.ids()
+
+    def offset_after(self, identifier):
+        return int(self.ordered.searchsorted(identifier, "right"))
+
+    def page(self, offset, size):
+        ids = self.ordered[offset:offset + size]
+        if not len(ids):
+            return []
+        batches = list(self.source.store._molecule_batches(
+            ids=IdSet.from_ids(ids), include_excluded=True,
+            molecule_types=[self.source.filters["molecule_type"]] if "molecule_type" in self.source.filters else None,
+        ))
+        return pa.concat_tables(batches).sort_by("id").to_pylist() if batches else []

@@ -62,6 +62,11 @@ def _pymol_input(structure: tuple) -> tuple:
 
         text = data.decode() if isinstance(data, bytes) else str(data)
         return Chem.MolToMolBlock(Chem.MolFromSmiles(text.split()[0])), "mol"
+    if kind == "pdbqt":
+        from amdockvs.io.formats import pdbqt_to_pdb_text
+
+        text = data.decode(errors="replace") if isinstance(data, bytes) else str(data)
+        return pdbqt_to_pdb_text(text), "pdb"
     return data, _PYMOL_FORMATS.get(kind, kind)
 
 

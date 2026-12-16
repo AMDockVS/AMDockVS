@@ -119,13 +119,24 @@ class LoaderAPI:
         return duplicate_imports(self.runtime.workspace.project_db, files)
 
     def import_project_ligands(self, source: PathLike, *, mode: str, molecule_ids=None,
-                               include_preparations: bool = True) -> int:
+                               include_preparations: bool = True, **options) -> int:
         """Bring ligands from another project into the active project."""
         from amdockvs.project.interchange import import_project_ligands
 
         self.runtime._require_active_project()
+        options.setdefault("shard_rows", app_config(self.runtime).imports.ligand_shard_rows)
         return self.runtime.read(import_project_ligands, source, mode=mode, molecule_ids=molecule_ids,
-                                 include_preparations=include_preparations)
+                                 include_preparations=include_preparations, **options)
+
+    def submit_project_ligands(self, source: PathLike, *, depends_on=None, **options) -> str:
+        """Queue a project source through the same job monitor as file imports."""
+        from amdockvs.io.jobs import import_project_ligands_job
+
+        options.setdefault("shard_rows", app_config(self.runtime).imports.ligand_shard_rows)
+        params = {"source_path": str(Path(source).expanduser().resolve()), "operation": uuid4().hex, "options": options}
+        return self._submit_job(import_project_ligands_job, params=params, executor_name="compute",
+                                depends_on=depends_on, total_chunks=None if options.get("prefilter") else 1,
+                                progress=True)
 
     def _batches(self, files, *, force: bool, kind: str = ImportKind.ROWS, labels=None, **extra) -> dict:
         """One import batch per file, registered before the job exists (the job carries the ids).
@@ -269,9 +280,11 @@ class LoaderAPI:
         normalized_files = normalize_files(files, label="ligand files")
         if not normalized_files:
             return []
-        records = SHARD_RECORDS if shard_size is None else int(shard_size)
+        records = (app_config(self.runtime).imports.ligand_shard_rows or SHARD_RECORDS
+                   if shard_size is None else int(shard_size))
         records = max(1, min(records, MAX_SHARD_RECORDS))
-        span_records = SHARD_IMPORT_SPAN_RECORDS if span_size is None else int(span_size)
+        span_records = (max(1, SHARD_IMPORT_SPAN_RECORDS // records) * records
+                        if span_size is None else int(span_size))
         span_limit = min(MAX_SHARD_RECORDS, records * MAX_SHARDS)
         if not 1 <= span_records <= span_limit:
             raise ValueError(f"span_size must be between 1 and {span_limit} for a shard_size of {records}")

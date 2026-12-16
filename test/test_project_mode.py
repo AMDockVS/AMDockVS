@@ -94,6 +94,95 @@ def test_activities_only_come_with_the_reference_mark(runtime, tmp_path):
     app.processEvents()
 
 
+def test_project_is_queued_and_uses_dialog_filters(runtime, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    from amdockvs.ui.tools.importing import LigandImportDialog
+
+    app = QApplication.instance() or QApplication(["amdockvs-project-import-test"])
+    dialog = LigandImportDialog(runtime=runtime)
+    project = tmp_path / "origin" / "project.db"
+    calls = []
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_args: ([str(project)], ""))
+    monkeypatch.setattr(type(runtime.loader), "submit_project_ligands", lambda *args, **kw: calls.append(kw))
+    dialog._on_import_project()
+    assert calls == []
+    assert dialog.table.project_paths() == [str(project)]
+    assert dialog.tabs.indexOf(dialog.project_form) == 0
+    assert dialog.tabs.currentWidget() is dialog.project_form
+    dialog.project_form.mode.setCurrentIndex(1)
+    dialog.project_form.ids.setText("3, 20-40")
+    dialog.project_form.layers["include_preparations"].setChecked(False)
+    dialog.filters_form.include_smarts.setText("[O]")
+    submit, _ = dialog.workflow_submit()
+    submit(runtime)
+    assert calls.pop()["prefilter"] is None
+    dialog.project_form.apply_policy.setChecked(True)
+    submit, _ = dialog.workflow_submit()
+    assert submit(runtime) == []
+    call, = calls
+    assert call["mode"] == "reference"
+    assert call["molecule_ids"] == [3] and call["molecule_ranges"] == [(20, 40)]
+    assert call["prefilter"]["include_smarts"] == ["[O]"]
+    assert not call["include_preparations"]
+    dialog.close()
+    app.processEvents()
+
+
+def test_project_import_uses_the_regular_jobs_monitor(runtime, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    from amdockvs.ui.tools.importing import ligands
+
+    app = QApplication.instance() or QApplication(["amdockvs-import-progress-test"])
+    dialog = ligands.LigandImportDialog(runtime=runtime)
+    dialog.table.add_files(["/origin/project.db"])
+    followed = []
+    monkeypatch.setattr(ligands, "land_on_view", lambda _window, _view, jobs: followed.extend(jobs))
+    monkeypatch.setattr(ligands, "submit_import", lambda _dialog, _title, _runtime, _files, callback: callback(["job"]))
+    dialog._do_import()
+    assert followed == ["job"]
+    assert dialog.result() == dialog.DialogCode.Accepted
+    dialog.close()
+    app.processEvents()
+
+
+def test_project_import_dialog_submits_the_job(runtime, tmp_path):
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication, QDialog
+    from ms_flow.api import ProjectStore
+
+    from amdockvs.project.storage import open_strata_storage
+    from amdockvs.project.strata_store import StrataMoleculeStore
+    from amdockvs.ui.tools.importing import LigandImportDialog
+
+    app = QApplication.instance() or QApplication(["amdockvs-project-job-test"])
+    origin = ProjectStore.open_at(tmp_path / "source" / "project.db", storage_mode="strata")
+    try:
+        open_strata_storage(origin)
+        StrataMoleculeStore(origin).append([{"name": "ethanol", "format": "smi", "record": b"CCO"}])
+        dialog = LigandImportDialog(runtime=runtime)
+        dialog.table.add_files([str(origin.db_path)])
+        jobs = []
+        dialog.jobs_submitted.connect(jobs.extend)
+        loop = QEventLoop()
+        dialog.finished.connect(loop.quit)
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        timer.start(15000)
+        dialog.show()
+        dialog.import_button.click()
+        loop.exec()
+        assert dialog.result() == QDialog.Accepted
+        job_id, = jobs
+        assert runtime.wait_for_job(job_id).status == "completed"
+        assert StrataMoleculeStore(runtime.workspace.project_db).count() == 1
+        app.processEvents()
+    finally:
+        origin.dispose()
+
+
 def test_reference_ligands_are_not_the_screening_library(runtime, tmp_path):
     """`usage_class` follows the context, so a reference import never inflates the library count."""
     from amdockvs.io.transformers.rows import _build_row

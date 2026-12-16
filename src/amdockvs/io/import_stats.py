@@ -19,6 +19,7 @@ FILTERED_PROPERTY = "filtered_property"     # drug-likeness/property filter on t
 INVALID_SEQUENCE = "invalid_sequence"       # letters outside the alphabet of the chosen type
 TOO_MANY_FRAGMENTS = "too_many_fragments"   # more split-off molecules than a record has ids for
 MULTI_MODEL_PDBQT = "multi_model_pdbqt"     # a whole file: several poses, i.e. a docking result
+NO_PREPARED_INPUT = "no_prepared_input"     # the requested PDBQT is absent at the origin
 
 
 def bump(tally: dict[str, int], reason: str, count: int = 1) -> None:
@@ -73,6 +74,7 @@ def summarize(tally: dict[str, Any]) -> str:
         INVALID_SEQUENCE: "invalid sequence",
         TOO_MANY_FRAGMENTS: "too many fragments",
         MULTI_MODEL_PDBQT: "invalid file(s): multi-model PDBQT, possibly docking results",
+        NO_PREPARED_INPUT: "without a prepared PDBQT",
     }
     # Merge the two filter buckets under one label for the summary.
     merged: dict[str, int] = {}
@@ -93,6 +95,7 @@ __all__ = [
     "INVALID_SEQUENCE",
     "TOO_MANY_FRAGMENTS",
     "MULTI_MODEL_PDBQT",
+    "NO_PREPARED_INPUT",
     "bump",
     "write_import_stats",
     "drain_import_stats",
