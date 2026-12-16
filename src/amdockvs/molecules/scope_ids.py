@@ -196,9 +196,7 @@ def _patched(store, cached, signature) -> dict | None:
         return None
     if not written:
         return sets
-    if len(written) > 500_000:
-        return None  # ponytail: a rescan (~2 s) beats a set of millions of Python ints
-    table = store.table(include_excluded=True, columns=list(FLAG_FIELDS), ids=set(written.ids().tolist()))
+    table = store.table(include_excluded=True, columns=list(FLAG_FIELDS), ids=written)
     ids = table["id"].to_numpy()
     out = {}
     for flag in FLAG_FIELDS:

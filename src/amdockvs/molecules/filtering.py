@@ -325,6 +325,8 @@ def persist_outcome_properties(project_db, outcomes):
     import pyarrow as pa
     import pyarrow.compute as pc
 
+    from ms_flow.strata import IdSet
+
     from amdockvs.molecules.filter_properties import merge_cached_values
     from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, STATE_GROUP_OF, StrataMoleculeStore
 
@@ -334,7 +336,7 @@ def persist_outcome_properties(project_db, outcomes):
         return pa.array(saved, type=pa.int64())
     store = StrataMoleculeStore(project_db)
     with store.db.publish():
-        for batch in store._molecule_batches(ids=set(outcomes["id"].to_pylist()), include_excluded=True,
+        for batch in store._molecule_batches(ids=IdSet.from_ids(outcomes["id"].to_numpy()), include_excluded=True,
                                              columns=MOLECULE_STATE_SCHEMA.names, derive_ro5=False):
             batch, changed, names = merge_cached_values(project_db, batch, outcomes)
             if names:

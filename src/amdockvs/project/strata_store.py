@@ -17,7 +17,6 @@ import logging
 from contextlib import suppress
 from pathlib import Path
 import math
-from bisect import bisect_left
 from collections import Counter, defaultdict
 from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -831,7 +830,9 @@ class StrataMoleculeStore:
 
     def _state_map(self, ids=None, columns=None) -> tuple[pa.Table | None, pa.Array | None]:
         """``(state rows, deleted ids)`` (`state_overlay`); ``ids`` limits the read to those molecules."""
-        return state_overlay(self.state, columns, ids=sorted(ids) if ids else None)
+        if ids is not None and not isinstance(ids, np.ndarray):
+            ids = sorted(ids)
+        return state_overlay(self.state, columns, ids=ids if ids is not None and len(ids) else None)
 
     def update(self, patches: Sequence[Mapping[str, Any]]) -> int:
         """Apply sparse field updates to existing molecules via ``molecule_state``."""
@@ -1002,7 +1003,7 @@ class StrataMoleculeStore:
         molecule_types: Sequence[str] | None = None,
         include_excluded: bool = False,
         columns: Sequence[str] | None = None,
-        ids: set[int] | None = None,
+        ids: IdSet | set[int] | None = None,
         sources=None,
         overlays=None,
         roles=None,
@@ -1025,8 +1026,18 @@ class StrataMoleculeStore:
         if "pains_any" in read_cols and "pains_matches_json" not in read_cols:
             read_cols.append("pains_matches_json")  # rows written before the flag existed derive it
 
-        if overlays is None and ids and not any(is_entity_id(i) for i in ids):
-            overlays = self._state_map(ids, read_cols)
+        # ``ids``: an IdSet (sequential ids, sorted, no Python ints) or a set that may mix in
+        # entity ids (older sidecars and physical lookups).
+        if isinstance(ids, IdSet):
+            logical, entities = ids.ids(), []
+        elif ids:
+            logical = np.array(sorted(i for i in ids if not is_entity_id(i)), dtype=np.int64)
+            entities = [i for i in ids if is_entity_id(i)]
+        else:
+            logical, entities = np.zeros(0, np.int64), []
+        ids = bool(len(logical) or entities) if ids is not None else None  # from here on: "a lookup"
+        if overlays is None and ids and not entities:
+            overlays = self._state_map(logical, read_cols)
         state, deleted = (None, None) if overlays is None else overlays
         if overlays is None:
             read_state = _state_reader(self.state, read_cols)
@@ -1038,9 +1049,8 @@ class StrataMoleculeStore:
         override_masks = pa.array(list(by_id.values()), type=pa.uint8()) if by_id else None
         legacy_ids = pa.array(list(by_entity), type=pa.uint64()) if by_entity else None
         legacy_masks = pa.array(list(by_entity.values()), type=pa.uint8()) if by_entity else None
-        logical = sorted(i for i in ids if not is_entity_id(i)) if ids else []
         wanted_ids = pa.array(logical, type=pa.int64()) if ids else None
-        wanted_entities = pa.array([i for i in ids if is_entity_id(i)], type=pa.uint64()) if ids else None
+        wanted_entities = pa.array(entities, type=pa.uint64()) if ids else None
         physical = {}
         if wanted_entities is not None:
             for eid in wanted_entities.to_pylist():
@@ -1049,8 +1059,8 @@ class StrataMoleculeStore:
         def covers_id(entry):
             bounds = json.loads(entry.get("meta") or "{}")
             if "first_id" not in bounds or "last_id" not in bounds:
-                return bool(logical)
-            at = bisect_left(logical, int(bounds["first_id"]))
+                return bool(len(logical))
+            at = int(np.searchsorted(logical, int(bounds["first_id"])))
             return at < len(logical) and logical[at] <= int(bounds["last_id"])
 
         if sources is None:
@@ -1062,11 +1072,11 @@ class StrataMoleculeStore:
                     for crow in library.files(role_mask_any=role_mask_any, summary=True):
                         cid = int(crow["id"])
                         if ids and cid not in physical:
-                            if not logical:
+                            if not len(logical):
                                 continue
                             bounds = _json_load(crow.get("summary_json"), {})
                             if "first_id" in bounds:
-                                at = bisect_left(logical, int(bounds["first_id"]))
+                                at = int(np.searchsorted(logical, int(bounds["first_id"])))
                                 if at == len(logical) or logical[at] > int(bounds["last_id"]):
                                     continue
                         file = Table.file(crow["path"])
@@ -1235,11 +1245,11 @@ class StrataMoleculeStore:
         molecule_types: Sequence[str] | None = None,
         include_excluded: bool = True,
         columns: Sequence[str] | None = None,
-        ids: set[int] | None = None,
+        ids: IdSet | set[int] | None = None,
     ) -> pa.Table:
         """Read live molecules into Arrow without converting every cell to Python. ``columns``:
         only these (plus the id and role columns); None: all. ``ids``: only these (None: all)."""
-        batches = [] if ids is not None and not ids else list(self._molecule_batches(
+        batches = [] if ids is not None and not len(ids) else list(self._molecule_batches(
             role_mask_any=role_mask_any, molecule_types=molecule_types, include_excluded=include_excluded,
             columns=columns, ids=ids, derive_ro5=columns is None or "ro5_violations" in columns))
         if batches:

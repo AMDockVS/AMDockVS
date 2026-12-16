@@ -16,35 +16,36 @@ from amdockvs.project.strata_store import (
 )
 
 
-_VISIBILITY: dict = {}  # (project, state files as committed, baseline) -> visibility_state_matches
-
-
-def _state_signature(store):
-    """The state's artifacts as committed: any write to it changes this."""
-    return str(store.db.db_path), store.state.version()
+_VISIBILITY: dict = {}  # (project, baseline) -> (state version, visibility_state_matches)
 
 
 def visibility_state_matches(store, baseline):
     """Stream the overlay and check whether its visibility fields agree with a common base facet.
-    Remembered per committed state (every table refresh asks; reading the overlay is ~50 ms per
-    660k edits)."""
-    key = None
-    if store.db.publication is None:
-        key = (_state_signature(store), tuple(sorted(baseline.items())))
-        if (known := _VISIBILITY.get(key)) is not None:
-            return known
-    matches = _visibility_state_matches(store, baseline)
-    if key is not None:
-        if len(_VISIBILITY) >= 64:  # ponytail: wholesale reset, an LRU if many projects stay open
-            _VISIBILITY.clear()
-        _VISIBILITY[key] = matches
+    Remembered per project and baseline. While a job appends state writes (a prep run publishing
+    every few seconds), a True is carried forward by checking only the rows written since, so the
+    answer stays exact without re-reading the whole overlay at every publish."""
+    if store.db.publication is not None:
+        return _visibility_state_matches(store, baseline)
+    key = (str(store.db.db_path), tuple(sorted(baseline.items())))
+    version = store.state.version()
+    known = _VISIBILITY.get(key)
+    if known is not None and known[0] == version:
+        return known[1]
+    written = store.state.written_since(known[0], list(baseline)) if known is not None and known[1] else None
+    if written is not None:
+        matches = not written or _visibility_state_matches(store, baseline, ids=written)
+    else:
+        matches = _visibility_state_matches(store, baseline)
+    if len(_VISIBILITY) >= 64:  # ponytail: wholesale reset, an LRU if many projects stay open
+        _VISIBILITY.clear()
+    _VISIBILITY[key] = version, matches
     return matches
 
 
-def _visibility_state_matches(store, baseline):
+def _visibility_state_matches(store, baseline, *, ids=None):
     if store.state.deleted():
         return False
-    for batch in state_batches(store.state, list(baseline)):
+    for batch in state_batches(store.state, list(baseline), ids=ids):
         for name, value in baseline.items():
             differs = pc.fill_null(pc.not_equal(batch[name], value), True)
             if pc.any(pc.and_(batch[HAS + STATE_GROUP_OF[name]], differs)).as_py():

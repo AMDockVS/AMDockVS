@@ -390,7 +390,7 @@ def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
             *(n for n in MOLECULE_TABLE_SCHEMA.names if n in set(columns)),
             *(src for alias, (src, _fill) in aliases.items() if alias in set(columns))]
         return _with_aliases(name, StrataMoleculeStore(project_db).table(
-            include_excluded=True, columns=wanted, ids={int(i) for i in ids}))
+            include_excluded=True, columns=wanted, ids=ids if isinstance(ids, IdSet) else IdSet.from_ids(ids)))
     if name in _ROW_STORES and ids is not None:
         return _with_aliases(name, _load_strata_arrow_table(project_db, name, None, ids))
     if name == "amd_qsar_models":
@@ -467,7 +467,7 @@ def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]
             if fields == ("id",):
                 yield from ({"id": int(identifier)} for identifier in wanted)
             else:
-                table = store.table(include_excluded=True, columns=columns, ids=set(map(int, wanted)))
+                table = store.table(include_excluded=True, columns=columns, ids=IdSet.from_ids(wanted))
                 for alias, (src, _expr) in _MOLECULE_ALIASES.items():
                     if src in table.schema.names and alias not in table.schema.names:
                         values = table[src] if alias == "extra_data" else pc.fill_null(table[src], "null")
