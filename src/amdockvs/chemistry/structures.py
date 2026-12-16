@@ -47,6 +47,31 @@ def molecule_structure(project: Any, row: Any, *, original: bool = False) -> tup
     return data, kind
 
 
+def molecule_structures(project: Any, rows: Iterable[Any]) -> dict[int, tuple[bytes | None, str]]:
+    """`molecule_structure` for many rows at once: one `StructureStore` read and one record read
+    for the lot (a page of 2D previews), instead of one of each per row."""
+    from amdockvs.project.strata_store import StructureStore
+
+    def get(row, key):
+        return row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+
+    rows = list(rows)
+    kept = [int(get(r, "id")) for r in rows if get(r, "has_stored") or get(r, "has_current")]
+    out = StructureStore(project).read(kept) if kept else {}
+    missing = []
+    for row in rows:
+        mid = int(get(row, "id"))
+        if mid not in out:
+            data, kind = inline_structure(row)
+            if data is None:
+                missing.append(mid)
+            else:
+                out[mid] = (data, kind)
+    if missing:
+        out.update(inline_records(project, missing))
+    return out
+
+
 def molecule_mol(project: Any, row: Any, **options: Any):
     """The structure a molecule row (record or mapping) is now, as an RDKit Mol, or None."""
     return mol_from_bytes(*molecule_structure(project, row), **options)

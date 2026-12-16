@@ -113,13 +113,17 @@ def shutdown_depiction_pool() -> None:
 class MoleculePreviews:
     """2D depictions for a table's preview column. Painting must not wait, so a cell with no
     depiction yet paints empty while the bytes are read and drawn off the GUI thread; the cell
-    repaints when `PREVIEW_READY` fires. Payload ids are never reused: a cached depiction is never stale."""
+    repaints when `PREVIEW_READY` fires. The cells of one paint pass (the visible page) share one
+    structure read. After `revalidate` (a table reload) a cell keeps its drawing while a fresh one
+    is made, so a Build's new structure shows without the column blinking."""
 
     def __init__(self, runtime, *, owner: QObject | None = None) -> None:
         self._runtime = runtime
         self._owner = owner
         self._svgs: OrderedDict[tuple, str] = OrderedDict()
+        self._fresh: set[tuple] = set()
         self._pending: set[tuple] = set()
+        self._wanted: dict[tuple, Any] = {}  # key -> row, read together on the next event-loop turn
 
     def paint(self, row_data: dict) -> str:
         if not supports_2d_depiction(row_data):
@@ -131,36 +135,54 @@ class MoleculePreviews:
             return self.paint_structure(("record", identity), inline)
         if identity is None:
             return ""
-        from amdockvs.chemistry.structures import molecule_structure
+        return self.paint_structure(("structure", identity, bool(get("has_current"))), None, row=raw)
 
-        project = self._runtime.workspace.project_db
-        # ponytail: keyed by "has a current one": a second Build keeps the first one's drawing
-        # until the cache drops it; key by StructureStore.versions if that ever shows.
-        return self.paint_structure(("structure", identity, bool(get("has_current"))),
-                                    lambda: molecule_structure(project, raw))
-
-    def paint_structure(self, identity, structure) -> str:
+    def paint_structure(self, identity, structure, *, row=None) -> str:
+        """`structure` is `(bytes, kind)`, or None to read `row`'s with the rest of the page."""
         max_heavy_atoms = self._runtime.amdock_configuration.get_value(MAX_2D_PREVIEW_HEAVY_ATOMS_PATH)
-        theme = detect_preview_theme()
-        key = (identity, theme, int(max_heavy_atoms))
+        key = (identity, detect_preview_theme(), int(max_heavy_atoms))
         if key in self._svgs:
             self._svgs.move_to_end(key)
-            return self._svgs[key]
-        if key not in self._pending:
+        if key not in self._fresh and key not in self._pending:
             self._pending.add(key)
-            def draw() -> str:
-                data, kind = structure() if callable(structure) else structure
-                return _depict(data, kind, theme=theme, max_heavy_atoms=key[2])
+            if structure is not None:
+                self._draw(key, structure)
+            else:
+                if not self._wanted:
+                    QTimer.singleShot(0, self._read_wanted)
+                self._wanted[key] = row
+        return self._svgs.get(key, "")
 
-            run_async(draw, lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""),
-                      owner=self._owner)
-        return ""
+    def revalidate(self, *_args) -> None:
+        self._fresh.clear()
+
+    def _read_wanted(self) -> None:
+        wanted, self._wanted = self._wanted, {}
+        if not wanted:
+            return
+        from amdockvs.chemistry.structures import molecule_structures
+
+        project = self._runtime.workspace.project_db
+        rows = list(wanted.values())
+
+        def drawn(found: dict) -> None:
+            for key in wanted:
+                self._draw(key, found.get(int(key[0][1]), (None, "")))
+
+        run_async(lambda: molecule_structures(project, rows), drawn,
+                  lambda error: [self._landed(key, "") for key in wanted], owner=self._owner)
+
+    def _draw(self, key: tuple, structure) -> None:
+        run_async(lambda: _depict(*structure, theme=key[1], max_heavy_atoms=key[2]),
+                  lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""), owner=self._owner)
 
     def _landed(self, key: tuple, svg: str) -> None:
         self._pending.discard(key)
+        self._fresh.add(key)
         self._svgs[key] = svg
+        self._svgs.move_to_end(key)
         while len(self._svgs) > _PREVIEW_CACHE_SIZE:
-            self._svgs.popitem(last=False)
+            self._fresh.discard(self._svgs.popitem(last=False)[0])
         PREVIEW_READY.ready.emit()
 
 
@@ -299,6 +321,10 @@ class BoundTableWidget(QWidget):
         self._table.view_state_changed.connect(self._persist_view_state)
         if any(column.field == PREVIEW_2D_COLUMN_FIELD for column in config.columns):
             PREVIEW_READY.ready.connect(self._table.repaint_rows)  # a depiction landed
+            for column in config.columns:
+                previews = getattr(column.paint_factory, "__self__", None)
+                if isinstance(previews, MoleculePreviews):  # a reload redraws the page it shows
+                    self._table.data_refreshed.connect(previews.revalidate)
         layout.addWidget(self._table)
         # Delete key removes the selected rows on any table that opts in via delete_kind.
         delete_shortcut = QShortcut(QKeySequence.StandardKey.Delete, self._table)

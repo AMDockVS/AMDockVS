@@ -2,7 +2,7 @@
 format across project reopens."""
 import sqlite3
 
-from amdockvs.chemistry.structures import molecule_structure
+from amdockvs.chemistry.structures import molecule_structure, molecule_structures
 from amdockvs.models.molecules import MoleculeRecord
 from amdockvs.project.strata_store import StructureStore
 from strata_seed import seed_structure, strata_add, strata_all_molecules
@@ -27,6 +27,7 @@ def test_structure_store_writes_reads_versions_and_deletes(tmp_path, monkeypatch
         assert molecule_structure(db, lig) == (SDF.encode(), "sdf")
         assert molecule_structure(db, lig, original=True) == (b"CCO\n", "smi")
         assert molecule_structure(db, raw) == (b"CCO\n", "smi")
+        assert molecule_structures(db, [lig, raw]) == {lig.id: (SDF.encode(), "sdf"), raw.id: (b"CCO\n", "smi")}
 
         store = StructureStore(db)
         before = store.versions([lig.id, raw.id])
