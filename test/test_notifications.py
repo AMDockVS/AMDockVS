@@ -87,6 +87,7 @@ def test_double_click_opens_the_whole_entry_with_its_traceback(app):
     assert log.entry_dialog.text() == "boom"
     assert log.entry_dialog.detailedText() == note.details
     log.entry_dialog.close()
+    assert not log.entry_dialog.isVisible()  # an open modal here hangs a later test's dialog helper
 
 
 def test_a_started_job_entry_opens_the_jobs_monitor_not_a_dialog(app):
@@ -114,7 +115,7 @@ def test_storage_and_import_entries_open_where_the_problem_is(monkeypatch, tmp_p
     feedback = object.__new__(job_feedback.JobFeedbackController)  # its timers want a real window
     feedback.w, feedback.notifications = window, []
     feedback.notification_log = SimpleNamespace(append=lambda _n: None, isVisible=lambda: True)
-    monkeypatch.setattr(job_feedback, "run_async", lambda fn, done, on_error=None: done(fn()))
+    monkeypatch.setattr(job_feedback, "run_async", lambda fn, done, on_error=None, **_: done(fn()))
     monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path: {import_stats.IMPORTED: 4})
 
     feedback._check_storage()
