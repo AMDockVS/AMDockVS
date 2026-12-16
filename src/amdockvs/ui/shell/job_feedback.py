@@ -198,6 +198,21 @@ class JobFeedbackController:
             "amdock_preview_molecule_filter_job", "amdock_apply_molecule_filter_job",
         } or getattr(state, "title", "") == "Calculate filter properties"
 
+    # Jobs that only rewrite rows already in the tables (prep, descriptors, cuts…). Ticking the
+    # counters under them re-reads the whole state overlay for numbers that barely move; the
+    # views re-read once when they finish (on_job_finished marks them stale).
+    IN_PLACE_JOBS = frozenset({
+        "amdock_ligand_chemistry_job", "amdock_receptor_chemistry_job", "amdock_shard_chemistry_job",
+        "amdock_prepare_ligands_job", "amdock_prepare_receptors_job", "amdock_receptor_prediction_job",
+        "amdock_calculate_molecule_identity_job", "amdock_calculate_molecule_descriptors_job",
+        "amdock_calculate_molecule_descriptor_alerts_job", "amdock_cutting_job", "amdock_undo_molecule_cut_job",
+        "amdock_cluster_molecules_job", "amdock_shard_fingerprints_job",
+    })
+
+    @classmethod
+    def _inserts_rows(cls, state) -> bool:
+        return not cls._is_filter_job(state) and getattr(state, "name", "") not in cls.IN_PLACE_JOBS
+
     def on_project_snapshot_updated(self, snapshot) -> None:
         if snapshot is None or not getattr(snapshot, "has_project", False):
             self.jobs_status = (0, 0.0)
@@ -211,7 +226,7 @@ class JobFeedbackController:
         self.jobs_active = bool(int(getattr(snapshot, "jobs_active", 0) or 0) > 0)
         active_jobs = [job for job in getattr(snapshot, "jobs", []) if not job.is_terminal]
         self._catalog_jobs_active = self.jobs_active and (
-            not active_jobs or any(not self._is_filter_job(job) for job in active_jobs)
+            not active_jobs or any(self._inserts_rows(job) for job in active_jobs)
         )
         if self._catalog_jobs_active and not was_active:
             # New run: fill the viewport as soon as there are rows, then counters-only.
