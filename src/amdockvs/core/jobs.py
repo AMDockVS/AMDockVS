@@ -163,6 +163,7 @@ class JobDefinition:
     # What a chunk goes through, in order, a line each, or `(params) -> lines`: the monitor shows them.
     steps: Any = ()
     chunks_per_task: int | None = None
+    max_consecutive_failures: int | None = None
 
     def task_batch_options(self, executor: str, window: int | None = None) -> dict:
         if self.chunks_per_task is not None:
@@ -208,6 +209,8 @@ class JobDefinition:
         # `batched` and `autobatch` are said by whoever submits (`runtime.submit_job`).
         run.__task__ = {"cpu": max(1, int(self.cpu_required or 1)), "gpu": 0, "mem_mb": 0, "retries": 0,
                         "batch": None, "label": self.task_label, "steps": self.steps}
+        if self.max_consecutive_failures is not None:
+            run.__task__["max_consecutive_failures"] = self.max_consecutive_failures
 
         def source(params, project, *, executor=None) -> Iterable[dict]:
             yield from self.build_chunks(params, config={**configs[project], "executor_name": executor})
@@ -302,6 +305,7 @@ class JobSpec:
     output_spec: Any = None
     task_label: Any = None
     steps: Any = ()  # what a chunk goes through, in order, or `staticmethod((params) -> lines)`: the monitor shows them
+    max_consecutive_failures: int | None = None
 
     @staticmethod
     def build_chunks(params: dict, config: dict | None = None) -> Iterable[dict]:
@@ -340,6 +344,7 @@ class JobSpec:
             on_thread=cls._own("on_thread"),
             run_chunks=cls._own("run_chunks"),
             steps=cls.steps if callable(cls.steps) else tuple(cls.steps),
+            max_consecutive_failures=cls.max_consecutive_failures,
         )
         return cls.definition
 

@@ -66,5 +66,6 @@ def test_prepare_ligands_builds_3d_and_hs_in_the_same_job(tmp_path, monkeypatch)
         rows = list(runtime.molecules.stream(scope))
         assert rows and all(row.has_3d and row.has_hs and not row.excluded for row in rows)
         assert runtime.docking.check_required()["counts"]["ligands_missing"] == 0
+        assert runtime.docking.prepare_ligands(skip_empty=True) is None
     finally:
         runtime.close_project()

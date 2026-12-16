@@ -835,8 +835,10 @@ class PreparationPanel:
                                                       molecule_kind=inputs["ligand_type"])
             for program in programs:
                 if program not in job_ids:
-                    job_ids[program] = self.runtime.docking.prepare_ligands(
-                        program=program, ligand_set=ligand_scope, **options)
+                    job_id = self.runtime.docking.prepare_ligands(
+                        program=program, ligand_set=ligand_scope, skip_empty=True, **options)
+                    if job_id:
+                        job_ids[program] = job_id
 
         def failed(exc: Exception) -> None:
             self.prepare_ligands_button.setEnabled(True)
@@ -939,7 +941,9 @@ class PreparationPanel:
             nonlocal excluded_before
             excluded_before = self.runtime.molecules.excluded_ids()
             for program in programs:
-                job_ids[program] = self.runtime.docking.prepare_receptors(program=program, **options)
+                job_id = self.runtime.docking.prepare_receptors(program=program, skip_empty=True, **options)
+                if job_id:
+                    job_ids[program] = job_id
 
         def done(exc: Exception | None) -> None:
             self.prepare_receptor_button.setEnabled(True)

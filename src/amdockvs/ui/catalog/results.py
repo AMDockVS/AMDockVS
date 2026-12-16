@@ -455,12 +455,13 @@ class DockingResultsWidget(QWidget):
         # A failed pair still writes a row (score NULL) so the failure is visible; this hides
         # those rows. It is a state filter, not a metric, hence a checkbox and not a chip.
         self.hide_failed_check = QCheckBox("Hide failed poses", box)
+        self.hide_failed_check.setChecked(True)
         self.hide_failed_check.setToolTip("Hide result rows with no score (the docking failed for that pair).")
         self.hide_failed_check.toggled.connect(lambda _checked: self.filters_changed.emit())
         top.addWidget(self.hide_failed_check)
         top.addStretch(1)
         clear_btn = QPushButton("Clear", box)
-        clear_btn.setToolTip("Remove status and metric filters; keep the selected protocol.")
+        clear_btn.setToolTip("Clear metric filters and restore the default pose visibility.")
         clear_btn.clicked.connect(self._clear_filters)
         top.addWidget(clear_btn)
         layout.addLayout(top)
@@ -470,7 +471,7 @@ class DockingResultsWidget(QWidget):
             _RESULT_FILTER_FIELDS,
             box,
             default_value=-8.5,  # a plausible vina score: the common first filter needs no typing
-            empty_text="No filters - showing every result.",
+            empty_text="No metric filters.",
         )
         self.metric_filters.changed.connect(self.filters_changed.emit)
         layout.addWidget(self.metric_filters)
@@ -481,7 +482,7 @@ class DockingResultsWidget(QWidget):
         # Clear only removes state/metric filters.
         self.hide_failed_check.blockSignals(True)
         self.metric_filters.blockSignals(True)
-        self.hide_failed_check.setChecked(False)
+        self.hide_failed_check.setChecked(True)
         self.metric_filters.clear()
         self.metric_filters.blockSignals(False)
         self.hide_failed_check.blockSignals(False)
@@ -808,6 +809,8 @@ class DockingResultsWidget(QWidget):
         run = int(getattr(result, "docking_run_id", 0) or 0)
         if run:
             filters.append(FilterSpec("docking_run_id", FilterOperator.EQ, run))
+        if self.hide_failed_check.isChecked():
+            filters.append(FilterSpec("score", FilterOperator.NOT_NULL, None))
         self._auto_select_pose = True
         self._poses_cleared = False
         self.pose_table.set_filters(filters)

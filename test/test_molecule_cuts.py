@@ -123,7 +123,7 @@ def test_relation_subqueries_read_as_bitsets_match_the_spec_engine(tmp_path, mon
                    LigandPrep(molecule_id=8, family="ad4", error="boom"))
         strata_add(db, *(DockingRun(id=i, run_id=f"r{i}", engine=e) for i, e in ((1, "vina"), (2, "gnina"), (3, "vina"))))
         strata_add(db, *(DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=lig, docking_run_id=run,
-                                             input_key=key, pose_rank=1)
+                                             input_key=key, pose_rank=1, score=-7.0)
                          for lig, run, key in ((10, 1, "a"), (11, 2, "a"), (12, 3, "b"), (13, 1, ""))))
         specs = [
             QuerySpec(table="amd_ligand_activities", fields=("molecule_id",)),

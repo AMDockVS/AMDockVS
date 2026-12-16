@@ -56,6 +56,7 @@ def _project(tmp_path):
                 docking_run_id=run,
                 receptor_payload_id=receptor_pid,
                 input_key=legacy_input_key(receptor_pid),
+                score=-7.0,
             )
             for lig in ligands[:N_DOCKED]
         ),

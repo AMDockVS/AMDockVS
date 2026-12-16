@@ -75,6 +75,7 @@ from amdockvs.docking.campaign import (
 )
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
+    has_pending_receptor_preparation,
     prepare_ligands_job,
     prepare_receptors_job,
     unprepared_filters,
@@ -350,6 +351,7 @@ class DockingAPI:
             *,
             program: str = VINA_PROGRAM.key,
             ligand_set: MoleculeSetRef | MoleculeScope | int | None = None,
+            force: bool = False,
     ) -> dict[str, Any]:
         self.runtime._require_active_project()
         program_spec = self.get_program_spec(program)
@@ -371,12 +373,15 @@ class DockingAPI:
         missing_has_3d: list[int] = []
         missing_total = 0
         if program_spec.requires_ligand_3d:
+            missing_filters = unprepared_filters(
+                {**ligand_filters, "has_3d": False}, entity_kind="ligand", engine=prep_engine, force=force,
+            )
             missing_has_3d = entity_ids(
                 project_db,
                 entity_kind="ligand",
                 engine=prep_engine,
                 set_id=set_id,
-                filters={**ligand_filters, "has_3d": False},
+                filters=missing_filters,
                 limit=MISSING_SAMPLE_SIZE + 1,
             )
             missing_total = (
@@ -387,7 +392,7 @@ class DockingAPI:
                     entity_kind="ligand",
                     engine=prep_engine,
                     set_id=set_id,
-                    filters={**ligand_filters, "has_3d": False},
+                    filters=missing_filters,
                 )
             )
         return {
@@ -421,7 +426,8 @@ class DockingAPI:
             add_hs: bool = True,
             protonation: Mapping[str, Any] | None = None,
             embedding: Mapping[str, Any] | None = None,
-    ) -> str:
+            skip_empty: bool = False,
+    ) -> str | None:
         """`build_3d`/`add_hs`: a ligand without 3D gets it, one with no Hs gets them, in the same
         job before the engine's preparation; one that fails is excluded.
 
@@ -435,11 +441,24 @@ class DockingAPI:
         program_spec = self.get_program_spec(program)
         if not program_spec.requires_ligand_preparation:
             raise ValueError(f"Docking program '{program_spec.key}' does not require ligand preparation.")
+        ligand_set_ref = None if ligand_set is None or is_molecule_scope(ligand_set) else ensure_molecule_set_ref(
+            self.runtime, ligand_set, name="prepare_ligands_input")
+        ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
+        ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
+        # The count and the job's feed use the same scope, including the requested preparation family.
+        to_prepare = self.runtime.read(
+            count_preparation_candidates, "ligand", program_spec.preparation_engine,
+            None if ligand_set_ref is None else int(ligand_set_ref.id),
+            unprepared_filters(ligand_filters, entity_kind="ligand", engine=program_spec.preparation_engine, force=force),
+        )
+        if skip_empty and not depends_on and not to_prepare:
+            return None
         # In a deferred pipeline (workflow) prepare is submitted up-front to WAIT for the 3D job,
         # so a submit-time has_3d gate would always fail — pass check_required=False to skip it;
         # the prepare job's chunk build runs after its dependencies and sees the 3D ligands.
         if check_required and not build_3d:
-            requirement_check = self.check_ligand_preparation_required(program=program_spec.key, ligand_set=ligand_set)
+            requirement_check = self.check_ligand_preparation_required(
+                program=program_spec.key, ligand_set=ligand_set, force=force)
             if not bool(requirement_check.get("ready")):
                 counts = requirement_check.get("counts") or {}
                 sample = list((requirement_check.get("missing") or {}).get("ligands_has_3d") or [])
@@ -455,18 +474,6 @@ class DockingAPI:
                     "Run runtime.chemistry.generate_3d_ligands(...) first.",
                     count=missing_count,
                 )
-        ligand_set_ref = None if ligand_set is None or is_molecule_scope(ligand_set) else ensure_molecule_set_ref(
-            self.runtime, ligand_set, name="prepare_ligands_input")
-        ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
-        ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
-        # The ligands still to prepare: their count sizes the chunks and is the job's total (the
-        # engine corrects it at the end of the feed if a running job prepared some meanwhile).
-        to_prepare = count_entity_rows(
-            self.runtime.workspace.project_db, entity_kind="ligand", engine=program_spec.preparation_engine,
-            set_id=None if ligand_set_ref is None else int(ligand_set_ref.id),
-            filters=unprepared_filters(ligand_filters, entity_kind="ligand",
-                                       engine=program_spec.preparation_engine, force=force),
-        )
         batch_size = batch_size or auto_chunk_size(to_prepare)
         params = PreparationJobParams(
             batch_size=batch_size,
@@ -501,7 +508,8 @@ class DockingAPI:
             ion_charges: bool = False,
             executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
             depends_on: list[str] | None = None,
-    ) -> str:
+            skip_empty: bool = False,
+    ) -> str | None:
         if receptors is not None:
             if receptor_set is not None:
                 raise ValueError("Pass either receptors or receptor_set, not both.")
@@ -523,6 +531,8 @@ class DockingAPI:
             keep_cofactors=keep_cofactors,
             ion_charges=ion_charges,
         )
+        if skip_empty and not depends_on and not self.runtime.read(has_pending_receptor_preparation, params):
+            return None
         return self._submit_preparation_job(
             prepare_receptors_job,
             params=params,
@@ -1711,11 +1721,28 @@ class DockingAPI:
 __all__ = ["DockingAPI"]
 
 
+def count_preparation_candidates(workspace, role, engine, set_id, filters):
+    return count_entity_rows(workspace.project_db, entity_kind=role, engine=engine, set_id=set_id, filters=filters)
+
+
 def preparation_counts(workspace, total, ready, failed) -> dict[str, int]:
     """`preparation_summary`'s counts in one `runtime.read`: `ready` and `failed` are (states spec,
     scope spec) pairs; a side with no state row of its kind anywhere needs no join with the scope
     (the common case before the first preparation)."""
     from amdockvs.molecules.api import count_spec
+
+    project = workspace.project_db
+    role_field = "is_receptor" if "receptor_molecule_id" in ready[0].fields else "is_ligand"
+    if total.filters.get(role_field) is True:
+        try:
+            scoped = scope_ids.spec_ids(project, total)
+        except scope_ids.Unsupported:
+            pass
+        else:
+            if not scoped:
+                return {"total": 0, "ready": 0, "failed": 0}
+            return {"total": len(scoped), "ready": len(scoped & scope_ids.relation_ids(project, ready[0])),
+                    "failed": len(scoped & scope_ids.relation_ids(project, failed[0]))}
 
     def in_scope(states, spec) -> int:
         return count_spec(workspace, spec) if scope_ids.relation_ids(workspace.project_db, states) else 0

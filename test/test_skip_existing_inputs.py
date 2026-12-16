@@ -170,6 +170,7 @@ def test_an_older_projects_results_are_kept_until_the_receptor_changes(tmp_path,
                 docking_run_id=run,
                 receptor_payload_id=prep.rigid_payload_id,
                 input_key=legacy_input_key(prep.rigid_payload_id),
+                score=-7.0,
             )
             for row in ligands
         ),

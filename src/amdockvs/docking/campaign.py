@@ -24,7 +24,7 @@ from ms_flow.strata import Table
 
 from amdockvs.core.jobs import configs, handler_output
 from amdockvs.core.vocab import TargetState
-from amdockvs.docking.jobs import DockingJobParams, DockingJobSpec, _supersede
+from amdockvs.docking.jobs import MAX_CONSECUTIVE_DOCKING_FAILURES, DockingJobParams, DockingJobSpec, _supersede
 from amdockvs.docking.repository import project_db_path
 from amdockvs.docking.results.repository import find_docking_run
 from amdockvs.docking.tasks import dock_rows, dock_rows_scores, fetch_poses, top_poses
@@ -131,10 +131,11 @@ def dock_rows_campaign(params: DockRowsCampaignParams, project) -> list[Stage]:
         project_db, run_id=params.run_id, engine=params.engine, run_kind="screening",
         protocol_hash=str(params.protocol_metadata.hash or "")))
     elements = read_elements(path)
+    limit = MAX_CONSECUTIVE_DOCKING_FAILURES
     if not params.top_n:
-        return [Stage("vs", dock_rows, elements)]
+        return [Stage("vs", dock_rows, elements, max_consecutive_failures=limit)]
     # The poses of the best ligands come in a second stage, from the files the first one left there.
-    return [Stage("vs", dock_rows_scores, elements),
+    return [Stage("vs", dock_rows_scores, elements, max_consecutive_failures=limit),
             Stage("top", fetch_poses, From("vs", top_poses, (int(params.top_n),)))]
 
 

@@ -270,7 +270,7 @@ class RedockingWidget(QWidget):
                 int(hit.receptor_id),
                 int(hit.ligand_id),
                 self._pose_rank(hit),
-                float(hit.score),
+                repr(hit.score),
                 repr(hit.rmsd_vs_reference),
                 str(hit.created_at or ""),
             )

@@ -109,11 +109,12 @@ def receptor_progress_table(project_db, protocol_hash: str = "") -> pa.Table:
     docked) stands in where no plan does."""
     results = _with_runs(project_db, _read(project_db, TABLE_DOCKING_RESULTS, _RESULTS))
     docked_any = _not_redocking(results)
-    scoped = _not_redocking(results, protocol_hash)
+    scored_results = results.filter(pc.is_valid(results["score"]))
+    scoped = _not_redocking(scored_results, protocol_hash)
     docked = _distinct_ligands(scoped)
     scored = _distinct_ligands(docked_any.filter(pc.is_valid(docked_any["score"])))
     expected = pc.count_distinct(scoped["ligand_molecule_id"]).as_py()
-    own = _distinct_ligands(results, ("receptor_molecule_id", "docking_run_id"))
+    own = _distinct_ligands(scored_results, ("receptor_molecule_id", "docking_run_id"))
 
     targets = _read(project_db, TABLE_SCREENING_TARGETS, _TARGETS)
     latest: dict[tuple, dict] = {}

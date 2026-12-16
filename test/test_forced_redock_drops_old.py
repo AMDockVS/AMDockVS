@@ -20,10 +20,10 @@ def test_a_forced_redock_drops_the_older_results_of_its_pairs_only(tmp_path):
             DockingRun(id=1, run_id="old", engine="vina", run_kind="screening", protocol_hash="h"),
             DockingRun(id=2, run_id="new", engine="vina", run_kind="screening", protocol_hash="h"),
             DockingRun(id=3, run_id="other", engine="vina", run_kind="screening", protocol_hash="x"),
-            *(DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=i, docking_run_id=1, pose_rank=1)
+            *(DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=i, docking_run_id=1, pose_rank=1, score=-7.0)
               for i in (2, 3, 4)),
-            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=2, docking_run_id=2, pose_rank=1),
-            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=3, docking_run_id=3, pose_rank=1),
+            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=2, docking_run_id=2, pose_rank=1, score=-7.2),
+            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=3, docking_run_id=3, pose_rank=1, score=-6.8),
         )
         # Skipping ligands 2 and 3: both were docked before, and the run has 2 of 3 as its selection.
         plan_targets(db, docking_run_id=2, receptors=[{"receptor_id": 1, "ligands_done": 2}],
@@ -42,5 +42,31 @@ def test_a_forced_redock_drops_the_older_results_of_its_pairs_only(tmp_path):
         plan_targets(db, docking_run_id=2, receptors=[{"receptor_id": 1, "ligands_done": 0}],
                      ligands_total=2, engine="vina")
         assert receptor_progress(db, [1], "h")[1]["progress"] == 1
+    finally:
+        db.dispose()
+
+
+def test_legacy_failed_pairs_do_not_count_or_get_skipped(tmp_path):
+    from amdockvs.docking.repository import docked_ligands_spec
+    from amdockvs.docking.results.repository import count_docked_pairs, existing_result_pairs, list_results
+    from amdockvs.molecules.scope_ids import relation_ids
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(
+            db,
+            DockingRun(id=1, run_id="run", engine="unidock", run_kind="screening", protocol_hash="h"),
+            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=2, docking_run_id=1,
+                                pose_rank=1, error="CUDA error"),
+            DockingResultRecord(receptor_molecule_id=1, ligand_molecule_id=3, docking_run_id=1,
+                                pose_rank=1, score=-7.0),
+        )
+        plan_targets(db, docking_run_id=1, receptors=[{"receptor_id": 1, "ligands_done": 0}],
+                     ligands_total=2, engine="unidock")
+        assert receptor_progress(db, [1], "h")[1]["progress"] == 1
+        assert relation_ids(db, docked_ligands_spec(receptor_id=1, engine="unidock")).ids().tolist() == [3]
+        assert existing_result_pairs(db, engine="unidock") == {(1, 3, "")}
+        assert count_docked_pairs(db, engine="unidock") == 1
+        assert [hit.ligand_id for hit in list_results(db)] == [3]
     finally:
         db.dispose()

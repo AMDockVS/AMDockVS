@@ -21,8 +21,9 @@ import pyarrow.compute as pc
 
 from ms_flow.query import db_arrow
 from ms_flow.strata import IdSet, Table, read_entity_set_bits
+from ms_flow.table_reads import PageCache
 
-from amdockvs.core.constants import TABLE_MOLECULE_SET_MEMBERS
+from amdockvs.core.constants import TABLE_LIGAND_PREPS, TABLE_MOLECULE_SET_MEMBERS
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import MOLECULE_TABLE_SCHEMA
 
@@ -31,6 +32,8 @@ FLAG_FIELDS = ("has_3d", "has_hs", "is_minimized")
 _COMPARE = {"eq": pc.equal, "ne": pc.not_equal, "gt": pc.greater, "gte": pc.greater_equal,
             "lt": pc.less, "lte": pc.less_equal}
 _TEXT = {"contains": pc.match_substring, "startswith": pc.starts_with, "endswith": pc.ends_with}
+_prep_states = PageCache()
+_page_ids = PageCache()
 
 
 class Unsupported(Exception):
@@ -40,6 +43,8 @@ class Unsupported(Exception):
 def relation_ids(project_db, spec) -> IdSet:
     if spec.table == TABLE_MOLECULE_SET_MEMBERS and set(spec.filters) == {"set_id"}:
         return read_entity_set_bits(project_db, f"set:{int(spec.filters['set_id'])}")
+    if spec.table == TABLE_LIGAND_PREPS and (bits := _ligand_prep_ids(project_db, spec)) is not None:
+        return bits
     try:
         column = relation_values(project_db, spec)
     except Unsupported:  # order/limit, the molecules table, an alias column: the Arrow QuerySpec engine
@@ -47,6 +52,31 @@ def relation_ids(project_db, spec) -> IdSet:
 
         column = _spec_table(project_db, spec).column(0)
     return IdSet.from_ids(pc.drop_null(column).to_numpy(zero_copy_only=False))
+
+
+def _ligand_prep_ids(project_db, spec):
+    from amdockvs.project.sets import prepared_molecules_spec
+    from amdockvs.project.strata_store import LigandPrepStore
+
+    family = spec.filters.get("family")
+    if not isinstance(family, str):
+        return None
+    ready = spec == prepared_molecules_spec(role_type="ligand", engine=family)
+    if not ready and spec != prepared_molecules_spec(role_type="ligand", engine=family, is_ready=False):
+        return None
+    groups = LigandPrepStore(project_db).groups
+    if family not in groups.groups:
+        return IdSet()
+
+    def build():
+        ok, error = f"{family}_ok", f"{family}_error"
+        status = groups.read([ok, error])
+        # LigandPrepStore.table exposes only rows with a recorded attempt.
+        return (IdSet.from_ids(status["id"].filter(status[ok])),
+                IdSet.from_ids(status["id"].filter(pc.and_(pc.is_valid(status[ok]), pc.is_valid(status[error])))))
+
+    version = groups.version() if project_db.publication is None else None
+    return _prep_states.index(project_db, version, family, build)[0 if ready else 1]
 
 
 def _flat(values):
@@ -267,10 +297,16 @@ def spec_ids(project_db, spec) -> IdSet:
     columns, predicate = where(filters)
     found = IdSet()
     for mtype in types:
-        index = MoleculePageIndex.open(project_db, page if mtype is None else {**page, "molecule_type": mtype})
-        if index is None:
-            raise Unsupported("page index")
-        found = found | index.ids(keep=keep, columns=columns, predicate=predicate)
+        page_filters = page if mtype is None else {**page, "molecule_type": mtype}
+
+        def ids_for_page():
+            index = MoleculePageIndex.open(project_db, page_filters)
+            if index is None:
+                raise Unsupported("page index")
+            return index.ids(keep=keep, columns=columns, predicate=predicate)
+
+        stamp = project_db.change_stamp() if keep is None and predicate is None else None
+        found |= _page_ids.index(project_db, stamp, tuple(sorted(page_filters.items())), ids_for_page)
     return found - drop
 
 

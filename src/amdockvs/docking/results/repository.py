@@ -99,6 +99,7 @@ def existing_result_pairs(
     return {
         (int(r["receptor_molecule_id"]), int(r["ligand_molecule_id"]), str(r.get("input_key") or ""))
         for r in rows
+        if r.get("score") is not None
     }
 
 
@@ -193,7 +194,7 @@ def supersede_results(project_db, *, run_id: str) -> int:
     if not run:
         return 0
     rows = plan_columns(project_db, _results(
-        project_db, "id", "docking_run_id", "receptor_molecule_id", "ligand_molecule_id"), {
+        project_db, "id", "docking_run_id", "receptor_molecule_id", "ligand_molecule_id", "score"), {
         "run": _run("run_id"),
         # the same pair docked by the same program (engine, kind, protocol)
         "group": concat(col("receptor_molecule_id"), ":", col("ligand_molecule_id"), ":", _run("engine"),
@@ -201,7 +202,7 @@ def supersede_results(project_db, *, run_id: str) -> int:
     })
     if not rows.num_rows:
         return 0
-    new = pc.unique(rows.filter(pc.equal(rows["run"], run))["group"])
+    new = pc.unique(rows.filter(pc.and_(pc.equal(rows["run"], run), pc.is_valid(rows["score"])))["group"])
     older = rows.filter(pc.and_(pc.not_equal(rows["run"], run), pc.is_in(rows["group"], value_set=new)))
     if not older.num_rows:
         return 0
@@ -377,7 +378,7 @@ def list_results(project_db, *, limit: int = 5000, offset: int = 0) -> list[Dock
     # One summary per docked receptor-ligand PAIR: the selected pose (pose_rank=1 = best
     # score). Failed pairs never reach the table (they go to the run report), so every row
     # here is a completed result. Bounded: a screening has as many rows here as pairs docked.
-    return _hits(project_db, where=_hit_where() & (col("pose_rank") == 1), order=(
+    return _hits(project_db, where=_hit_where(only_completed=True) & (col("pose_rank") == 1), order=(
         (col("receptor_molecule_id"), "ascending"), (col("ligand_molecule_id"), "ascending"),
         (_run("protocol_label"), "ascending"), (col("pose_rank"), "ascending"),
     ), offset=offset, limit=max(1, int(limit)))
@@ -395,7 +396,7 @@ def _hit_summary(project_db, row: dict[str, Any]) -> DockingHitSummary:
         engine=str(row.get("engine") or ""),
         protocol_label=str(row.get("protocol_label") or ""),
         protocol_hash=str(row.get("protocol_hash") or ""),
-        score=float(row.get("score") or 0.0),
+        score=_float_or_none(row.get("score")),
         rmsd_vs_reference=_float_or_none(row.get("rmsd_vs_reference")),
         ligand_efficiency=_float_or_none(row.get("ligand_efficiency")),
         predicted_ki_m=None if row.get("predicted_pki") is None else 10.0 ** -float(row["predicted_pki"]),
@@ -623,7 +624,7 @@ def count_docked_pairs(
     run_ids = _matching_runs(project_db, engine=engine, run_kind=run_kind, protocol_hash=protocol_hash)
     if not run_ids or receptor_ids == [] or input_keys == {}:
         return 0
-    clauses = [col("docking_run_id").isin(run_ids)]
+    clauses = [col("docking_run_id").isin(run_ids), col("score").is_valid()]
     if receptor_ids is not None:
         # An explicit selection that resolves to nothing means "no receptors", not "all of them".
         clauses.append(col("receptor_molecule_id").isin([int(v) for v in receptor_ids if int(v) > 0]))

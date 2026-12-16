@@ -169,6 +169,16 @@ def _expand_receptor_sites(project_db, rows: list[dict[str, Any]], *, family: st
     return expanded
 
 
+def has_pending_receptor_preparation(workspace, params: PreparationJobParams) -> bool:
+    project = workspace.project_db
+    size = max(1, int(params.batch_size or batch_size_for("receptor")))
+    rows = _rows_for_preparation(project_db=project, entity_kind="receptor", engine=params.engine,
+                                set_id=params.receptor_set_id, filters=params.receptor_filters,
+                                force=params.force, batch_size=size)
+    return any(_expand_receptor_sites(project, list(batch), family=params.engine, force=params.force)
+               for batch in batched(rows, size))
+
+
 def _with_structures(project_db, rows: list[dict[str, Any]], places: bool = False) -> list[dict[str, Any]]:
     """Each row with the bytes it is prepared from (`structure`, `structure_kind`); with `places`,
     where they are instead (`core.payloads.far_from_disk`)."""
@@ -215,6 +225,8 @@ def _iter_preparation_batches(
             # that picked some, carrying its residues into the worker payload.
             rows = _expand_receptor_sites(project_db, rows, family=params.engine,
                                           force=bool(params.force))
+        if not rows:
+            continue
         emitted = True
         yield chunk(rows)
     if not emitted:

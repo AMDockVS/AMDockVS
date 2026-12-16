@@ -290,6 +290,7 @@ def docked_ligands_spec(
     filters: dict[str, Any] = {
         "receptor_molecule_id": int(receptor_id),
         "docking_run_id__in_subquery": _runs_spec(engine, run_kind, protocol_hash),
+        "score__is_not_null": True,
     }
     if input_keys is not None:
         filters["input_key__in"] = [str(key) for key in input_keys]
@@ -430,6 +431,8 @@ def _iter_entity_ids(
     filters: Mapping[str, Any] | None,
     limit: int | None = None,
 ) -> Iterable[int]:
+    from amdockvs.molecules import scope_ids
+
     spec = molecule_scope_spec(
         entity_kind=entity_kind,
         engine=engine,
@@ -437,6 +440,13 @@ def _iter_entity_ids(
         filters=filters,
         limit=limit,
     )
+    try:
+        ids = scope_ids.spec_ids(project_db, spec).ids()
+    except scope_ids.Unsupported:
+        pass
+    else:
+        yield from map(int, ids[:limit])
+        return
     for row in strata_pages(project_db, spec, page_size=1000):
         value = int(row.get("id") or 0)
         if value > 0:

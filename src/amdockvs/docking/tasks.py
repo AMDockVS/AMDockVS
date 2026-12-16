@@ -80,6 +80,9 @@ def dock_pairs(payload: dict, progress_cb=None):
             rows = rescore_rows(rows, function=rescoring[0], pairs=pairs,
                                 config=payload.get("engine_config"))
         rows = _poses_as_payloads(rows, keep=bool(payload.get("keep_poses")))
+        if pairs and not any(row.get("score") is not None for row in rows):
+            reason = next((row["error"] for row in rows if row.get("error")), "The engine returned no scores.")
+            raise RuntimeError(f"Docking yielded no scored poses for {len(pairs)} pair(s). {reason}")
     # The receptor the pose was docked into, for what is computed from the pose later.
     receptors = {pair.get("receptor_id"): pair.get("receptor_payload_id") for pair in pairs}
     # And what it was docked against (`docking_input_key`), which skip_existing compares.

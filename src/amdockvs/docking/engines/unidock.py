@@ -42,6 +42,7 @@ from amdockvs.integrations.envs import tool_spec
 
 ENGINE = "unidock"
 _BATCH_DONE = re.compile(r"Batch \d+ running time")  # the batch's poses are written by then
+_CUDA_UNAVAILABLE = ("cudaErrorUnknown", "cudaErrorNoDevice", "cudaErrorInsufficientDriver")
 
 
 def unidock_recipe(runtime=None) -> Recipe:
@@ -107,7 +108,10 @@ def _run_unidock(
     try:
         _run_vina([*command, *options], follow=follow, cwd=work)
     except RuntimeError as exc:
-        why = str(exc)[-500:]  # the reason Uni-Dock gives is at the end
+        output = getattr(exc, "output", str(exc))
+        # Uni-Dock appends a generic bug-report footer after the CUDA diagnostic.
+        cuda = next((line.strip() for line in output.splitlines() if "cuda error" in line.lower()), "")
+        why = cuda[:500] if cuda else str(exc)[-500:]
     outputs = {name: work / f"{name}_out.pdbqt" for name in ligands}
     return {name: path if path.exists() else why for name, path in outputs.items()}
 
@@ -192,7 +196,8 @@ def unidock_dock_runner(payload: dict) -> list[dict]:
             batch = {item["name"]: item["ligand_path"] for item in group}
             outcome = _run_unidock(executable=executable, site=site, ligands=batch, work=work, options=options,
                                    batch_done=collect)
-            retry = [name for name, value in outcome.items() if not isinstance(value, Path)]
+            retry = [name for name, value in outcome.items() if isinstance(value, str)
+                     and not any(error in value for error in _CUDA_UNAVAILABLE)]
             if len(batch) > 1:  # one unreadable ligand stops the run: the rest go one by one
                 for name in retry:
                     outcome.update(_run_unidock(executable=executable, site=site, ligands={name: batch[name]},

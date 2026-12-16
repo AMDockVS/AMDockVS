@@ -634,16 +634,17 @@ def test_result_tables_use_small_two_page_dynamic_windows():
 
 def test_clear_filters_emits_one_scope_reload_and_keeps_protocol():
     widget = _widget(hits=True, offtarget=False, redocking=False).current_page()
+    assert widget.hide_failed_check.isChecked()
     widget.protocol_combo.addItem("Vina", "p")
     widget.protocol_combo.setCurrentIndex(widget.protocol_combo.count() - 1)
-    widget.hide_failed_check.setChecked(True)
+    widget.hide_failed_check.setChecked(False)
     widget.metric_filters.add_condition("score", "lte", -8.0)
     calls = []
     widget._refresh_ligands = lambda **kwargs: calls.append(kwargs)
 
     widget._clear_filters()
 
-    assert not widget.hide_failed_check.isChecked()
+    assert widget.hide_failed_check.isChecked()
     assert widget.metric_filters.conditions() == []
     assert widget.protocol_combo.currentData() == "p"
     assert calls == [{"auto_select": True}]

@@ -83,6 +83,7 @@ def _transport_docking_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
 
 _RECEPTOR_FIELDS = ("id", "has_stored", "has_current", "metadata_json",
                     "prepared_payload_id", "flex_payload_id", "grid_engine_payload", "binding_sites")
+MAX_CONSECUTIVE_DOCKING_FAILURES = 3
 
 
 def screening_input_keys(receptor_rows, *, box_center, box_size, spacing, preparation_engine,
@@ -807,6 +808,7 @@ def _supersede(params: dict, config: dict) -> None:
 
 class DockingJobSpec(JobSpec):
     name = "amdock_docking_job"
+    max_consecutive_failures = MAX_CONSECUTIVE_DOCKING_FAILURES
     task_label = pairs_label
     on_thread = staticmethod(_waits_for_program)
     task_name = "amdock_run_vina_docking_batch"
@@ -865,6 +867,7 @@ docking_job = DockingJobSpec.to_job_definition()
 
 class RedockingJobSpec(JobSpec):
     name = "amdock_redocking_job"
+    max_consecutive_failures = MAX_CONSECUTIVE_DOCKING_FAILURES
     task_label = pairs_label
     on_thread = staticmethod(_waits_for_program)
     task_name = "amdock_run_vina_redocking_batch"
