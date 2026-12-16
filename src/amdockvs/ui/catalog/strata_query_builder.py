@@ -6,6 +6,7 @@ It lives in ``ui/`` because it speaks ``ms_table`` (Qt); ``project.strata_query`
 from __future__ import annotations
 
 import re
+from copy import copy
 from typing import Any, Mapping
 
 from ms_components.ms_table.table_config import ColumnDef, FilterOperator, FilterSpec, SortSpec, TableConfig
@@ -141,6 +142,22 @@ class StrataQueryBuilder:
     @property
     def active_sorts(self) -> list[SortSpec]:
         return list(self._sorts)
+
+    @property
+    def db(self):
+        return self._db
+
+    def snapshot(self) -> "StrataQueryBuilder":
+        """A copy whose filters change apart from this builder's, e.g. a read off the GUI thread."""
+        reader = copy(self)
+        reader._filters = list(self._filters)
+        reader._external = {key: list(values) for key, values in self._external.items()}
+        reader._external_clauses = dict(self._external_clauses)
+        return reader
+
+    def where(self) -> Expr | None:
+        """Every filter, scope and search of this query as one table expression."""
+        return self._arrow_where()
 
     def _all_filters(self) -> list[FilterSpec]:
         combined = list(self._filters)

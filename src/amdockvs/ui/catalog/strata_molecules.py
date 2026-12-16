@@ -1,7 +1,6 @@
 """The molecule table over the Strata molecule collections."""
 from __future__ import annotations
 
-from copy import copy
 from datetime import datetime
 from itertools import count
 from pathlib import Path
@@ -222,9 +221,7 @@ class StrataMoleculeTable(StrataSmartTableView):
         self._clear_marks()
         builder.set_page(1)
         self._new_generation()
-        reader = copy(builder)
-        reader._external = {key: list(filters) for key, filters in builder._external.items()}
-        reader._external_clauses = dict(builder._external_clauses)
+        reader = builder.snapshot()
         generation = self._generation
         self.query_changed.emit()
 

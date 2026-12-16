@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Callable
@@ -48,25 +47,15 @@ class ScopePanel:
         picked = store.get(role) if store is not None else None
         if widget is None or widget.table is None:
             return CatalogSelection({"id__in": picked}) if picked else None
-        reader = copy(widget.table._builder)
         # Read the user's scope including its ID filter. The step's "left to prepare"
         # clause only changes the visible rows, since the counts include prepared rows.
-        pushed = widget._scopes.get(self._SCOPE_KEY, set()) - {"id"}
-        reader._filters = [item for item in reader.active_filters
-                           if item.field not in pushed and widget._default_filters.get(item.field) != item]
-        reader._external = {key: list(values) for key, values in reader._external.items()}
-        reader._external_clauses = {key: value for key, value in reader._external_clauses.items()
-                                    if key != self._SCOPE_KEY}
-        if picked and not widget._selection_adopted and not any(item.field == "id" for item in reader.active_filters):
-            from ms_components.ms_table import FilterOperator, FilterSpec
-
-            reader.add_filter(FilterSpec("id", FilterOperator.IN, picked))
+        reader = widget.user_scope_query(self._SCOPE_KEY, picked)
         try:
             filters = reader.to_query_spec(exact_text=True)["filters"]
         except ValueError:
-            where = reader._arrow_where()
+            where = reader.where()
             return CatalogSelection(expression=repr(where),
-                                    read_ids=partial(table_reads.read, reader._db, table_reads.scan_scope_ids, where))
+                                    read_ids=partial(table_reads.read, reader.db, table_reads.scan_scope_ids, where))
         return CatalogSelection(dict(sorted(filters.items()))) if filters else None
 
     def _scope_inputs(self) -> dict:

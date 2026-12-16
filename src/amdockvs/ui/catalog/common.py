@@ -708,6 +708,19 @@ class BoundTableWidget(QWidget):
         self.set_toolbar_actions(key, ())
         self.set_empty_state(None)
 
+    def user_scope_query(self, key: str, picked=None):
+        """A snapshot of this table's query as the user scoped it: the filters the tool pushed under
+        ``key`` (its ID filter excepted) and the view's defaults left out, and ``picked`` ids added
+        unless the table already shows that selection or the user filtered by ID."""
+        reader = self._table._builder.snapshot()
+        pushed = self._scopes.get(key, set()) - {"id"}
+        reader.set_filters([item for item in reader.active_filters
+                            if item.field not in pushed and self._default_filters.get(item.field) != item])
+        reader.set_external_clause(key, None)
+        if picked and not self._selection_adopted and not any(item.field == "id" for item in reader.active_filters):
+            reader.add_filter(FilterSpec("id", FilterOperator.IN, picked))
+        return reader
+
     _REVEAL_SCOPE = "reveal"
 
     def reveal(self, ids, *, label: str) -> None:
