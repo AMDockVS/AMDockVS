@@ -507,7 +507,7 @@ UNDO_CUT_HANDLER = strata_graph_handler(nodes=({
 
 
 @job(task=reinclude_molecules, name="amdock_undo_molecule_cut_job", params_model=UndoCutParams,
-     executor="thread", result_handler_factory=UNDO_CUT_HANDLER, store_results=False)
+     executor="thread", result_handler_factory=UNDO_CUT_HANDLER)
 def undo_molecule_cut_job(params, config):
     # ponytail: the bitsets make it one write here; the chunk only gives the job a run to finish.
     yield {"n": molecule_marks.undo(config["project_db"], params["reason"])}

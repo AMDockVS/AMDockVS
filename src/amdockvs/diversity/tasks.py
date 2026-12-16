@@ -50,11 +50,11 @@ def _fingerprint_inputs(payload, count, nbits):
 
 @task(
     name="amdock_cluster_molecules_batch",
-    description="Cluster molecule fingerprints and emit clustering_results rows.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def cluster_molecules_task(payload: dict) -> dict | list:
+    """Cluster molecule fingerprints and emit clustering_results rows."""
     count = int(payload.get("count") or 0)
     if not count:
         return []

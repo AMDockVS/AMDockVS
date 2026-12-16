@@ -9,7 +9,7 @@ from ms_flow.query import QuerySpec
 from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.preparation.tasks import build_operations, prepare_entities, prepare_ligands_chain
 
-from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY, batch_size_for
+from amdockvs.core.configuration import batch_size_for
 from amdockvs.chemistry.structures import with_structures
 from amdockvs.core.payloads import far_from_disk
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
@@ -254,8 +254,6 @@ class _PrepareEntitiesJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
     result_handler_factory = staticmethod(PREP_UPSERT)
-    output_flush_every = DEFAULT_OUTPUT_FLUSH_EVERY
-    store_results = False
     task_label = staticmethod(preparation_label)
 
     run_chunk = staticmethod(prepare_entities)
@@ -264,7 +262,6 @@ class _PrepareEntitiesJobSpec(JobSpec):
 class PrepareLigandsJobSpec(_PrepareEntitiesJobSpec):
     name = "amdock_prepare_ligands_job"
     task_name = "amdock_prepare_ligands_task"
-    required = ()
     produces = ()
     run_chunk = prepare_ligands_chain
 
@@ -291,7 +288,6 @@ class PrepareLigandsJobSpec(_PrepareEntitiesJobSpec):
 class PrepareReceptorsJobSpec(_PrepareEntitiesJobSpec):
     name = "amdock_prepare_receptors_job"
     task_name = "amdock_prepare_receptors_task"
-    required = ()
     produces = ()
     steps = ("read the receptors (a PDBQT one is kept as it is)",
              "PDBQT: prepare_receptor_vina_pdbqt (ms_adtools), its flexible residues apart",

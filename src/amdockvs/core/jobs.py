@@ -345,7 +345,7 @@ class JobSpec:
 
 
 def task(*, name: Optional[str] = None, executor: str = "compute", supported_executors: Iterable[str] = (),
-         cpu_required: int = 1, **_described):
+         cpu_required: int = 1):
     """Mark `run_chunk`. It stays the plain function it is."""
     def mark(fn):
         fn.task_name, fn.executor = name or fn.__name__, executor
@@ -357,8 +357,7 @@ def task(*, name: Optional[str] = None, executor: str = "compute", supported_exe
 def job(*, task, name: Optional[str] = None, params_model: Any = None, executor: str = "",
         supported_executors: Iterable[str] = (), cpu_required: Optional[int] = None, finalize=None,
         output_spec: Any = None, result_handler_factory=None, task_label: Any = None,
-        relative_paths: bool = False, count_chunks=None, steps: Any = (), chunks_per_task: int | None = None,
-        **_described):
+        relative_paths: bool = False, count_chunks=None, steps: Any = (), chunks_per_task: int | None = None):
     """Declare the job a chunker feeds: its payloads go to `task`. `steps`: what a chunk goes through,
     a line each, or `(params) -> lines`."""
     def declare(chunker) -> JobDefinition:

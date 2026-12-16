@@ -30,11 +30,11 @@ def prediction_schema():
 
 @task(
     name="amdock_calculate_descriptor_batch",
-    description="Calculate RDKit descriptors for one ligand batch.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_descriptor_batch(payload: dict):
+    """Calculate RDKit descriptors for one ligand batch."""
     # The worker gets each molecule's bytes in its item and COMPUTES; it returns rows for the
     # engine-side sink to persist. It does not open a DB connection.
     rows = calculate_descriptor_rows(read_placed(payload.get("items") or (), "structure"), fingerprint=payload.get("fp"),
@@ -47,22 +47,22 @@ _ALERT_COLUMNS = ("pains_matches",)
 
 @task(
     name="amdock_calculate_alerts_batch",
-    description="Calculate PAINS alerts for one ligand batch.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_alerts_batch(payload: dict):
+    """Calculate PAINS alerts for one ligand batch."""
     rows = calculate_alert_rows(read_placed(payload.get("items") or (), "structure"))
     return {"molecules": [{"id": row["id"], "pains_matches": row["pains_matches"]} for row in rows]}
 
 
 @task(
     name="amdock_calculate_identity_batch",
-    description="Calculate one identity key (InChIKey or canonical SMILES) for one ligand batch.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_identity_batch(payload: dict):
+    """Calculate one identity key (InChIKey or canonical SMILES) for one ligand batch."""
     from amdockvs.chemistry.structures import mol_from_bytes
     from amdockvs.io.rows import identity_fields
 
@@ -139,7 +139,6 @@ def _predict(items, model_path, parse=None):
 
 @task(
     name="amdock_qsar_train_model",
-    description="Fit, validate and save one QSAR model.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
@@ -169,7 +168,6 @@ def train_model_task(payload: dict) -> dict:
 
 @task(
     name="amdock_qsar_predict_rows",
-    description="Score one batch of molecules with a QSAR model.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )

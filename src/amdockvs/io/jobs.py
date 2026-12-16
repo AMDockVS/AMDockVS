@@ -14,7 +14,6 @@ from amdockvs.io.tasks import write_ligand_span_task, materialize_import_rows, m
 
 from amdockvs.core.configuration import (
     DEFAULT_LIGAND_BATCH_SIZE,
-    DEFAULT_OUTPUT_FLUSH_EVERY,
     DEFAULT_SHARD_MAX_BYTES,
 )
 from amdockvs.core.constants import (
@@ -313,8 +312,6 @@ _molecule_import_job = partial(
     supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
     result_handler_factory=IMPORT_GRAPH_HANDLER,
     task_label=import_label,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
 )
 
 
@@ -446,8 +443,6 @@ def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[di
     task_label=import_label,
     # No output_spec: workers write the parts, `ShardImportWriter` commits them.
     result_handler_factory=shard_import_writer,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
 )
 def shard_ligands_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     """Bulk ligand import: workers write `molecules:<type>` parts with raw records (no payloads)."""

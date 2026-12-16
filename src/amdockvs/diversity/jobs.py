@@ -178,7 +178,6 @@ def _drop_fingerprints(params: dict, config: dict) -> None:
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
     output_spec=_assignments,
     finalize=_drop_fingerprints,
-    store_results=False,
 )
 def cluster_molecules_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     parsed = SelectionClusterJobParams(**params)

@@ -58,11 +58,11 @@ def _chemistry_graph_payload(
 
 @task(
     name="amdock_ligand_chemistry_batch",
-    description="Apply a reusable ligand chemistry operation and persist metadata updates.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def ligand_chemistry_task(payload: dict, progress_cb=None):
+    """Apply a reusable ligand chemistry operation and persist metadata updates."""
     result = transform_ligand_rows(
         operations=payload.get("operation") or "",
         rows=read_placed(payload.get("rows") or (), "structure"),
@@ -85,11 +85,11 @@ def ligand_chemistry_task(payload: dict, progress_cb=None):
 
 @task(
     name="amdock_receptor_chemistry_batch",
-    description="Apply a reusable receptor chemistry operation and persist metadata updates.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def receptor_chemistry_task(payload: dict, progress_cb=None):
+    """Apply a reusable receptor chemistry operation and persist metadata updates."""
     rows = read_placed(payload.get("rows") or (), "structure")
     updates = transform_receptor_rows(
         operation=str(payload.get("operation") or ""),
@@ -104,7 +104,6 @@ def receptor_chemistry_task(payload: dict, progress_cb=None):
 
 @task(
     name="amdock_receptor_prediction",
-    description="Predict one protein structure from its sequence with the ESMFold API.",
     executor="thread",
     supported_executors=("thread",),
 )

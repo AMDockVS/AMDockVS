@@ -106,9 +106,6 @@ class InteractionJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_LOCAL_EXECUTORS
     result_handler_factory = staticmethod(strata_table_handler(model=InteractionsResult))
-    output_flush_every = 25
-    store_results = False
-    required = ()
     produces = ()
 
     run_chunk = staticmethod(interactions_of_poses)
@@ -147,8 +144,6 @@ class DiagramJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_LOCAL_EXECUTORS
     output_spec = None  # writes PNG/SVG next to each pose in the payload cache; no DB rows
-    store_results = False
-    required = ()
     produces = ()
 
     run_chunk = staticmethod(diagrams_of_poses)

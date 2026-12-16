@@ -826,12 +826,6 @@ class DockingJobSpec(JobSpec):
             )
         )
     )
-    # Batch result rows per flush: flush_every=1 with the sink's >=1 MiB payload budget triggers
-    # the framework's "small costly flushes" guardrail. Result rows are tiny and docking is slow
-    # per pair, so 25 stays timely while avoiding the tiny-flush amplification.
-    output_flush_every = 25
-    store_results = False
-    required = ()
     produces = ()
 
     run_chunk = dock_with_interactions
@@ -879,12 +873,6 @@ class RedockingJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
     result_handler_factory = staticmethod(strata_table_handler(model=DockingResultRecord))
-    # Batch result rows per flush: flush_every=1 with the sink's >=1 MiB payload budget triggers
-    # the framework's "small costly flushes" guardrail. Result rows are tiny and docking is slow
-    # per pair, so 25 stays timely while avoiding the tiny-flush amplification.
-    output_flush_every = 25
-    store_results = False
-    required = ()
     produces = ()
 
     run_chunk = staticmethod(dock_pairs)

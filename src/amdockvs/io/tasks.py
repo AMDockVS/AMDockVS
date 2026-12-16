@@ -18,11 +18,11 @@ from amdockvs.io.transformers import (
 
 @task(
     name="amdock_materialize_import_batch",
-    description="Parse a raw import batch and materialize a graph payload for project storage.",
     executor="compute",
     supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
 )
 def materialize_import_rows(payload: dict, progress_cb=None):
+    """Parse a raw import batch and materialize a graph payload for project storage."""
     rows = materialize_import_batch(payload, progress_cb=progress_cb)
     offload_source_properties(rows)
     return build_import_graph_payload(rows)
@@ -30,12 +30,12 @@ def materialize_import_rows(payload: dict, progress_cb=None):
 
 @task(
     name="amdock_materialize_multithreaded_sdf_file",
-    description="Parse a full SDF file with RDKit MultithreadedSDMolSupplier and materialize a graph payload.",
     executor="compute",
     supported_executors=AMDOCKVS_PROCESS_EXECUTORS,
     cpu_required=4,
 )
 def materialize_multithreaded_sdf_rows(payload: dict, progress_cb=None):
+    """Parse a full SDF file with RDKit MultithreadedSDMolSupplier and materialize a graph payload."""
     rows = materialize_multithreaded_sdf_file(payload, progress_cb=progress_cb)
     offload_source_properties(rows)
     return build_import_graph_payload(rows)
@@ -43,9 +43,9 @@ def materialize_multithreaded_sdf_rows(payload: dict, progress_cb=None):
 
 @task(
     name="amdock_write_ligand_span",
-    description="Filter one span of a source library and write it as a part; the parent commits it.",
     executor="compute",
     supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
 )
 def write_ligand_span_task(payload: dict, progress_cb=None) -> list[dict]:
+    """Filter one span of a source library and write it as a part; the parent commits it."""
     return write_ligand_span(payload)

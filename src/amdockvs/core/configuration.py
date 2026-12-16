@@ -525,9 +525,6 @@ DEFAULT_TEMPERATURE_K = _PACKAGED_DEFAULT.docking.temperature
 LIGAND_CHUNK_CAP = 256
 DEFAULT_LIGAND_BATCH_SIZE = 128
 DEFAULT_DOCKING_BATCH_SIZE = _PACKAGED_DEFAULT.docking.vina.batch_size
-# Chunks batched into one sink write. Flushing every chunk made the writer the bottleneck
-# and starved the worker pool; job specs are built at import time, so this is a constant.
-DEFAULT_OUTPUT_FLUSH_EVERY = 16
 DEFAULT_SHARD_MAX_BYTES = _PACKAGED_DEFAULT.shards.max_bytes
 DEFAULT_HIT_SAFETY_CAP = _PACKAGED_DEFAULT.shards.hit_cap
 DEFAULT_INLINE_RUN_LIMIT = _PACKAGED_DEFAULT.diversity.inline_run_limit
@@ -600,7 +597,6 @@ __all__ = [
     "DEFAULT_LIGAND_BATCH_SIZE",
     "DEFAULT_MOLECULES_PER_CPU",
     "DEFAULT_MAX_2D_PREVIEW_HEAVY_ATOMS",
-    "DEFAULT_OUTPUT_FLUSH_EVERY",
     "DEFAULT_P2RANK_BATCH_SIZE",
     "DEFAULT_P2RANK_PROFILE",
     "DEFAULT_SHARD_MAX_BYTES",

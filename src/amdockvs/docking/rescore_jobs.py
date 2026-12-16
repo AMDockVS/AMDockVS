@@ -76,9 +76,6 @@ class RescoreJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_LOCAL_EXECUTORS
     result_handler_factory = staticmethod(strata_table_handler(model=DockingResult))
-    output_flush_every = 10
-    store_results = False
-    required = ()
     produces = ()
 
     run_chunk = staticmethod(rescore_stored_poses)

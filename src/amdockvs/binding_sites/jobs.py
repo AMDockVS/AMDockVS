@@ -243,7 +243,6 @@ def _prediction_handler(_params, config):
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
     result_handler_factory=_prediction_handler,
     finalize=p2rank_prediction_finalize,
-    store_results=False,
 )
 def p2rank_prediction_job(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
     parsed = P2RankPredictionParams(**params)

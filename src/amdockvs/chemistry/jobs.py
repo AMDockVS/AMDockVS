@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from amdockvs.core.jobs import job
 from amdockvs.chemistry.tasks import ligand_chemistry_task, receptor_chemistry_task, receptor_prediction_task
 
-from amdockvs.core.configuration import DEFAULT_OUTPUT_FLUSH_EVERY
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.chemistry.repository import (
     iter_ligand_rows,
@@ -219,8 +218,6 @@ def _iter_receptor_chemistry_batches(
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
     result_handler_factory=CHEMISTRY_GRAPH_HANDLER,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
 )
 def ligand_chemistry_job(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
     parsed = LigandChemistryJobParams(**params)
@@ -239,8 +236,6 @@ def ligand_chemistry_job(params: dict, config: dict | None = None) -> Iterator[d
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
     result_handler_factory=CHEMISTRY_GRAPH_HANDLER,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
 )
 def receptor_chemistry_job(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
     parsed = ReceptorChemistryJobParams(**params)
@@ -303,8 +298,6 @@ def prediction_scope_spec(params: ReceptorPredictionJobParams):
     executor="thread",
     supported_executors=("thread",),
     result_handler_factory=PREDICTION_GRAPH_HANDLER,
-    output_flush_every=1,  # every chunk is paid for: persist it as soon as it lands
-    store_results=False,
 )
 def receptor_prediction_job(params: dict, config: dict | None = None) -> Iterator[dict[str, Any]]:
     parsed = ReceptorPredictionJobParams(**params)
