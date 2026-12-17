@@ -600,6 +600,7 @@ class AMDockVSRuntime(AppRuntime):
             priority=priority,
             **({} if progress is None else {"progress": progress}),
             **({"thread": True} if job.on_thread is not None and job.on_thread(job_params) else {}),
+            **({} if self._far_ok(job) else {"here": True}),  # on a Ray of other machines too: tasks stay here
             **task_batch,
         )
         if queue_behind:
@@ -856,11 +857,17 @@ class AMDockVSRuntime(AppRuntime):
         rows = [row for row in self.workspace.executors() if row["state"] == "on"]
         # ponytail: `hpc` in the old list of a job is what says its worker needs nothing of
         # this machine but its payload and the files marked in it; one flag when the lists go.
-        if job is not None and "hpc" not in job.supported_executors:
-            rows = [row for row in rows if row["hosts"] == ["local"]]
+        # The others read this disk: a Ray that has this machine keeps their tasks on it.
+        if job is not None and not self._far_ok(job):
+            rows = [row for row in rows if row["hosts"] == ["local"] or (row["kind"] == "ray" and "local" in row["hosts"])]
         if job is not None and job.name == "amdock_preview_molecule_filter_job":
             rows = [row for row in rows if row["kind"] in {"loky", "ray"}]
         return [(row["name"], row["name"]) for row in sorted(rows, key=lambda row: not row["default"])]
+
+    @staticmethod
+    def _far_ok(job) -> bool:
+        """Whether the worker of `job` needs nothing of this machine but its payload (see `run_destinations`)."""
+        return "hpc" in job.supported_executors
 
     def _asks(self, executor_name: str) -> dict:
         asks = self.queue_asks.get(executor_name) if self.is_queue(executor_name) else None

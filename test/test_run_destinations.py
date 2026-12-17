@@ -86,6 +86,14 @@ def test_a_job_goes_to_an_active_executor_it_can_run_on(tmp_path, monkeypatch):
         shown.deleteLater()
         app.processEvents()
         ms.deactivate("alone")
+        # A Ray of this machine and others takes the jobs that read this disk: ms_flow keeps
+        # their tasks here (`here=True`), the others spread over every machine.
+        ms.save_executor("mixed", kind="ray", hosts=["local", "laptop"])
+        ms.activate("mixed")
+        assert ("mixed", "mixed") in runtime.run_destinations(here)
+        assert runtime._run_on(here, "mixed") == "mixed"
+        assert not runtime._far_ok(here) and runtime._far_ok(leaves)
+        ms.deactivate("mixed")
         ms.deactivate("local")
         with pytest.raises(RuntimeError, match="no active executor runs `import` now"):
             runtime._run_on(here, None)
