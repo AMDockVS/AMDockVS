@@ -216,6 +216,25 @@ def test_two_imports_take_disjoint_ids(make_runtime, tmp_path):
     assert len(mols) == 4 and len({m[2] for m in mols}) == 4 and len({m[0] for m in mols}) == 2
 
 
+def test_imports_writing_one_collection_at_once_do_not_meet_on_its_lock(make_runtime, tmp_path):
+    """Two library imports and a copy from another project, all open at once (threads of the app):
+    each holds its writer all job long, in a folder of its own."""
+    rt = make_runtime()
+    db = rt.workspace.project_db
+    store = StrataMoleculeStore(db)
+    writers = []
+    for name, run in (("a.smi", "r1"), ("b.smi", "r2")):
+        params, config, chunks = _job(rt, [_library(tmp_path / "src", name, SMILES[:2])], run=run)
+        writers.append((shard_import_writer(params, config), [write_ligand_span(chunk) for chunk in chunks]))
+    with store.bulk_publisher("small_molecule"):
+        for writer, results in writers:  # both open before either closes
+            for result in results:
+                writer.handle("chunk", result)
+        for writer, _results in writers:
+            writer.flush()
+    assert len(_molecules(db)) == 4
+
+
 def test_a_container_import_keeps_structure_fields_properties_activities_and_its_tally(make_runtime, tmp_path):
     """What the rows path kept and the container path once dropped (2026-12-05): a 3D SDF reads
     as 3D, its SD tags show in Details, the mapped tag becomes an activity, and the import counts

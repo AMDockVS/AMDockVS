@@ -819,11 +819,15 @@ class StrataMoleculeStore:
 
     @contextmanager
     def bulk_publisher(self, molecule_type: str, *, shard_rows: int | None = None):
-        """Keep a publisher open across write batches of a single import transaction."""
+        """Keep a publisher open across write batches of a single import transaction, in a folder of
+        its own: it holds the lock all along, which a job writing the collection meanwhile would meet."""
+        from ms_flow.core.data.segments import segment_folder
+
         version = molecule_version(self.db, molecule_type, shard_rows=shard_rows)
         collection, generation, folder, _shard_size = version
         library = Table.versioned(self.db, collection)
-        with library.part_writer(folder, version=generation, index_summary=_molecule_index_summary) as writer:
+        with library.part_writer(segment_folder(folder, uuid4().hex), version=generation,
+                                 index_summary=_molecule_index_summary, isolated=True) as writer:
             yield version, writer
 
     def append_records(
@@ -833,10 +837,15 @@ class StrataMoleculeStore:
         default_molecule_type: str = MoleculeType.SMALL_MOLECULE,
         default_role_mask: int = ROLE_LIGAND,
         import_batch_id: int = 0,
+        publishers: dict | None = None,
     ) -> list[int]:
         """Append possibly mixed-type molecule rows, routing each to its typed container.
 
-        Returns sequential positive integer ``id``s in the exact input order.
+        Returns sequential positive integer ``id``s in the exact input order. ``publishers``: the
+        job's own folders by molecule type, named here the first time a type comes. Each job's
+        container sits in a folder of its own, so two jobs writing one collection at once (ligands
+        imported while the receptors bring their cofactors) never meet on its lock; and each commit
+        appends to it instead of making a container of its own.
         """
         if not records:
             return []
@@ -848,9 +857,23 @@ class StrataMoleculeStore:
         with self.db.publish():
             for mtype, indexed in groups.items():
                 sub_rows = [r for _, r in indexed]
-                sub_ids, _eids = self._write_typed_batch(
-                    sub_rows, mtype=mtype, effective_default_mask=default_role_mask, import_batch_id=import_batch_id
-                )
+                writer = nullcontext()
+                if publishers is not None:
+                    from ms_flow.core.data.segments import segment_folder
+
+                    # Version and writer resolved for this commit only: a rollback takes back what
+                    # it made (the collection's first version, the container), which state kept
+                    # from the last commit would not know. Only the folder's name is the job's.
+                    version = molecule_version(self.db, mtype)
+                    folder = segment_folder(version[2], publishers.setdefault(mtype, uuid4().hex))
+                    writer = Table.versioned(self.db, version[0]).part_writer(
+                        folder, version=version[1], index_summary=_molecule_index_summary,
+                        isolated=True, append_in_publication=True)
+                with writer as opened:
+                    sub_ids, _eids = self._write_typed_batch(
+                        sub_rows, mtype=mtype, effective_default_mask=default_role_mask,
+                        import_batch_id=import_batch_id, publisher=None if opened is None else (version, opened),
+                    )
                 for (orig_idx, _), mid in zip(indexed, sub_ids):
                     out_ids[orig_idx] = mid
         return out_ids

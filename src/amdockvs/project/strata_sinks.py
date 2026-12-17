@@ -134,6 +134,7 @@ def _write_node(
     columns: Sequence[str] | None = None,
     pk_field: str = "id",
     docking_segment: str = "",
+    molecule_writers: dict | None = None,
 ) -> list[Any]:
     """Persist ``rows`` for one target table into its Strata store (or SQLite control table).
 
@@ -172,7 +173,7 @@ def _write_node(
         if mode == "upsert":
             store.update(filtered)
             return [r.get(pk_field) for r in filtered]
-        return store.append_records(rows)
+        return store.append_records(rows, publishers=molecule_writers)
 
     if canonical == "amd_molecule_models":
         return MoleculeModelStore(project_db).upsert(rows)
@@ -272,6 +273,7 @@ class StrataGraphHandler:
         self.order = _topo_order(list(self.nodes.keys()), self.relations)
         self._batch_counter = 0
         self._segment = docking_segment
+        self._molecule_writers: dict = {}  # the job's own folder names, by molecule type (`append_records`)
 
     def _merge_results(self, results: Sequence[Any]) -> dict[str, list[dict[str, Any]]]:
         """Merge a batch of chunk graph dicts while namespacing ``$ref`` per chunk item."""
@@ -351,6 +353,7 @@ class StrataGraphHandler:
                 columns=cfg.get("columns"),
                 pk_field=str(cfg.get("pk_field") or "id"),
                 docking_segment=self._segment,
+                molecule_writers=self._molecule_writers,
             )
             for rref, pk in zip(row_refs, pks):
                 if rref is not None and pk is not None:

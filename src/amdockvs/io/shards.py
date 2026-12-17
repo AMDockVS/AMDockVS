@@ -536,10 +536,15 @@ class ShardImportWriter:
         for (version, role), receipts in groups.items():
             writer = self._writers.get((version, role))
             if writer is None:
+                from ms_flow.core.data.segments import segment_folder
+
                 library = Table.versioned(self._project_db, role)
+                # The job's own folder, named by its run so a resume finds what it committed: two
+                # jobs writing one collection at once (a library imported while receptors bring
+                # their cofactors, or two libraries) never meet on its lock.
                 writer = self._writers[(version, role)] = library.part_writer(
-                    Path(receipts[0]["path"]).parent, version=version,
-                    prefix=self._prefix, index_summary=_molecule_index_summary)
+                    segment_folder(Path(receipts[0]["path"]).parent, self._prefix), version=version,
+                    prefix=self._prefix, index_summary=_molecule_index_summary, isolated=True)
             done = writer.commit(receipts, role_mask=ROLE_LIGAND)
             self.failed += [r["error"] for r in done if r.get("error")]
             for r in done:
