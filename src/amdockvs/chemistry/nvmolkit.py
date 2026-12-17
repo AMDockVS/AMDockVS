@@ -38,10 +38,11 @@ def recipe(runtime=None):
     return tool
 
 
-def command():
+def command(runner: str | Path = _RUNNER):
+    """How to run `runner` (the PAINS one by default) in the nvMolKit environment, or None."""
     tool = tool_spec("nvmolkit").recipe(str(tools_home()))
     python = Path(tool.prefix) / "bin" / "python"
-    return [str(python), "-I", str(_RUNNER)] if python.is_file() else None
+    return [str(python), "-I", str(runner)] if python.is_file() else None
 
 
 def probe() -> bool:

@@ -1,0 +1,18 @@
+# Installed and looked up by ms_env (format documented there).
+# GPL-3.0: AMDockVS only runs its `bb` program, it never imports bblean.
+[tool]
+name = "bblean"
+label = "bblean · BitBIRCH"
+purpose = "Reference BitBIRCH clustering for diversity selection (multiround over large libraries)."
+footprint = "Isolated Python environment"
+version = "0.10.5"
+prefix = "{tools_home}/clustering/{name}/{version}"
+
+[locate]
+paths = ["{bin}/bb"]
+commands = ["bb"]
+check = ["{exe}", "--help"]
+
+[env]
+conda = ["python=3.12", "pip"]
+pip = ["bblean=={version}"]

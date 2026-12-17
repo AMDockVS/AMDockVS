@@ -283,6 +283,7 @@ MANAGED_TOOLS: tuple[ManagedTool, ...] = (
     _recipe_tool("gnina", gnina_recipe, "Docking engines"),
     _recipe_tool("unidock", unidock_recipe, "Docking engines"),
     _recipe_tool("nvmolkit", nvmolkit_recipe, "Molecule filters"),
+    _recipe_tool("bblean", lambda runtime: tool_spec("bblean").recipe(str(tools_home(runtime))), "Clustering"),
     # only the windows of this machine use it
     _recipe_tool("ketcher", lambda runtime: tool_spec("ketcher").recipe(str(tools_home(runtime))), "Editors", False),
 )

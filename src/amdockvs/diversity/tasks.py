@@ -66,8 +66,9 @@ def cluster_molecules_task(payload: dict) -> dict | list:
     threshold = float(payload["threshold"] if payload.get("threshold") is not None else 0.65)
     num_processes = int(payload.get("num_processes") or 1)
     method = str(payload.get("method") or "bitbirch")
-    if num_processes > 1:
+    if num_processes > 1 and method != "bitbirch_gpu":
         # Large scope: parallel BitBIRCH (bblean multiround) across the CPUs mf reserved for us.
+        # bitbirch_gpu batches on the GPU on its own, so the CPU fan-out does not apply to it.
         labels = cluster_multiround_labels(x_matrix, threshold=threshold, num_processes=num_processes)
     else:
         labels = cluster_labels(x_matrix, method=method, threshold=threshold)

@@ -176,6 +176,12 @@ def _bb_executable() -> str | None:
     import sys
     from pathlib import Path
 
+    from amdockvs.core.paths import tools_home
+    from amdockvs.integrations.envs import tool_spec
+
+    managed = Path(tool_spec("bblean").recipe(str(tools_home())).prefix) / "bin" / "bb"  # External Tools
+    if managed.is_file():
+        return str(managed)
     local = Path(sys.executable).parent / "bb"  # our own env, even when PATH is stripped
     return str(local) if local.exists() else shutil.which("bb")
 
@@ -570,6 +576,52 @@ def cluster_multiround_labels(
          "--mid-ps", str(max(1, nproc // 2))],
         num_files=nproc,  # one shard per process -> real fan-out
     )
+
+
+# --- BitBIRCH on the GPU (nvMolKit) -------------------------------------------
+GPU_BATCH = 4096  # molecules per similarity matrix; a round of one batch is a few GPU calls
+
+
+def _packed_rows(x_matrix: np.ndarray, start: int, stop: int) -> np.ndarray:
+    """The rows `start:stop` bit-packed, from a packed matrix without unpacking them."""
+    rows = getattr(x_matrix, "packed_rows", None)
+    return rows(start, stop) if rows is not None else np.packbits(np.asarray(x_matrix[start:stop]), axis=1)
+
+
+@register_method("bitbirch_gpu")
+def bitbirch_gpu(x_matrix: np.ndarray, *, threshold: float = 0.35, **_: Any) -> np.ndarray:
+    """BitBIRCH over whole batches on the GPU, through the nvMolKit environment.
+
+    Same cluster features as the CPU methods (N + linear sum, majority-vote centroid); what the GPU
+    does is the batch-against-every-centroid similarity. Needs nvMolKit installed (External Tools)
+    and a CUDA device; it says so instead of quietly clustering on the CPU, since the point of
+    picking it is the GPU. Default threshold 0.35, as `bitbirch`'s: it is the same algorithm.
+    """
+    from pathlib import Path
+    import subprocess
+
+    import pyarrow as pa
+    from ms_flow.strata import pack_table, unpack_table
+
+    from amdockvs.chemistry.nvmolkit import command
+
+    n = int(x_matrix.shape[0])
+    if n == 0:
+        return np.full(0, -1, dtype=np.int64)
+    argv = command(str(Path(__file__).with_name("tools") / "nvmolkit_cluster.py"))
+    if argv is None:
+        raise RuntimeError("nvMolKit is not installed: install it in Settings > External Tools, "
+                           "or cluster with `bitbirch` on the CPU")
+    rows = [_packed_rows(x_matrix, start, min(start + GPU_BATCH, n)) for start in range(0, n, GPU_BATCH)]
+    table = pa.table({"row": pa.array([bytes(row) for block in rows for row in block], type=pa.binary())})
+    done = subprocess.run([*argv, "--threshold", str(float(threshold))],
+                          input=pack_table(table, max_chunksize=GPU_BATCH), capture_output=True, timeout=7200)
+    if done.returncode:
+        raise RuntimeError(f"nvMolKit could not cluster on the GPU: {done.stderr.decode(errors='replace')[-2000:]}")
+    labels = unpack_table(done.stdout)["label"].to_numpy()
+    if len(labels) != n:
+        raise RuntimeError(f"nvMolKit returned {len(labels)} labels for {n} molecules")
+    return labels.astype(np.int64)
 
 
 def cluster_labels(x_matrix: np.ndarray, *, method: str = "bitbirch", **method_params: Any) -> np.ndarray:
