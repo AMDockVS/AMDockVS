@@ -141,7 +141,7 @@ def test_run_checks_boxes_even_when_preparation_is_already_done(box_scene, monke
     scene = box_scene
     scene.studio.stepper.set_current_index(3)
     inp = {**scene.studio._scope_inputs(), "sel_rec": scene.selected}
-    params = {"run_kind": "docking", "protocols": [{"program": "vina"}]}
+    params = {"run_kind": "docking", "protocols": [{"program": "vina"}], "wait_for_preparation": False}
     monkeypatch.setattr(scene.studio, "_docking_params", lambda: (inp, params))
     monkeypatch.setattr(scene.studio, "_preparing", lambda: [])
     monkeypatch.setattr(scene.studio, "_docking_signature", lambda *_args: "test")

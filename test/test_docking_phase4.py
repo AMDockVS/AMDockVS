@@ -158,7 +158,7 @@ def test_submission_service_dispatches_only_through_runtime_docking():
         run_id="run-1",
         compute_interactions=True,
     )
-    result = DockingSubmissionService(runtime).submit(request, ready_receptor_ids=(10,))
+    result = DockingSubmissionService(runtime).submit(request, receptor_ids=(10,))
 
     assert result.job_ids == {f"1:Vina:{protocol.hash[:8]}": "job-1"}
     assert result.interaction_job_id == ""  # found inside the docking chunks
@@ -252,7 +252,7 @@ def test_an_offtarget_reference_chains_a_top_n_stage_after_the_target():
         offtarget_reference_id=10,
         offtarget_top_n=50,
     )
-    result = DockingSubmissionService(runtime).submit(request, ready_receptor_ids=(10, 11))
+    result = DockingSubmissionService(runtime).submit(request, receptor_ids=(10, 11))
 
     target, off = runtime.docking.run_calls
     key = f"1:Vina:{protocol.hash[:8]}"
@@ -279,7 +279,7 @@ def test_an_offtarget_run_is_not_chained_onto_a_queue():
         executor_name="hpc",
     )
     with pytest.raises(ValueError, match="two submissions"):
-        DockingSubmissionService(runtime).submit(request, ready_receptor_ids=(10, 11))
+        DockingSubmissionService(runtime).submit(request, receptor_ids=(10, 11))
     assert runtime.docking.run_calls == []
 
 

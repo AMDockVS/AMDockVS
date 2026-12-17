@@ -444,19 +444,19 @@ def test_amdock_ui_domain_views_show_docking_summaries(tmp_path, monkeypatch):
         docking_view.stepper.set_current_index(1)
         assert window.aux.page_for(PREP_STATUS_VIEW_ID).role == "ligand"
 
-        # Run Docking while a preparation launched here still runs is held, not submitted.
+        # Run Docking while a preparation launched here still runs is submitted all the same: the
+        # job waits for the preparation and its feed resolves what is prepared when it starts.
         warnings = []
         docking_view._warn = lambda *a: warnings.append(a)
         docking_view.receptor_prep_jobs.follow([("Receptor preparation", "job-x")])
         docking_view.ligand_prep_jobs.follow([("Ligand preparation", "job-y")])
-        docking_view._run_docking()
-        assert not warnings and not docking_view.run_button.isEnabled()
+        assert docking_view._docking_params()[1]["wait_for_preparation"]
         # Preview only mirrors the preparations: their Cancel stays on their own steps.
         assert not docking_view.run_bar.is_running
         docking_view.ligand_prep_jobs.on_finished("job-y", "completed")
-        assert not docking_view.run_button.isEnabled()  # receptors still going
+        assert docking_view._docking_params()[1]["wait_for_preparation"]  # receptors still going
         docking_view.receptor_prep_jobs.on_finished("job-x", "failed")
-        assert docking_view.run_button.isEnabled() and warnings  # failed prep: nothing launched
+        assert not docking_view._docking_params()[1]["wait_for_preparation"] and not warnings
 
         # A finished preparation lists the molecules the engine couldn't prepare (now excluded).
         from amdockvs.ui.tools.docking import preparation_panel

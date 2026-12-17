@@ -153,6 +153,8 @@ def count_pending_docking_pairs(
         ligand_scope["prepared_engine"] = True
     if requires_receptor_preparation:
         receptor_scope["prepared_engine"] = True
+    if requires_binding_site and box_center is None and box_size is None:
+        receptor_scope["grid_engine"] = True
     receptor_rows = list_entity_rows(
         project_db,
         entity_kind="receptor",
@@ -374,6 +376,11 @@ def iter_docking_batches(
         normalized_ligand_filters["prepared_engine"] = True
     if requires_receptor_preparation:
         normalized_receptor_filters["prepared_engine"] = True
+    if requires_binding_site and box_center is None and box_size is None:
+        # Resolved here, when the feed starts, instead of by the caller when it submits: a
+        # receptor still being prepared has no grid yet, and a run sent meanwhile has to pick
+        # it up once its preparation ends (it waits for that job).
+        normalized_receptor_filters["grid_engine"] = True
     receptor_rows = list_entity_rows(
         project_db,
         entity_kind="receptor",

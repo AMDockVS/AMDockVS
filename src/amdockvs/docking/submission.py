@@ -25,8 +25,11 @@ class DockingSubmissionService:
         self,
         request: DockingRunRequest,
         *,
-        ready_receptor_ids: tuple[int, ...] = (),
+        receptor_ids: tuple[int, ...] = (),
     ) -> DockingSubmission:
+        """`receptor_ids`: the receptors the scope selects, prepared or not - whether a run is
+        an off-target funnel is a question about the selection, and its preparation may still
+        be running (`wait_for_preparation`)."""
         if not request.protocols:
             raise ValueError("Select at least one compatible docking software first.")
         if request.run_kind != "redocking":
@@ -63,7 +66,7 @@ class DockingSubmissionService:
                 raise ValueError("Docking requires ligand and receptor scopes.")
             # A queue docks what is packed when the run is submitted, and the reference's Top-N is
             # not ranked yet: the two stages go there one after the other, not chained.
-            if (request.offtarget_reference_id is not None and len(ready_receptor_ids) >= 2
+            if (request.offtarget_reference_id is not None and len(receptor_ids) >= 2
                     and self.runtime.is_queue(request.executor_name)):
                 raise ValueError(
                     "An off-target run on a cluster's queue goes in two submissions: dock the reference "
@@ -96,12 +99,13 @@ class DockingSubmissionService:
                     compute_interactions=request.compute_interactions,
                     replace_existing=request.replace_existing,
                     queue_top_n=int(request.queue_top_n or 0),
+                    check_required=not request.wait_for_preparation,
                 )
                 if request.interactive_results:
                     common["interactive_results"] = True
                 key = protocol_job_key(protocol, index)
                 reference_id = request.offtarget_reference_id
-                if reference_id is None or len(ready_receptor_ids) < 2:
+                if reference_id is None or len(receptor_ids) < 2:
                     job_ids[key] = self.runtime.docking.run(receptor_set=request.receptor_scope, **common)
                     continue
                 if not int(request.offtarget_top_n):
@@ -134,7 +138,7 @@ class DockingSubmissionService:
         return DockingSubmission(
             job_ids=job_ids,
             interaction_job_id=interaction_job_id,
-            receptor_ids=tuple(ready_receptor_ids),
+            receptor_ids=tuple(receptor_ids),
             complex_ids=tuple(request.complex_ids),
         )
 

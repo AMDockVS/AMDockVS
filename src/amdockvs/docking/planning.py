@@ -96,6 +96,10 @@ class DockingRunRequest:
     # On a cluster's queue: the poses of this many best ligands come back (0 = every pose).
     queue_top_n: int = 0
     interactive_results: bool = False
+    # Sent while the ligands or receptors are still being prepared: the job waits for that
+    # preparation (runtime.submit_job) and its feed resolves what is ready when it starts, so
+    # readiness must not be required at submit time.
+    wait_for_preparation: bool = False
 
 
 @dataclass(frozen=True)

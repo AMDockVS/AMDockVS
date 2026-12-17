@@ -81,6 +81,8 @@ def _emitted(store, tmp_path, *, skip_existing):
 
 
 def _counted(store, *, skip_existing):
+    # The same box the generator gets: without one the run needs each receptor's stored grid,
+    # and these seeded receptors have none (the count then agrees at zero, not at 70).
     return count_pending_docking_pairs(
         project_db=store,
         engine=ENGINE,
@@ -91,6 +93,8 @@ def _counted(store, *, skip_existing):
         receptor_filters=None,
         protocol_metadata=None,
         skip_existing=skip_existing,
+        box_center=(0.0, 0.0, 0.0),
+        box_size=(12.0, 12.0, 12.0),
     )
 
 

@@ -1139,12 +1139,15 @@ class DockingAPI:
             box_size=box_size,
             spacing=_engine_fields(resolved_engine_config, knobs)["spacing"],
         )
-        # The Top-N does not exist yet when an off-target stage is submitted: declare nothing
-        # (a floor of 0) rather than a count that could over-declare and never complete.
-        total_chunks = (
-            -(-pending_pairs // resolved_batch_size)
-            if pending_pairs > 0 and selected_from_receptor_id is None else 0
+        # The Top-N does not exist yet when an off-target stage is submitted: declare the most it
+        # can be (its ceiling against each other receptor). A declared total is a floor that the
+        # engine fixes when the feed ends, so an optimistic one only makes the bar jump forward.
+        declared_pairs = (
+            min(int(selected_top_n or 0), int(run_counts.get("ligands_ready") or 0))
+            * max(0, int(run_counts.get("receptor_grids_ready") or 0) - 1)
+            if selected_from_receptor_id is not None else pending_pairs
         )
+        total_chunks = -(-declared_pairs // resolved_batch_size) if declared_pairs > 0 else 0
         params = DockingJobParams(
             output_dir=self._output_dir(output_dir),
             batch_size=resolved_batch_size,
@@ -1196,7 +1199,7 @@ class DockingAPI:
         )
         if total_chunks:
             single = int(run_counts.get("receptors_ready") or 0) == 1
-            self.runtime.track_chunk_items(job_id, pending_pairs, resolved_batch_size,
+            self.runtime.track_chunk_items(job_id, declared_pairs, resolved_batch_size,
                                            unit="ligands" if single else "pairs")
         return job_id
 

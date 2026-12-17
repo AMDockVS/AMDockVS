@@ -152,7 +152,7 @@ def test_offtarget_replacement_happens_only_in_the_reference_stage():
     request = DockingRunRequest(run_kind="docking", ligand_scope=object(), receptor_scope=object(),
                                protocols=(DockingProtocol("vina", "Vina"),), replace_existing=True,
                                offtarget_reference_id=1, offtarget_top_n=5)
-    DockingSubmissionService(runtime).submit(request, ready_receptor_ids=(1, 2))
+    DockingSubmissionService(runtime).submit(request, receptor_ids=(1, 2))
     assert [call["replace_existing"] for call in calls] == [True, False]
     assert calls[1]["depends_on"] == ["job-1"]
 

@@ -161,7 +161,6 @@ class RunPanel:
         self.docking_jobs = JobFollower(self, bar, noun="Docking")
         self.ligand_prep_jobs.finished.connect(self._on_prep_finished)
         self.receptor_prep_jobs.finished.connect(self._on_prep_finished)
-        self._docking_held = False
         self.req_pairs_count = bar.headline  # to run / total pairs
         self.req_pairs_count.setText("Dockings not checked yet")
         self.req_pairs_count.setToolTip(
@@ -583,8 +582,12 @@ class RunPanel:
         if notes:
             self.check_status_label.setText("; ".join(notes) + ".")
         else:
+            missing = [side for side, n in (("ligands", lig.get("ready")), ("receptors", rec.get("ready")))
+                       if not int(n or 0)]
             self.check_status_label.setText(
-                "Ready to run." if result["ready"] else "Nothing prepared to dock yet on one side."
+                "Ready to run." if result["ready"]
+                else f"No {' or '.join(missing)} prepared yet." if missing
+                else "Nothing to dock yet."
             )
 
     def _run_docking(self) -> None:
@@ -593,15 +596,11 @@ class RunPanel:
         if not params["protocols"]:
             self._warn("Run Docking", NO_PROGRAM_SELECTED)
             return
-        if self._preparing():
-            # Readiness is counted at submit (prepared receptors, pairs to dock), so a run sent
-            # mid-preparation would dock only what is ready now: hold it until preparation ends.
-            # ponytail: closing the studio drops the held run; a server-side deferred submit
-            # would survive it.
-            self._docking_held = True
-            self._run_text = self.run_button.text()
-            self.run_button.setText("Queued - waits for preparation")
-            self.run_button.setEnabled(False)
+        if params["wait_for_preparation"]:
+            # Sent now so the monitor shows it: the job waits for the preparations and its feed
+            # resolves prepared receptors (and their boxes) when it starts, so there is nothing
+            # to check here yet.
+            self._run_docking_checked(inp, params, {"no_box": 0})
             return
         try:
             programs = [protocol["program"] for protocol in params["protocols"]]
@@ -702,21 +701,12 @@ class RunPanel:
     def _sync_prep_note(self) -> None:
         if self.run_bar.is_running:
             return
-        # Read-only mirror of the preparation bars: what the Run is still waiting for.
+        # Read-only mirror of the preparation bars: what a Run sent now would wait for.
         note = " · ".join(bar.headline.text() for bar in self._preparing())
-        self.run_bar.detail.setText(html.escape(f"{note} · Run Docking waits for it") if note else "")
+        self.run_bar.detail.setText(html.escape(f"{note} · a docking sent now waits for it") if note else "")
 
     def _on_prep_finished(self, status: str) -> None:
         self._sync_prep_note()
-        if not self._docking_held or (status == "completed" and self._preparing()):
-            return  # nothing queued, or the other side is still preparing
-        self._docking_held = False
-        self.run_button.setText(self._run_text)
-        self.run_button.setEnabled(True)
-        if status == "completed":
-            self._run_docking()
-        else:
-            self._warn("Run Docking", f"Preparation {status}: the queued docking run was not launched.")
 
     def _docking_params(self) -> tuple[dict, dict]:
         inp = self._requirement_inputs()
@@ -738,6 +728,8 @@ class RunPanel:
             "interactive_results": (inp["run_kind"] == "docking" and self.interactive_results_check.isEnabled()
                                     and self.interactive_results_check.isChecked()),
             "run_id": uuid4().hex,
+            # Read here, in the GUI thread: the submit itself runs off-thread.
+            "wait_for_preparation": bool(self._preparing()),
         }
         return inp, params
 
@@ -780,6 +772,9 @@ class RunPanel:
         # Runs in the workflow's materialize worker (off-GUI). _submit_docking is DB/runtime-only.
         runtime_params = dict(params)
         runtime_params["run_id"] = uuid4().hex
+        # In a deferred workflow the docking step is materialized while its preparation steps are
+        # still queued, so readiness cannot be required here either (same as prepare_ligands).
+        runtime_params["wait_for_preparation"] = True
         result = self._submit_docking(inp, runtime_params)
         if "warning" in result:
             raise RuntimeError(result["warning"])
@@ -908,9 +903,11 @@ class RunPanel:
         )
         if not protocols:
             return {"warning": NO_PROGRAM_SELECTED}
+        waiting = bool(params.get("wait_for_preparation"))
         ready_receptor_ids = tuple(
             int(value) for value in (counts.get("ready_receptor_ids") or ()) if int(value) > 0
         )
+        receptor_ids = ready_receptor_ids
         complex_ids = tuple(
             int(value) for value in (counts.get("ready_complex_ids") or ()) if int(value) > 0
         )
@@ -919,20 +916,26 @@ class RunPanel:
             if not complex_ids:
                 return {"warning": "No prepared original receptor-ligand pairs are ready for redocking."}
         else:
+            ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp["run_kind"],
+                                                      molecule_kind=inp["ligand_type"])
+            # The selection, not what is prepared right now: the feed keeps the prepared ones
+            # (with a grid) when the job starts, which is what lets a run sent during the
+            # preparation dock everything it prepares.
+            receptor_scope = self._resolve_receptor_scope(inp["sel_rec"], molecule_kind=inp["receptor_type"])
+            receptor_ids = tuple(int(value) for value in self.runtime.molecules.stream_ids(receptor_scope))
+            if not receptor_ids:
+                return {"warning": "No receptors in scope - nothing to dock."}
             ligands_ready = int(counts["ligands"]["ready"])
-            if ligands_ready == 0 or not ready_receptor_ids:
+            if not waiting and (ligands_ready == 0 or not ready_receptor_ids):
                 missing = []
                 if ligands_ready == 0:
                     missing.append("prepared ligands")
                 if not ready_receptor_ids:
                     missing.append("prepared receptors (with a grid)")
                 return {"warning": f"No {' or '.join(missing)} in scope - nothing to dock."}
-            ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp["run_kind"],
-                                                      molecule_kind=inp["ligand_type"])
-            receptor_scope = self._resolve_receptor_scope(ready_receptor_ids, molecule_kind=inp["receptor_type"])
         reference_id = params.get("offtarget_reference_id") if params.get("run_kind") != "redocking" else None
-        if reference_id is not None and int(reference_id) not in ready_receptor_ids:
-            return {"warning": "The selected off-target reference receptor is no longer ready."}
+        if reference_id is not None and int(reference_id) not in receptor_ids:
+            return {"warning": "The selected off-target reference receptor is no longer in scope."}
         request = DockingRunRequest(
             run_kind=str(params.get("run_kind") or "docking"),
             ligand_scope=ligand_scope,
@@ -950,11 +953,12 @@ class RunPanel:
             replace_existing=bool(params.get("replace_existing")),
             queue_top_n=int(params.get("queue_top_n") or 0),
             interactive_results=bool(params.get("interactive_results")),
+            wait_for_preparation=waiting,
         )
         try:
             submission = self.submission_service.submit(
                 request,
-                ready_receptor_ids=ready_receptor_ids,
+                receptor_ids=receptor_ids,
             )
         except ValueError as exc:
             return {"warning": str(exc)}
