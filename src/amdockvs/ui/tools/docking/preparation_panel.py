@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 from html import escape
 from weakref import ref
 
@@ -44,10 +45,20 @@ from ms_components.ms_table import (
     TableLoadMode,
 )
 from amdockvs.ui.view_ids import BUILD_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID
+from amdockvs.ui.tools.docking.prep_check import Choice, Section, ask_checks
 from amdockvs.ui.tools.docking.protocol_editor import NO_PROGRAM_SELECTED
 
 # Why "Flexible residues" is off before any receptor is picked (see _set_flex_available).
 _FLEX_NEEDS_RECEPTOR = "Select a receptor in the table to set its flexible residues."
+
+
+def _clone_combo(source: QComboBox, parent: QWidget) -> QComboBox:
+    """The same options and selection as `source`, in a combo of its own."""
+    combo = QComboBox(parent)
+    for index in range(source.count()):
+        combo.addItem(source.itemText(index), source.itemData(index))
+    combo.setCurrentIndex(source.currentIndex())
+    return combo
 
 
 def _first_warning(value) -> str:
@@ -816,9 +827,57 @@ class PreparationPanel:
         # The prep-target list picks scope: "General" → all selected engines, else just one.
         target = self._selected_prep_target()
         programs = self._distinct_prep_programs() if target is None else [target]
-        job_ids: dict[str, str] = {}
         inputs = self._scope_inputs()
-        # Read on the GUI thread; the submits run off it (each is a round trip to the engine).
+        force = self.force_prepare_ligands.isChecked()
+        engines = tuple({self.runtime.docking.get_program_spec(p).preparation_engine for p in programs})
+
+        def gaps_of_run() -> tuple:
+            scope = self._resolve_ligand_scope(inputs["sel_lig"], run_kind=inputs["run_kind"],
+                                               molecule_kind=inputs["ligand_type"])
+            return scope, self._ligand_gaps(scope, engine=engines[0] if engines else "ad4", force=force)
+
+        def checked(result: tuple) -> None:
+            self.prepare_ligands_button.setEnabled(True)
+            self._prepare_ligands_checked(programs, *result)
+
+        def gaps_failed(exc: Exception) -> None:
+            self.prepare_ligands_button.setEnabled(True)
+            self._error("Prepare Ligands", exc)
+
+        self.prepare_ligands_button.setEnabled(False)
+        # A scope can hold a whole library: count what the build steps would have to make off
+        # the GUI thread, then ask once about all of it.
+        run_async(gaps_of_run, checked, on_error=gaps_failed, owner=self)
+
+    def _ligand_gaps(self, scope, *, engine: str, force: bool) -> dict:
+        """What the ligands this run would prepare are missing, counted, with the first few
+        names: the build steps run on exactly these."""
+        molecules = self.runtime.molecules
+        pending = scope if force else molecules.filter(
+            scope, filters={"prepared": False, "prepared_engine_key": engine})
+        gaps: dict[str, tuple[int, tuple[str, ...]]] = {}
+        for key, flag in (("hs", "has_hs"), ("3d", "has_3d")):
+            missing = molecules.filter(pending, filters={flag: False}, order=("id",))
+            count = molecules.count(missing)
+            gaps[key] = (count, self._first_names(missing) if count else ())
+        return gaps
+
+    def _prepare_ligands_checked(self, programs: list[str], ligand_scope, gaps: dict) -> None:
+        sections, apply_methods = self._ligand_sections(gaps)
+        run, decisions, _fix = ask_checks(self, "Prepare Ligands", sections)
+        if not run:
+            return
+        for apply_method in apply_methods:  # the dialog's settings become the step's settings
+            apply_method()
+        # What was decided is what the step shows from now on, and what the options below read.
+        if "hs" in decisions:
+            self.add_hs_ligands.setChecked(decisions["hs"] == "add")
+        if "3d" in decisions:
+            self.build_3d_ligands.setChecked(decisions["3d"] == "generate")
+        if decisions.get("3d") == "leave_out":
+            # A ligand with no 3D cannot be prepared at all: out of the run, not failed in it.
+            ligand_scope = self.runtime.molecules.filter(ligand_scope, filters={"has_3d": True})
+        job_ids: dict[str, str] = {}
         options = dict(
             force=self.force_prepare_ligands.isChecked(),
             executor_name=self.ligand_prep_destination.executor_name(),
@@ -831,8 +890,6 @@ class PreparationPanel:
         def submit() -> None:
             nonlocal excluded_before
             excluded_before = self.runtime.molecules.excluded_ids()
-            ligand_scope = self._resolve_ligand_scope(inputs["sel_lig"], run_kind=inputs["run_kind"],
-                                                      molecule_kind=inputs["ligand_type"])
             for program in programs:
                 if program not in job_ids:
                     job_id = self.runtime.docking.prepare_ligands(
@@ -856,6 +913,80 @@ class PreparationPanel:
 
         self.prepare_ligands_button.setEnabled(False)
         run_async(submit, submitted, on_error=failed, owner=self)
+
+    def _ligand_sections(self, gaps: dict) -> tuple[list[Section], list]:
+        """The ligand pre-checks: hydrogens first, 3D below it, each carrying the settings its
+        step would run with. Returns the sections and what to call to keep those settings.
+
+        The default choice is the one that keeps every ligand in the run and changes nothing
+        else: prepare them as they are, and build the 3D they cannot be prepared without."""
+        sections: list[Section] = []
+        applies: list = []
+        # Only what the run still has to decide: a step already asked for (its box ticked in
+        # General Options) needs no confirmation, and its settings stay in Advanced.
+        hs_count, hs_names = gaps["hs"]
+        if hs_count and not self.add_hs_ligands.isChecked():
+            extra, apply_hs = self._methods_extra("hs")
+            applies.append(apply_hs)
+            sections.append(Section(
+                key="hs",
+                headline=about(hs_count, hs_names, "ligand", "has no hydrogens", sep=":\n"),
+                detail="Protonation runs inside this job, on these ligands only.",
+                choices=(Choice("add", "Add missing hydrogens"),
+                         Choice("leave", "Prepare them as they are")),
+                default="leave",
+                extra=extra,
+            ))
+        count_3d, names_3d = gaps["3d"]
+        if count_3d and not self.build_3d_ligands.isChecked():
+            extra, apply_3d = self._methods_extra("3d")
+            applies.append(apply_3d)
+            sections.append(Section(
+                key="3d",
+                headline=about(count_3d, names_3d, "ligand", "has no 3D coordinates", sep=":\n"),
+                detail="Embedding runs inside this job; without it these ligands cannot be prepared.",
+                choices=(Choice("generate", "Generate missing 3D"),
+                         Choice("leave_out", "Leave them out of this run")),
+                default="generate",
+                extra=extra,
+            ))
+        return sections, applies
+
+    def _methods_extra(self, kind: str) -> tuple[QWidget, Any]:
+        """A step's settings as the check shows them, seeded from this step's Advanced section:
+        ephemeral until the run starts, when `apply` writes them back there."""
+        page = QWidget(self)
+        form = QFormLayout(page)
+        if kind == "hs":
+            method = _clone_combo(self.prep_protonation_method, page)
+            ph = QDoubleSpinBox(page)
+            ph.setRange(0.0, 14.0)
+            ph.setSingleStep(0.1)
+            ph.setDecimals(1)
+            ph.setValue(self.prep_protonation_ph.value())
+            form.addRow("Protonation", method)
+            form.addRow("pH", ph)
+            method.currentIndexChanged.connect(
+                lambda _i: form.setRowVisible(ph, str(method.currentData()) != "explicit_hs"))
+            form.setRowVisible(ph, str(method.currentData()) != "explicit_hs")
+
+            def apply_hs() -> None:
+                self.prep_protonation_method.setCurrentIndex(method.currentIndex())
+                self.prep_protonation_ph.setValue(ph.value())
+
+            return page, apply_hs
+        embed = _clone_combo(self.prep_embed_method, page)
+        timeout = _spinbox(minimum=0, maximum=3600, value=self.prep_embed_timeout.value())
+        timeout.setSuffix(" s")
+        timeout.setSpecialValueText("Unlimited")
+        form.addRow("3D method", embed)
+        form.addRow("Time limit per ligand", timeout)
+
+        def apply_3d() -> None:
+            self.prep_embed_method.setCurrentIndex(embed.currentIndex())
+            self.prep_embed_timeout.setValue(timeout.value())
+
+        return page, apply_3d
 
     def _follow_prep(self, follower, job_ids: dict[str, str], excluded_before) -> None:
         # ponytail: one entry per program; they run side by side, so "step i of n" only
@@ -917,14 +1048,21 @@ class PreparationPanel:
         run_async(gaps_of_run, checked, on_error=failed, owner=self)
 
     def _prepare_receptors_checked(self, programs: list[str], receptor_scope, gaps: dict) -> None:
-        if gaps["no_3d"] and self._ask_missing_receptor_3d(gaps["no_3d"], gaps["no_3d_names"]) == "build":
+        run, decisions, fix = ask_checks(self, "Prepare Receptors", self._receptor_sections(gaps))
+        if fix == "build_3d":
             build = self.window().tools.open_tool(BUILD_ID)
             build.tabs.setCurrentWidget(build.proteins_tab)
             return
-        if not self._confirm_receptor_search_boxes(gaps, title="Prepare Receptors"):
+        if fix == "box":
+            self._open_box_for(gaps.get("first_no_box"))
             return
-        if gaps.get("cofactors") and not self._confirm_cofactors(gaps["cofactors"], gaps.get("receptors", 0)):
+        if not run:
             return
+        if decisions.get("cofactors") == "include":
+            self.keep_cofactors_receptors.setChecked(True)  # the options below read the box
+        if decisions.get("no_box") == "leave_out":
+            # Out of this run, not skipped later: the job's scope and its total shrink together.
+            receptor_scope = self.runtime.molecules.filter(receptor_scope, filters={"has_search_box": True})
         job_ids: dict[str, str] = {}
         options = dict(
             receptor_set=receptor_scope,
@@ -958,24 +1096,77 @@ class PreparationPanel:
         self.prepare_receptor_button.setEnabled(False)
         run_async(submit, lambda _r: done(None), on_error=done, owner=self)
 
-    def _ask_missing_receptor_3d(self, count: int, names=()) -> str:
-        """Offer structure prediction, or keep preparing while skipping sequence-only rows."""
-        box = QMessageBox(
-            QMessageBox.Warning, "Prepare Receptors",
-            about(count, names, "receptor", "has no 3D structure and will be skipped if you continue",
-                  sep=":\n"),
-            parent=self,
+    def _receptor_sections(self, gaps: dict) -> list[Section]:
+        """What the receptor pre-checks found, one section each: only the ones that hit."""
+        sections: list[Section] = []
+        if gaps["no_3d"]:
+            sections.append(Section(
+                key="no_3d",
+                headline=about(gaps["no_3d"], gaps["no_3d_names"], "receptor",
+                               "has no 3D structure and will be skipped if you continue", sep=":\n"),
+                detail="Open Compute \u2192 Proteins to predict structures from their sequences, "
+                       "or continue preparing the receptors that already have 3D coordinates.",
+                fix=("Open Compute \u2192 Proteins\u2026", "build_3d"),
+            ))
+        if gaps["no_box"]:
+            sections.append(self._box_section(gaps, choices=(
+                Choice("prepare", "Prepare them anyway", "The box can still be defined before docking."),
+                Choice("leave_out", "Leave them out of this run",
+                       "Only the receptors with an active box are prepared."))))
+        if gaps.get("cofactors"):
+            what, many = _cofactor_summary(gaps["cofactors"], gaps.get("receptors", 0))
+            them = "them" if many or len(gaps["cofactors"]) > 1 else "it"
+            sections.append(Section(
+                key="cofactors",
+                headline=f"{what}.",
+                detail=f"<i>Include cofactors</i> is off, so preparation leaves {them} out, and an "
+                       f"empty cofactor pocket is a site the ligand can wrongly dock into. "
+                       f"Including {them} changes only the receptors that carry one.",
+                choices=(Choice("include", "Include cofactors"),
+                         Choice("leave_out", "Leave out")),
+            ))
+        return sections
+
+    def _box_section(self, gaps: dict, *, choices: tuple = ()) -> Section:
+        """The search-box check: the same section for preparation and for docking's Run, where
+        the only answer is going to define one (a receptor without a box is skipped)."""
+        return Section(
+            key="no_box",
+            headline=about(gaps["no_box"], gaps["no_box_names"], "receptor",
+                           "has no defined, active search box", sep=":\n"),
+            detail="Preparation itself needs no box \u2014 only docking does, and a receptor "
+                   "without one is skipped there.",
+            choices=choices,
+            fix=("Define or activate box\u2026", "box"),
         )
-        box.setInformativeText(
-            "Open Compute → Proteins to predict structures from their sequences, "
-            "or continue preparing the receptors that already have 3D coordinates."
-        )
-        build = box.addButton("Open Compute → Proteins…", QMessageBox.ActionRole)
-        proceed = box.addButton("Continue and skip", QMessageBox.AcceptRole)
-        box.setDefaultButton(proceed)
-        box.setEscapeButton(proceed)
-        box.exec()
-        return "build" if box.clickedButton() is build else "continue"
+
+    def _confirm_receptor_search_boxes(self, gaps: dict, *, title: str) -> bool:
+        """The box check on its own, as docking's Run shows it: False when the user left to
+        define a box, or cancelled."""
+        if not gaps["no_box"]:
+            return True
+        run, _decisions, fix = ask_checks(self, title, [self._box_section(gaps)])
+        if fix == "box":
+            self._open_box_for(gaps.get("first_no_box"))
+            return False
+        return run
+
+    def _open_box_for(self, receptor_id) -> None:
+        """Go where the box is set, on the first receptor missing one."""
+        receptor = self.runtime.molecules.get(int(receptor_id)) if receptor_id else None
+        if receptor is None:
+            return
+        self.stepper.set_current_index(2)
+        self._on_receptor_clicked(receptor)
+        window = self.window()
+        grid = window.grid_dock
+        if grid is not None and not self.runtime.binding_sites.active_site_id(int(receptor.id)):
+            # Select an existing box for review; activation remains the user's choice.
+            site = next((site for site in self.runtime.binding_sites.list_sites(molecule_id=int(receptor.id))
+                         if site.is_defined), None)
+            if site is not None:
+                grid.focus_binding_site(receptor, site_id=int(site.id), ensure_selected=True)
+        window.viewer.show_grid_panel()
 
     def _needs_search_box(self, programs) -> bool:
         """Whether any of the programs docks inside a box. The box belongs to the receptor, not to
@@ -1003,26 +1194,6 @@ class PreparationPanel:
                 gaps["no_box_names"] = tuple(self._receptor_label(row) for row in first)
         return gaps
 
-    def _confirm_cofactors(self, found: dict, total: int) -> bool:
-        """Receptors this run prepares carry a cofactor and "Include cofactors" is off: keep
-        them (the box is ticked), leave them out, or go back. False only for going back."""
-        what, many = _cofactor_summary(found, total)
-        them = "them" if many or len(found) > 1 else "it"
-        box = QMessageBox(QMessageBox.Icon.Question, "Prepare Receptors", f"{what}.", parent=self)
-        box.setInformativeText(
-            f"<i>Include cofactors</i> is off, so preparation leaves {them} out, and an empty "
-            f"cofactor pocket is a site the ligand can wrongly dock into. Including {them} changes "
-            "only the receptors that carry one.")
-        include = box.addButton("Include cofactors", QMessageBox.ButtonRole.AcceptRole)
-        leave = box.addButton("Leave out", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton(QMessageBox.StandardButton.Cancel)
-        box.setDefaultButton(include)
-        box.exec()
-        if box.clickedButton() is include:
-            self.keep_cofactors_receptors.setChecked(True)  # the options below read the box
-            return True
-        return box.clickedButton() is leave
-
     def _first_names(self, selection) -> tuple[str, ...]:
         """The names of this selection's first NAMED receptors, for a warning that names them."""
         return tuple(self._receptor_label(row)
@@ -1031,46 +1202,6 @@ class PreparationPanel:
     @staticmethod
     def _receptor_label(row) -> str:
         return str(getattr(row, "name", "") or f"#{int(getattr(row, 'id', 0) or 0)}")
-
-    def _confirm_receptor_search_boxes(self, gaps: dict, *, title: str) -> bool:
-        if not gaps["no_box"] or self._ask_missing_receptor_box(
-                gaps["no_box"], gaps["no_box_names"], title=title) != "box":
-            return True
-        receptor = self.runtime.molecules.get(int(gaps["first_no_box"])) if gaps["first_no_box"] else None
-        if receptor is not None:
-            self.stepper.set_current_index(2)
-            self._on_receptor_clicked(receptor)
-            window = self.window()
-            grid = window.grid_dock
-            if grid is not None and not self.runtime.binding_sites.active_site_id(int(receptor.id)):
-                # Select an existing box for review; activation remains the user's choice.
-                site = next((site for site in self.runtime.binding_sites.list_sites(molecule_id=int(receptor.id))
-                             if site.is_defined), None)
-                if site is not None:
-                    grid.focus_binding_site(receptor, site_id=int(site.id), ensure_selected=True)
-            window.viewer.show_grid_panel()
-        return False
-
-    def _ask_missing_receptor_box(self, count: int, names=(), *, title: str) -> str:
-        box = QMessageBox(
-            QMessageBox.Warning, title,
-            about(count, names, "receptor",
-                  "has no defined, active search box and will be skipped during docking", sep=":\n"),
-            parent=self,
-        )
-        box.setInformativeText(
-            "Define and activate a search box, or select an existing box and activate it. "
-            "Receptor preparation can still proceed without a box."
-        )
-        define = box.addButton("Define or activate box…", QMessageBox.ActionRole)
-        proceed = box.addButton("Continue and skip", QMessageBox.AcceptRole)
-        # Defining the box is the default: skipping a receptor silently is the destructive
-        # choice, so Enter no longer takes it. Escape still continues, because preparation
-        # itself needs no box — only docking does.
-        box.setDefaultButton(define)
-        box.setEscapeButton(proceed)
-        box.exec()
-        return "box" if box.clickedButton() is define else "continue"
 
     def _save_prepare_ligands_to_workflow(self) -> None:
         from amdockvs.ui.tools.workflow_panel import save_to_workflow

@@ -10,7 +10,8 @@ from amdockvs.runtime import AMDockVSRuntime  # pydantic before PySide6
 import pytest
 from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QAbstractButton, QApplication, QRadioButton
+from amdockvs.ui.tools.docking.prep_check import PrepCheckDialog
 from amdockvs.project.strata_query import strata_pages as db_pages
 
 from amdockvs.docking.preparation.jobs import scope_spec
@@ -88,24 +89,40 @@ def receptor_studio(tmp_path, monkeypatch):
         app.processEvents()
 
 
+def _button(dialog, text):
+    """A button by its text; closing the dialog first, so a wrong text fails instead of leaving
+    the modal loop waiting for an answer that never comes."""
+    found = next((b for b in dialog.findChildren(QAbstractButton) if b.text() == text), None)
+    if found is None:
+        dialog.reject()
+        raise AssertionError(f"no {text!r} button, only "
+                             f"{[b.text() for b in dialog.findChildren(QAbstractButton)]}")
+    return found
+
+
 def _answer_dialog(scene, action, *, screenshot=None):
+    """Answer the one preparation-check dialog. `action` is the text of a button (its fix button,
+    "Run") or of a choice, which is picked and then run; "escape" cancels."""
     seen = []
 
     def answer(tries=500):
-        box = scene.app.activeModalWidget()
-        if not isinstance(box, QMessageBox) and tries:
+        dialog = scene.app.activeModalWidget()
+        if not isinstance(dialog, PrepCheckDialog) and tries:
             # The dialog opens once the scope check comes back from its thread.
             QTimer.singleShot(10, lambda: answer(tries - 1))
             return
-        assert isinstance(box, QMessageBox)
-        default = box.defaultButton()
-        seen.append((box.text(), box.informativeText(), "" if default is None else default.text()))
+        assert isinstance(dialog, PrepCheckDialog)
+        seen.append([(section.headline, section.detail, tuple(choice.label for choice in section.choices))
+                     for section in dialog.sections])
         if screenshot is not None:
-            box.grab().save(str(screenshot))
+            dialog.grab().save(str(screenshot))
         if action == "escape":
-            QTest.keyClick(box, Qt.Key_Escape)
-        else:
-            next(button for button in box.buttons() if button.text() == action).click()
+            QTest.keyClick(dialog, Qt.Key_Escape)
+            return
+        button = _button(dialog, action)
+        button.click()
+        if isinstance(button, QRadioButton):  # a choice is not an answer on its own
+            _button(dialog, "Run").click()
 
     QTimer.singleShot(0, answer)
     return seen
@@ -114,19 +131,24 @@ def _answer_dialog(scene, action, *, screenshot=None):
 def _settle(scene, action):
     """Click through an action whose scope check runs off the GUI thread, until it has answered."""
     action()
-    QThreadPool.globalInstance().waitForDone(10_000)
+    # The scope check, the dialog and the submit are three steps, each handing off to the pool:
+    # wait and pump until neither has anything left.
     for _ in range(5):
-        scene.app.processEvents()
+        QThreadPool.globalInstance().waitForDone(10_000)
+        for _ in range(5):
+            scene.app.processEvents()
 
 
 def test_continue_warns_about_only_the_selected_sequence_and_prepares_3d_receptors(receptor_studio):
     scene = receptor_studio
-    seen = _answer_dialog(scene, "Continue and skip", screenshot="/tmp/amdockvs-receptor-missing-3d.png")
+    seen = _answer_dialog(scene, "Run", screenshot="/tmp/amdockvs-receptor-missing-3d.png")
     _settle(scene, scene.studio._prepare_receptors)
-    # The warning names the receptor it is about (T1), instead of "1 receptor(s)".
-    assert len(seen) == 1 and seen[0][0].startswith("sequence has no 3D structure")
-    assert "will be skipped" in seen[0][0]
-    assert "Compute → Proteins" in seen[0][1]
+    # One dialog, one section: the warning names the receptor it is about (T1), instead of
+    # "1 receptor(s)", and offers the fix without a choice to make (it cannot be prepared).
+    assert len(seen) == 1 and len(seen[0]) == 1
+    headline, detail, choices = seen[0][0]
+    assert headline.startswith("sequence has no 3D structure") and "will be skipped" in headline
+    assert "Compute → Proteins" in detail and choices == ()
     assert scene.submitted and scene.followed
     for params in scene.submitted:
         fed = [row["id"] for row in db_pages(scene.runtime.workspace.project_db,
@@ -154,24 +176,22 @@ def test_a_fully_structured_scope_does_not_show_an_alert(receptor_studio, monkey
     scene = receptor_studio
     scene.window.selection.set("receptor", [scene.ids[0]])
     _settle(scene, lambda: None)  # the tables reload off the GUI thread
-    monkeypatch.setattr(scene.studio, "_ask_missing_receptor_3d",
-                        lambda *_args: pytest.fail("A 3D receptor should not produce an alert"))
+    monkeypatch.setattr(scene.studio, "_receptor_sections",
+                        lambda gaps: pytest.fail("A 3D receptor should not produce an alert")
+                        if gaps["no_3d"] else [])
     _settle(scene, scene.studio._prepare_receptors)
     assert scene.submitted and scene.studio.stepper.current_index == 3
 
 
-def test_escape_keeps_the_existing_skip_path_for_an_all_sequence_scope(receptor_studio):
+def test_escape_cancels_the_run_instead_of_skipping_silently(receptor_studio):
     scene = receptor_studio
     scene.window.selection.set("receptor", [scene.ids[1]])
     _settle(scene, lambda: None)  # the tables reload off the GUI thread
     seen = _answer_dialog(scene, "escape")
     _settle(scene, scene.studio._prepare_receptors)
-    assert len(seen) == 1 and scene.submitted and scene.followed
-    for params in scene.submitted:
-        assert list(db_pages(scene.runtime.workspace.project_db,
-                             scope_spec(params, entity_kind="receptor"))) == []
+    # Escape is Cancel now that the check is one dialog: nothing is prepared behind the warning.
+    assert len(seen) == 1 and not scene.submitted and not scene.followed
     assert scene.window.selection.get("receptor") == [scene.ids[1]]
-    assert scene.studio.stepper.current_index == 3
 
 
 @pytest.mark.parametrize("box_state", ["missing", "inactive", "undefined", "active"])

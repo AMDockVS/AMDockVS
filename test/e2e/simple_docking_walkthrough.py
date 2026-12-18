@@ -27,6 +27,7 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
     from ms_components.theme import apply_theme
     from amdockvs.ui.main_window import AMDockVSMainWindow
     from amdockvs.ui.view_ids import DOCKING_VIEW_ID
+    from amdockvs.ui.tools.docking.prep_check import PrepCheckDialog
 
     if native:
         from ms_components.opengl import prepare_pymol_opengl
@@ -159,10 +160,10 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
     def tick():
         nonlocal inspection_started
         try:
-            if prepare_before_box and isinstance(app.activeModalWidget(), QMessageBox):
-                box = app.activeModalWidget()
-                assert "no defined, active search box" in box.text()
-                next(button for button in box.buttons() if button.text() == "Continue and skip").click()
+            if prepare_before_box and isinstance(app.activeModalWidget(), PrepCheckDialog):
+                dialog = app.activeModalWidget()
+                assert any("no defined, active search box" in s.headline for s in dialog.sections)
+                dialog.accept()  # Run, with the default choice: prepare them anyway
                 return
             if time.monotonic() - started > 240:
                 raise RuntimeError(f"Tutorial timed out: step {tutorial.controller.index}, {errors}")
