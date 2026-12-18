@@ -13,6 +13,7 @@ Worker tasks remain completely unchanged: they emit dicts / ``{node: rows}`` car
 """
 from __future__ import annotations
 
+import logging
 from collections import deque
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -303,10 +304,23 @@ class StrataGraphHandler:
     def write(self, results: list[Any]) -> None:
         with self.db.publish():
             self._write(results)
+        self._fold()
 
     def write_batch(self, job_key, pairs) -> None:
         with molecule_marks.cut_by(job_key):
             self.db.publish_results(job_key, pairs, self._write)
+        self._fold()
+
+    def _fold(self) -> None:
+        """A long job's small writes folded into whole shards as it goes (`fold_segment`)."""
+        if self._segment and self.db.publication is None:
+            from amdockvs.project.strata_store import BlobStore
+
+            try:  # upkeep: the results are committed already, a failure here must not fail them
+                DockingResultStore(self.db).rows.store.fold_segment("rows", self._segment)
+                BlobStore(self.db).tables["poses"].fold_segment("data", self._segment)
+            except Exception:
+                logging.getLogger(__name__).exception("folding the docking results of %s failed", self._segment)
 
     def _write(self, results: list[Any]) -> None:
         merged = self._merge_results(results)

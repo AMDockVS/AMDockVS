@@ -220,8 +220,9 @@ def test_interactive_docking_segments_publish_resume_and_compact_when_idle(tmp_p
     assert [f[2] for f in poses._containers("data")[1]] == [2, 2]
     result = compact_if_idle(project, busy=False)
     assert set(result["deltas"]) >= {"blobs.poses:data", "docking_results"}
-    assert [f[2] for f in poses._containers("data")[1]] == [1, 1]
-    assert [f[2] for f in scores.rows.store._containers("rows")[1]] == [1, 1]
+    # both files become one shard: the second is folded into the file the first became
+    assert [f[2] for f in poses._containers("data")[1]] == [1]
+    assert [f[2] for f in scores.rows.store._containers("rows")[1]] == [1]
     assert scores.list() == records
     assert blobs.get_many(ids) == {pose_id: f"pose{i}".encode() for i, pose_id in enumerate(ids)}
     assert all(Path(location[0]).is_file() for location in old.values())
