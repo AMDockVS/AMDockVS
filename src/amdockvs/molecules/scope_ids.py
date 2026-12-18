@@ -315,6 +315,6 @@ def count(project_db, spec) -> int:
 
     filters = spec.filters
     plain = filters.keys() <= PAGE_FILTER_FIELDS and all(value is not None for value in filters.values())
-    index = MoleculePageIndex.open(project_db, filters) if plain else None
-    n = index.total if index is not None else len(spec_ids(project_db, spec))
+    n = MoleculePageIndex.count(project_db, filters) if plain else None
+    n = n if n is not None else len(spec_ids(project_db, spec))
     return n if spec.limit is None else min(n, int(spec.limit))

@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ms_flow.strata import IdSet, ShardPages, Table, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
+from ms_flow.strata import IdSet, ShardPages, Table, active_exclusions, active_role_overrides, is_entity_id, pack_entity_id, unpack_entity_id
 from ms_flow.table_reads import PageCache
 
 from amdockvs.project import molecule_marks
@@ -20,6 +20,7 @@ from amdockvs.project.strata_store import (
 
 _VISIBILITY: dict = {}  # (project, baseline) -> (state version, visibility_state_matches)
 _overlap_pages = PageCache()
+_COUNTS: dict = {}  # (project, filters, molecule files, state version) -> (cuts, roles, total)
 
 
 def visibility_state_matches(store, baseline):
@@ -75,6 +76,31 @@ class MoleculePageIndex(ShardPages):
         self.row_filters = {field: value for field, value in filters.items() if field != "molecule_type"}
         self.roles = active_role_overrides(store.db)
         self._keeps: dict[tuple, bool] = {}
+
+    @classmethod
+    def count(cls, project, filters) -> int | None:
+        """``open(...).total``, remembered until what it reads changes: the molecule files, the
+        state overlay, the cuts or the role overrides. Not keyed by `change_stamp`: a docking run
+        publishes every few seconds without touching molecules."""
+        store = StrataMoleculeStore(project)
+        if store.db.publication is not None:
+            index = cls.open(project, filters)
+            return None if index is None else index.total
+        files = tuple(tuple(sorted(row.items())) for _mtype, (role, _) in MOLECULE_COLLECTIONS.items()
+                      for row in Table.versioned(project, role).files())
+        key = (str(store.db.db_path), tuple(sorted(filters.items())), files, store.state.version())
+        cuts, roles = active_exclusions(project), active_role_overrides(project)
+        known = _COUNTS.get(key)
+        # The same cut union object means the same cut files (`active_exclusions` keeps it per key).
+        if known is not None and (known[0] is cuts or not (known[0].parts or cuts.parts)) and known[1] == roles:
+            return known[2]
+        index = cls.open(project, filters)
+        if index is None:
+            return None
+        if len(_COUNTS) >= 64:  # ponytail: wholesale reset, an LRU if many filters stay in use
+            _COUNTS.clear()
+        _COUNTS[key] = cuts, roles, index.total
+        return index.total
 
     @classmethod
     def open(cls, project, filters):
@@ -159,8 +185,10 @@ class MoleculePageIndex(ShardPages):
             listed = facets[shards["facet"][k]]
             n_records, n_dropped = int(shards["n_records"][k]), int(shards["n_dropped"][k])
             dense = not n_dropped and last[k] - first[k] + 1 == n_records
-            if n_cut[k] and len(listed) == 1 and dense and local is None and not has_role[k] \
-                    and gone_hi[k] == gone_lo[k]:
+            # State rows that leave the facet's usage alone (prep flags on every shard) do not
+            # change what this shard counts: no need to read it.
+            if n_cut[k] and len(listed) == 1 and dense and not has_role[k] and gone_hi[k] == gone_lo[k] \
+                    and not self._changes_visibility(local, listed):
                 mask, usage, _excluded, _n = listed[0]
                 count[k] = (n_cut[k] if want else n_records - n_cut[k]) if self._matches(mask, usage, want) else 0
                 continue

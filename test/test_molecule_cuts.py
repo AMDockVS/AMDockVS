@@ -143,3 +143,76 @@ def test_relation_subqueries_read_as_bitsets_match_the_spec_engine(tmp_path, mon
         assert sorted(scope_ids.relation_values(db, specs[4]).to_pylist()) == [10, 12, 13]
     finally:
         ProjectStore.clear_cached_stores()
+
+
+def test_count_skips_reading_shards_whose_state_leaves_usage_alone(tmp_path, monkeypatch):
+    """Prep flags written on every molecule plus a cut used to re-read every shard (22 s at 3.8M)."""
+    from amdockvs.molecules import scope_ids
+    from amdockvs.molecules.api import _molecule_spec
+    from amdockvs.molecules.scopes import MoleculeScope
+    from amdockvs.project import molecule_marks
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.strata_query import strata_count
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(db, *(MoleculeRecord(id=i, name=f"m{i}", is_ligand=True) for i in range(1, 21)))
+        # A reference ligand in a shard of its own: usages differ, so the state overlay is read.
+        strata_add(db, MoleculeRecord(id=21, name="ref", is_ligand=True, usage_class="reference"))
+        molecule_marks.exclude(db, [3, 4], "cut")
+        StrataMoleculeStore(db).update([{"id": i, "has_3d": True} for i in range(1, 21)])
+        specs = [_molecule_spec(MoleculeScope(filters={"usage_class": "general", "excluded": False, **role}))
+                 for role in ({"is_ligand": True}, {"is_receptor": True})]
+        expected = [strata_count(db, spec) for spec in specs]
+        assert expected == [18, 0]
+
+        def no_read(*_args, **_kwargs):
+            raise AssertionError("shard read again")
+
+        monkeypatch.setattr(MoleculePageIndex, "_recount", no_read)
+        assert [scope_ids.count(db, spec) for spec in specs] == expected
+        monkeypatch.undo()
+
+        StrataMoleculeStore(db).update([{"id": 7, "usage_class": "cofactor"}])  # this one does change it
+        assert [scope_ids.count(db, spec) for spec in specs] == [strata_count(db, spec) for spec in specs] == [17, 0]
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
+def test_count_is_kept_across_unrelated_commits_and_redone_when_molecules_change(tmp_path, monkeypatch):
+    """A docking run commits every few seconds without touching molecules: the count stays."""
+    from amdockvs.molecules import scope_ids
+    from amdockvs.molecules.api import _molecule_spec
+    from amdockvs.molecules.scopes import MoleculeScope
+    from amdockvs.project import molecule_marks
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        strata_add(db, *(MoleculeRecord(id=i, name=f"m{i}", is_ligand=True) for i in range(1, 11)))
+        spec = _molecule_spec(MoleculeScope(filters={"usage_class": "general", "excluded": False, "is_ligand": True}))
+        assert scope_ids.count(db, spec) == 10
+        stamp = db.change_stamp()
+        with db.engine.begin() as conn:  # an unrelated commit
+            conn.exec_driver_sql("CREATE TABLE unrelated (a INTEGER)")
+        assert db.change_stamp() != stamp
+
+        def no_open(*_args, **_kwargs):
+            raise AssertionError("counted again")
+
+        monkeypatch.setattr(MoleculePageIndex, "open", no_open)
+        assert scope_ids.count(db, spec) == 10
+        monkeypatch.undo()
+
+        molecule_marks.exclude(db, [3, 4], "cut")
+        assert scope_ids.count(db, spec) == 8
+        molecule_marks.include(db, [4])
+        assert scope_ids.count(db, spec) == 9
+        StrataMoleculeStore(db).update([{"id": 7, "usage_class": "cofactor"}])
+        assert scope_ids.count(db, spec) == 8
+        strata_add(db, MoleculeRecord(id=11, name="m11", is_ligand=True))
+        assert scope_ids.count(db, spec) == 9
+    finally:
+        ProjectStore.clear_cached_stores()
