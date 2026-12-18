@@ -425,7 +425,13 @@ def _by_id(table: str) -> bool:
     return table == "amd_molecules" or (table in _ROW_STORES and "id" in _ROW_STORES[table].SCHEMA.names)
 
 
-_planner = Table.query_plan(arrow_table, by_id=_by_id, lookup=_lookup, narrow=("amd_molecules",))
+def _keyed(project_db, table: str):
+    """The keyed table behind ``table``, whose order indexes answer its sorted pages."""
+    store = _ROW_STORES.get(table)
+    return None if store is None or "id" not in store.SCHEMA.names else store(project_db).rows
+
+
+_planner = Table.query_plan(arrow_table, by_id=_by_id, lookup=_lookup, narrow=("amd_molecules",), table=_keyed)
 plan_frame = _planner.frame
 plan_rows = _planner.rows
 
