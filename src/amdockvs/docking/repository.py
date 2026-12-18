@@ -359,6 +359,12 @@ def best_scores_table(project_db, receptor_id: str, engine: str = "", protocol_h
     return pa.table({"ligand_molecule_id": best["ligand_molecule_id"], "best_score": best["score_min"]})
 
 
+def _add_subquery(filters: dict[str, Any], key: str, spec: QuerySpec) -> None:
+    """AND one more subquery onto `filters[key]`."""
+    existing = filters.get(key)
+    filters[key] = spec if existing is None else [*(existing if isinstance(existing, list) else [existing]), spec]
+
+
 def molecule_scope_spec(
     *,
     entity_kind: str,
@@ -377,13 +383,16 @@ def molecule_scope_spec(
         # A grid lives in binding_sites and is only resolved by the hydrating path.
         raise ValueError("molecule_scope_spec cannot filter by grid state - use list_entity_rows.")
     scope_filters.pop("_limit", None)
+    has_box = scope_filters.pop("has_search_box", None)
+    if has_box is not None:  # the molecules API's key, so a check's choice can narrow a job
+        boxes = QuerySpec(table=TABLE_BINDING_SITES, fields=("molecule_id",),
+                          filters={"is_active": True, **defined_box_filters()})
+        _add_subquery(scope_filters, "id__in_subquery" if has_box else "id__not_in_subquery", boxes)
     if set_id is not None:
-        scope_filters["id__in_subquery"] = molecule_set_spec(int(set_id))
+        _add_subquery(scope_filters, "id__in_subquery", molecule_set_spec(int(set_id)))
     if prepared_flag is not None:
         key = "id__in_subquery" if bool(prepared_flag) else "id__not_in_subquery"
-        spec = prepared_molecules_spec(role_type=kind, engine=engine)
-        existing = scope_filters.get(key)
-        scope_filters[key] = [existing, spec] if existing is not None else spec
+        _add_subquery(scope_filters, key, prepared_molecules_spec(role_type=kind, engine=engine))
     for raw_key, value in (extra_filters or {}).items():
         existing = scope_filters.get(raw_key)
         scope_filters[raw_key] = (

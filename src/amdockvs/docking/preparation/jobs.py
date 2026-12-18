@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from itertools import batched
+import json
+from itertools import batched, chain
 from typing import Any, Iterator, Mapping
 
 from pydantic import BaseModel, Field
@@ -13,11 +14,12 @@ from amdockvs.core.configuration import batch_size_for
 from amdockvs.chemistry.structures import with_structures
 from amdockvs.core.payloads import far_from_disk
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
-from amdockvs.docking.repository import iter_entity_rows, molecule_scope_spec
+from amdockvs.core.constants import TABLE_BINDING_SITES, TABLE_RECEPTOR_PREPS
+from amdockvs.docking.repository import count_entity_rows, iter_entity_rows, molecule_scope_spec
 from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.models import LigandPrep, MoleculeModel, MoleculeRecord, ReceptorPrep
 from amdockvs.project.strata_sinks import strata_graph_handler
-from amdockvs.project.strata_store import BindingSiteStore, ReceptorPrepStore
+from amdockvs.project.strata_query import strata_count, strata_pages
 
 
 # A molecule the engine can't prepare is excluded with the reason (docking skips it, Filter's
@@ -88,8 +90,9 @@ class PreparationJobParams(BaseModel):
 def scope_spec(params: PreparationJobParams, *, entity_kind: str) -> QuerySpec:
     """The scope of a preparation, fully declared: the same WHERE that feeds the feed.
 
-    For ligands with `force=False` it leaves out the ones already prepared, so counting it gives
-    the job's total. Receptors keep them: a flexible site can still be missing its own.
+    With `force=False` it leaves out what is already prepared, so counting it gives the job's
+    total. Receptors: the rigid preparations only; the flexible sites still pending are
+    `pending_flex_sites_spec`.
     """
     return molecule_scope_spec(
         entity_kind=entity_kind,
@@ -105,11 +108,52 @@ def scope_spec(params: PreparationJobParams, *, entity_kind: str) -> QuerySpec:
 
 def unprepared_filters(filters: Mapping[str, Any] | None, *, entity_kind: str, engine: str,
                        force: bool) -> dict[str, Any]:
-    """`filters` narrowed to the ligands not yet prepared for `engine`, unless `force`: the
-    count that declares the job's total and the feed that makes its chunks read the same rows."""
-    if force or entity_kind == "receptor":
+    """`filters` narrowed to the molecules not yet prepared for `engine` (a receptor: its rigid
+    preparation), unless `force`: the count that declares the job's total and the feed that
+    makes its chunks read the same rows."""
+    if force:
         return dict(filters or {})
     return {**(filters or {}), f"prepared_{str(engine).strip().lower()}": False}
+
+
+def pending_flex_sites_spec(params: PreparationJobParams,
+                            fields: tuple[str, ...] = ("id",)) -> QuerySpec:
+    """The active binding sites of the receptor scope that picked flexible side chains and lack
+    their own preparation (all of them with `force`).
+
+    Carving a side chain out rewrites the rigid receptor too, so such a site needs a preparation
+    of its own (`binding_site_id`); the plain rigid row stays, and it is what every other site
+    docks against. A site id is unique, so "done" is one column.
+    """
+    family = str(params.engine).strip().lower()
+    filters: dict[str, Any] = {
+        "is_active": True,
+        "flex_residues_json__is_not_null": True,
+        "flex_residues_json__ne": "[]",
+        # Scoped by the receptor filters, not by their rigid state: a prepared receptor can
+        # still miss a site's flexible preparation.
+        "molecule_id__in_subquery": molecule_scope_spec(
+            entity_kind="receptor", engine=family, set_id=params.receptor_set_id,
+            filters=params.receptor_filters, fields=("id",), order=()),
+    }
+    if not params.force:
+        filters["id__not_in_subquery"] = QuerySpec(
+            table=TABLE_RECEPTOR_PREPS, fields=("binding_site_id",),
+            filters={"family": family, "binding_site_id__ne": 0, "rigid_payload_id__is_not_null": True})
+    return QuerySpec(table=TABLE_BINDING_SITES, fields=fields, filters=filters, order=("molecule_id", "id"))
+
+
+def count_receptor_units(project_db, params: PreparationJobParams) -> int:
+    """How many receptor preparations a job runs: the rigid ones pending plus the flexible
+    sites pending. It reads what the feed reads, so it is the job's exact total."""
+    return count_entity_rows(
+        project_db, entity_kind="receptor", engine=params.engine, set_id=params.receptor_set_id,
+        filters=unprepared_filters(params.receptor_filters, entity_kind="receptor",
+                                   engine=params.engine, force=bool(params.force)),
+    ) + strata_count(project_db, pending_flex_sites_spec(params))
+
+
+_ROW_FIELDS = ("id", "has_stored", "has_current", "has_3d", "has_hs", "prepared_payload_id")
 
 
 def _rows_for_preparation(
@@ -122,61 +166,33 @@ def _rows_for_preparation(
     force: bool,
     batch_size: int,
 ) -> Iterator[dict[str, Any]]:
-    # Receptors: `_expand_receptor_sites` decides what is missing, since a receptor whose
-    # rigid row is ready can still be missing a site's flexible preparation.
     return iter_entity_rows(
         project_db,
         entity_kind=entity_kind,
         engine=engine,
         set_id=set_id,
         filters=unprepared_filters(filters, entity_kind=entity_kind, engine=engine, force=force),
-        fields=("id", "has_stored", "has_current", "has_3d", "has_hs", "prepared_payload_id"),
+        fields=_ROW_FIELDS,
         order=("id",),
         batch_size=batch_size,
     )
 
 
-def _expand_receptor_sites(project_db, rows: list[dict[str, Any]], *, family: str,
-                           force: bool) -> list[dict[str, Any]]:
-    """`rows` plus one extra row per active site that picked flexible side chains, minus the
-    preparations already done (unless `force`).
-
-    Carving a side chain out rewrites the rigid receptor too, so a site with flexible residues
-    needs a preparation of its own (`binding_site_id`); the plain rigid row stays, and it is
-    what every other site docks against.
-    """
-    ids = [int(row.get("id") or 0) for row in rows]
-    picks: dict[int, list[tuple[int, list]]] = {}
-    if ids:
-        for site in BindingSiteStore(project_db).list_records(molecule_ids=ids, is_active=True):
-            keys = list(site.flex_residues or [])
-            if keys and site.id is not None:
-                picks.setdefault(int(site.molecule_id), []).append((int(site.id), keys))
-    done: set[tuple[int, int]] = set()
-    if not force and ids:
-        for prep in ReceptorPrepStore(project_db).list(family=str(family), receptor_molecule_ids=ids):
-            if prep.get("rigid_payload_id") is not None:
-                done.add((int(prep["receptor_molecule_id"]), int(prep.get("binding_site_id") or 0)))
-    expanded: list[dict[str, Any]] = []
-    for row in rows:
-        molecule_id = int(row.get("id") or 0)
-        if (molecule_id, 0) not in done:
-            expanded.append(row)
-        for site_id, keys in picks.get(molecule_id, []):
-            if (molecule_id, site_id) not in done:
-                expanded.append({**row, "binding_site_id": site_id,
-                                 "flexible_residues": [str(k) for k in keys]})
-    return expanded
-
-
-def has_pending_receptor_preparation(workspace, params: PreparationJobParams) -> bool:
-    project = workspace.project_db
-    size = max(1, int(params.batch_size or batch_size_for("receptor")))
-    rows = _rows_for_preparation(project_db=project, entity_kind="receptor", engine=params.engine,
-                                set_id=params.receptor_set_id, filters=params.receptor_filters,
-                                force=params.force, batch_size=size)
-    return any(_expand_receptor_sites(project, list(batch), family=params.engine, force=params.force)
-               for batch in batched(rows, size))
+def _pending_flex_rows(project_db, params: PreparationJobParams, batch_size: int) -> Iterator[dict[str, Any]]:
+    """One row per pending flexible site: its receptor's row, the site and its residues."""
+    sites = strata_pages(project_db, pending_flex_sites_spec(params, ("id", "molecule_id", "flex_residues_json")),
+                         page_size=batch_size)
+    for page in batched(sites, batch_size):
+        ids = sorted({int(site["molecule_id"]) for site in page})
+        receptors = {int(row["id"]): row for row in iter_entity_rows(
+            project_db, entity_kind="receptor", engine=params.engine, set_id=params.receptor_set_id,
+            filters={**params.receptor_filters, "id__in": ids}, fields=_ROW_FIELDS, order=("id",),
+            batch_size=batch_size)}
+        for site in page:
+            row = receptors.get(int(site["molecule_id"]))
+            if row is not None:
+                yield {**row, "binding_site_id": int(site["id"]),
+                       "flexible_residues": [str(k) for k in json.loads(site["flex_residues_json"] or "[]")]}
 
 
 def _with_structures(project_db, rows: list[dict[str, Any]], places: bool = False) -> list[dict[str, Any]]:
@@ -204,6 +220,9 @@ def _iter_preparation_batches(
         force=bool(params.force),
         batch_size=batch_size,
     )
+    if entity_kind == "receptor":
+        # Only what is pending, so the chunks are exactly the count the job declared.
+        rows_iter = chain(rows_iter, _pending_flex_rows(project_db, params, batch_size))
 
     def chunk(rows: list[dict[str, Any]]) -> dict[str, Any]:
         return {
@@ -219,16 +238,8 @@ def _iter_preparation_batches(
 
     emitted = False
     for batch in batched(rows_iter, batch_size):
-        rows = list(batch)
-        if entity_kind == "receptor":
-            # Flexible side chains belong to a binding site: one extra preparation per site
-            # that picked some, carrying its residues into the worker payload.
-            rows = _expand_receptor_sites(project_db, rows, family=params.engine,
-                                          force=bool(params.force))
-        if not rows:
-            continue
         emitted = True
-        yield chunk(rows)
+        yield chunk(list(batch))
     if not emitted:
         # MF still needs one chunk to close the job out cleanly when the scope is empty.
         yield chunk([])

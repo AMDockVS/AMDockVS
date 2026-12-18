@@ -75,7 +75,7 @@ from amdockvs.docking.campaign import (
 )
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
-    has_pending_receptor_preparation,
+    count_receptor_units,
     prepare_ligands_job,
     prepare_receptors_job,
     unprepared_filters,
@@ -531,13 +531,18 @@ class DockingAPI:
             keep_cofactors=keep_cofactors,
             ion_charges=ion_charges,
         )
-        if skip_empty and not depends_on and not self.runtime.read(has_pending_receptor_preparation, params):
+        # The rigid receptors and flexible sites still pending, read as the feed reads them: the
+        # job's exact total, so the monitor knows it from the start.
+        to_prepare = self.runtime.read(count_pending_receptor_units, params)
+        if skip_empty and not depends_on and not to_prepare:
             return None
+        batch = int(batch_size or batch_size_for("receptor"))
         return self._submit_preparation_job(
             prepare_receptors_job,
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
+            total_chunks=max(1, -(-to_prepare // batch)),
         )
 
     def set_grid(
@@ -1722,6 +1727,10 @@ class DockingAPI:
 
 
 __all__ = ["DockingAPI"]
+
+
+def count_pending_receptor_units(workspace, params) -> int:
+    return count_receptor_units(workspace.project_db, params)
 
 
 def count_preparation_candidates(workspace, role, engine, set_id, filters):

@@ -83,3 +83,44 @@ def test_pockets_count_matches_its_scope(tmp_path):
     params = P2RankPredictionParams(run_id="r", p2rank_command="p2rank", java_command="java")
     assert strata_count(store, pockets_scope_spec(params)) == 2
     store.dispose()
+
+
+def test_receptor_count_is_the_units_the_feed_emits(tmp_path):
+    # Rigid receptors pending plus flexible sites pending, nothing already done: the job
+    # declares this count as its total, so the feed has to emit exactly it.
+    from payload_seed import seed_payload
+
+    from amdockvs.docking.preparation.jobs import _iter_preparation_batches, count_receptor_units
+    from amdockvs.models import BindingSite, ReceptorPrep
+
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    receptors = [MoleculeRecord(name=name, is_receptor=True, has_3d=True)
+                 for name in ("done", "flex_done", "pending")]
+    strata_add(store, *receptors)
+    for molecule in receptors:
+        seed_structure(store, molecule.id, "REMARK structure\n", "pdbqt")
+    done, flex_done, pending = (molecule.id for molecule in receptors)
+    payload = seed_payload(store, "REMARK rigid\n", "pdbqt")
+    site_done = BindingSite(molecule_id=flex_done, is_active=True, flex_residues=["A:TYR:1"])
+    site_pending = BindingSite(molecule_id=done, is_active=True, flex_residues=["A:TYR:2"])
+    site_off = BindingSite(molecule_id=pending, is_active=False, flex_residues=["A:TYR:3"])
+    site_rigid = BindingSite(molecule_id=pending, is_active=True)
+    strata_add(store, site_done, site_pending, site_off, site_rigid)
+    strata_add(
+        store,
+        ReceptorPrep(receptor_molecule_id=done, family="ad4", rigid_payload_id=payload),
+        ReceptorPrep(receptor_molecule_id=flex_done, family="ad4", rigid_payload_id=payload),
+        ReceptorPrep(receptor_molecule_id=flex_done, family="ad4", binding_site_id=site_done.id,
+                     rigid_payload_id=payload),
+    )
+    params = PreparationJobParams(engine="ad4", batch_size=1)
+    fed = [(row["id"], row.get("binding_site_id")) for chunk in
+           _iter_preparation_batches(project_db=store, entity_kind="receptor", params=params)
+           for row in chunk["rows"]]
+    assert fed == [(pending, None), (done, site_pending.id)]
+    assert count_receptor_units(store, params) == len(fed)
+    forced = params.model_copy(update={"force": True})
+    fed = [chunk["rows"] for chunk in
+           _iter_preparation_batches(project_db=store, entity_kind="receptor", params=forced)]
+    assert count_receptor_units(store, forced) == len(fed) == 3 + 2
+    store.dispose()
