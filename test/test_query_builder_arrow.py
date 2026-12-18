@@ -169,6 +169,46 @@ def test_docking_result_tables(tmp_path):
         ProjectStore.clear_cached_stores()
 
 
+def test_result_aggregates_fold_appends(tmp_path, monkeypatch):
+    """A write that only appends results is folded into the kept partials, the results table is
+    not read again, and the aggregates match a build from scratch."""
+    from amdockvs.docking.results import tables
+    from amdockvs.models import DockingResult, DockingRun
+    from amdockvs.project.strata_store import DockingResultStore
+
+    db = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        r1, r2 = strata_add(db, [MoleculeRecord(name=f"r{i}", is_receptor=True) for i in (1, 2)])
+        l4, l5 = strata_add(db, [MoleculeRecord(name=n, is_ligand=True) for n in ("l4", "l5")])
+        vina = strata_add(db, DockingRun(run_id="a", engine="vina", protocol_hash="h"))
+
+        def pose(receptor, ligand, score, rank=1):
+            return DockingResult(receptor_molecule_id=receptor.id, ligand_molecule_id=ligand.id,
+                                 docking_run_id=vina.id, score=score, pose_rank=rank)
+
+        def aggregates():
+            return [t.sort_by(t.column_names[0]).to_pylist() for t in (
+                tables.receptor_progress_table(db), tables.pose_counts_table(db),
+                tables.offtarget_scores_table(db, str(r2.id), "1", ""), tables.docked_on_table(db, "", str(r2.id)))]
+
+        strata_add(db, pose(r1, l4, -9.0), pose(r2, l4, None))
+        aggregates()
+        # A new pair and a second pose of a known one.
+        strata_add(db, pose(r2, l5, -7.0), pose(r1, l4, -8.0, 2))
+        rows = type(DockingResultStore(db).rows)
+        scan = rows.scan
+        monkeypatch.setattr(rows, "scan", lambda *a, **k: pytest.fail("the whole table was read again"))
+        folded = aggregates()
+        monkeypatch.setattr(rows, "scan", scan)
+        tables._FOLDS.clear()
+        assert folded == aggregates()
+        assert folded[1] == [{"key": f"{r1.id}:{l4.id}:{vina.id}", "poses": 2},
+                             {"key": f"{r2.id}:{l4.id}:{vina.id}", "poses": 1},
+                             {"key": f"{r2.id}:{l5.id}:{vina.id}", "poses": 1}]
+    finally:
+        ProjectStore.clear_cached_stores()
+
+
 def test_scopes_that_look_tables_up(tmp_path):
     """A set scope and the no-box clause read their tables where the page is read."""
     from amdockvs.docking.repository import unboxed_expr

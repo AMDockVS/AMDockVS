@@ -9,6 +9,7 @@ so ``table_config`` loads no Qt (ms_components > 0.9.0).
 """
 from __future__ import annotations
 
+import threading
 from functools import partial
 from typing import Any
 
@@ -29,7 +30,6 @@ from ms_flow.table import Expr, coalesce, col, concat, if_else, lookup
 from amdockvs.binding_sites.repository import site_name_expr
 from amdockvs.core.constants import (
     TABLE_CODES,
-    TABLE_DOCKING_RESULTS,
     TABLE_DOCKING_RUNS,
     TABLE_MOLECULES,
     TABLE_SCREENING_TARGETS,
@@ -51,6 +51,8 @@ _RUNS = pa.schema([("id", pa.int64()), ("run_kind", pa.int64()), ("protocol_hash
                    ("protocol_label", pa.string())])
 _RESULTS = pa.schema([("docking_run_id", pa.int64()), ("receptor_molecule_id", pa.int64()),
                       ("ligand_molecule_id", pa.int64()), ("pose_rank", pa.int64()), ("score", pa.float64())])
+_PAIRS = pa.schema([f for f in _RESULTS if f.name != "pose_rank"])
+_KEYS = ["receptor_molecule_id", "docking_run_id", "ligand_molecule_id"]
 _TARGETS = pa.schema([("docking_run_id", pa.int64()), ("receptor_entity_id", pa.int64()),
                       ("state", pa.string()), ("ligands_total", pa.int64()), ("ligands_done", pa.int64())])
 
@@ -71,7 +73,7 @@ def _molecule_name(column: str) -> Expr:
 
 
 # -- Aggregates: tables the rows look up, kept until the project is written (`arrow_table`) ------
-# ponytail: each one reads the whole results table (2.4 s at 4M rows); a write makes it read again.
+# They are rebuilt after every write, from partials (`_folded`) that a write only adds its rows to.
 
 def _read(project_db, name: str, schema: pa.Schema) -> pa.Table:
     table = arrow_table(project_db, name, schema.names)
@@ -81,7 +83,8 @@ def _read(project_db, name: str, schema: pa.Schema) -> pa.Table:
 
 
 def _with_runs(project_db, table: pa.Table) -> pa.Table:
-    """``table`` with its run's kind, program and label; a row of a run that is gone has none."""
+    """``table`` with its run's kind, program and label; a row of a run that is gone has none.
+    For small tables only: a big one is narrowed by `_runs_of` ids instead."""
     runs = _read(project_db, TABLE_DOCKING_RUNS, _RUNS)
     at = pc.index_in(table["docking_run_id"], value_set=runs["id"])
     for name in ("run_kind", "protocol_hash", "protocol_label"):
@@ -96,6 +99,65 @@ def _not_redocking(table: pa.Table, protocol_hash: str = "") -> pa.Table:
     return table.filter(keep)
 
 
+def _runs_of(project_db, protocol_hash: str = "") -> pa.Array:
+    """The ids of the runs `_not_redocking` keeps: the results are filtered by them, never
+    widened with their run's columns (that copied strings onto every row of millions)."""
+    return _not_redocking(_read(project_db, TABLE_DOCKING_RUNS, _RUNS), protocol_hash)["id"]
+
+
+def _in(table: pa.Table, run_ids: pa.Array) -> pa.Table:
+    return table.filter(pc.is_in(table["docking_run_id"], value_set=run_ids))
+
+
+def _typed(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    return pa.table({f.name: pc.cast(table[f.name], f.type) for f in schema})
+
+
+_FOLDS: dict[tuple, tuple] = {}  # (project, what) -> (results version, ids folded in, partial)
+_FOLD_LOCK = threading.Lock()  # ponytail: one lock for all; per-slot locks if reads wait on each other
+
+
+def _folded(project_db, what: tuple, schema: pa.Schema, reduce, merge) -> pa.Table:
+    """``merge`` of ``reduce`` over every docking result (``schema`` columns), kept across writes:
+    a write that only appends rows folds those in, as a running job does after each task. A
+    delete, a repack or a row written again reads the whole table again, a shard at a time."""
+    from amdockvs.project.strata_store import DockingResultStore
+
+    store = DockingResultStore(project_db)
+    rows = store.rows
+    slot = (str(store.db.db_path), *what)
+    with _FOLD_LOCK:
+        version = rows.version()
+        hit = _FOLDS.get(slot)
+        if hit is not None and hit[0] == version:
+            return hit[2]
+        new = None if hit is None else rows.written_since(hit[0], schema.names)
+        if new is not None and not (new & hit[1]):
+            seen = hit[1] | new
+            partial = merge(pa.concat_tables([hit[2], reduce(_typed(rows.read(schema.names, ids=new), schema))]))
+        else:
+            seen = rows.ids()
+            partial = merge(pa.concat_tables([reduce(schema.empty_table()), *(
+                reduce(_typed(batch, schema)) for batch in rows.scan(schema.names))]))
+        # A write while folding, or one a publication may still roll back, is folded next time.
+        if store.db.publication is None and rows.version() == version:
+            _FOLDS[slot] = (version, seen, partial)
+        return partial
+
+
+def _with_counts(grouped: pa.Table, poses: str, scored: str) -> pa.Table:
+    return pa.table({**{k: grouped[k] for k in _KEYS}, "poses": grouped[poses], "scored": grouped[scored]})
+
+
+def _pairs(project_db) -> pa.Table:
+    """Per (receptor, run, ligand) docked: its poses, and how many of them are scored."""
+    return _folded(project_db, ("pairs",), _PAIRS,
+                   lambda part: _with_counts(part.group_by(_KEYS).aggregate([([], "count_all"), ("score", "count")]),
+                                             "count_all", "score_count"),
+                   lambda part: _with_counts(part.group_by(_KEYS).aggregate([("poses", "sum"), ("scored", "sum")]),
+                                             "poses_sum", "scored_sum"))
+
+
 def _distinct_ligands(table: pa.Table, keys=("receptor_molecule_id",)) -> dict:
     grouped = table.group_by(list(keys)).aggregate([("ligand_molecule_id", "count_distinct")])
     counts = grouped["ligand_molecule_id_count_distinct"].to_pylist()
@@ -107,12 +169,13 @@ def receptor_progress_table(project_db, protocol_hash: str = "") -> pa.Table:
     """Per receptor docked or scheduled: Ligands/Docked/state of one program (or every one),
     Scored, and ``in_play``. A run's latest plan per program counts; ``expected`` (every ligand
     docked) stands in where no plan does."""
-    results = _with_runs(project_db, _read(project_db, TABLE_DOCKING_RESULTS, _RESULTS))
-    docked_any = _not_redocking(results)
-    scored_results = results.filter(pc.is_valid(results["score"]))
-    scoped = _not_redocking(scored_results, protocol_hash)
+    plain, mine = _runs_of(project_db), _runs_of(project_db, protocol_hash)
+    pairs = _pairs(project_db)
+    receptors = set(pc.unique(_in(pairs, plain)["receptor_molecule_id"]).to_pylist())
+    scored_results = pairs.filter(pc.greater(pairs["scored"], 0))
+    scoped = _in(scored_results, mine)
     docked = _distinct_ligands(scoped)
-    scored = _distinct_ligands(docked_any.filter(pc.is_valid(docked_any["score"])))
+    scored = _distinct_ligands(_in(scored_results, plain))
     expected = pc.count_distinct(scoped["ligand_molecule_id"]).as_py()
     own = _distinct_ligands(scored_results, ("receptor_molecule_id", "docking_run_id"))
 
@@ -133,7 +196,7 @@ def receptor_progress_table(project_db, protocol_hash: str = "") -> pa.Table:
         return sum(values) if values else fallback
 
     rows = []
-    for receptor in sorted({*_distinct_ligands(docked_any), *targets["receptor_entity_id"].to_pylist()}):
+    for receptor in sorted({*receptors, *targets["receptor_entity_id"].to_pylist()}):
         mine = plans.get(receptor, [])
         state = max(mine, key=lambda p: (p["state"] in _STOPPED, p["docking_run_id"]), default=None)
         lines = [f"{p['protocol_label'] or ''}\t{p['docked']}\t{p['ligands_total']}" for p in mine
@@ -185,11 +248,10 @@ def receptor_progress(project_db, receptor_ids=(), protocol_hash: str = "") -> d
 
 def pose_counts_table(project_db) -> pa.Table:
     """Poses per (receptor, ligand, run), keyed ``receptor:ligand:run``."""
-    results = _read(project_db, TABLE_DOCKING_RESULTS, _RESULTS)
+    pairs = _pairs(project_db)
     keys = ["receptor_molecule_id", "ligand_molecule_id", "docking_run_id"]
-    grouped = results.group_by(keys).aggregate([([], "count_all")])
-    key = pc.binary_join_element_wise(*(pc.cast(grouped[k], pa.string()) for k in keys), ":")
-    return pa.table({"key": key, "poses": grouped["count_all"]})
+    key = pc.binary_join_element_wise(*(pc.cast(pairs[k], pa.string()) for k in keys), ":")
+    return pa.table({"key": key, "poses": pairs["poses"]})
 
 
 def _pose_count_expr() -> Expr:
@@ -322,21 +384,28 @@ def results_ligand_config() -> TableConfig:
 
 def offtarget_scores_table(project_db, receptor_id: str, pose_rank: str, protocol_hash: str) -> pa.Table:
     """Per ligand, its best score on ``receptor_id`` at pose ``pose_rank`` by ``protocol_hash``."""
-    results = _not_redocking(_with_runs(project_db, _read(project_db, TABLE_DOCKING_RESULTS, _RESULTS)),
-                             protocol_hash)
-    results = results.filter(pc.and_(pc.equal(results["receptor_molecule_id"], int(receptor_id)),
-                                     pc.equal(results["pose_rank"], int(pose_rank))))
-    grouped = results.group_by("ligand_molecule_id").aggregate([("score", "min")])
+    receptor, rank = int(receptor_id), int(pose_rank)
+
+    def best(part: pa.Table) -> pa.Table:
+        keys = ["docking_run_id", "ligand_molecule_id"]
+        grouped = part.group_by(keys).aggregate([("score", "min")])
+        return pa.table({**{k: grouped[k] for k in keys}, "score": grouped["score_min"]})
+
+    def at_pose(part: pa.Table) -> pa.Table:
+        return best(part.filter(pc.and_(pc.equal(part["receptor_molecule_id"], receptor),
+                                        pc.equal(part["pose_rank"], rank))))
+
+    scores = _in(_folded(project_db, ("offtarget", receptor, rank), _RESULTS, at_pose, best),
+                 _runs_of(project_db, protocol_hash))
+    grouped = scores.group_by("ligand_molecule_id").aggregate([("score", "min")])
     return pa.table({"ligand_molecule_id": grouped["ligand_molecule_id"], "score": grouped["score_min"]})
 
 
 def docked_on_table(project_db, protocol_hash: str, receptor_ids: str) -> pa.Table:
     """The ligands ``protocol_hash`` docked on any of ``receptor_ids`` (comma separated)."""
-    results = _not_redocking(_with_runs(project_db, _read(project_db, TABLE_DOCKING_RESULTS, _RESULTS)),
-                             protocol_hash)
     ids = pa.array([int(i) for i in receptor_ids.split(",") if i], pa.int64())
-    ligands = pc.unique(results.filter(pc.is_in(results["receptor_molecule_id"], value_set=ids))
-                        ["ligand_molecule_id"])
+    pairs = _in(_pairs(project_db), _runs_of(project_db, protocol_hash))
+    ligands = pc.unique(pairs.filter(pc.is_in(pairs["receptor_molecule_id"], value_set=ids))["ligand_molecule_id"])
     return pa.table({"ligand_molecule_id": ligands})
 
 
