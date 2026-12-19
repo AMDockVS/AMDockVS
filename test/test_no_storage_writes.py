@@ -17,6 +17,7 @@ DENIED = re.compile(
 # Files allowed to match, and why. Each one is argued here; a new match fails the test.
 NOT_STORAGE = {
     "chemistry/tools/nvmolkit_runner.py": "isolated nvMolKit process: reads Arrow from stdin and answers on stdout.",
+    "diversity/tools/nvmolkit_cluster.py": "isolated nvMolKit process: reads Arrow from stdin and answers on stdout.",
 }
 
 
