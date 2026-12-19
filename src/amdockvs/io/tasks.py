@@ -49,3 +49,26 @@ def materialize_multithreaded_sdf_rows(payload: dict, progress_cb=None):
 def write_ligand_span_task(payload: dict, progress_cb=None) -> list[dict]:
     """Filter one span of a source library and write it as a part; the parent commits it."""
     return write_ligand_span(payload)
+
+
+def import_project_ligands_task(payload: dict, progress) -> int:
+    """Import the ligands of another AMDockVS project, or filter one staged chunk of them."""
+    if "stage_path" in payload:
+        from amdockvs.project.project_import_filters import filter_chunk
+
+        filter_chunk(payload, progress)
+        return 0
+    from ms_flow.api import ProjectStore
+
+    from amdockvs.io.import_stats import write_import_stats
+    from amdockvs.project.interchange import import_project_ligands
+
+    target = ProjectStore.open_at(payload["destination"], storage_mode="strata")
+    try:
+        tally = {}
+        count = import_project_ligands(target, payload["source_path"], operation=payload["operation"],
+                                       progress=progress, tally=tally, **payload["options"])
+        write_import_stats(payload["stats_dir"], tally)
+        return count
+    finally:
+        target.dispose()

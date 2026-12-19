@@ -10,7 +10,12 @@ from pydantic import BaseModel, Field
 
 from ms_flow.specs import InputSource
 from amdockvs.core.jobs import job
-from amdockvs.io.tasks import write_ligand_span_task, materialize_import_rows, materialize_multithreaded_sdf_rows
+from amdockvs.io.tasks import (
+    import_project_ligands_task,
+    materialize_import_rows,
+    materialize_multithreaded_sdf_rows,
+    write_ligand_span_task,
+)
 
 from amdockvs.core.configuration import (
     DEFAULT_LIGAND_BATCH_SIZE,
@@ -455,35 +460,13 @@ class ImportProjectLigandsParams(BaseModel):
     options: dict[str, Any]
 
 
-def _import_project_ligands_task(payload: dict, progress) -> int:
-    if "stage_path" in payload:
-        from amdockvs.project.project_import_filters import filter_chunk
-
-        filter_chunk(payload, progress)
-        return 0
-    from ms_flow.api import ProjectStore
-
-    from amdockvs.io.import_stats import write_import_stats
-    from amdockvs.project.interchange import import_project_ligands
-
-    target = ProjectStore.open_at(payload["destination"], storage_mode="strata")
-    try:
-        tally = {}
-        count = import_project_ligands(target, payload["source_path"], operation=payload["operation"],
-                                       progress=progress, tally=tally, **payload["options"])
-        write_import_stats(payload["stats_dir"], tally)
-        return count
-    finally:
-        target.dispose()
-
-
 def _project_import_writer(params, config):
     from amdockvs.project.project_import_filters import ProjectImportWriter
 
     return ProjectImportWriter(params, config, _resolve_storage_dir(params=params, config=config))
 
 
-@job(name="amdock_import_project_ligands_job", task=_import_project_ligands_task,
+@job(name="amdock_import_project_ligands_job", task=import_project_ligands_task,
      params_model=ImportProjectLigandsParams, executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
      result_handler_factory=_project_import_writer)
 def import_project_ligands_job(params: dict, config: dict) -> Iterator[dict]:
