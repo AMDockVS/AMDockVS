@@ -127,6 +127,7 @@ class ClusteringMethod:
     KMEANS = "kmeans"
     HIERARCHICAL = "hierarchical"
     DBSCAN = "dbscan"
+    BITBIRCH_GPU = "bitbirch_gpu"
 
 class TargetState:
     """A receptor inside one campaign: scheduled before anything is docked against it."""
@@ -174,7 +175,7 @@ CODES: dict[str, dict[str, int]] = {
     "activity_kind": _domain(900, "continuous", "categorical"),
     "complex_purpose": _domain(1000, "redocking", "rescoring", "reference"),
     "run_state": _domain(1100, "scheduled", "running", "done", "canceled", "failed"),
-    "clustering_method": _domain(1300, "bitbirch", "bitbirch_lean", "butina", "kmeans", "hierarchical", "dbscan"),
+    "clustering_method": _domain(1300, "bitbirch", "bitbirch_lean", "butina", "kmeans", "hierarchical", "dbscan", "bitbirch_gpu"),
     "qsar_algorithm": _domain(
         1400, "baseline", "linear_regression", "ridge", "lasso", "random_forest", "gradient_boosting",
         "svr", "knn", "logistic_regression", "svc",
