@@ -5,7 +5,7 @@ import pyarrow.compute as pc
 from ms_flow.table import col
 
 from amdockvs.docking.protocols import DockingProtocolMetadata
-from amdockvs.docking.results.repository import _decode_metadata
+from amdockvs.docking.results.repository import _decode_metadata, kept_results
 from amdockvs.models import DockingRun
 from amdockvs.project.deletion import delete_results_where
 from amdockvs.project.strata_store import DockingResultStore, ScreeningTargetStore
@@ -39,10 +39,10 @@ def _program_runs(project_db, program, *, with_results: bool = True) -> list[Doc
     if not with_results or not runs:
         return runs
     run_ids = [int(r.id) for r in runs if r.id is not None]
-    scored = DockingResultStore(project_db).table(
-        ("docking_run_id",), where=col("docking_run_id").isin(run_ids) & col("score").is_valid(),
+    kept = DockingResultStore(project_db).table(
+        ("docking_run_id",), where=col("docking_run_id").isin(run_ids) & kept_results(),
     )
-    active_ids = set(pc.unique(scored["docking_run_id"]).to_pylist())
+    active_ids = set(pc.unique(kept["docking_run_id"]).to_pylist())
     return [run for run in runs if run.id is not None and int(run.id) in active_ids]
 
 

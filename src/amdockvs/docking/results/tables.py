@@ -51,7 +51,7 @@ _RUNS = pa.schema([("id", pa.int64()), ("run_kind", pa.int64()), ("protocol_hash
                    ("protocol_label", pa.string())])
 _RESULTS = pa.schema([("docking_run_id", pa.int64()), ("receptor_molecule_id", pa.int64()),
                       ("ligand_molecule_id", pa.int64()), ("pose_rank", pa.int64()), ("score", pa.float64())])
-_PAIRS = pa.schema([f for f in _RESULTS if f.name != "pose_rank"])
+_PAIRS = pa.schema([*(f for f in _RESULTS if f.name != "pose_rank"), pa.field("error", pa.string())])
 _KEYS = ["receptor_molecule_id", "docking_run_id", "ligand_molecule_id"]
 _TARGETS = pa.schema([("docking_run_id", pa.int64()), ("receptor_entity_id", pa.int64()),
                       ("state", pa.string()), ("ligands_total", pa.int64()), ("ligands_done", pa.int64())])
@@ -160,17 +160,33 @@ def _overlaps(table: pa.Table, part: pa.Table, keys: list[str]) -> bool:
     return near.num_rows > 0 and near.join(part.select(keys), keys, join_type="left semi").num_rows > 0
 
 
-def _with_counts(grouped: pa.Table, poses: str, scored: str) -> pa.Table:
-    return pa.table({**{k: grouped[k] for k in _KEYS}, "poses": grouped[poses], "scored": grouped[scored]})
+_COUNTS = ("poses", "scored", "failed")
+
+
+def _with_counts(grouped: pa.Table, *names: str) -> pa.Table:
+    return pa.table({**{k: grouped[k] for k in _KEYS}, **dict(zip(_COUNTS, (grouped[n] for n in names)))})
+
+
+def _count_poses(part: pa.Table) -> pa.Table:
+    """``part``'s poses per pair: how many, how many scored, and how many the engine rejected.
+    A pose with no score is not a failure (a program without an affinity score, rescored later);
+    the worker says so with an error, and stores the pair as that one row."""
+    part = pa.table({**{k: part[k] for k in _KEYS}, "score": part["score"],
+                     "failed": pc.cast(pc.not_equal(pc.fill_null(part["error"], ""), ""), pa.int64())})
+    return _with_counts(part.group_by(_KEYS).aggregate(
+        [([], "count_all"), ("score", "count"), ("failed", "sum")]), "count_all", "score_count", "failed_sum")
+
+
+def _kept(pairs: pa.Table) -> pa.Table:
+    """``pairs`` the engine docked: one whose every pose failed is not one of them."""
+    return pairs.filter(pc.less(pairs["failed"], pairs["poses"]))
 
 
 def _pairs(project_db) -> pa.Table:
-    """Per (receptor, run, ligand) docked: its poses, and how many of them are scored."""
-    return _folded(project_db, ("pairs",), _PAIRS, _KEYS,
-                   lambda part: _with_counts(part.group_by(_KEYS).aggregate([([], "count_all"), ("score", "count")]),
-                                             "count_all", "score_count"),
-                   lambda part: _with_counts(part.group_by(_KEYS).aggregate([("poses", "sum"), ("scored", "sum")]),
-                                             "poses_sum", "scored_sum"))
+    """Per (receptor, run, ligand) docked: its poses, and how many are scored or failed."""
+    return _folded(project_db, ("pairs",), _PAIRS, _KEYS, _count_poses,
+                   lambda part: _with_counts(part.group_by(_KEYS).aggregate(
+                       [(name, "sum") for name in _COUNTS]), *(f"{name}_sum" for name in _COUNTS)))
 
 
 def _per_run(pairs: pa.Table) -> dict[tuple[int, int], int]:
@@ -204,16 +220,17 @@ def receptor_progress_table(project_db, protocol_hash: str = "") -> pa.Table:
     plain, mine = _runs_of(project_db), _runs_of(project_db, protocol_hash)
     pairs = _pairs(project_db)
     receptors = set(pc.unique(_in(pairs, plain)["receptor_molecule_id"]).to_pylist())
+    docked_results = _kept(pairs)
     scored_results = pairs.filter(pc.greater(pairs["scored"], 0))
-    scoped = _in(scored_results, mine)
-    own = _per_run(scored_results)
+    scoped = _in(docked_results, mine)
+    own = _per_run(docked_results)
 
     def in_runs(runs: pa.Array) -> dict[tuple[int, int], int]:
         runs = set(runs.to_pylist())
         return {key: n for key, n in own.items() if key[1] in runs}
 
     docked = _per_receptor(scoped, in_runs(mine))
-    scored = _per_receptor(_in(scored_results, plain), in_runs(plain))
+    scored = _per_receptor(_in(scored_results, plain), _per_run(_in(scored_results, plain)))
     expected_ = []
 
     def expected():  # only where a receptor has no plan, and once
@@ -449,7 +466,7 @@ def offtarget_scores_table(project_db, receptor_id: str, pose_rank: str, protoco
 def docked_on_table(project_db, protocol_hash: str, receptor_ids: str) -> pa.Table:
     """The ligands ``protocol_hash`` docked on any of ``receptor_ids`` (comma separated)."""
     ids = pa.array([int(i) for i in receptor_ids.split(",") if i], pa.int64())
-    pairs = _in(_pairs(project_db), _runs_of(project_db, protocol_hash))
+    pairs = _kept(_in(_pairs(project_db), _runs_of(project_db, protocol_hash)))
     # A ligand on several of them repeats: a lookup takes the first, no unique over millions.
     return pairs.filter(pc.is_in(pairs["receptor_molecule_id"], value_set=ids)).select(["ligand_molecule_id"])
 

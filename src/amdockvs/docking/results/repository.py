@@ -194,7 +194,7 @@ def supersede_results(project_db, *, run_id: str) -> int:
     if not run:
         return 0
     rows = plan_columns(project_db, _results(
-        project_db, "id", "docking_run_id", "receptor_molecule_id", "ligand_molecule_id", "score"), {
+        project_db, "id", "docking_run_id", "receptor_molecule_id", "ligand_molecule_id", "error"), {
         "run": _run("run_id"),
         # the same pair docked by the same program (engine, kind, protocol)
         "group": concat(col("receptor_molecule_id"), ":", col("ligand_molecule_id"), ":", _run("engine"),
@@ -202,7 +202,7 @@ def supersede_results(project_db, *, run_id: str) -> int:
     })
     if not rows.num_rows:
         return 0
-    new = pc.unique(rows.filter(pc.and_(pc.equal(rows["run"], run), pc.is_valid(rows["score"])))["group"])
+    new = pc.unique(rows.filter(pc.and_(pc.equal(rows["run"], run), _kept_rows(rows)))["group"])
     older = rows.filter(pc.and_(pc.not_equal(rows["run"], run), pc.is_in(rows["group"], value_set=new)))
     if not older.num_rows:
         return 0
@@ -279,6 +279,17 @@ _HIT_COLUMNS = {
 _BEST_FIRST = ((col("score").is_null(), "ascending"), (col("score"), "ascending"))
 
 
+def _kept_rows(table: pa.Table) -> pa.ChunkedArray:
+    """`kept_results` over a table already read."""
+    return pc.equal(pc.fill_null(table["error"], ""), "")
+
+
+def kept_results() -> Expr:
+    """A result the engine kept. A pose with no score is one of them: a program may score nothing
+    (its poses are rescored later), and says a pair failed with an error, not with a null score."""
+    return coalesce(col("error"), "") == ""
+
+
 def _hit_where(
     *,
     receptor_id: int | None = None,
@@ -295,7 +306,7 @@ def _hit_where(
 ) -> Expr:
     clauses = [_run("id").is_valid()]  # a result whose run is gone is not a hit
     if only_completed:
-        clauses.append(col("score").is_valid())
+        clauses.append(kept_results())
     if receptor_id is not None:
         clauses.append(col("receptor_molecule_id") == int(receptor_id))
     if ligand_id is not None:
@@ -348,12 +359,12 @@ def _float_or_none(value: Any) -> float | None:
 
 
 def get_docking_results_stats(project_db) -> DockingResultsStatsSummary:
-    results = _results(project_db, "receptor_molecule_id", "ligand_molecule_id", "score")
+    results = _results(project_db, "receptor_molecule_id", "ligand_molecule_id", "score", "error")
     # A "result" is a docked receptor-ligand PAIR, not a pose row (N poses per pair).
-    # A failed pair is stored as a single row with score null (see run_vina_docking_rows).
+    # A failed pair is stored as a single row carrying its error (see run_vina_docking_rows).
     pairs = _pair(results)
     total = pc.count_distinct(pairs).as_py()
-    completed = pc.count_distinct(pairs.filter(pc.is_valid(results["score"]))).as_py()
+    completed = pc.count_distinct(pairs.filter(_kept_rows(results))).as_py()
     bounds = pc.min_max(results["score"])
     return DockingResultsStatsSummary(
         total_results=total,
@@ -405,7 +416,7 @@ def _hit_summary(project_db, row: dict[str, Any]) -> DockingHitSummary:
         fit_quality=_float_or_none(row.get("fit_quality")),
         bei=_float_or_none(row.get("bei")),
         sei=_float_or_none(row.get("sei")),
-        status="failed" if row.get("score") is None else "completed",
+        status="failed" if row.get("error") else "completed",
         error=str(row.get("error") or ""),
         pose_payload_id=row.get("pose_payload_id"),
         receptor_payload_id=row.get("receptor_payload_id"),
@@ -624,7 +635,7 @@ def count_docked_pairs(
     run_ids = _matching_runs(project_db, engine=engine, run_kind=run_kind, protocol_hash=protocol_hash)
     if not run_ids or receptor_ids == [] or input_keys == {}:
         return 0
-    clauses = [col("docking_run_id").isin(run_ids), col("score").is_valid()]
+    clauses = [col("docking_run_id").isin(run_ids), kept_results()]
     if receptor_ids is not None:
         # An explicit selection that resolves to nothing means "no receptors", not "all of them".
         clauses.append(col("receptor_molecule_id").isin([int(v) for v in receptor_ids if int(v) > 0]))
@@ -661,17 +672,17 @@ def count_docked_pairs(
 
 
 def list_receptor_result_summaries(project_db) -> list[ReceptorDockingSummary]:
-    results = _results(project_db, "receptor_molecule_id", "ligand_molecule_id", "score")
+    results = _results(project_db, "receptor_molecule_id", "ligand_molecule_id", "score", "error")
     if not results.num_rows:
         return []
-    # Count docked LIGANDS, not pose rows (each pair stores several poses). Failed pairs are
-    # stored with a null score.
+    # Count docked LIGANDS, not pose rows (each pair stores several poses). A failed pair is
+    # stored as one row carrying its error.
     grouped = results.group_by("receptor_molecule_id").aggregate(
         [("ligand_molecule_id", "count_distinct"), ("score", "min"), ("score", "mean")])
-    scored = results.filter(pc.is_valid(results["score"])).group_by("receptor_molecule_id").aggregate(
+    kept = results.filter(_kept_rows(results)).group_by("receptor_molecule_id").aggregate(
         [("ligand_molecule_id", "count_distinct")])
-    completed = dict(zip(scored["receptor_molecule_id"].to_pylist(),
-                         scored["ligand_molecule_id_count_distinct"].to_pylist()))
+    completed = dict(zip(kept["receptor_molecule_id"].to_pylist(),
+                         kept["ligand_molecule_id_count_distinct"].to_pylist()))
     grouped = grouped.take(sort_indices(grouped, (
         (col("score_min").is_null(), "ascending"), (col("score_min"), "ascending"),
         (col("ligand_molecule_id_count_distinct"), "descending"), (col("receptor_molecule_id"), "ascending"))))
@@ -702,6 +713,7 @@ __all__ = [
     "supersede_results",
     "docked_ligands_spec",
     "existing_result_pairs",
+    "kept_results",
     "get_docking_results_stats",
     "get_hit",
     "interaction_stats",

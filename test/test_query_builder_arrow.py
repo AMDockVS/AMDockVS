@@ -179,7 +179,7 @@ def test_result_aggregates_fold_appends(tmp_path, monkeypatch):
     db = ProjectStore.open_at(tmp_path / "project.db")
     try:
         r1, r2 = strata_add(db, [MoleculeRecord(name=f"r{i}", is_receptor=True) for i in (1, 2)])
-        l4, l5 = strata_add(db, [MoleculeRecord(name=n, is_ligand=True) for n in ("l4", "l5")])
+        l4, l5, l6 = strata_add(db, [MoleculeRecord(name=n, is_ligand=True) for n in ("l4", "l5", "l6")])
         vina = strata_add(db, DockingRun(run_id="a", engine="vina", protocol_hash="h"))
 
         def pose(receptor, ligand, score, rank=1):
@@ -205,6 +205,15 @@ def test_result_aggregates_fold_appends(tmp_path, monkeypatch):
         assert folded[1] == [{"key": f"{r1.id}:{l4.id}:{vina.id}", "poses": 2},
                              {"key": f"{r2.id}:{l4.id}:{vina.id}", "poses": 1},
                              {"key": f"{r2.id}:{l5.id}:{vina.id}", "poses": 1}]
+        # l4 on r1 again in a second run: Docked counts distinct ligands, not one per run.
+        # l4 on r2 scored nothing but failed with nothing either, so it is docked; l6 failed.
+        rerun = strata_add(db, DockingRun(run_id="b", engine="vina", protocol_hash="h"))
+        strata_add(db, DockingResult(receptor_molecule_id=r1.id, ligand_molecule_id=l4.id,
+                                     docking_run_id=rerun.id, score=-9.5, pose_rank=1),
+                   DockingResult(receptor_molecule_id=r2.id, ligand_molecule_id=l6.id,
+                                 docking_run_id=vina.id, pose_rank=1, error="the engine crashed"))
+        progress = tables.receptor_progress_table(db).to_pylist()
+        assert {r["id"]: (r["progress"], r["scored"]) for r in progress} == {r1.id: (1, 1), r2.id: (2, 1)}
     finally:
         ProjectStore.clear_cached_stores()
 
