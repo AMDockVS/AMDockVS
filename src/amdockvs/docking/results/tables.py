@@ -25,6 +25,7 @@ from ms_components.ms_table.table_config import (
     TableConfig,
     TableLoadMode,
 )
+from ms_flow.strata import IdSet
 from ms_flow.table import Expr, coalesce, col, concat, if_else, lookup
 
 from amdockvs.binding_sites.repository import site_name_expr
@@ -51,7 +52,7 @@ _RUNS = pa.schema([("id", pa.int64()), ("run_kind", pa.int64()), ("protocol_hash
                    ("protocol_label", pa.string())])
 _RESULTS = pa.schema([("docking_run_id", pa.int64()), ("receptor_molecule_id", pa.int64()),
                       ("ligand_molecule_id", pa.int64()), ("pose_rank", pa.int64()), ("score", pa.float64())])
-_PAIRS = pa.schema([*(f for f in _RESULTS if f.name != "pose_rank"), pa.field("error", pa.string())])
+_PAIRS = pa.schema([f for f in _RESULTS if f.name != "pose_rank"])
 _KEYS = ["receptor_molecule_id", "docking_run_id", "ligand_molecule_id"]
 _TARGETS = pa.schema([("docking_run_id", pa.int64()), ("receptor_entity_id", pa.int64()),
                       ("state", pa.string()), ("ligands_total", pa.int64()), ("ligands_done", pa.int64())])
@@ -110,7 +111,8 @@ def _in(table: pa.Table, run_ids: pa.Array) -> pa.Table:
 
 
 def _typed(table: pa.Table, schema: pa.Schema) -> pa.Table:
-    return pa.table({f.name: pc.cast(table[f.name], f.type) for f in schema})
+    typed = {f.name: pc.cast(table[f.name], f.type) for f in schema}
+    return pa.table({"id": table["id"], **typed} if "id" in table.column_names else typed)
 
 
 _FOLDS: dict[tuple, tuple] = {}  # (project, what) -> (results version, ids folded in, partial)
@@ -118,7 +120,8 @@ _FOLD_LOCK = threading.Lock()  # ponytail: one lock for all; per-slot locks if r
 
 
 def _folded(project_db, what: tuple, schema: pa.Schema, keys: list[str], reduce, merge) -> pa.Table:
-    """``merge`` of ``reduce`` over every docking result (``schema`` columns), one row per
+    """``merge`` of ``reduce(rows of the read, the table)`` over every docking result
+    (``schema`` columns), one row per
     ``keys``, kept across writes: a write that only appends rows folds those in, as a running job
     does after each task. A delete, a repack or a row written again reads the whole table again,
     a shard at a time."""
@@ -135,7 +138,7 @@ def _folded(project_db, what: tuple, schema: pa.Schema, keys: list[str], reduce,
         new = None if hit is None else rows.written_since(hit[0], schema.names)
         if new is not None and not (new & hit[1]):
             seen = hit[1] | new
-            part = reduce(_typed(rows.read(schema.names, ids=new), schema))
+            part = reduce(_typed(rows.read(schema.names, ids=new), schema), rows)
             partial = pa.concat_tables([hit[2], part])
             # A task brings ligands of its own: a merge (a second over millions) only when it
             # brings a key already there; the chunks a write adds are joined now and then.
@@ -145,8 +148,8 @@ def _folded(project_db, what: tuple, schema: pa.Schema, keys: list[str], reduce,
                 partial = partial.combine_chunks()
         else:
             seen = rows.ids()
-            partial = merge(pa.concat_tables([reduce(schema.empty_table()), *(
-                reduce(_typed(batch, schema)) for batch in rows.scan(schema.names))]))
+            partial = merge(pa.concat_tables([reduce(schema.empty_table(), rows), *(
+                reduce(_typed(batch, schema), rows) for batch in rows.scan(schema.names))]))
         # A write while folding, or one a publication may still roll back, is folded next time.
         if store.db.publication is None and rows.version() == version:
             _FOLDS[slot] = (version, seen, partial)
@@ -167,12 +170,21 @@ def _with_counts(grouped: pa.Table, *names: str) -> pa.Table:
     return pa.table({**{k: grouped[k] for k in _KEYS}, **dict(zip(_COUNTS, (grouped[n] for n in names)))})
 
 
-def _count_poses(part: pa.Table) -> pa.Table:
-    """``part``'s poses per pair: how many, how many scored, and how many the engine rejected.
-    A pose with no score is not a failure (a program without an affinity score, rescored later);
-    the worker says so with an error, and stores the pair as that one row."""
-    part = pa.table({**{k: part[k] for k in _KEYS}, "score": part["score"],
-                     "failed": pc.cast(pc.not_equal(pc.fill_null(part["error"], ""), ""), pa.int64())})
+def _failed(part: pa.Table, rows) -> pa.Array:
+    """Which rows of ``part`` the engine rejected: it says so with an error, and stores the pair
+    as that one row with no score. Only a row with no score can be one, and a screening that
+    works has none, so the error column is read for those rows alone and never for all of them."""
+    unscored = pc.is_null(part["score"])
+    if not pc.any(unscored).as_py():
+        return pc.cast(unscored, pa.int64())
+    errors = rows.read(["error"], ids=IdSet.from_ids(part.filter(unscored)["id"]))
+    failed = errors.filter(pc.not_equal(pc.fill_null(errors["error"], ""), ""))["id"]
+    return pc.cast(pc.is_in(part["id"], value_set=failed.combine_chunks()), pa.int64())
+
+
+def _count_poses(part: pa.Table, rows) -> pa.Table:
+    """``part``'s poses per pair: how many, how many scored, and how many the engine rejected."""
+    part = pa.table({**{k: part[k] for k in _KEYS}, "score": part["score"], "failed": _failed(part, rows)})
     return _with_counts(part.group_by(_KEYS).aggregate(
         [([], "count_all"), ("score", "count"), ("failed", "sum")]), "count_all", "score_count", "failed_sum")
 
@@ -451,7 +463,7 @@ def offtarget_scores_table(project_db, receptor_id: str, pose_rank: str, protoco
         grouped = part.group_by(keys).aggregate([("score", "min")])
         return pa.table({**{k: grouped[k] for k in keys}, "score": grouped["score_min"]})
 
-    def at_pose(part: pa.Table) -> pa.Table:
+    def at_pose(part: pa.Table, _rows=None) -> pa.Table:
         return best(part.filter(pc.and_(pc.equal(part["receptor_molecule_id"], receptor),
                                         pc.equal(part["pose_rank"], rank))))
 
