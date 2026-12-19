@@ -2,7 +2,6 @@
 import time
 
 import pytest
-from PySide6.QtTest import QTest
 
 from amdockvs.models import MoleculeRecord
 from test_receptor_missing_3d import receptor_studio  # noqa: F401  (fixture)
@@ -22,7 +21,7 @@ def test_receptor_check_mark_follows_the_data_from_another_step(receptor_studio)
             scene.app.processEvents()
             if studio.step_receptors.is_done() == expected:
                 return
-            QTest.qWait(10)
+            time.sleep(.01)  # qWait keeps the GIL: the worker computing the marks would crawl
         pytest.fail(f"Receptors check mark stayed {studio.step_receptors.is_done()}")
 
     scene.window.selection.set("receptor", scene.ids[:1])  # boxed, not yet prepared

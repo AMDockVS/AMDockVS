@@ -255,11 +255,11 @@ def test_existing_project_opens_tabs_for_its_results(practice):
         DockingResultRecord(docking_run_id=1, receptor_molecule_id=1, ligand_molecule_id=2, score=-7.0),
     )
     window.views.sync_catalog_availability()
-    window._open_default_views()
-    assert window.central_widget.open_view(COMPLEXES_VIEW_ID) is not None
+    window._open_default_views()  # reads what the project holds off the GUI thread
+    wait_until(app, lambda: window.central_widget.open_view(COMPLEXES_VIEW_ID) is not None)
     second = AMDockVSMainWindow(runtime=runtime)
     second.show()
-    app.processEvents()
+    wait_until(app, lambda: second.central_widget.open_view(COMPLEXES_VIEW_ID) is not None)
     for view_id in (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, COMPLEXES_VIEW_ID):
         assert second.central_widget.open_view(view_id) is not None
     # A project with results opens on them.
