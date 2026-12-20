@@ -176,7 +176,8 @@ def test_state_writes_only_the_groups_a_patch_touches(tmp_path):
         strata_update_molecule(store, a, name="renamed")
         strata_update_molecule(store, b, extra_data={"k": 1})
         state = StrataMoleculeStore(store).state
-        assert {g: len(state.presence(g)) for g in state.groups} == {"core": 1, "descriptors": 1, "pains": 1, "extras": 1}
+        assert {g: len(state.presence(g)) for g in state.groups} == {"core": 1, "descriptors": 1, "pains": 1, "extras": 1,
+                                                                       "properties": 0}  # untouched, so empty
         rows = {r["id"]: r for r in StrataMoleculeStore(store).iter_molecules(include_excluded=True)}
         assert rows[a]["name"] == "renamed" and rows[a]["mw"] == 180.5 and "x" in rows[a]["pains_matches_json"]
         assert rows[b]["name"] == "m1" and rows[b]["mw"] is None and '"k"' in rows[b]["extra_data_json"]
