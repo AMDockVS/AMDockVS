@@ -101,3 +101,25 @@ def test_export_keeps_one_entry_per_inchikey_and_merges_onto_it(tmp_path, catalo
         assert sorted((a["activity_type"], a["value"]) for a in ActivityStore(library).list(molecule_id=ethanol)) == [
             ("pIC50", 5.0), ("pKi", 6.1)]  # the same measurement once, the new one added
         assert molecules.properties(ethanol) == {"vendor": "X"}  # what the entry lacked is filled in
+
+
+def test_a_referenced_ligand_travels_as_its_whole_container(tmp_path, catalog):
+    """By reference, a host that does not see this disk is sent the pinned library container
+    itself (an ms_flow File), as with a copy: nothing on that side reads the library folder."""
+    from ms_flow.engine import File
+
+    from amdockvs.core.payloads import read_placed
+    from amdockvs.docking.repository import with_input_references
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("set", "amdockvs.prepared", catalog=catalog)
+        export_ligands(origin, row.path, molecule_ids=[ids[1]], catalog=catalog)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        import_project_ligands(target, row.path, mode="reference")
+        (mid,) = [r.id for r in StrataMoleculeStore(target).iter_records()]
+
+        (pair,) = with_input_references(target, [{"id": mid}])
+        assert isinstance(pair["ligand"][0], File)
+        assert ".strata-references" in str(pair["ligand"][0])  # the pinned link, not a live library file
+        assert read_placed([pair], "ligand")[0]["ligand"] == b"prepared"
