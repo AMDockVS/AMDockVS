@@ -11,7 +11,7 @@ import ms_flow
 
 DOMAIN = re.compile(
     r"molecul|ligand|receptor|\bdock(s|ed|ing)?\b|pdbqt|smiles|\bsdf\b|rdkit|meeko|\bvina\b|\bgnina\b"
-    r"|autodock|uni-?dock|\bchem|amdock|protein|screening|binding.site|\bposes?\b|librar|qsar"
+    r"|autodock|uni-?dock|\bchem|amdock|protein|screening|binding.site|\bposes?\b|compound.librar|qsar"
     r"|enamine|\bzinc\b|\bmol\b|\blig\b|prepared[:_]",
     re.IGNORECASE,
 )
