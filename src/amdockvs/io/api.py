@@ -128,6 +128,15 @@ class LoaderAPI:
         return self.runtime.read(import_project_ligands, source, mode=mode, molecule_ids=molecule_ids,
                                  include_preparations=include_preparations, **options)
 
+    def export_ligands(self, library: PathLike, *, molecule_ids=None, **options) -> dict[str, int]:
+        """Copy ligands of the active project into a MolSuite library, one entry per InChIKey
+        (`amdockvs.project.libraries.export_ligands`). Returns the ligands by outcome
+        (`io.import_stats`: imported = new entries, duplicate = merged onto one there)."""
+        from amdockvs.project.libraries import export_tally
+
+        self.runtime._require_active_project()
+        return self.runtime.read(export_tally, str(library), molecule_ids=molecule_ids, **options)
+
     def submit_project_ligands(self, source: PathLike, *, depends_on=None, **options) -> str:
         """Queue a project source through the same job monitor as file imports."""
         from amdockvs.io.jobs import import_project_ligands_job

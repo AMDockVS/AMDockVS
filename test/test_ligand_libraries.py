@@ -123,3 +123,17 @@ def test_a_referenced_ligand_travels_as_its_whole_container(tmp_path, catalog):
         assert isinstance(pair["ligand"][0], File)
         assert ".strata-references" in str(pair["ligand"][0])  # the pinned link, not a live library file
         assert read_placed([pair], "ligand")[0]["ligand"] == b"prepared"
+
+
+def test_loader_exports_from_the_active_project(tmp_path, catalog):
+    from amdockvs.runtime import AMDockVSRuntime
+
+    with ExitStack() as stack:
+        runtime = AMDockVSRuntime()
+        runtime.create_project("exporting project", tmp_path / "local")
+        stack.callback(runtime.close_project)
+        mid, = StrataMoleculeStore(runtime.workspace.project_db).append([{"name": "x", "format": "smi", "record": b"CCO"}])
+        row = create_ligand_library("hits", "amdockvs.structures")
+        assert runtime.loader.export_ligands(row.path, molecule_ids=[mid]) == {"imported": 1}
+        assert runtime.loader.export_ligands(row.path, molecule_ids=[mid]) == {"duplicate": 1}
+        assert library_info(row.path)["revision"] == 2

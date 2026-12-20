@@ -303,6 +303,8 @@ class LigandImportDialog(QDialog):
         )
         tool_action(toolbar, "folder-plus.svg", "Add project", "Add the ligand catalog of another AMDockVS project",
                     self._on_import_project)
+        tool_action(toolbar, "folder-plus.svg", "Add library", "Add a MolSuite library of AMDockVS ligands",
+                    self._on_import_library)
         toolbar.addSeparator()
         self.remove_action = tool_action(toolbar, "shredder.svg", "Remove", "Remove the selected files", self.table.remove_selected)
         self.table.placeholder.clicked.connect(self._on_add)
@@ -360,6 +362,13 @@ class LigandImportDialog(QDialog):
         if paths:
             self.table.add_files(paths)
             self.project_form.select(str(Path(paths[-1]).resolve()))
+            self.tabs.setCurrentWidget(self.project_form)
+
+    def _on_import_library(self) -> None:
+        from amdockvs.ui.catalog.libraries import add_library_source
+
+        if path := add_library_source(self, self.table):
+            self.project_form.select(path)
             self.tabs.setCurrentWidget(self.project_form)
 
     def _project_row_selected(self, index, _previous) -> None:

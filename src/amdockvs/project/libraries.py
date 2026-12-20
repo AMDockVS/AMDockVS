@@ -53,6 +53,13 @@ def create_ligand_library(name: str, type_id: str, *, folder=None, description: 
                           tags=tags, layouts={"amdockvs": LAYOUT}, catalog=catalog)
 
 
+def export_tally(project, library: Path | str, **options) -> dict[str, int]:
+    """`export_ligands`, returning its tally: what crosses a process (`runtime.read`)."""
+    tally: dict[str, int] = {}
+    export_ligands(project, library, tally=tally, **options)
+    return tally
+
+
 def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_ranges=(), prefilter=None,
                    progress=None, tally=None, catalog=None) -> int:
     """Copy the selected ligands of ``project`` into ``library``, with the parts its type keeps.

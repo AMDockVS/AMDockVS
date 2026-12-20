@@ -59,7 +59,8 @@ def _ligand_table_config(*, runtime, window=None) -> TableConfig:
         ],
         page_size=SHARD_RECORDS,
         page_size_options=[20, 50, 100, SHARD_RECORDS],
-        context_menu_actions={"Create Ligand Set…": lambda objs: _create_ligand_set(runtime, objs)},
+        context_menu_actions={"Create Ligand Set…": lambda objs: _create_ligand_set(runtime, objs),
+                              "Export to library…": lambda objs: _export_to_library(get_window(), runtime, objs)},
         toolbar_left=[
             ToolbarAction(label="Import…",
                           on_click=lambda objs: import_ligands_from_file(get_window())),
@@ -92,6 +93,12 @@ class LigandWidget(StrataMoleculeWidget):
 
 def import_ligands_from_file(window) -> None:
     import_molecules(window, "ligand")
+
+
+def _export_to_library(window, runtime, objects) -> None:
+    from amdockvs.ui.catalog.libraries import export_to_library
+
+    export_to_library(window, runtime, objects)
 
 
 def _create_ligand_set(runtime, objects) -> None:
