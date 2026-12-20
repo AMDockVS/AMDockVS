@@ -63,3 +63,41 @@ def test_the_type_decides_what_is_exported(tmp_path, catalog):
     with pytest.raises(ValueError, match="type"):
         create_ligand_library("x", "amdockvs.unknown", catalog=catalog)
     assert set(LIBRARY_TYPES) >= {"amdockvs.structures", "amdockvs.prepared", "amdockvs.activities"}
+
+
+def test_export_keeps_one_entry_per_inchikey_and_merges_onto_it(tmp_path, catalog):
+    from amdockvs.io.import_stats import DUPLICATE
+    from amdockvs.project.strata_store import ActivityStore
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        ActivityStore(origin).insert([{"molecule_id": ids[1], "value": 5.0, "activity_type": "pIC50"}])
+        row = create_ligand_library("actives", "amdockvs.activities", catalog=catalog)
+        assert export_ligands(origin, row.path, catalog=catalog) == 3
+
+        other = _project(tmp_path / "other" / "project.db", stack)
+        again, *_ = StrataMoleculeStore(other).append([
+            {"name": "ethanol again", "format": "smi", "record": b"OCC", "properties_json": '{"vendor": "X"}'},
+            {"name": "ethane twin", "format": "smi", "record": b"CC"},
+            {"name": "propane", "format": "smi", "record": b"CCC"},
+            {"name": "propane again", "format": "smi", "record": b"C(C)C"},  # a duplicate inside one export
+        ])
+        ActivityStore(other).insert([{"molecule_id": again, "value": 5.0, "activity_type": "pIC50"},
+                                     {"molecule_id": again, "value": 6.1, "activity_type": "pKi"}])
+        tally = {}
+        assert export_ligands(other, row.path, catalog=catalog, tally=tally) == 1  # only propane is new
+        assert tally[DUPLICATE] == 3
+        assert export_ligands(other, row.path, catalog=catalog) == 0  # again: nothing changes
+
+        library = ProjectStore.open_readonly(ProjectStore.resolve_db_path(row.path))
+        stack.callback(library.dispose)
+        molecules = StrataMoleculeStore(library)
+        found = {r.name: r for r in molecules.iter_records()}
+        assert sorted(found) == ["ethane", "ethanol", "methanol", "propane"]
+        keys = [k for b in molecules._molecule_batches(columns=("inchikey",), derive_ro5=False)
+                for k in b["inchikey"].to_pylist()]
+        assert len(set(keys)) == 4 and all(keys)
+        ethanol = found["ethanol"].id
+        assert sorted((a["activity_type"], a["value"]) for a in ActivityStore(library).list(molecule_id=ethanol)) == [
+            ("pIC50", 5.0), ("pKi", 6.1)]  # the same measurement once, the new one added
+        assert molecules.properties(ethanol) == {"vendor": "X"}  # what the entry lacked is filled in

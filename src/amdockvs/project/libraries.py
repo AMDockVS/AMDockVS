@@ -13,6 +13,7 @@ from ms_flow.api import resolve_project_store
 from ms_flow.library import create_library, edit_library, library_info
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
+from amdockvs.io.payloads import validate_prefilter
 from amdockvs.project.interchange import import_project_ligands
 from amdockvs.project.storage import LAYOUT, open_strata_storage
 
@@ -54,11 +55,16 @@ def create_ligand_library(name: str, type_id: str, *, folder=None, description: 
 
 def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_ranges=(), prefilter=None,
                    progress=None, tally=None, catalog=None) -> int:
-    """Copy the selected ligands of ``project`` into ``library``, with the parts its type keeps."""
+    """Copy the selected ligands of ``project`` into ``library``, with the parts its type keeps.
+
+    One entry per InChIKey: a ligand the library has already is merged onto it (activities, missing
+    properties), not added again. Returns how many entries are new."""
+    # ponytail: every exported row is parsed for its key; read a stored InChIKey first if exports get slow
+    policy = validate_prefilter(prefilter or {}).model_copy(update={"inchikey": True})
     parts = _library_type(library_info(library)["type_id"]).parts
     source = resolve_project_store(project).db_path
     with edit_library(library, catalog=catalog) as store:
         open_strata_storage(store)
         return import_project_ligands(store, source, mode="copy", molecule_ids=molecule_ids,
-                                      molecule_ranges=molecule_ranges, prefilter=prefilter, progress=progress,
-                                      tally=tally, **parts)
+                                      molecule_ranges=molecule_ranges, prefilter=policy, progress=progress,
+                                      tally=tally, unique=True, **parts)

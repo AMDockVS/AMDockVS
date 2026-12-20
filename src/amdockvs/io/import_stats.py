@@ -20,6 +20,7 @@ INVALID_SEQUENCE = "invalid_sequence"       # letters outside the alphabet of th
 TOO_MANY_FRAGMENTS = "too_many_fragments"   # more split-off molecules than a record has ids for
 MULTI_MODEL_PDBQT = "multi_model_pdbqt"     # a whole file: several poses, i.e. a docking result
 NO_PREPARED_INPUT = "no_prepared_input"     # the requested PDBQT is absent at the origin
+DUPLICATE = "duplicate"                     # the target has its InChIKey: merged onto that entry
 
 
 def bump(tally: dict[str, int], reason: str, count: int = 1) -> None:
@@ -75,6 +76,7 @@ def summarize(tally: dict[str, Any]) -> str:
         TOO_MANY_FRAGMENTS: "too many fragments",
         MULTI_MODEL_PDBQT: "invalid file(s): multi-model PDBQT, possibly docking results",
         NO_PREPARED_INPUT: "without a prepared PDBQT",
+        DUPLICATE: "already present (merged)",
     }
     # Merge the two filter buckets under one label for the summary.
     merged: dict[str, int] = {}
@@ -96,6 +98,7 @@ __all__ = [
     "TOO_MANY_FRAGMENTS",
     "MULTI_MODEL_PDBQT",
     "NO_PREPARED_INPUT",
+    "DUPLICATE",
     "bump",
     "write_import_stats",
     "drain_import_stats",

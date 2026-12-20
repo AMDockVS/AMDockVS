@@ -208,16 +208,18 @@ MOLECULE_STATE_SCHEMA = pa.schema([
     pa.field("pains_matches_json", pa.string()),
     pa.field("pains_any", pa.bool_()),
     pa.field("extra_data_json", pa.string()),
+    pa.field("properties_json", pa.string()),  # set only when merged onto after import (libraries)
 ])
 
 # The state is one table of column groups: a write touches only the groups it changes.
 _DESCRIPTOR_NAMES = frozenset(name for name, _ in DESCRIPTOR_COLUMNS)
 STATE_GROUPS = {
     "core": [f for f in MOLECULE_STATE_SCHEMA if f.name != "id" and f.name not in _DESCRIPTOR_NAMES
-             and f.name not in ("pains_matches_json", "pains_any", "extra_data_json")],
+             and f.name not in ("pains_matches_json", "pains_any", "extra_data_json", "properties_json")],
     "descriptors": [f for f in MOLECULE_STATE_SCHEMA if f.name in _DESCRIPTOR_NAMES],
     "pains": [MOLECULE_STATE_SCHEMA.field("pains_matches_json"), MOLECULE_STATE_SCHEMA.field("pains_any")],
     "extras": [MOLECULE_STATE_SCHEMA.field("extra_data_json")],
+    "properties": [MOLECULE_STATE_SCHEMA.field("properties_json")],
 }
 STATE_GROUP_OF = {f.name: group for group, fields in STATE_GROUPS.items() for f in fields}
 HAS = "__has_"  # a state column of a group replaces the base only where the group holds the id
@@ -943,6 +945,7 @@ class StrataMoleculeStore:
                 "pains_matches_json": merged.get("pains_matches_json"),
                 "pains_any": _pains_any(merged.get("pains_matches_json")),
                 "extra_data_json": _json_dump(merged.get("extra_data_json"), "{}"),
+                "properties_json": merged.get("properties_json"),
             }
             for col_name_d, col_type in DESCRIPTOR_COLUMNS:
                 val = merged.get(col_name_d)

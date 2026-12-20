@@ -16,7 +16,7 @@ from ms_flow.strata import ContainerReferences, IdSet, Table, advance_id_sequenc
 
 from amdockvs.chemistry.structures import mol_from_bytes, sdf_payload
 from amdockvs.core.payloads import inline_structure
-from amdockvs.io.import_stats import IMPORTED, NO_PREPARED_INPUT, bump
+from amdockvs.io.import_stats import DUPLICATE, IMPORTED, NO_PREPARED_INPUT, bump
 from amdockvs.io.payloads import validate_prefilter
 from amdockvs.io.rows import htp_mol_filter, identity_fields
 from amdockvs.io.shards import _largest_fragment, _preparation, _record_info, mol_from_record
@@ -67,8 +67,11 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                            include_descriptors: bool = True, include_properties: bool = True,
                            include_activities: bool = False, prefilter=None, shard_rows: int | None = None,
                            progress=None, operation: str | None = None, tally: dict[str, int] | None = None,
-                           staged=None) -> int:
-    """Import selected ligand rows and transfer only the requested layers."""
+                           staged=None, unique: bool = False) -> int:
+    """Import selected ligand rows and transfer only the requested layers.
+
+    ``unique``: one entry per InChIKey (the prefilter must compute it). A ligand the target has
+    already is not added again; its activities and missing properties are merged onto that entry."""
     if mode not in ("copy", "reference"):
         raise ValueError("Choose copy or reference.")
     target = resolve_project_store(destination)
@@ -97,7 +100,8 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                 n = _import(target, source, retained if mode == "reference" else None, selected, ranges,
                             original=include_original, current=include_current, preparations=include_preparations,
                             descriptors=include_descriptors, properties=include_properties, activities=include_activities,
-                            policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged)
+                            policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
+                            unique=unique)
                 if source.change_stamp() != start:
                     raise ValueError("The source project changed during import. Retry once its jobs finish.")
                 retained.register()
@@ -120,7 +124,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
 
 
 def _import(target, source, retained, selected, ranges, *, original, current, preparations,
-            descriptors, properties, activities, policy, shard_rows, progress, tally, staged):
+            descriptors, properties, activities, policy, shard_rows, progress, tally, staged, unique=False):
     if selected is not None and not selected and not ranges:
         return 0
     source_store, target_store = StrataMoleculeStore(source), StrataMoleculeStore(target)
@@ -134,7 +138,7 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
     source_last = id_high_water(source)
     structure_slots = tuple(slot for slot, wanted in (("stored", original), ("current", current)) if wanted)
     linked_groups = (*structure_slots, *(f"{family}_pdbqt" for family in LIGAND_FAMILIES if preparations))
-    if (staged is None and policy is None and retained is None and selected is None and not ranges
+    if (not unique and staged is None and policy is None and retained is None and selected is None and not ranges
             and not activities and source_last > target_last
             and _disjoint_file_ids(collections, target_last, source_last)
             and not any(input_links(source, name).presence(name) for name in linked_groups)):
@@ -150,6 +154,8 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
     columns = _candidate_columns(descriptors, properties or activities or policy is not None)
     count = scanned = 0
     missing = set(selected or ())
+    known = _known_keys(target_store) if unique else {}
+    duplicates = []  # (source id, key, properties_json)
     for kind, files in collections.items():
         if not files:
             continue
@@ -171,23 +177,85 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
                 missing.difference_update(found)
                 if prepared_only is not None:
                     candidates = _prepared_candidates(candidates, prepared_only, tally)
+                if unique:
+                    candidates = _first_of_each(candidates, known, duplicates)
                 pending.extend(candidates)
                 full = len(pending) // size * size
                 for offset in range(0, full, 16 * size):
-                    count += _store(target_store, source, kind, pending[offset:min(full, offset + 16 * size)], writer, retained,
-                                    original, current, preparations, descriptors, properties, activities, applicable,
-                                    target_last, source_last)
+                    chunk = pending[offset:min(full, offset + 16 * size)]
+                    count += _remember(chunk, _store(target_store, source, kind, chunk, writer, retained,
+                                                     original, current, preparations, descriptors, properties,
+                                                     activities, applicable, target_last, source_last), known)
                 if full:
                     del pending[:full]
                 if progress and total:
                     progress(min(98, 98 * scanned / total))
             if pending:
-                count += _store(target_store, source, kind, pending, writer, retained,
-                                original, current, preparations, descriptors, properties, activities, applicable,
-                                target_last, source_last)
+                count += _remember(pending, _store(target_store, source, kind, pending, writer, retained,
+                                                   original, current, preparations, descriptors, properties,
+                                                   activities, applicable, target_last, source_last), known)
     if missing:
         raise ValueError(f"{len(missing)} selected ligand(s) could not be found in the source.")
+    if duplicates:
+        bump(tally, DUPLICATE, len(duplicates))
+        _merge_duplicates(source, target_store, duplicates, known, properties=properties, activities=activities)
     return count
+
+
+def _known_keys(store):
+    """InChIKey -> molecule id of what the target holds already."""
+    return {key: mid for batch in store._molecule_batches(include_excluded=True, columns=("id", "inchikey"),
+                                                          derive_ro5=False)
+            for mid, key in zip(batch["id"].to_pylist(), batch["inchikey"].to_pylist()) if key}
+
+
+def _first_of_each(candidates, known, duplicates):
+    """The candidates whose InChIKey is new; the others go to ``duplicates``. A ligand with no key
+    (its kind has no identity) is kept as it is."""
+    for candidate in candidates:
+        key = candidate.row.get("inchikey") or ""
+        if key and key in known:
+            duplicates.append((candidate.row["id"], key, candidate.row.get("properties_json")))
+            continue
+        if key:
+            known[key] = None  # stored with this batch; `_remember` fills in its id
+        yield candidate
+
+
+def _remember(candidates, local_ids, known):
+    for candidate, mid in zip(candidates, local_ids):
+        if candidate.row.get("inchikey"):
+            known[candidate.row["inchikey"]] = mid
+    return len(local_ids)
+
+
+def _merge_duplicates(source, store, duplicates, known, *, properties, activities):
+    """What a duplicate brings onto the entry that has its InChIKey: activities the entry lacks
+    (the same type, value, unit and kind once) and property keys the entry has not."""
+    onto = {mid: known[key] for mid, key, _props in duplicates}
+    if activities:
+        activity_store = ActivityStore(store.db)
+        same = lambda a: (a["molecule_id"], a["activity_type"], a["value"], a["unit"], a["kind"])  # noqa: E731
+        have = {same(a) for a in activity_store.list(molecule_ids=sorted(set(onto.values())))}
+        new = []
+        for row in ActivityStore(source).list(molecule_ids=list(onto)):
+            row = {**row, "id": None, "molecule_id": onto[row["molecule_id"]]}
+            if same(row) not in have:
+                have.add(same(row))
+                new.append(row)
+        if new:
+            activity_store.insert(new)
+    if properties:
+        current = {mid: json.loads(value or "{}") for batch in store._molecule_batches(
+                       include_excluded=True, ids=set(onto.values()), columns=("id", "properties_json"),
+                       derive_ro5=False)
+                   for mid, value in zip(batch["id"].to_pylist(), batch["properties_json"].to_pylist())}
+        merged = {mid: dict(props) for mid, props in current.items()}
+        for _mid, key, props in duplicates:
+            for name, value in json.loads(props or "{}").items():
+                merged[known[key]].setdefault(name, value)
+        store.update([{"id": mid, "properties_json": json.dumps(props)}
+                      for mid, props in merged.items() if props != current[mid]])
 
 
 def _candidate_columns(descriptors, properties):
@@ -510,7 +578,7 @@ def _store(store, source, kind, candidates, writer, retained, original, current,
     if derived_activities:
         ActivityStore(store.db).insert([{**row, "id": None, "molecule_id": local_ids[index]}
                                         for index, row in derived_activities])
-    return len(records)
+    return local_ids
 
 
 def _activity_rows(source, indices, records, copy, policy):
