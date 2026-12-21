@@ -13,7 +13,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog
 
-from ms_flow.library import library_home
+from ms_flow.library import library_home, library_info
 
 from amdockvs.project.libraries import LIBRARY_TYPES, create_ligand_library
 from amdockvs.ui.catalog import libraries as ui
@@ -44,6 +44,19 @@ def test_the_dialog_creates_a_library_of_a_type_and_picks_it(monkeypatch):
     monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: (LIBRARY_TYPES["amdockvs.prepared"].title, True))
     dialog.new_library()
     assert dialog.chosen() == str(library_home() / "hits") and dialog.ok.isEnabled()
+
+
+def test_model_libraries_are_listed_and_created_apart_from_ligand_ones(monkeypatch):
+    create_ligand_library("acts", "amdockvs.activities")
+    create_ligand_library("models", "amdockvs.qsar_models")
+    assert ui.ExportDialog(None, selected=0).libraries.items.rowCount() == 1
+    dialog = ui.LibraryDialog(None, title="Models", create=True, types=["amdockvs.qsar_models"])
+    assert dialog.libraries.items.rowCount() == 1
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("more", True))
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: pytest.fail("one type: nothing to ask"))
+    dialog.new_library()
+    assert dialog.chosen() == str(library_home() / "more")
+    assert library_info(dialog.chosen())["type_id"] == "amdockvs.qsar_models"
 
 
 def _pick(dialog, path):

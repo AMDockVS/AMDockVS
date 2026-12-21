@@ -518,6 +518,11 @@ class QSARModelsWidget(QWidget):
                           tooltip="Add a model exported from AMDockVS (a .zip bundle)."),
             ToolbarAction(label="Export model…", on_click=lambda _objs: self._export_model(),
                           tooltip="Save the selected model as a .zip bundle another project can import."),
+            ToolbarAction(label="Import from library…", on_click=lambda _objs: self._import_from_library(),
+                          tooltip="Add the models of a QSAR model library (the ones this project lacks)."),
+            ToolbarAction(label="Export to library…", on_click=lambda _objs: self._export_to_library(),
+                          tooltip="Copy the selected models, with the ligands they were trained on, "
+                                  "into a QSAR model library."),
         ])
         self.models_table.setMaximumHeight(240)
         self.models_table.selection_changed.connect(self._on_selection)
@@ -611,6 +616,46 @@ class QSARModelsWidget(QWidget):
 
         run_async(lambda: self.runtime.qsar.import_model(path=path), _done,
                   on_error=lambda exc: QMessageBox.warning(self, "Import QSAR model", str(exc)))
+
+    def _export_to_library(self) -> None:
+        from amdockvs.project.libraries import export_models
+        from amdockvs.ui.catalog.libraries import pick_model_library
+
+        models = self._selected_models()
+        if not models:
+            QMessageBox.information(self, "QSAR", "Select the models to export.")
+            return
+        if not (library := pick_model_library(self, title="Export QSAR models to a library", create=True)):
+            return
+        db, ids = self.runtime.workspace.project_db, [int(m.id) for m in models]
+        run_async(lambda: export_models(db, library, model_ids=ids),
+                  lambda n: self.status.setText(f"{n} model(s) added to the library"
+                                                + (f", {len(ids) - n} it had already." if n < len(ids) else ".")),
+                  on_error=lambda exc: QMessageBox.warning(self, "Export QSAR models", str(exc)))
+
+    def _import_from_library(self) -> None:
+        from amdockvs.project.libraries import import_models
+        from amdockvs.ui.catalog.libraries import pick_model_library
+
+        if not (library := pick_model_library(self, title="Import QSAR models from a library", create=False)):
+            return
+        # warn, do not block: joblib runs code while loading
+        ask = QMessageBox(QMessageBox.Question, "Import QSAR models",
+                          "A library model is a pickled model: loading it can run code. Import only from "
+                          "libraries you trust.\n\nImport its models?", QMessageBox.Yes | QMessageBox.No, self)
+        ligands = QCheckBox("Add the ligands they were trained on (merged by InChIKey onto the ones here)", ask)
+        ligands.setChecked(True)
+        ask.setCheckBox(ligands)
+        if ask.exec() != QMessageBox.Yes:
+            return
+        db, with_ligands = self.runtime.workspace.project_db, ligands.isChecked()
+
+        def _done(n):
+            self.status.setText(f"{n} model(s) imported." if n else "This project has every model of that library.")
+            self.refresh()
+
+        run_async(lambda: import_models(db, library, with_ligands=with_ligands), _done,
+                  on_error=lambda exc: QMessageBox.warning(self, "Import QSAR models", str(exc)))
 
     # --- the table ------------------------------------------------------------
     def refresh(self) -> None:

@@ -230,7 +230,7 @@ def test_qsar_from_activities_to_a_filtered_library(tmp_path, monkeypatch):
         _wait(app, lambda: analysis.currentWidget() is analysis.models)
         _wait(app, window.qsar_chart_dock.isVisible)
         toolbar = {a.text() for a in analysis.models.models_table._keyed_actions["qsar_bundles"]}
-        assert toolbar == {"Import model…", "Export model…"}
+        assert toolbar == {"Import model…", "Export model…", "Import from library…", "Export to library…"}
         # the chart belongs to Model analysis: Result analysis keeps PyMOL
         analysis.setCurrentWidget(view)
         _wait(app, lambda: not window.qsar_chart_dock.isVisible())

@@ -40,7 +40,11 @@ LIBRARY_TYPES = {
     "amdockvs.activities": LibraryType(
         "Ligands with activities", "Ligand structures with their measured activities, for QSAR.",
         {**_STRUCTURES, "include_preparations": False, "include_activities": True}),
+    "amdockvs.qsar_models": LibraryType(
+        "QSAR models", "Fitted QSAR models with the ligands and activities they were trained on.",
+        {**_STRUCTURES, "include_preparations": False, "include_activities": True}),
 }
+QSAR_MODELS = "amdockvs.qsar_models"
 
 
 def _library_type(type_id: str) -> LibraryType:
@@ -78,7 +82,7 @@ def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_
         raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
     if marks not in MARKS:
         raise ValueError(f"marks is one of {', '.join(MARKS)}, not {marks!r}.")
-    source = ProjectStore.resolve_db_path(project) if isinstance(project, (str, Path)) else resolve_project_store(project).db_path
+    source = _db_path(project)
     if marks == "active":
         molecule_ids = _active(source, molecule_ids, molecule_ranges, prepared=chosen["include_preparations"])
         molecule_ranges = ()
@@ -114,3 +118,65 @@ def _active(source, molecule_ids, molecule_ranges, *, prepared: bool) -> list[in
         return wanted.ids().tolist()
     finally:
         store.dispose()
+
+
+def _db_path(project) -> Path:
+    return ProjectStore.resolve_db_path(project) if isinstance(project, (str, Path)) else resolve_project_store(project).db_path
+
+
+def export_models(project, library: Path | str, *, model_ids, catalog=None) -> int:
+    """Copy QSAR models of ``project`` into a QSAR model library, each with the ligands it was
+    trained and tested on (their activities too; one entry per InChIKey). A model the library has
+    already (same identity) is not copied again. Returns how many models are new."""
+    if library_info(library)["type_id"] != QSAR_MODELS:
+        raise ValueError("QSAR models go to a QSAR model library.")
+    with edit_library(library, catalog=catalog) as store:
+        open_strata_storage(store)
+        return _copy_models(_db_path(project), store, model_ids)
+
+
+def import_models(project, library: Path | str, *, model_ids=None, with_ligands: bool = True) -> int:
+    """Copy QSAR models (all when None) from a QSAR model library into ``project``. With
+    ``with_ligands`` their training ligands come too, merged by InChIKey onto the ligands the
+    project has; without them a model still predicts, its diagnostics show no points.
+    The fitted model is a pickle: import only from libraries you trust. Returns how many models are new."""
+    if library_info(library)["type_id"] != QSAR_MODELS:
+        raise ValueError(f"{library} is not a QSAR model library.")
+    return _copy_models(_db_path(library), resolve_project_store(project), model_ids, ligands=with_ligands)
+
+
+def _copy_models(source_path: Path, target, model_ids, *, ligands: bool = True) -> int:
+    from amdockvs.models import QSARModelRecord
+    from amdockvs.project.strata_store import QSARModelMemberStore
+    from amdockvs.qsar.artifacts import model_entrypoint, register_model
+
+    def identity(record):
+        return (record.metrics or {}).get("identity")
+
+    source = ProjectStore.open_readonly(source_path)
+    try:
+        wanted = None if model_ids is None else {int(m) for m in model_ids}
+        records = [r for r in source.select(QSARModelRecord, order=("id",)) if wanted is None or r.id in wanted]
+        if wanted is not None and len(records) != len(wanted):
+            raise ValueError(f"{len(wanted) - len(records)} QSAR model(s) not found in the source.")
+        have = {identity(r) for r in target.select(QSARModelRecord)} - {None}
+        records = [r for r in records if identity(r) is None or identity(r) not in have]
+        members = {r.id: QSARModelMemberStore(source).list_records(model_id=int(r.id)) for r in records}
+        ids = sorted({int(m.molecule_id) for rows in members.values() for m in rows}) if ligands else []
+        id_map: dict[int, int] = {}
+        if ids:
+            policy = validate_prefilter({}).model_copy(update={"inchikey": True})
+            import_project_ligands(target, source_path, mode="copy", molecule_ids=ids, prefilter=policy, unique=True,
+                                   include_marks=False, id_map=id_map, **LIBRARY_TYPES[QSAR_MODELS].parts)
+        with target.publish():
+            for record in records:
+                row = record.model_dump(exclude={"id", "model_path", "created_at", "output_collection_id"})
+                saved = register_model(target, QSARModelRecord(**row), model_entrypoint(source, record).read_bytes())
+                rows = [{**m.model_dump(exclude={"model_id", "molecule_id"}), "model_id": int(saved.id),
+                         "molecule_id": id_map[int(m.molecule_id)]}
+                        for m in members[record.id] if int(m.molecule_id) in id_map]
+                if rows:
+                    QSARModelMemberStore(target).upsert(rows)
+        return len(records)
+    finally:
+        source.dispose()

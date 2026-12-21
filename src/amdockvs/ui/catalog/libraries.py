@@ -14,19 +14,21 @@ from PySide6.QtWidgets import (
 )
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
-from amdockvs.project.libraries import LIBRARY_TYPES, create_ligand_library
+from amdockvs.project.libraries import LIBRARY_TYPES, QSAR_MODELS, create_ligand_library
 
 
 class LibraryDialog(QDialog):
-    """AMDockVS's libraries to pick one from; with ``create``, a New library button too."""
+    """AMDockVS's libraries to pick one from (of ``types`` only, when given); with ``create``, a
+    New library button too."""
 
-    def __init__(self, parent, *, title: str, create: bool = False):
+    def __init__(self, parent, *, title: str, create: bool = False, types=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(760, 420)
         layout = QVBoxLayout(self)
         # ponytail: listed on the GUI thread (catalog rows + a folder size each); pass run=run_async if it lags
-        self.libraries = LibrariesWidget(app_id=AMDOCKVS_APP_ID, type_ids={k: t.title for k, t in LIBRARY_TYPES.items()},
+        self.types = {k: t for k, t in LIBRARY_TYPES.items() if types is None or k in types}
+        self.libraries = LibrariesWidget(app_id=AMDOCKVS_APP_ID, type_ids={k: t.title for k, t in self.types.items()},
                                          manage=False, parent=self)
         layout.addWidget(self.libraries, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
@@ -53,10 +55,12 @@ class LibraryDialog(QDialog):
         name, ok = QInputDialog.getText(self, "New library", "Name:")
         if not ok or not name.strip():
             return
-        titles = {kind.title: type_id for type_id, kind in LIBRARY_TYPES.items()}
-        title, ok = QInputDialog.getItem(self, "New library", "What it keeps:", list(titles), 0, False)
-        if not ok:
-            return
+        titles = {kind.title: type_id for type_id, kind in self.types.items()}
+        title = next(iter(titles))
+        if len(titles) > 1:
+            title, ok = QInputDialog.getItem(self, "New library", "What it keeps:", list(titles), 0, False)
+            if not ok:
+                return
         try:
             row = create_ligand_library(name.strip(), titles[title])
         except (OSError, ValueError) as exc:
@@ -103,7 +107,8 @@ class ExportDialog(LibraryDialog):
     """Which ligands, into which library, with what: the library's type presets what to include."""
 
     def __init__(self, parent, *, selected: int):
-        super().__init__(parent, title="Export ligands to a library", create=True)
+        super().__init__(parent, title="Export ligands to a library", create=True,
+                         types=[k for k in LIBRARY_TYPES if k != QSAR_MODELS])
         self.ok.setText("Export")
         layout = self.layout()
         scope = QGroupBox("Ligands", self)
@@ -198,4 +203,10 @@ def add_library_source(parent, table) -> str | None:
     return path
 
 
-__all__ = ["ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_to_library"]
+def pick_model_library(parent, *, title: str, create: bool) -> str | None:
+    """A QSAR model library, picked (or created, with ``create``)."""
+    dialog = LibraryDialog(parent, title=title, create=create, types=[QSAR_MODELS])
+    return dialog.chosen() if dialog.exec() == QDialog.Accepted else None
+
+
+__all__ = ["ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_to_library", "pick_model_library"]

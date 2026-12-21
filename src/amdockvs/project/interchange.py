@@ -69,8 +69,11 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                            include_activities: bool = False, include_fingerprints: bool = False,
                            include_sets: bool = False, include_marks: bool = True, prefilter=None, shard_rows: int | None = None,
                            progress=None, operation: str | None = None, tally: dict[str, int] | None = None,
-                           staged=None, unique: bool = False) -> int:
+                           staged=None, unique: bool = False, id_map: dict[int, int] | None = None) -> int:
     """Import selected ligand rows and transfer only the requested layers.
+
+    ``id_map``, with ``unique``: filled with source id -> local id of every ligand imported or
+    merged onto an entry the target had already.
 
     ``include_sets``: each set of the source comes with the members imported, into the target set
     of the same name when there is one. ``include_marks``: an excluded ligand stays excluded, for
@@ -107,7 +110,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                             original=include_original, current=include_current, preparations=include_preparations,
                             descriptors=include_descriptors, properties=include_properties, activities=include_activities,
                             fingerprints=include_fingerprints, sets=include_sets, marks=include_marks, policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
-                            unique=unique)
+                            unique=unique, id_map=id_map)
                 if source.change_stamp() != start:
                     raise ValueError("The source project changed during import. Retry once its jobs finish.")
                 retained.register()
@@ -130,7 +133,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
 
 
 def _import(target, source, retained, selected, ranges, *, original, current, preparations,
-            descriptors, properties, activities, policy, fingerprints=False, sets=False, marks=True, shard_rows, progress, tally, staged, unique=False):
+            descriptors, properties, activities, policy, fingerprints=False, sets=False, marks=True, shard_rows, progress, tally, staged, unique=False, id_map=None):
     if selected is not None and not selected and not ranges:
         return 0
     source_store, target_store = StrataMoleculeStore(source), StrataMoleculeStore(target)
@@ -162,8 +165,9 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
     missing = set(selected or ())
     known = _known_keys(target_store) if unique else {}
     duplicates = []  # (source id, key, properties_json)
-    # ponytail: a Python dict of every imported id, only when sets travel; an IdSet pair if it grows big
-    id_map = {} if sets else None
+    # ponytail: a Python dict of every imported id, only when sets travel or asked; an IdSet pair if it grows big
+    if id_map is None and sets:
+        id_map = {}
     for kind, files in collections.items():
         if not files:
             continue
@@ -209,8 +213,9 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
     if duplicates:
         bump(tally, DUPLICATE, len(duplicates))
         _merge_duplicates(source, target_store, duplicates, known, properties=properties, activities=activities)
-    if sets:
+    if id_map is not None:
         id_map.update((mid, known[key]) for mid, key, _props in duplicates)
+    if sets:
         _import_sets(source, target_store.db,
                      lambda ids: np.array([id_map[i] for i in ids.tolist() if i in id_map], dtype=np.int64))
     return count
