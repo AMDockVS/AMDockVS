@@ -94,11 +94,29 @@ def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_
     if marks == "active":
         molecule_ids = _active(source, molecule_ids, molecule_ranges, prepared=chosen["include_preparations"])
         molecule_ranges = ()
-    with edit_library(library, catalog=catalog) as store:
+    note = _note("export ligands", source)
+    with edit_library(library, catalog=catalog, note=note) as store:
         open_strata_storage(store)
-        return import_project_ligands(store, source, mode="copy", molecule_ids=molecule_ids,
-                                      molecule_ranges=molecule_ranges, prefilter=policy, progress=progress,
-                                      tally=tally, unique=True, include_marks=marks == "keep", **chosen)
+        note["n"] = import_project_ligands(store, source, mode="copy", molecule_ids=molecule_ids,
+                                           molecule_ranges=molecule_ranges, prefilter=policy, progress=progress,
+                                           tally=tally, unique=True, include_marks=marks == "keep", **chosen)
+    return note["n"]
+
+
+def _note(action: str, source: Path | None = None) -> dict:
+    """What a library's log keeps of an edit (`ms_flow.library.library_log`): the action, the
+    project it came from and the versions that made it; ``n`` is set once known."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    note = {"action": action, "n": 0}
+    if source is not None:
+        note["from"] = str(Path(source).parent)
+    for package in ("amdockvs", "ms_adtools"):
+        try:
+            note[package] = version(package)
+        except PackageNotFoundError:
+            note[package] = None
+    return note
 
 
 def _active(source, molecule_ids, molecule_ranges, *, prepared: bool) -> list[int]:
@@ -138,9 +156,11 @@ def export_models(project, library: Path | str, *, model_ids, catalog=None) -> i
     already (same identity) is not copied again. Returns how many models are new."""
     if library_info(library)["type_id"] != QSAR_MODELS:
         raise ValueError("QSAR models go to a QSAR model library.")
-    with edit_library(library, catalog=catalog) as store:
+    note = _note("export QSAR models", _db_path(project))
+    with edit_library(library, catalog=catalog, note=note) as store:
         open_strata_storage(store)
-        return _copy_models(_db_path(project), store, model_ids)
+        note["n"] = _copy_models(_db_path(project), store, model_ids)
+    return note["n"]
 
 
 def library_entries(library: Path | str) -> list[tuple[int, str]]:
@@ -183,10 +203,14 @@ class LibraryContents:
         finally:
             store.dispose()
 
-    def _edit(self, function):
-        with edit_library(self.path, catalog=self.catalog) as store:
+    def _edit(self, action: str, function, n: int | None = None):
+        """``function(store)`` as one edit; the log notes ``n`` entries (its result when None)."""
+        note = _note(action)
+        with edit_library(self.path, catalog=self.catalog, note=note) as store:
             open_strata_storage(store)
-            return function(store)
+            result = function(store)
+            note["n"] = int(result) if n is None else n
+        return result
 
     def entries(self, *, text: str, group, offset: int, limit: int):
         """``(total, [(id, name), ...])``: the page from ``offset``, names holding ``text``
@@ -228,7 +252,7 @@ class LibraryContents:
                 delete_molecules(store, orphans)
             return n
 
-        return self._edit(delete)
+        return self._edit("delete", delete)
 
     def groups(self):
         """``[(id, name, n_members), ...]`` of the library's sets; None for receptors."""
@@ -238,22 +262,22 @@ class LibraryContents:
             return None
         return self._read(lambda store: [(s["id"], s["name"], s["n_members"]) for s in MoleculeSetStore(store).list_sets()])
 
-    def _sets(self, function):
+    def _sets(self, action: str, function, ids=()):
         from amdockvs.project.strata_store import MoleculeSetStore
 
-        return self._edit(lambda store: function(MoleculeSetStore(store)))
+        return self._edit(action, lambda store: function(MoleculeSetStore(store)), n=len(ids))
 
     def create_group(self, name: str, ids) -> int:
-        return self._sets(lambda sets: sets.create(name, ids))
+        return self._sets("new set", lambda sets: sets.create(name, ids), ids)
 
     def delete_group(self, group) -> None:
-        self._sets(lambda sets: sets.delete(int(group)))
+        self._sets("delete set", lambda sets: sets.delete(int(group)))
 
-    def add(self, group, ids) -> int:
-        return self._sets(lambda sets: sets.add(int(group), ids))
+    def add(self, group, ids) -> None:
+        self._sets("add to set", lambda sets: sets.add(int(group), ids), ids)
 
-    def remove(self, group, ids) -> int:
-        return self._sets(lambda sets: sets.remove(int(group), ids))
+    def remove(self, group, ids) -> None:
+        self._sets("remove from set", lambda sets: sets.remove(int(group), ids), ids)
 
 
 def library_sets(library: Path | str) -> list[dict]:
@@ -343,7 +367,9 @@ def export_receptors(project, library: Path | str, *, molecule_ids=None, parts=N
     chosen = {**LIBRARY_TYPES[RECEPTORS].parts, **(parts or {})}
     if unknown := set(chosen) - set(LIBRARY_TYPES[RECEPTORS].parts):
         raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
-    with edit_library(library, catalog=catalog) as store:
+    note = _note("export receptors", _db_path(project))
+    with edit_library(library, catalog=catalog, note=note) as store:
         open_strata_storage(store)
-        return import_project_receptors(store, _db_path(project), molecule_ids=molecule_ids, progress=progress,
-                                        tally=tally, **chosen)
+        note["n"] = import_project_receptors(store, _db_path(project), molecule_ids=molecule_ids, progress=progress,
+                                             tally=tally, **chosen)
+    return note["n"]

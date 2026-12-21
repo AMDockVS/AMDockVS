@@ -295,3 +295,10 @@ def test_the_editor_pages_searches_deletes_and_keeps_sets_of_a_library(tmp_path,
         contents.delete_group(group)
         assert contents.groups() == []
         assert library_info(row.path)["revision"] == 6  # the export, then one per edit
+        from ms_flow.library import library_log
+
+        log = library_log(row.path)
+        assert [(line["action"], line["n"]) for line in log] == [
+            ("export ligands", 3), ("new set", 1), ("add to set", 1), ("remove from set", 1), ("delete", 1),
+            ("delete set", 0)]
+        assert log[0]["from"] == str(tmp_path / "origin") and log[0]["amdockvs"] and log[0]["ms_adtools"]
