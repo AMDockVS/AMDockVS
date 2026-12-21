@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
 from ms_flow.api import ProjectStore
@@ -323,3 +324,31 @@ def test_a_library_prepared_with_another_ms_adtools_warns_and_one_without_prepar
     warning = protocol_warning(prepared.path)
     assert made in warning and "9.9" in warning
     assert protocol_warning(plain.path) is None  # nothing prepared: no protocol to differ
+
+
+@pytest.mark.parametrize("mode", ["copy", "reference"])
+def test_a_library_on_a_read_only_mount_still_lists_and_imports(tmp_path, catalog, mode):
+    """An HPC share mounted read-only: nothing may be written next to the library, not even SQLite's
+    -wal/-shm files or the reference hard links."""
+    import os
+    import stat
+
+    from amdockvs.project.libraries import LibraryContents, protocol_warning
+
+    if os.geteuid() == 0:
+        pytest.skip("root writes through read-only permissions")
+    with ExitStack() as stack:
+        origin, _ids = _origin(tmp_path, stack)
+        row = create_ligand_library("shared", "amdockvs.prepared", catalog=catalog)
+        export_ligands(origin, row.path, catalog=catalog)
+        folder = Path(row.path)
+        paths = [folder, *folder.rglob("*")]
+        for path in paths:
+            path.chmod(path.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        stack.callback(lambda: [p.chmod(p.stat().st_mode | stat.S_IWUSR) for p in paths])
+
+        assert LibraryContents(row.path, catalog=catalog).entries(text="", group=None, offset=0, limit=10)[0] == 1  # prepared only
+        assert protocol_warning(row.path) is None
+        target = _project(tmp_path / "target" / "project.db", stack)
+        assert import_project_ligands(target, row.path, mode=mode) == 1
+        assert [r.name for r in StrataMoleculeStore(target).iter_records()] == ["ethanol"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from hashlib import sha256
 from dataclasses import dataclass
@@ -97,6 +98,8 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
         raise FileNotFoundError(f"No project catalog found at {source_db}.")
     if source_db.samefile(target.db_path):
         raise ValueError("Choose a different source project.")
+    if mode == "reference" and not os.access(source_db.parent, os.W_OK):
+        mode = "copy"  # a read-only mount (an HPC share): the reference hard links cannot be made there
     if shard_rows is not None and not 1 <= shard_rows <= 65536:
         raise ValueError("Molecules per shard must be between 1 and 65,536.")
     selected = None if molecule_ids is None else {int(mid) for mid in molecule_ids}
