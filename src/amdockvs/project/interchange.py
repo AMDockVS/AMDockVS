@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from hashlib import sha256
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -29,7 +30,7 @@ from amdockvs.project.molecule_schema import (
 from amdockvs.project.storage import LAYOUT
 from amdockvs.project.strata_store import (
     LIGAND_FAMILIES, RDKIT2D, STRUCTURE_SLOTS, ActivityStore, DescriptorBlockStore, FingerprintStore,
-    BindingSiteStore, BlobStore, LigandPrepStore, MoleculeSetStore, ReceptorPrepStore, StrataMoleculeStore,
+    BindingSiteStore, BlobStore, ComplexStore, LigandPrepStore, MoleculeSetStore, ReceptorPrepStore, StrataMoleculeStore,
     StructureStore,
 )
 
@@ -141,50 +142,122 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
 def import_project_receptors(destination, source_path: str | Path, *, molecule_ids=None,
                              include_original: bool = True, include_current: bool = True,
                              include_sites: bool = True, include_preparations: bool = True,
+                             include_complexes: bool = True,
                              progress=None, tally: dict[str, int] | None = None) -> int:
     """Copy the receptors of a project or library (all when ``molecule_ids`` is None) with their
-    binding sites (flexible residues too) and docking preparations (each on its site; a
-    preparation brings its site). Every receptor is a new entry. Returns how many."""
+    binding sites (flexible residues too), docking preparations (each on its site; a
+    preparation brings its site) and complexes (with their reference ligand, its pose and site;
+    no activity). A receptor whose structure the target holds already (the same
+    bytes) is not copied again: its sites and preparations the entry lacks join that entry.
+    Returns how many receptors are new."""
     target = resolve_project_store(destination)
     source = ProjectStore.open_readonly(ProjectStore.resolve_db_path(source_path))
     try:
-        wanted = IdSet()
-        for batch in StrataMoleculeStore(source)._molecule_batches(role_mask_any=ROLE_RECEPTOR, include_excluded=True,
-                                                                   columns=("id",), derive_ro5=False):
-            wanted |= IdSet.from_ids(batch["id"])
+        ids = _receptor_ids(source)
         if molecule_ids is not None:
-            wanted &= IdSet.from_ids(sorted({int(i) for i in molecule_ids}))
-        ids = wanted.ids().tolist()
+            ids = (IdSet.from_ids(ids) & IdSet.from_ids(sorted({int(i) for i in molecule_ids}))).ids().tolist()
+        known: dict[str, int] = {}
+        for mid, digest in _structure_hashes(target).items():
+            known.setdefault(digest, mid)
+        same = {mid: known[digest] for mid, digest in _structure_hashes(source, ids).items() if digest in known}
+        fresh = [mid for mid in ids if mid not in same]
+        if tally is not None:
+            bump(tally, DUPLICATE, len(same))
         # ponytail: sites, preparations and their bytes go through Python rows: O(receptors), not O(ligands)
         preps = ReceptorPrepStore(source).list(receptor_molecule_ids=ids) if include_preparations and ids else []
-        needed = {int(p["binding_site_id"]) for p in preps if p["binding_site_id"]}
+        chosen = set(ids)
+        # ponytail: scans every complex of the source; filter by receptor in the store if they grow past thousands
+        pairs = [c for c in ComplexStore(source).list() if int(c["receptor_molecule_id"]) in chosen] if include_complexes else []
+        needed = {int(r["binding_site_id"]) for r in (*preps, *pairs) if r["binding_site_id"]}
         sites = [s for s in BindingSiteStore(source).list(molecule_ids=ids)
                  if include_sites or int(s["id"]) in needed] if ids else []
+        merged = sorted(set(same.values()))
+        have = {_site_key(s, int(s["molecule_id"])): int(s["id"])
+                for s in (BindingSiteStore(target).list(molecule_ids=merged) if merged else [])}
+        site_map: dict[int, int] = {}
+        for s in sites:
+            if int(s["molecule_id"]) in same and (hit := have.get(_site_key(s, same[int(s["molecule_id"])]))):
+                site_map[int(s["id"])] = hit
+        sites = [s for s in sites if int(s["id"]) not in site_map]
+        held = {(int(p["receptor_molecule_id"]), p["family"], int(p["binding_site_id"] or 0))
+                for p in (ReceptorPrepStore(target).list(receptor_molecule_ids=merged) if merged else [])}
+        preps = [p for p in preps if int(p["receptor_molecule_id"]) not in same
+                 or (same[int(p["receptor_molecule_id"])], p["family"], site_map.get(int(p["binding_site_id"] or 0), -1))
+                 not in held]
         points = {s["id"]: json.loads(s.get("extra_data_json") or "{}") for s in sites}
         blobs = _copy_blobs(source, target, {int(b) for p in preps for b in (p["rigid_payload_id"], p["flex_payload_id"])
                                              if b is not None}
                             | {int(e["points_payload_id"]) for e in points.values() if e.get("points_payload_id")})
-        id_map: dict[int, int] = {}
+        id_map: dict[int, int] = dict(same)
         with target.publish():
-            n = import_project_ligands(target, source_path, mode="copy", molecule_ids=ids, roles=ROLE_RECEPTOR,
+            n = import_project_ligands(target, source_path, mode="copy", molecule_ids=fresh, roles=ROLE_RECEPTOR,
                                        include_original=include_original, include_current=include_current,
                                        include_preparations=False, include_descriptors=False, id_map=id_map,
-                                       progress=progress, tally=tally) if ids else 0
+                                       progress=progress, tally=tally) if fresh else 0
             for extra in points.values():
                 if extra.get("points_payload_id"):
                     extra["points_payload_id"] = blobs[int(extra["points_payload_id"])]
             new_sites = BindingSiteStore(target).upsert([
                 {**s, "id": None, "molecule_id": id_map[int(s["molecule_id"])],
                  "extra_data_json": json.dumps(points[s["id"]])} for s in sites])
-            site_map = dict(zip((int(s["id"]) for s in sites), new_sites))
+            site_map.update(zip((int(s["id"]) for s in sites), new_sites))
             ReceptorPrepStore(target).upsert([
                 {**p, "id": None, "receptor_molecule_id": id_map[int(p["receptor_molecule_id"])],
                  "binding_site_id": site_map[int(p["binding_site_id"])] if p["binding_site_id"] else 0,
                  "rigid_payload_id": blobs.get(p["rigid_payload_id"]), "flex_payload_id": blobs.get(p["flex_payload_id"])}
                 for p in preps])
+            if pairs:
+                import_project_ligands(target, source_path, mode="copy", molecule_ids=sorted({int(c["ligand_molecule_id"]) for c in pairs}),
+                                       include_preparations=False, include_marks=False, unique=True, id_map=id_map)
+                held = {(int(c["receptor_molecule_id"]), int(c["ligand_molecule_id"]), c["purpose"])
+                        for c in ComplexStore(target).list()}
+                pairs = [c for c in pairs if int(c["ligand_molecule_id"]) in id_map and (
+                    id_map[int(c["receptor_molecule_id"])], id_map[int(c["ligand_molecule_id"])], c["purpose"]) not in held]
+                poses = _copy_blobs(source, target, {int(b) for c in pairs for b in (
+                    c["reference_receptor_payload_id"], c["reference_ligand_payload_id"]) if b is not None})
+                ComplexStore(target).upsert([
+                    {**c, "id": None, "receptor_molecule_id": id_map[int(c["receptor_molecule_id"])],
+                     "ligand_molecule_id": id_map[int(c["ligand_molecule_id"])], "activity_id": None,
+                     "binding_site_id": site_map.get(int(c["binding_site_id"] or 0)),
+                     "reference_receptor_payload_id": poses.get(c["reference_receptor_payload_id"]),
+                     "reference_ligand_payload_id": poses.get(c["reference_ligand_payload_id"])} for c in pairs])
         return n
     finally:
         source.dispose()
+
+
+def _receptor_ids(store) -> list[int]:
+    found = IdSet()
+    for batch in StrataMoleculeStore(store)._molecule_batches(role_mask_any=ROLE_RECEPTOR, include_excluded=True,
+                                                              columns=("id",), derive_ro5=False):
+        found |= IdSet.from_ids(batch["id"])
+    return found.ids().tolist()
+
+
+def _structure_hashes(store, ids=None) -> dict[int, str]:
+    """sha256 of each receptor's imported structure (all receptors when ``ids`` is None): its
+    inline record, else its stored one."""
+    # ponytail: reads every receptor's bytes on each import; keep the digest as a representation if proteome-sized libraries make it slow
+    out, missing = {}, []
+    if ids is not None and not ids:
+        return out
+    for batch in StrataMoleculeStore(store)._molecule_batches(
+            role_mask_any=ROLE_RECEPTOR, include_excluded=True, columns=("id", "record"), derive_ro5=False,
+            ids=None if ids is None else IdSet.from_ids(sorted(ids))):
+        for mid, record in zip(batch["id"].to_pylist(), batch["record"].to_pylist()):
+            if record:
+                out[mid] = sha256(record).hexdigest()
+            else:
+                missing.append(mid)
+    out.update((mid, sha256(data).hexdigest()) for mid, (data, _kind) in StructureStore(store).read(missing, "stored").items())
+    return out
+
+
+def _site_key(site, molecule_id: int):
+    """The same site on a receptor: by its name when it has one, else by its box."""
+    if site["site_id"]:
+        return molecule_id, site["site_id"]
+    return molecule_id, tuple(site[k] for k in ("center_x", "center_y", "center_z", "size_x", "size_y", "size_z"))
 
 
 def _copy_blobs(source, target, ids) -> dict[int, int]:

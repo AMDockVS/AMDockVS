@@ -45,7 +45,8 @@ LIBRARY_TYPES = {
         {**_STRUCTURES, "include_preparations": False, "include_activities": True}),
     "amdockvs.receptors": LibraryType(
         "Receptors", "Receptor structures with their binding sites (flexible residues too) and docking preparations.",
-        dict(include_original=True, include_current=True, include_sites=True, include_preparations=True)),
+        dict(include_original=True, include_current=True, include_sites=True, include_preparations=True,
+             include_complexes=True)),
 }
 QSAR_MODELS, RECEPTORS = "amdockvs.qsar_models", "amdockvs.receptors"
 LIGAND_TYPES = tuple(k for k in LIBRARY_TYPES if k not in (QSAR_MODELS, RECEPTORS))  # what ligands are exported to
@@ -191,7 +192,8 @@ def _copy_models(source_path: Path, target, model_ids, *, ligands: bool = True) 
 def export_receptors(project, library: Path | str, *, molecule_ids=None, parts=None, progress=None, tally=None,
                      catalog=None) -> int:
     """Copy the receptors of ``project`` (all when None) into a receptor library: the parts it
-    keeps (``include_original``, ``include_current``, ``include_sites``, ``include_preparations``),
+    keeps (``include_original``, ``include_current``, ``include_sites``, ``include_preparations``,
+    ``include_complexes``),
     ``parts`` on top. Each receptor is a new entry. Returns how many."""
     if library_info(library)["type_id"] != RECEPTORS:
         raise ValueError("Receptors go to a receptor library.")

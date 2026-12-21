@@ -7,12 +7,16 @@ from ms_flow.core.database import MasterDB
 
 from amdockvs.project.interchange import import_project_receptors
 from amdockvs.project.libraries import create_ligand_library, export_receptors
-from amdockvs.project.molecule_schema import ROLE_RECEPTOR
+from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_RECEPTOR
 from amdockvs.project.storage import open_strata_storage
-from amdockvs.project.strata_store import BindingSiteStore, BlobStore, ReceptorPrepStore, StrataMoleculeStore
+from amdockvs.project.strata_store import BindingSiteStore, BlobStore, ComplexStore, ReceptorPrepStore, StrataMoleculeStore
 
-PDB = b"".join(b"ATOM  %5d  CA  ALA A%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n" % (i, i, i * 3.8, 0, 0)
-               for i in range(1, 6)) + b"END\n"
+def _pdb(y=0.0):
+    return b"".join(b"ATOM  %5d  CA  ALA A%4d    %8.3f%8.3f%8.3f  1.00 20.00           C\n" % (i, i, i * 3.8, y, 0)
+                    for i in range(1, 6)) + b"END\n"
+
+
+PDB = _pdb()
 
 
 def _project(path, stack):
@@ -32,8 +36,10 @@ def catalog(tmp_path, monkeypatch):
 def _origin(tmp_path, stack):
     origin = _project(tmp_path / "origin" / "project.db", stack)
     molecules = StrataMoleculeStore(origin)
-    molecules.append([{"name": "ligand", "format": "smi", "record": b"CCO"}])
-    ids = molecules.append([{"name": name, "format": "pdb", "record": PDB} for name in ("1abc", "2xyz")],
+    ligand, = molecules.append([{"name": "ligand", "format": "smi", "record": b"CCO",
+                                 "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"}])
+    molecules.append([{"name": "bystander", "format": "smi", "record": b"CCN"}])
+    ids = molecules.append([{"name": name, "format": "pdb", "record": _pdb(y)} for name, y in (("1abc", 0), ("2xyz", 1))],
                            molecule_type="protein", role_mask=ROLE_RECEPTOR)
     site = BindingSiteStore(origin).upsert([{"molecule_id": ids[0], "site_id": "p1", "name": "pocket 1",
                                              "center_x": 1.0, "center_y": 2.0, "center_z": 3.0,
@@ -42,6 +48,10 @@ def _origin(tmp_path, stack):
     rigid, = BlobStore(origin).put([(b"rigid pdbqt", "pdbqt", "prepared")])
     ReceptorPrepStore(origin).upsert([{"receptor_molecule_id": ids[0], "family": "ad4", "binding_site_id": site,
                                        "rigid_payload_id": rigid}])
+    pose, = BlobStore(origin).put([(b"reference pose", "sdf", "references")])
+    ComplexStore(origin).upsert([{"name": "1abc-ethanol", "receptor_molecule_id": ids[0], "ligand_molecule_id": ligand,
+                                  "purpose": "redocking", "binding_site_id": site, "activity_id": 7,
+                                  "reference_ligand_payload_id": pose}])
     return origin, ids
 
 
@@ -63,6 +73,14 @@ def test_receptors_go_to_a_library_with_their_sites_and_preparations_and_come_ba
         assert prep.binding_site_id == site.id
         assert BlobStore(target).get(prep.rigid_payload_id) == b"rigid pdbqt"
         assert not BindingSiteStore(target).list_records(molecule_id=found["2xyz"].id)
+        pair, = ComplexStore(target).list_records()  # the complex and its reference ligand, not the bystander
+        ligand = StrataMoleculeStore(target).get(pair.ligand_molecule_id)
+        assert (pair.name, pair.receptor_molecule_id, pair.binding_site_id, pair.activity_id) == (
+            "1abc-ethanol", receptor, site.id, None)
+        assert ligand.name == "ligand"
+        assert sorted(r.name for r in StrataMoleculeStore(target).iter_records(role_mask_any=ROLE_LIGAND)) == [
+            "here", "ligand"]
+        assert BlobStore(target).get(pair.reference_ligand_payload_id) == b"reference pose"
 
 
 def test_a_receptor_selection_without_its_preparations(tmp_path, catalog):
@@ -78,3 +96,31 @@ def test_a_receptor_selection_without_its_preparations(tmp_path, catalog):
         assert not ReceptorPrepStore(target).list_records(receptor_molecule_id=receptor.id)
         with pytest.raises(ValueError, match="parts"):
             export_receptors(origin, row.path, parts={"include_activities": True}, catalog=catalog)
+
+
+def test_the_same_receptor_again_merges_its_new_sites_and_preparations_into_the_entry(tmp_path, catalog):
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("targets", "amdockvs.receptors", catalog=catalog)
+        assert export_receptors(origin, row.path, catalog=catalog) == 2
+        assert export_receptors(origin, row.path, catalog=catalog) == 0  # same structures: nothing new
+
+        site = BindingSiteStore(origin).upsert([{"molecule_id": ids[0], "site_id": "p2", "name": "pocket 2",
+                                                 "center_x": 9.0, "center_y": 9.0, "center_z": 9.0,
+                                                 "size_x": 15.0, "size_y": 15.0, "size_z": 15.0}])[0]
+        flex, = BlobStore(origin).put([(b"p2 pdbqt", "pdbqt", "prepared")])
+        ReceptorPrepStore(origin).upsert([{"receptor_molecule_id": ids[0], "family": "ad4", "binding_site_id": site,
+                                           "rigid_payload_id": flex}])
+        tally = {}
+        assert export_receptors(origin, row.path, catalog=catalog, tally=tally) == 0
+        assert tally.get("duplicate") == 2
+
+        library = _project(row.path, stack)
+        receptors = {r.name: r.id for r in StrataMoleculeStore(library).iter_records(role_mask_any=ROLE_RECEPTOR)}
+        assert sorted(receptors) == ["1abc", "2xyz"]
+        sites = BindingSiteStore(library).list_records(molecule_id=receptors["1abc"])
+        assert sorted(s.name for s in sites) == ["pocket 1", "pocket 2"]
+        preps = ReceptorPrepStore(library).list_records(receptor_molecule_id=receptors["1abc"])
+        assert sorted(BlobStore(library).get(p.rigid_payload_id) for p in preps) == [b"p2 pdbqt", b"rigid pdbqt"]
+        assert len(ComplexStore(library).list_records()) == 1
+        assert len(list(StrataMoleculeStore(library).iter_records(role_mask_any=ROLE_LIGAND))) == 1
