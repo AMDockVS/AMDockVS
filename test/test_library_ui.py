@@ -121,7 +121,9 @@ def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monke
     asked, calls, refreshed = [], [], []
     monkeypatch.setattr(ui, "pick_library", lambda *a, **k: asked.append(k["type_id"]) or "/lib")
     monkeypatch.setattr(ui, "run_async", lambda work, done, on_error: done(work()))
-    monkeypatch.setattr(ui.QMessageBox, "information", lambda *a: None)
+    told = []
+    monkeypatch.setattr(ui.QMessageBox, "information", lambda parent, title, text: told.append(text))
+    monkeypatch.setattr(ui, "protocol_warning", lambda library: "Made with ms_adtools 0.1")
     monkeypatch.setattr(ui, "library_entries", lambda library: [(5, "1abc"), (6, "2xyz")])
     picks = iter([[6], None])
     monkeypatch.setattr(ui, "pick_entries", lambda parent, *, title, entries: next(picks))
@@ -134,6 +136,7 @@ def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monke
     ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))  # the pick is canceled
     assert asked == ["amdockvs.receptors"] * 4
     assert calls == [("/lib", [3]), ("/lib", None), ("/lib", [6])] and refreshed == [True]
+    assert any(t.startswith("2 receptor(s) imported.") and t.endswith("Made with ms_adtools 0.1") for t in told)
 
 
 def test_the_entries_of_a_library_are_picked_from_a_checked_list():

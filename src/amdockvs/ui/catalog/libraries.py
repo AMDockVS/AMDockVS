@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from amdockvs.core.constants import AMDOCKVS_APP_ID
 from amdockvs.project.libraries import (
     LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, LibraryContents, create_ligand_library, library_entries,
+    protocol_warning,
 )
 from amdockvs.ui.common.async_query import run_async
 
@@ -251,6 +252,8 @@ def add_library_source(parent, table) -> str | None:
         return None
     path = str(Path(library) / "project.db")
     table.add_files([path])
+    if warning := protocol_warning(library):  # warn, the import still goes ahead
+        QMessageBox.warning(parent, "Library protocol", warning)
     return path
 
 
@@ -324,7 +327,9 @@ def import_receptors_from_library(parent, runtime, done=None) -> None:
         return
 
     def _done(n):
-        QMessageBox.information(parent, "Import from library", f"{n} receptor(s) imported.")
+        warning = protocol_warning(library)
+        QMessageBox.information(parent, "Import from library", f"{n} receptor(s) imported."
+                                + (f"\n\n{warning}" if warning else ""))
         if done:
             done()
 

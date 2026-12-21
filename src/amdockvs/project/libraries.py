@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from ms_flow.api import ProjectStore, resolve_project_store
-from ms_flow.library import create_library, edit_library, library_info, record_use
+from ms_flow.library import create_library, edit_library, library_info, library_log, record_use
 from ms_flow.strata import IdSet
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
@@ -95,6 +95,7 @@ def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_
         molecule_ids = _active(source, molecule_ids, molecule_ranges, prepared=chosen["include_preparations"])
         molecule_ranges = ()
     note = _note("export ligands", source)
+    note["preparations"] = chosen["include_preparations"]
     with edit_library(library, catalog=catalog, note=note) as store:
         open_strata_storage(store)
         note["n"] = import_project_ligands(store, source, mode="copy", molecule_ids=molecule_ids,
@@ -117,6 +118,17 @@ def _note(action: str, source: Path | None = None) -> dict:
         except PackageNotFoundError:
             note[package] = None
     return note
+
+
+def protocol_warning(library: Path | str) -> str | None:
+    """Warn, not block: the ms_adtools versions that made the docking preparations ``library``
+    holds, when one is not this install's (prep options such as pH are job parameters, not kept)."""
+    made = {line.get("ms_adtools") for line in library_log(library) if line.get("preparations")} - {None}
+    here = _note("")["ms_adtools"]
+    if not made - {here}:
+        return None
+    return (f"Its docking preparations were made with ms_adtools {', '.join(sorted(made))}; this install has "
+            f"{here or 'no ms_adtools'}. Prepare them again here if poses must come from one protocol.")
 
 
 def _active(source, molecule_ids, molecule_ranges, *, prepared: bool) -> list[int]:
@@ -368,6 +380,7 @@ def export_receptors(project, library: Path | str, *, molecule_ids=None, parts=N
     if unknown := set(chosen) - set(LIBRARY_TYPES[RECEPTORS].parts):
         raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
     note = _note("export receptors", _db_path(project))
+    note["preparations"] = chosen["include_preparations"]
     with edit_library(library, catalog=catalog, note=note) as store:
         open_strata_storage(store)
         note["n"] = import_project_receptors(store, _db_path(project), molecule_ids=molecule_ids, progress=progress,

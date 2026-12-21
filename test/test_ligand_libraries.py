@@ -302,3 +302,24 @@ def test_the_editor_pages_searches_deletes_and_keeps_sets_of_a_library(tmp_path,
             ("export ligands", 3), ("new set", 1), ("add to set", 1), ("remove from set", 1), ("delete", 1),
             ("delete set", 0)]
         assert log[0]["from"] == str(tmp_path / "origin") and log[0]["amdockvs"] and log[0]["ms_adtools"]
+
+
+def test_a_library_prepared_with_another_ms_adtools_warns_and_one_without_preparations_does_not(
+        tmp_path, catalog, monkeypatch):
+    import importlib.metadata
+
+    from amdockvs.project.libraries import protocol_warning
+
+    with ExitStack() as stack:
+        origin, _ids = _origin(tmp_path, stack)
+        prepared = create_ligand_library("prepared", "amdockvs.prepared", catalog=catalog)
+        plain = create_ligand_library("plain", "amdockvs.structures", catalog=catalog)
+        export_ligands(origin, prepared.path, catalog=catalog)
+        export_ligands(origin, plain.path, catalog=catalog)
+    made = importlib.metadata.version("ms_adtools")
+    assert protocol_warning(prepared.path) is None  # same install
+    real = importlib.metadata.version
+    monkeypatch.setattr(importlib.metadata, "version", lambda p: "9.9" if p == "ms_adtools" else real(p))
+    warning = protocol_warning(prepared.path)
+    assert made in warning and "9.9" in warning
+    assert protocol_warning(plain.path) is None  # nothing prepared: no protocol to differ
