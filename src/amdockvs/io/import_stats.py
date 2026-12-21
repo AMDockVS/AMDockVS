@@ -8,7 +8,7 @@ from typing import Any
 # emit job events, but they share the project filesystem — so each batch appends one JSON line
 # to a single file and the GUI drains + sums them when the import job finishes. One file, not one
 # per batch: a 700k import has hundreds of batches.
-_STATS_FILE = "import_stats.jsonl"
+_STATS_FILE = "{kind}_stats.jsonl"  # kind: "import", or "export" to a library
 
 # Reason keys (why a source record didn't become a molecule). "imported" is the success bucket.
 IMPORTED = "imported"
@@ -27,23 +27,23 @@ def bump(tally: dict[str, int], reason: str, count: int = 1) -> None:
     tally[reason] = int(tally.get(reason, 0)) + int(count)
 
 
-def write_import_stats(storage_dir: str | Path | None, tally: dict[str, int]) -> None:
+def write_import_stats(storage_dir: str | Path | None, tally: dict[str, int], *, kind: str = "import") -> None:
     """Append one batch's tally as a JSON line (no-op if empty or no dir). A line this short is
     written in one `write` on an append-mode file, so batches running at once never interleave."""
     if not storage_dir or not any(tally.values()):
         return
     stats_dir = Path(storage_dir).expanduser().resolve()
     stats_dir.mkdir(parents=True, exist_ok=True)
-    with open(stats_dir / _STATS_FILE, "a", encoding="utf-8") as out:
+    with open(stats_dir / _STATS_FILE.format(kind=kind), "a", encoding="utf-8") as out:
         out.write(json.dumps(tally) + "\n")
 
 
-def drain_import_stats(storage_dir: str | Path | None) -> dict[str, int]:
+def drain_import_stats(storage_dir: str | Path | None, *, kind: str = "import") -> dict[str, int]:
     """Sum and delete the pending tallies. Returns {reason: count} incl. 'imported'."""
     total: dict[str, int] = {}
     if not storage_dir:
         return total
-    path = Path(storage_dir).expanduser().resolve() / _STATS_FILE
+    path = Path(storage_dir).expanduser().resolve() / _STATS_FILE.format(kind=kind)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:

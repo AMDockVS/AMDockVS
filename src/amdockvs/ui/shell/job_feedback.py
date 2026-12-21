@@ -476,20 +476,25 @@ class JobFeedbackController:
         a no-op for them. Goes to the notification log so the breakdown is still there minutes
         later — a transient popup is exactly what made a filtered-out import undiagnosable."""
         from amdockvs.core.constants import RESOURCE_IMPORT_STATS
-        from amdockvs.io.import_stats import IMPORTED, drain_import_stats, summarize
+        from amdockvs.io.import_stats import DUPLICATE, IMPORTED, drain_import_stats, summarize
 
         try:
             storage = self.w.runtime.get_project_resource_path(RESOURCE_IMPORT_STATS)
         except Exception:  # noqa: BLE001 - no active project / resource: nothing to report
             return
         tally = drain_import_stats(storage)
-        if not tally:
-            return
-        message = summarize(tally)
-        self.w.statusBar().showMessage(message, 8000)
-        skipped = sum(int(v or 0) for k, v in tally.items() if k != IMPORTED)
-        self.post_notification("Import summary", message, WARNING if skipped else INFO,
-                               open=lambda: self.w.open_or_focus_view(MOLECULES_VIEW_ID))
+        if tally:
+            message = summarize(tally)
+            self.w.statusBar().showMessage(message, 8000)
+            skipped = sum(int(v or 0) for k, v in tally.items() if k != IMPORTED)
+            self.post_notification("Import summary", message, WARNING if skipped else INFO,
+                                   open=lambda: self.w.open_or_focus_view(MOLECULES_VIEW_ID))
+        if exported := drain_import_stats(storage, kind="export"):
+            # Merged = already in the library, not a failure: an export summary is always INFO.
+            message = (f"Exported {exported.get(IMPORTED, 0)} new ligand(s) to the library; "
+                       f"{exported.get(DUPLICATE, 0)} already there, merged onto them.")
+            self.w.statusBar().showMessage(message, 8000)
+            self.post_notification("Export summary", message, INFO)
 
     # -- incremental view refresh while a run inserts rows -------------------------
 

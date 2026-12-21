@@ -82,10 +82,12 @@ _JOB_CATEGORY_RULES = (
     ("load_", "import"),
     ("shard_ligands", "import"),
     ("import_project_ligands", "import"),
+    ("export_ligands", "export"),  # reads the ligands: after what writes them
     ("materialize", "import"),
 )
 _JOB_PREREQS = {
     "import": (),
+    "export": ("import", "chemistry", "descriptors", "prepare"),
     "chemistry": ("import",),
     "descriptors": ("import", "chemistry"),
     "prepare": ("import", "chemistry"),

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from ms_flow.specs import InputSource
 from amdockvs.core.jobs import job
 from amdockvs.io.tasks import (
+    export_ligands_task,
     import_project_ligands_task,
     materialize_import_rows,
     materialize_multithreaded_sdf_rows,
@@ -478,6 +479,19 @@ def import_project_ligands_job(params: dict, config: dict) -> Iterator[dict]:
             yield {**params, **chunk}
     else:
         yield {**params, "destination": destination, "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
+
+
+class ExportLigandsParams(BaseModel):
+    library: str
+    molecule_ids: list[int] | None = None
+    parts: dict[str, bool] = Field(default_factory=dict)
+
+
+@job(name="amdock_export_ligands_job", task=export_ligands_task, params_model=ExportLigandsParams,
+     executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS)
+def export_ligands_job(params: dict, config: dict) -> Iterator[dict]:
+    yield {**params, "project_db": str(config["project_store"].db_path),
+           "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
 
 
 def estimate_import_chunks(file_path: str | Path, *, batch_size: int, ramp: bool = True) -> int:

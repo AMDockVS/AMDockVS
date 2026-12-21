@@ -64,6 +64,8 @@ def _ligand_table_config(*, runtime, window=None) -> TableConfig:
         toolbar_left=[
             ToolbarAction(label="Import…",
                           on_click=lambda objs: import_ligands_from_file(get_window())),
+            ToolbarAction(label="Export…", tooltip="Export the selected ligands, or all, to a library",
+                          on_click=lambda objs: _export_to_library(get_window(), runtime, objs)),
         ],
         empty_message="No ligands loaded in the active project",
         empty_backdrop=icon("caffeine.svg"),

@@ -116,10 +116,14 @@ def test_storage_and_import_entries_open_where_the_problem_is(monkeypatch, tmp_p
     feedback.w, feedback.notifications = window, []
     feedback.notification_log = SimpleNamespace(append=lambda _n: None, isVisible=lambda: True)
     monkeypatch.setattr(job_feedback, "run_async", lambda fn, done, on_error=None, **_: done(fn()))
-    monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path: {import_stats.IMPORTED: 4})
+    tallies = {"import": {import_stats.IMPORTED: 4}, "export": {import_stats.IMPORTED: 2, import_stats.DUPLICATE: 1}}
+    monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path, kind="import": tallies[kind])
 
     feedback._check_storage()
     feedback._report_import_summary()
     for note in feedback.notifications:
-        note.open()
+        if note.open:
+            note.open()
     assert opened == ["summary", MOLECULES_VIEW_ID]
+    assert feedback.notifications[-1].title == "Export summary"
+    assert "2 new" in feedback.notifications[-1].text and "1 already there" in feedback.notifications[-1].text

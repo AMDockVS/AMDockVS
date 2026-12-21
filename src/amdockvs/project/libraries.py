@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ms_flow.api import resolve_project_store
+from ms_flow.api import ProjectStore, resolve_project_store
 from ms_flow.library import create_library, edit_library, library_info
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
@@ -53,25 +53,21 @@ def create_ligand_library(name: str, type_id: str, *, folder=None, description: 
                           tags=tags, layouts={"amdockvs": LAYOUT}, catalog=catalog)
 
 
-def export_tally(project, library: Path | str, **options) -> dict[str, int]:
-    """`export_ligands`, returning its tally: what crosses a process (`runtime.read`)."""
-    tally: dict[str, int] = {}
-    export_ligands(project, library, tally=tally, **options)
-    return tally
-
-
-def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_ranges=(), prefilter=None,
+def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_ranges=(), parts=None, prefilter=None,
                    progress=None, tally=None, catalog=None) -> int:
-    """Copy the selected ligands of ``project`` into ``library``, with the parts its type keeps.
+    """Copy the selected ligands of ``project`` (all when None) into ``library``: the parts its
+    type keeps, with ``parts`` (the ``include_*`` switches of `import_project_ligands`) on top.
 
     One entry per InChIKey: a ligand the library has already is merged onto it (activities, missing
     properties), not added again. Returns how many entries are new."""
     # ponytail: every exported row is parsed for its key; read a stored InChIKey first if exports get slow
     policy = validate_prefilter(prefilter or {}).model_copy(update={"inchikey": True})
-    parts = _library_type(library_info(library)["type_id"]).parts
-    source = resolve_project_store(project).db_path
+    chosen = {**_library_type(library_info(library)["type_id"]).parts, **(parts or {})}
+    if unknown := set(chosen) - set(_STRUCTURES) - {"include_preparations", "include_activities"}:
+        raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
+    source = ProjectStore.resolve_db_path(project) if isinstance(project, (str, Path)) else resolve_project_store(project).db_path
     with edit_library(library, catalog=catalog) as store:
         open_strata_storage(store)
         return import_project_ligands(store, source, mode="copy", molecule_ids=molecule_ids,
                                       molecule_ranges=molecule_ranges, prefilter=policy, progress=progress,
-                                      tally=tally, unique=True, **parts)
+                                      tally=tally, unique=True, **chosen)

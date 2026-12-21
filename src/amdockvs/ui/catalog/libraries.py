@@ -6,13 +6,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from ms_components.ms_libraries import LibrariesWidget
+from ms_flow.library import library_info
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QInputDialog, QMessageBox, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QDialogButtonBox, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
+    QPushButton, QRadioButton, QVBoxLayout,
+)
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
-from amdockvs.io.import_stats import DUPLICATE, IMPORTED
 from amdockvs.project.libraries import LIBRARY_TYPES, create_ligand_library
-from amdockvs.ui.common.async_query import run_async
 
 
 class LibraryDialog(QDialog):
@@ -24,7 +26,8 @@ class LibraryDialog(QDialog):
         self.resize(760, 420)
         layout = QVBoxLayout(self)
         # ponytail: listed on the GUI thread (catalog rows + a folder size each); pass run=run_async if it lags
-        self.libraries = LibrariesWidget(app_id=AMDOCKVS_APP_ID, type_ids=LIBRARY_TYPES, manage=False, parent=self)
+        self.libraries = LibrariesWidget(app_id=AMDOCKVS_APP_ID, type_ids={k: t.title for k, t in LIBRARY_TYPES.items()},
+                                         manage=False, parent=self)
         layout.addWidget(self.libraries, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
         self.ok = buttons.button(QDialogButtonBox.Ok)
@@ -65,23 +68,101 @@ class LibraryDialog(QDialog):
                 self.libraries.items.selectRow(n)
 
 
+# What a ligand can carry into a library: (include_* switch, label, what it is).
+PARTS = (
+    ("include_original", "Structure as imported",
+     "The original record (SDF, MOL2, PDB, SMILES…) exactly as it came in."),
+    ("include_current", "Current structure",
+     "The structure after its edits in this project: protonation, 3D coordinates, minimization."),
+    ("include_descriptors", "Descriptors",
+     "Computed descriptors (molecular weight, logP, TPSA, H-bond donors/acceptors, rings…), "
+     "the RDKit 2D block and the PAINS alerts."),
+    ("include_properties", "Properties",
+     "The fields that came with the ligand: SD tags, CSV columns."),
+    ("include_preparations", "Docking preparation",
+     "The prepared PDBQT, so the ligand docks without being prepared again."),
+    ("include_activities", "Activities",
+     "Measured activities (IC50, Ki, Kd…) and their units, for QSAR."),
+)
+_STRUCTURE_PARTS = ("include_original", "include_current", "include_preparations")
+
+
+class ExportDialog(LibraryDialog):
+    """Which ligands, into which library, with what: the library's type presets what to include."""
+
+    def __init__(self, parent, *, selected: int):
+        super().__init__(parent, title="Export ligands to a library", create=True)
+        self.ok.setText("Export")
+        layout = self.layout()
+        scope = QGroupBox("Ligands", self)
+        row = QHBoxLayout(scope)
+        self.selected_ligands = QRadioButton(f"The {selected} selected ligand(s)", scope)
+        self.all_ligands = QRadioButton("All ligands in the project", scope)
+        self.selected_ligands.setEnabled(selected > 0)
+        (self.selected_ligands if selected else self.all_ligands).setChecked(True)
+        row.addWidget(self.selected_ligands)
+        row.addWidget(self.all_ligands)
+        row.addStretch()
+        layout.insertWidget(0, scope)
+        self.type_note = QLabel(self)
+        self.type_note.setWordWrap(True)
+        layout.insertWidget(2, self.type_note)
+        include = QGroupBox("What to include", self)
+        grid = QGridLayout(include)
+        self.checks = {}
+        for n, (key, label, text) in enumerate(PARTS):
+            self.checks[key] = check = QCheckBox(label, include)
+            check.setToolTip(text)
+            check.toggled.connect(self._sync)
+            about = QLabel(text, include)
+            about.setWordWrap(True)
+            about.setEnabled(False)  # the dimmed palette: a description, not a control
+            grid.addWidget(check, n, 0, Qt.AlignTop)
+            grid.addWidget(about, n, 1)
+        grid.setColumnStretch(1, 1)
+        always = QLabel(
+            "Always included: the name and the identity (InChIKey). The library keeps one entry per InChIKey: "
+            "a ligand it has already is not added again; its new activities and missing properties are merged "
+            "onto that entry. The export runs as a job; its summary goes to the notifications.", include)
+        always.setWordWrap(True)
+        grid.addWidget(always, len(PARTS), 0, 1, 2)
+        layout.insertWidget(3, include)
+        self.resize(760, 680)
+        self.libraries.items.itemSelectionChanged.connect(self._preset)
+        self._preset()
+
+    def _preset(self):
+        library = self.chosen()
+        kind = LIBRARY_TYPES.get(library_info(library)["type_id"]) if library else None
+        self.type_note.setText(f"{kind.title}: {kind.description} What it keeps is preset below; "
+                               "you can include more." if kind else "Choose or create a library.")
+        for key, check in self.checks.items():
+            check.setChecked(bool(kind and kind.parts.get(key)))
+        self._sync()
+
+    def _sync(self):
+        if not hasattr(self, "checks"):  # LibraryDialog's own call, before the parts exist
+            return super()._sync()
+        self.ok.setEnabled(self.chosen() is not None and any(self.checks[k].isChecked() for k in _STRUCTURE_PARTS))
+
+    def parts(self) -> dict[str, bool]:
+        return {key: check.isChecked() for key, check in self.checks.items()}
+
+    def everything(self) -> bool:
+        return self.all_ligands.isChecked()
+
+
 def export_to_library(parent, runtime, objects) -> None:
-    """The selected ligands into a library, off the GUI thread: one entry per InChIKey there."""
+    """Export ligands (the selected ones, or all) to a library, as a job."""
     ids = [int(o.id) for o in objects or () if getattr(o, "id", None) is not None]
-    title = "Export to library"
-    if not ids:
-        QMessageBox.information(parent, title, "Select at least one ligand to export.")
-        return
-    dialog = LibraryDialog(parent, title=title, create=True)
+    dialog = ExportDialog(parent, selected=len(ids))
     if dialog.exec() != QDialog.Accepted or not (library := dialog.chosen()):
         return
-    def done(tally):
-        merged = tally.get(DUPLICATE, 0)
-        QMessageBox.information(parent, title, f"{tally.get(IMPORTED, 0)} new ligand(s) in {Path(library).name}"
-                                + (f"; {merged} already there, merged onto them." if merged else "."))
-
-    run_async(lambda: runtime.loader.export_ligands(library, molecule_ids=ids), done,
-              on_error=lambda exc: QMessageBox.critical(parent, title, f"Could not export:\n{exc}"), busy=parent)
+    try:
+        runtime.loader.submit_export_ligands(library, molecule_ids=None if dialog.everything() else ids,
+                                             parts=dialog.parts())
+    except Exception as exc:  # noqa: BLE001 - shown, not raised into the Qt event loop
+        QMessageBox.critical(parent, "Export to library", f"Could not start the export:\n{exc}")
 
 
 def add_library_source(parent, table) -> str | None:
@@ -94,4 +175,4 @@ def add_library_source(parent, table) -> str | None:
     return path
 
 
-__all__ = ["LibraryDialog", "add_library_source", "export_to_library"]
+__all__ = ["ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_to_library"]

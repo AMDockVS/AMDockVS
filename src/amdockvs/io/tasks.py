@@ -51,6 +51,18 @@ def write_ligand_span_task(payload: dict, progress_cb=None) -> list[dict]:
     return write_ligand_span(payload)
 
 
+def export_ligands_task(payload: dict, progress) -> int:
+    """Export ligands of a project into a library; the tally goes where the GUI reads it."""
+    from amdockvs.io.import_stats import write_import_stats
+    from amdockvs.project.libraries import export_ligands
+
+    tally = {}
+    count = export_ligands(payload["project_db"], payload["library"], molecule_ids=payload["molecule_ids"],
+                           parts=payload["parts"], progress=progress, tally=tally)
+    write_import_stats(payload["stats_dir"], tally, kind="export")
+    return count
+
+
 def import_project_ligands_task(payload: dict, progress) -> int:
     """Import the ligands of another AMDockVS project, or filter one staged chunk of them."""
     if "stage_path" in payload:

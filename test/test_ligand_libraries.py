@@ -125,7 +125,21 @@ def test_a_referenced_ligand_travels_as_its_whole_container(tmp_path, catalog):
         assert read_placed([pair], "ligand")[0]["ligand"] == b"prepared"
 
 
-def test_loader_exports_from_the_active_project(tmp_path, catalog):
+def test_the_chosen_parts_add_to_what_the_type_keeps(tmp_path, catalog):
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("structures", "amdockvs.structures", catalog=catalog)
+        export_ligands(origin, row.path, parts={"include_preparations": True}, catalog=catalog)
+        library = ProjectStore.open_readonly(ProjectStore.resolve_db_path(row.path))
+        stack.callback(library.dispose)
+        assert list(LigandPrepStore(library).pdbqt([ids[1]]).values()) == [b"prepared"]
+    with pytest.raises(ValueError, match="include_everything"):
+        export_ligands(origin, row.path, parts={"include_everything": True}, catalog=catalog)
+
+
+def test_loader_exports_from_the_active_project_as_a_job(tmp_path, catalog):
+    from amdockvs.core.constants import RESOURCE_IMPORT_STATS
+    from amdockvs.io.import_stats import drain_import_stats
     from amdockvs.runtime import AMDockVSRuntime
 
     with ExitStack() as stack:
@@ -134,6 +148,10 @@ def test_loader_exports_from_the_active_project(tmp_path, catalog):
         stack.callback(runtime.close_project)
         mid, = StrataMoleculeStore(runtime.workspace.project_db).append([{"name": "x", "format": "smi", "record": b"CCO"}])
         row = create_ligand_library("hits", "amdockvs.structures")
-        assert runtime.loader.export_ligands(row.path, molecule_ids=[mid]) == {"imported": 1}
-        assert runtime.loader.export_ligands(row.path, molecule_ids=[mid]) == {"duplicate": 1}
+        stats = runtime.get_project_resource_path(RESOURCE_IMPORT_STATS)
+        for outcome in ({"imported": 1}, {"duplicate": 1}):
+            job = runtime.wait_for_job(runtime.loader.submit_export_ligands(row.path, molecule_ids=[mid]))
+            assert job.status == "completed", repr(job.error)
+            assert drain_import_stats(stats, kind="export") == outcome
         assert library_info(row.path)["revision"] == 2
+        assert drain_import_stats(stats) == {}  # an export is not reported as an import
