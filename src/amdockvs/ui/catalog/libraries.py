@@ -217,14 +217,11 @@ def pick_model_library(parent, *, title: str, create: bool) -> str | None:
 def export_receptors_to_library(parent, runtime, objects) -> None:
     """The selected receptors (all when none is) to a receptor library: structures, binding sites
     and docking preparations."""
-    from amdockvs.project.libraries import export_receptors
-
     ids = [int(o.id) for o in objects or () if getattr(o, "id", None) is not None]
     what = f"the {len(ids)} selected receptor(s)" if ids else "all receptors"
     if not (library := pick_library(parent, title=f"Export {what} to a library", create=True, type_id=RECEPTORS)):
         return
-    db = runtime.workspace.project_db
-    run_async(lambda: export_receptors(db, library, molecule_ids=ids or None),
+    run_async(lambda: runtime.loader.export_receptors(library, molecule_ids=ids or None),
               lambda n: QMessageBox.information(parent, "Export to library", f"{n} receptor(s) added to the library."),
               on_error=lambda exc: QMessageBox.warning(parent, "Export to library", str(exc)))
 
@@ -232,18 +229,14 @@ def export_receptors_to_library(parent, runtime, objects) -> None:
 def import_receptors_from_library(parent, runtime, done=None) -> None:
     """Every receptor of a receptor library into the project, each a new entry, with its binding
     sites and docking preparations."""
-    from amdockvs.project.interchange import import_project_receptors
-
     if not (library := pick_library(parent, title="Import receptors from a library", create=False, type_id=RECEPTORS)):
         return
-    db = runtime.workspace.project_db
-
     def _done(n):
         QMessageBox.information(parent, "Import from library", f"{n} receptor(s) imported.")
         if done:
             done()
 
-    run_async(lambda: import_project_receptors(db, library), _done,
+    run_async(lambda: runtime.loader.import_receptors(library), _done,
               on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
 
 

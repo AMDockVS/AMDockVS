@@ -122,11 +122,9 @@ def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monke
     monkeypatch.setattr(ui, "pick_library", lambda *a, **k: asked.append(k["type_id"]) or "/lib")
     monkeypatch.setattr(ui, "run_async", lambda work, done, on_error: done(work()))
     monkeypatch.setattr(ui.QMessageBox, "information", lambda *a: None)
-    monkeypatch.setattr("amdockvs.project.libraries.export_receptors",
-                        lambda db, library, *, molecule_ids: calls.append((library, molecule_ids)) or 1)
-    monkeypatch.setattr("amdockvs.project.interchange.import_project_receptors",
-                        lambda db, library: calls.append((library, "in")) or 2)
-    runtime = SimpleNamespace(workspace=SimpleNamespace(project_db="db"))
+    runtime = SimpleNamespace(loader=SimpleNamespace(
+        export_receptors=lambda library, *, molecule_ids: calls.append((library, molecule_ids)) or 1,
+        import_receptors=lambda library: calls.append((library, "in")) or 2))
     ui.export_receptors_to_library(None, runtime, [SimpleNamespace(id=3)])
     ui.export_receptors_to_library(None, runtime, [])
     ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))

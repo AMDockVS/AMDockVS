@@ -393,22 +393,22 @@ def test_identical_training_reuses_the_stored_model(qsar_runtime):
 
 
 def test_a_model_goes_to_a_library_with_its_training_ligands_and_comes_back(qsar_runtime, tmp_path):
-    from amdockvs.project.libraries import create_ligand_library, export_models, import_models
+    from amdockvs.project.libraries import create_ligand_library
     from amdockvs.project.strata_store import QSARModelMemberStore
 
     runtime = qsar_runtime
     model = runtime.qsar.train(endpoint="regression", algorithm="ridge")
     members = len(QSARModelMemberStore(runtime.workspace.project_db).list(model_id=model.id))
     library = create_ligand_library("models", "amdockvs.qsar_models").path
-    assert export_models(runtime.workspace.project_db, library, model_ids=[model.id]) == 1
-    assert export_models(runtime.workspace.project_db, library, model_ids=[model.id]) == 0  # same identity
+    assert runtime.qsar.export_models_to_library(models=[model], library=library) == 1
+    assert runtime.qsar.export_models_to_library(models=[model.id], library=library) == 0  # same identity
     runtime.close_project()
     runtime.create_project(name="other", folder=tmp_path / "other")
 
-    assert import_models(runtime.workspace.project_db, library) == 1
+    assert runtime.qsar.import_models_from_library(library=library) == 1
     [record] = runtime.qsar.list_models()
     assert record.metrics["identity"] == model.metrics["identity"]
     assert runtime.qsar._model_file(record).is_file()
     assert len(runtime.qsar.model_subsets(model=record)) == members  # its training ligands came along
     assert runtime.qsar.predict(model=record)["predicted"] == members
-    assert import_models(runtime.workspace.project_db, library) == 0
+    assert runtime.qsar.import_models_from_library(library=library) == 0

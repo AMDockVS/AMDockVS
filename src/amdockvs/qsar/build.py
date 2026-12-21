@@ -343,6 +343,21 @@ class BuildMixin:
             bundle.write(self._model_file(record), "model.joblib")
         return out
 
+    def export_models_to_library(self, *, models, library: PathLike) -> int:
+        """Models (with their training ligands) into a QSAR model library; how many are new there."""
+        from amdockvs.project.libraries import export_models
+
+        self.runtime._require_active_project()
+        return self.runtime.read(export_models, str(library), model_ids=[self._model_id(m) for m in models])
+
+    def import_models_from_library(self, *, library: PathLike, with_ligands: bool = True) -> int:
+        """The models of a QSAR model library this project lacks; how many. They are pickles: only
+        from libraries you trust."""
+        from amdockvs.project.libraries import import_models
+
+        self.runtime._require_active_project()
+        return self.runtime.read(import_models, str(library), with_ligands=with_ligands)
+
     def import_model(self, *, path: PathLike, name: str = "") -> dict[str, Any]:
         """A bundle written by ``export_model``. Its members are matched to this project's molecules
         by InChIKey; the ones not here are left out (the model still predicts, its diagnostics show
