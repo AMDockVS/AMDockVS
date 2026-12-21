@@ -17,7 +17,7 @@ from ms_components.ms_table import (
 from amdockvs.ui.view_ids import COMPLEX_PAIRS_VIEW_ID, RECEPTOR_VIEW_ID
 
 
-def _receptor_table_config(runtime, window=None) -> TableConfig:
+def _receptor_table_config(runtime, window=None, refresh=None) -> TableConfig:
     get_window = window or QApplication.activeWindow
     return molecule_table_config(
         [
@@ -34,10 +34,15 @@ def _receptor_table_config(runtime, window=None) -> TableConfig:
         context_menu_actions={
             "Show Complexes": lambda objs: show_receptor_complexes(QApplication.activeWindow(), objs),
             "Create Receptor Set…": lambda objs: _create_receptor_set(runtime, objs),
+            "Export to library…": lambda objs: _export_to_library(get_window(), runtime, objs),
         },
         toolbar_left=[
             ToolbarAction(label="Import…",
                           on_click=lambda objs: import_receptors_from_file(get_window())),
+            ToolbarAction(label="From library…", tooltip="Import the receptors of a receptor library",
+                          on_click=lambda objs: _import_from_library(get_window(), runtime, refresh)),
+            ToolbarAction(label="Export…", tooltip="Export the selected receptors, or all, to a library",
+                          on_click=lambda objs: _export_to_library(get_window(), runtime, objs)),
             ToolbarAction(label="Show Complexes",
                           tooltip="Open the Complexes table with the selected receptors' pairs.",
                           on_click=lambda objs: show_receptor_complexes(QApplication.activeWindow(), objs)),
@@ -57,7 +62,7 @@ class ReceptorWidget(StrataMoleculeWidget):
     def __init__(self, *, runtime, parent=None):
         super().__init__(
             runtime=runtime,
-            config=_receptor_table_config(runtime, window=lambda: self.window()),
+            config=_receptor_table_config(runtime, window=lambda: self.window(), refresh=lambda: self.refresh()),
             empty_text="Open or create a project to inspect receptors.",
             parent=parent,
         )
@@ -89,3 +94,15 @@ def register_receptors_workspace(window) -> None:
             parent=window.central_widget,
         ),
     )
+
+
+def _export_to_library(window, runtime, objects) -> None:
+    from amdockvs.ui.catalog.libraries import export_receptors_to_library
+
+    export_receptors_to_library(window, runtime, objects)
+
+
+def _import_from_library(window, runtime, refresh) -> None:
+    from amdockvs.ui.catalog.libraries import import_receptors_from_library
+
+    import_receptors_from_library(window, runtime, done=refresh)

@@ -15,7 +15,7 @@ from ms_flow.strata import IdSet
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
 from amdockvs.io.payloads import validate_prefilter
-from amdockvs.project.interchange import import_project_ligands
+from amdockvs.project.interchange import import_project_ligands, import_project_receptors
 from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_REFERENCE
 from amdockvs.project.storage import LAYOUT, open_strata_storage
 from amdockvs.project.strata_store import LIGAND_FAMILIES, LigandPrepStore, StrataMoleculeStore
@@ -43,8 +43,12 @@ LIBRARY_TYPES = {
     "amdockvs.qsar_models": LibraryType(
         "QSAR models", "Fitted QSAR models with the ligands and activities they were trained on.",
         {**_STRUCTURES, "include_preparations": False, "include_activities": True}),
+    "amdockvs.receptors": LibraryType(
+        "Receptors", "Receptor structures with their binding sites (flexible residues too) and docking preparations.",
+        dict(include_original=True, include_current=True, include_sites=True, include_preparations=True)),
 }
-QSAR_MODELS = "amdockvs.qsar_models"
+QSAR_MODELS, RECEPTORS = "amdockvs.qsar_models", "amdockvs.receptors"
+LIGAND_TYPES = tuple(k for k in LIBRARY_TYPES if k not in (QSAR_MODELS, RECEPTORS))  # what ligands are exported to
 
 
 def _library_type(type_id: str) -> LibraryType:
@@ -77,7 +81,9 @@ def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_
     properties), not added again. Returns how many entries are new."""
     # ponytail: every exported row is parsed for its key; read a stored InChIKey first if exports get slow
     policy = validate_prefilter(prefilter or {}).model_copy(update={"inchikey": True})
-    chosen = {**_library_type(library_info(library)["type_id"]).parts, **(parts or {})}
+    if (type_id := library_info(library)["type_id"]) not in LIGAND_TYPES:
+        raise ValueError(f"Ligands are not exported to a {_library_type(type_id).title} library.")
+    chosen = {**LIBRARY_TYPES[type_id].parts, **(parts or {})}
     if unknown := set(chosen) - set(_STRUCTURES) - {"include_preparations", "include_activities"}:
         raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
     if marks not in MARKS:
@@ -180,3 +186,19 @@ def _copy_models(source_path: Path, target, model_ids, *, ligands: bool = True) 
         return len(records)
     finally:
         source.dispose()
+
+
+def export_receptors(project, library: Path | str, *, molecule_ids=None, parts=None, progress=None, tally=None,
+                     catalog=None) -> int:
+    """Copy the receptors of ``project`` (all when None) into a receptor library: the parts it
+    keeps (``include_original``, ``include_current``, ``include_sites``, ``include_preparations``),
+    ``parts`` on top. Each receptor is a new entry. Returns how many."""
+    if library_info(library)["type_id"] != RECEPTORS:
+        raise ValueError("Receptors go to a receptor library.")
+    chosen = {**LIBRARY_TYPES[RECEPTORS].parts, **(parts or {})}
+    if unknown := set(chosen) - set(LIBRARY_TYPES[RECEPTORS].parts):
+        raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
+    with edit_library(library, catalog=catalog) as store:
+        open_strata_storage(store)
+        return import_project_receptors(store, _db_path(project), molecule_ids=molecule_ids, progress=progress,
+                                        tally=tally, **chosen)

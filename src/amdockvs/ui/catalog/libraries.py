@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (
 )
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
-from amdockvs.project.libraries import LIBRARY_TYPES, QSAR_MODELS, create_ligand_library
+from amdockvs.project.libraries import LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, create_ligand_library
+from amdockvs.ui.common.async_query import run_async
 
 
 class LibraryDialog(QDialog):
@@ -108,7 +109,7 @@ class ExportDialog(LibraryDialog):
 
     def __init__(self, parent, *, selected: int):
         super().__init__(parent, title="Export ligands to a library", create=True,
-                         types=[k for k in LIBRARY_TYPES if k != QSAR_MODELS])
+                         types=LIGAND_TYPES)
         self.ok.setText("Export")
         layout = self.layout()
         scope = QGroupBox("Ligands", self)
@@ -195,7 +196,7 @@ def export_to_library(parent, runtime, objects) -> None:
 
 def add_library_source(parent, table) -> str | None:
     """A library added to the Import list (its ``project.db``): a Library row with its own options."""
-    dialog = LibraryDialog(parent, title="Add a library")
+    dialog = LibraryDialog(parent, title="Add a library", types=[k for k in LIBRARY_TYPES if k != RECEPTORS])
     if dialog.exec() != QDialog.Accepted or not (library := dialog.chosen()):
         return None
     path = str(Path(library) / "project.db")
@@ -203,10 +204,48 @@ def add_library_source(parent, table) -> str | None:
     return path
 
 
-def pick_model_library(parent, *, title: str, create: bool) -> str | None:
-    """A QSAR model library, picked (or created, with ``create``)."""
-    dialog = LibraryDialog(parent, title=title, create=create, types=[QSAR_MODELS])
+def pick_library(parent, *, title: str, create: bool, type_id: str) -> str | None:
+    """A library of ``type_id``, picked (or created, with ``create``)."""
+    dialog = LibraryDialog(parent, title=title, create=create, types=[type_id])
     return dialog.chosen() if dialog.exec() == QDialog.Accepted else None
 
 
-__all__ = ["ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_to_library", "pick_model_library"]
+def pick_model_library(parent, *, title: str, create: bool) -> str | None:
+    return pick_library(parent, title=title, create=create, type_id=QSAR_MODELS)
+
+
+def export_receptors_to_library(parent, runtime, objects) -> None:
+    """The selected receptors (all when none is) to a receptor library: structures, binding sites
+    and docking preparations."""
+    from amdockvs.project.libraries import export_receptors
+
+    ids = [int(o.id) for o in objects or () if getattr(o, "id", None) is not None]
+    what = f"the {len(ids)} selected receptor(s)" if ids else "all receptors"
+    if not (library := pick_library(parent, title=f"Export {what} to a library", create=True, type_id=RECEPTORS)):
+        return
+    db = runtime.workspace.project_db
+    run_async(lambda: export_receptors(db, library, molecule_ids=ids or None),
+              lambda n: QMessageBox.information(parent, "Export to library", f"{n} receptor(s) added to the library."),
+              on_error=lambda exc: QMessageBox.warning(parent, "Export to library", str(exc)))
+
+
+def import_receptors_from_library(parent, runtime, done=None) -> None:
+    """Every receptor of a receptor library into the project, each a new entry, with its binding
+    sites and docking preparations."""
+    from amdockvs.project.interchange import import_project_receptors
+
+    if not (library := pick_library(parent, title="Import receptors from a library", create=False, type_id=RECEPTORS)):
+        return
+    db = runtime.workspace.project_db
+
+    def _done(n):
+        QMessageBox.information(parent, "Import from library", f"{n} receptor(s) imported.")
+        if done:
+            done()
+
+    run_async(lambda: import_project_receptors(db, library), _done,
+              on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
+
+
+__all__ = ["ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_receptors_to_library", "export_to_library",
+           "import_receptors_from_library", "pick_library", "pick_model_library"]

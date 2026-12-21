@@ -113,6 +113,27 @@ def test_the_ligands_toolbar_exports_next_to_import():
     assert labels == ["Import…", "Export…"]
 
 
+def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monkeypatch):
+    from amdockvs.ui.catalog.receptors import _receptor_table_config
+
+    labels = [action.label for action in _receptor_table_config(runtime=None, window=lambda: None).toolbar_left]
+    assert labels == ["Import…", "From library…", "Export…", "Show Complexes"]
+    asked, calls, refreshed = [], [], []
+    monkeypatch.setattr(ui, "pick_library", lambda *a, **k: asked.append(k["type_id"]) or "/lib")
+    monkeypatch.setattr(ui, "run_async", lambda work, done, on_error: done(work()))
+    monkeypatch.setattr(ui.QMessageBox, "information", lambda *a: None)
+    monkeypatch.setattr("amdockvs.project.libraries.export_receptors",
+                        lambda db, library, *, molecule_ids: calls.append((library, molecule_ids)) or 1)
+    monkeypatch.setattr("amdockvs.project.interchange.import_project_receptors",
+                        lambda db, library: calls.append((library, "in")) or 2)
+    runtime = SimpleNamespace(workspace=SimpleNamespace(project_db="db"))
+    ui.export_receptors_to_library(None, runtime, [SimpleNamespace(id=3)])
+    ui.export_receptors_to_library(None, runtime, [])
+    ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))
+    assert asked == ["amdockvs.receptors"] * 3
+    assert calls == [("/lib", [3]), ("/lib", None), ("/lib", "in")] and refreshed == [True]
+
+
 def test_a_library_is_an_import_source_of_its_own(monkeypatch, tmp_path):
     """A library row reads as a Library with its type, opens its own tab (not the project one) and
     always brings both structures, so an import from it never comes in empty."""

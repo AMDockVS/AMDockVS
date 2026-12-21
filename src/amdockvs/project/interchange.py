@@ -23,11 +23,14 @@ from amdockvs.io.rows import htp_mol_filter, identity_fields
 from amdockvs.io.shards import _largest_fragment, _preparation, _record_info, mol_from_record
 from amdockvs.project import molecule_marks
 from amdockvs.project.input_links import input_links, read_input_places, write_links
-from amdockvs.project.molecule_schema import DESCRIPTOR_COLUMNS, MOLECULE_COLLECTIONS, MOLECULE_SCHEMA, ROLE_LIGAND, ROLE_REFERENCE
+from amdockvs.project.molecule_schema import (
+    DESCRIPTOR_COLUMNS, MOLECULE_COLLECTIONS, MOLECULE_SCHEMA, ROLE_LIGAND, ROLE_RECEPTOR, ROLE_REFERENCE,
+)
 from amdockvs.project.storage import LAYOUT
 from amdockvs.project.strata_store import (
     LIGAND_FAMILIES, RDKIT2D, STRUCTURE_SLOTS, ActivityStore, DescriptorBlockStore, FingerprintStore,
-    LigandPrepStore, MoleculeSetStore, StrataMoleculeStore, StructureStore,
+    BindingSiteStore, BlobStore, LigandPrepStore, MoleculeSetStore, ReceptorPrepStore, StrataMoleculeStore,
+    StructureStore,
 )
 
 _ROLES = ROLE_LIGAND | ROLE_REFERENCE
@@ -69,10 +72,13 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                            include_activities: bool = False, include_fingerprints: bool = False,
                            include_sets: bool = False, include_marks: bool = True, prefilter=None, shard_rows: int | None = None,
                            progress=None, operation: str | None = None, tally: dict[str, int] | None = None,
-                           staged=None, unique: bool = False, id_map: dict[int, int] | None = None) -> int:
+                           staged=None, unique: bool = False, id_map: dict[int, int] | None = None,
+                           roles: int = _ROLES) -> int:
     """Import selected ligand rows and transfer only the requested layers.
 
-    ``id_map``, with ``unique``: filled with source id -> local id of every ligand imported or
+    ``roles``: the role mask of the molecules that travel (ligands and references by default).
+
+    ``id_map``, with ``unique`` or a selection: filled with source id -> local id of every ligand imported or
     merged onto an entry the target had already.
 
     ``include_sets``: each set of the source comes with the members imported, into the target set
@@ -110,7 +116,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                             original=include_original, current=include_current, preparations=include_preparations,
                             descriptors=include_descriptors, properties=include_properties, activities=include_activities,
                             fingerprints=include_fingerprints, sets=include_sets, marks=include_marks, policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
-                            unique=unique, id_map=id_map)
+                            unique=unique, id_map=id_map, roles=roles)
                 if source.change_stamp() != start:
                     raise ValueError("The source project changed during import. Retry once its jobs finish.")
                 retained.register()
@@ -132,22 +138,85 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
         source.dispose()
 
 
+def import_project_receptors(destination, source_path: str | Path, *, molecule_ids=None,
+                             include_original: bool = True, include_current: bool = True,
+                             include_sites: bool = True, include_preparations: bool = True,
+                             progress=None, tally: dict[str, int] | None = None) -> int:
+    """Copy the receptors of a project or library (all when ``molecule_ids`` is None) with their
+    binding sites (flexible residues too) and docking preparations (each on its site; a
+    preparation brings its site). Every receptor is a new entry. Returns how many."""
+    target = resolve_project_store(destination)
+    source = ProjectStore.open_readonly(ProjectStore.resolve_db_path(source_path))
+    try:
+        wanted = IdSet()
+        for batch in StrataMoleculeStore(source)._molecule_batches(role_mask_any=ROLE_RECEPTOR, include_excluded=True,
+                                                                   columns=("id",), derive_ro5=False):
+            wanted |= IdSet.from_ids(batch["id"])
+        if molecule_ids is not None:
+            wanted &= IdSet.from_ids(sorted({int(i) for i in molecule_ids}))
+        ids = wanted.ids().tolist()
+        # ponytail: sites, preparations and their bytes go through Python rows: O(receptors), not O(ligands)
+        preps = ReceptorPrepStore(source).list(receptor_molecule_ids=ids) if include_preparations and ids else []
+        needed = {int(p["binding_site_id"]) for p in preps if p["binding_site_id"]}
+        sites = [s for s in BindingSiteStore(source).list(molecule_ids=ids)
+                 if include_sites or int(s["id"]) in needed] if ids else []
+        points = {s["id"]: json.loads(s.get("extra_data_json") or "{}") for s in sites}
+        blobs = _copy_blobs(source, target, {int(b) for p in preps for b in (p["rigid_payload_id"], p["flex_payload_id"])
+                                             if b is not None}
+                            | {int(e["points_payload_id"]) for e in points.values() if e.get("points_payload_id")})
+        id_map: dict[int, int] = {}
+        with target.publish():
+            n = import_project_ligands(target, source_path, mode="copy", molecule_ids=ids, roles=ROLE_RECEPTOR,
+                                       include_original=include_original, include_current=include_current,
+                                       include_preparations=False, include_descriptors=False, id_map=id_map,
+                                       progress=progress, tally=tally) if ids else 0
+            for extra in points.values():
+                if extra.get("points_payload_id"):
+                    extra["points_payload_id"] = blobs[int(extra["points_payload_id"])]
+            new_sites = BindingSiteStore(target).upsert([
+                {**s, "id": None, "molecule_id": id_map[int(s["molecule_id"])],
+                 "extra_data_json": json.dumps(points[s["id"]])} for s in sites])
+            site_map = dict(zip((int(s["id"]) for s in sites), new_sites))
+            ReceptorPrepStore(target).upsert([
+                {**p, "id": None, "receptor_molecule_id": id_map[int(p["receptor_molecule_id"])],
+                 "binding_site_id": site_map[int(p["binding_site_id"])] if p["binding_site_id"] else 0,
+                 "rigid_payload_id": blobs.get(p["rigid_payload_id"]), "flex_payload_id": blobs.get(p["flex_payload_id"])}
+                for p in preps])
+        return n
+    finally:
+        source.dispose()
+
+
+def _copy_blobs(source, target, ids) -> dict[int, int]:
+    """The blobs ``ids`` of ``source`` written into ``target``, each in its series: old id -> new id."""
+    out: dict[int, int] = {}
+    if not ids:
+        return out
+    wanted, into = IdSet.from_ids(sorted(ids)), BlobStore(target)
+    for series, table in BlobStore(source).tables.items():
+        if here := wanted & table.ids():
+            rows = table.read(["data", "kind"], ids=here)
+            new = into.put(list(zip(rows["data"].to_pylist(), rows["kind"].to_pylist(), [series] * rows.num_rows)))
+            out.update(zip(rows["id"].to_pylist(), new))
+    return out
+
+
 def _import(target, source, retained, selected, ranges, *, original, current, preparations,
-            descriptors, properties, activities, policy, fingerprints=False, sets=False, marks=True, shard_rows, progress, tally, staged, unique=False, id_map=None):
+            descriptors, properties, activities, policy, fingerprints=False, sets=False, marks=True, shard_rows, progress, tally, staged, unique=False, id_map=None, roles=_ROLES):
     if selected is not None and not selected and not ranges:
         return 0
     source_store, target_store = StrataMoleculeStore(source), StrataMoleculeStore(target)
     source_structures = StructureStore(source)
     prepared_only = LigandPrepStore(source) if preparations and not (original or current) else None
     collections = {
-        kind: {int(item["id"]): item for item in Table.versioned(source, name).files(role_mask_any=_ROLES, summary=True)}
+        kind: {int(item["id"]): item for item in Table.versioned(source, name).files(role_mask_any=roles, summary=True)}
         for kind, (name, _folder) in MOLECULE_COLLECTIONS.items()
     }
     target_last = id_high_water(target)
     source_last = id_high_water(source)
     structure_slots = tuple(slot for slot, wanted in (("stored", original), ("current", current)) if wanted)
     linked_groups = (*structure_slots, *(f"{family}_pdbqt" for family in LIGAND_FAMILIES if preparations))
-    if (not unique and staged is None and policy is None and retained is None and selected is None and not ranges
+    if (roles == _ROLES and not unique and staged is None and policy is None and retained is None and selected is None and not ranges
             and not activities and source_last > target_last
             and _disjoint_file_ids(collections, target_last, source_last)
             and not any(input_links(source, name).presence(name) for name in linked_groups)):
@@ -177,7 +246,7 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
             size = writer[0][3]
             if staged is None:
                 batches = source_store._molecule_batches(
-                    role_mask_any=_ROLES, molecule_types=[kind], include_excluded=True, columns=columns,
+                    role_mask_any=roles, molecule_types=[kind], include_excluded=True, columns=columns,
                     ids=selected if not ranges else None, batch_shards=8, derive_ro5=False)
                 scan = _candidate_scan(source_structures, files, kind, selected, ranges,
                                        original=original, current=current, policy=policy)
@@ -198,7 +267,7 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
                     count += _remember(chunk, _store(target_store, source, kind, chunk, writer, retained,
                                                      original, current, preparations, descriptors, properties,
                                                      activities, applicable, target_last, source_last,
-                                                     fingerprints=fingerprints, id_map=id_map), known)
+                                                     fingerprints=fingerprints, id_map=id_map, roles=roles), known)
                 if full:
                     del pending[:full]
                 if progress and total:
@@ -207,7 +276,7 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
                 count += _remember(pending, _store(target_store, source, kind, pending, writer, retained,
                                                    original, current, preparations, descriptors, properties,
                                                    activities, applicable, target_last, source_last,
-                                                   fingerprints=fingerprints, id_map=id_map), known)
+                                                   fingerprints=fingerprints, id_map=id_map, roles=roles), known)
     if missing:
         raise ValueError(f"{len(missing)} selected ligand(s) could not be found in the source.")
     if duplicates:
@@ -537,7 +606,7 @@ def _candidates(rows, places, kind, passes, prepare, identity):
 
 
 def _store(store, source, kind, candidates, writer, retained, original, current, preparations,
-           descriptors, properties, activities, policy, target_last, source_last, *, fingerprints=False, id_map=None):
+           descriptors, properties, activities, policy, target_last, source_last, *, fingerprints=False, id_map=None, roles=_ROLES):
     source_ids, records, activity_indices = [], [], {}
     places = {slot: {} for slot in STRUCTURE_SLOTS}
     for index, candidate in enumerate(candidates):
@@ -548,7 +617,7 @@ def _store(store, source, kind, candidates, writer, retained, original, current,
             row["id"] = mid
         if candidate.own:
             activity_indices[mid] = index
-        row["role_mask"] &= _ROLES
+        row["role_mask"] &= roles
         row["import_batch_id"] = None
         row["properties_payload_id"] = None
         metadata = json.loads(row.get("extra_data_json") or "{}")
