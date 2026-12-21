@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Literal, Mapping
 
 from pydantic import BaseModel, Field
 
@@ -485,6 +485,7 @@ class ExportLigandsParams(BaseModel):
     library: str
     molecule_ids: list[int] | None = None
     parts: dict[str, bool] = Field(default_factory=dict)
+    marks: Literal["active", "keep", "drop"] = "active"
 
 
 @job(name="amdock_export_ligands_job", task=export_ligands_task, params_model=ExportLigandsParams,

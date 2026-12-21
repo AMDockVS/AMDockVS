@@ -91,6 +91,14 @@ PARTS = (
 _STRUCTURE_PARTS = ("include_original", "include_current", "include_preparations")
 
 
+MARK_CHOICES = (
+    ("active", "Only the active ones: those that passed every filter (with a docking preparation, "
+               "only the prepared ones)"),
+    ("keep", "All, the excluded ones still marked as excluded (same reason)"),
+    ("drop", "All, without their exclusion marks"),
+)
+
+
 class ExportDialog(LibraryDialog):
     """Which ligands, into which library, with what: the library's type presets what to include."""
 
@@ -131,7 +139,15 @@ class ExportDialog(LibraryDialog):
         always.setWordWrap(True)
         grid.addWidget(always, len(PARTS), 0, 1, 2)
         layout.insertWidget(3, include)
-        self.resize(760, 680)
+        excluded = QGroupBox("Excluded ligands", self)
+        column = QVBoxLayout(excluded)
+        self.marks = {}
+        for key, label in MARK_CHOICES:
+            self.marks[key] = button = QRadioButton(label, excluded)
+            column.addWidget(button)
+        self.marks["active"].setChecked(True)
+        layout.insertWidget(4, excluded)
+        self.resize(760, 760)
         self.libraries.items.itemSelectionChanged.connect(self._preset)
         self._preset()
 
@@ -155,6 +171,9 @@ class ExportDialog(LibraryDialog):
     def everything(self) -> bool:
         return self.all_ligands.isChecked()
 
+    def mark_mode(self) -> str:
+        return next(key for key, button in self.marks.items() if button.isChecked())
+
 
 def export_to_library(parent, runtime, objects) -> None:
     """Export ligands (the selected ones, or all) to a library, as a job."""
@@ -164,7 +183,7 @@ def export_to_library(parent, runtime, objects) -> None:
         return
     try:
         runtime.loader.submit_export_ligands(library, molecule_ids=None if dialog.everything() else ids,
-                                             parts=dialog.parts())
+                                             parts=dialog.parts(), marks=dialog.mark_mode())
     except Exception as exc:  # noqa: BLE001 - shown, not raised into the Qt event loop
         QMessageBox.critical(parent, "Export to library", f"Could not start the export:\n{exc}")
 

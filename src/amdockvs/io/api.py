@@ -128,14 +128,15 @@ class LoaderAPI:
         return self.runtime.read(import_project_ligands, source, mode=mode, molecule_ids=molecule_ids,
                                  include_preparations=include_preparations, **options)
 
-    def submit_export_ligands(self, library: PathLike, *, molecule_ids=None, parts=None) -> str:
+    def submit_export_ligands(self, library: PathLike, *, molecule_ids=None, parts=None, marks="active") -> str:
         """Queue an export of the active project's ligands (all when ``molecule_ids`` is None) into a
         MolSuite library, one entry per InChIKey (`amdockvs.project.libraries.export_ligands`).
-        Its tally (new / merged) is drained as ``kind="export"`` import stats when it ends."""
+        ``marks``: "active" (only the ligands that passed every filter), "keep" or "drop" (all, with or
+        without their exclusion marks). Its tally (new / merged) is drained as ``kind="export"`` import stats when it ends."""
         from amdockvs.io.jobs import export_ligands_job
 
         params = {"library": str(library), "molecule_ids": None if molecule_ids is None else list(molecule_ids),
-                  "parts": dict(parts or {})}
+                  "parts": dict(parts or {}), "marks": marks}
         return self._submit_job(export_ligands_job, params=params, executor_name="compute", total_chunks=1,
                                 progress=True)
 

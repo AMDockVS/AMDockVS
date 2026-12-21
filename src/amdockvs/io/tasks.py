@@ -58,7 +58,7 @@ def export_ligands_task(payload: dict, progress) -> int:
 
     tally = {}
     count = export_ligands(payload["project_db"], payload["library"], molecule_ids=payload["molecule_ids"],
-                           parts=payload["parts"], progress=progress, tally=tally)
+                           parts=payload["parts"], marks=payload.get("marks", "active"), progress=progress, tally=tally)
     write_import_stats(payload["stats_dir"], tally, kind="export")
     return count
 

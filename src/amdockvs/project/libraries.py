@@ -11,11 +11,14 @@ from pathlib import Path
 
 from ms_flow.api import ProjectStore, resolve_project_store
 from ms_flow.library import create_library, edit_library, library_info
+from ms_flow.strata import IdSet
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
 from amdockvs.io.payloads import validate_prefilter
 from amdockvs.project.interchange import import_project_ligands
+from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_REFERENCE
 from amdockvs.project.storage import LAYOUT, open_strata_storage
+from amdockvs.project.strata_store import LIGAND_FAMILIES, LigandPrepStore, StrataMoleculeStore
 
 
 @dataclass(frozen=True)
@@ -54,10 +57,17 @@ def create_ligand_library(name: str, type_id: str, *, folder=None, description: 
                           tags=tags, layouts={"amdockvs": LAYOUT}, catalog=catalog)
 
 
+MARKS = ("active", "keep", "drop")  # only the active ligands; all, excluded ones marked; all, unmarked
+
+
 def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_ranges=(), parts=None, prefilter=None,
-                   progress=None, tally=None, catalog=None) -> int:
+                   marks: str = "active", progress=None, tally=None, catalog=None) -> int:
     """Copy the selected ligands of ``project`` (all when None) into ``library``: the parts its
     type keeps, with ``parts`` (the ``include_*`` switches of `import_project_ligands`) on top.
+
+    ``marks``: ``active`` takes only what passed every step: not excluded and, with the docking
+    preparation chosen, prepared. ``keep`` takes all, the excluded ones still excluded in the
+    library; ``drop`` takes all, none excluded.
 
     One entry per InChIKey: a ligand the library has already is merged onto it (activities, missing
     properties), not added again. Returns how many entries are new."""
@@ -66,9 +76,41 @@ def export_ligands(project, library: Path | str, *, molecule_ids=None, molecule_
     chosen = {**_library_type(library_info(library)["type_id"]).parts, **(parts or {})}
     if unknown := set(chosen) - set(_STRUCTURES) - {"include_preparations", "include_activities"}:
         raise ValueError(f"Unknown parts: {', '.join(sorted(unknown))}.")
+    if marks not in MARKS:
+        raise ValueError(f"marks is one of {', '.join(MARKS)}, not {marks!r}.")
     source = ProjectStore.resolve_db_path(project) if isinstance(project, (str, Path)) else resolve_project_store(project).db_path
+    if marks == "active":
+        molecule_ids = _active(source, molecule_ids, molecule_ranges, prepared=chosen["include_preparations"])
+        molecule_ranges = ()
     with edit_library(library, catalog=catalog) as store:
         open_strata_storage(store)
         return import_project_ligands(store, source, mode="copy", molecule_ids=molecule_ids,
                                       molecule_ranges=molecule_ranges, prefilter=policy, progress=progress,
-                                      tally=tally, unique=True, **chosen)
+                                      tally=tally, unique=True, include_marks=marks == "keep", **chosen)
+
+
+def _active(source, molecule_ids, molecule_ranges, *, prepared: bool) -> list[int]:
+    """The ligands asked for (all when none) that no cut excludes and, when ``prepared``, that
+    have their docking preparation: the strictest step decides."""
+    # ponytail: the ids come out as a Python list for the import's own selection
+    store = ProjectStore.open_readonly(source)
+    try:
+        wanted = IdSet()
+        for batch in StrataMoleculeStore(store)._molecule_batches(role_mask_any=ROLE_LIGAND | ROLE_REFERENCE,
+                                                                  include_excluded=False, columns=("id",),
+                                                                  derive_ro5=False):
+            wanted |= IdSet.from_ids(batch["id"])
+        if molecule_ids is not None or molecule_ranges:
+            asked = IdSet.from_ids(sorted({int(i) for i in molecule_ids or ()}))
+            for lo, hi in molecule_ranges:
+                asked |= IdSet.from_ids(range(int(lo), int(hi) + 1))
+            wanted &= asked
+        if prepared:
+            groups, ready = LigandPrepStore(store).groups, IdSet()
+            for family in LIGAND_FAMILIES:
+                status = groups.read([f"{family}_ok"])
+                ready |= IdSet.from_ids(status["id"].filter(status[f"{family}_ok"]))
+            wanted &= ready
+        return wanted.ids().tolist()
+    finally:
+        store.dispose()

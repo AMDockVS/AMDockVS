@@ -94,7 +94,8 @@ def filter_chunk(payload, progress):
         selected = options.get("molecule_ids")
         selected = None if selected is None else set(selected)
         ranges = options.get("molecule_ranges") or ()
-        columns = _candidate_columns(options.get("include_descriptors", True), properties=True)
+        columns = _candidate_columns(options.get("include_descriptors", True), properties=True,
+                                    marks=options.get("include_marks", True))
         scan = _candidate_scan(
             StructureStore(source), {file_id: info}, kind, selected, ranges,
             original=options.get("include_original", True), current=options.get("include_current", True),

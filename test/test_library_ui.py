@@ -74,8 +74,8 @@ def test_export_queues_a_job_for_the_selection_or_the_whole_project(monkeypatch,
     row = create_ligand_library("hits", "amdockvs.activities")
     calls, shown = [], []
 
-    def submit(library, *, molecule_ids, parts):
-        calls.append((library, molecule_ids, parts))
+    def submit(library, *, molecule_ids, parts, marks):
+        calls.append((library, molecule_ids, parts, marks))
         return "job"
 
     runtime = SimpleNamespace(loader=SimpleNamespace(submit_export_ligands=submit))
@@ -83,12 +83,14 @@ def test_export_queues_a_job_for_the_selection_or_the_whole_project(monkeypatch,
     def exec_(self):
         shown.append(self.everything())
         _pick(self, row.path)
+        assert self.mark_mode() == "active"  # strict by default: only what passed every filter
+        self.marks["keep"].setChecked(True)
         return QDialog.Accepted
 
     monkeypatch.setattr(ui.ExportDialog, "exec", exec_)
     ui.export_to_library(None, runtime, objects)
     assert shown == [expected is None]
-    assert calls == [(row.path, expected, LIBRARY_TYPES["amdockvs.activities"].parts)]
+    assert calls == [(row.path, expected, LIBRARY_TYPES["amdockvs.activities"].parts, "keep")]
 
 
 def test_the_ligands_toolbar_exports_next_to_import():

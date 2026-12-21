@@ -67,13 +67,14 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                            include_original: bool = True, include_current: bool = True,
                            include_descriptors: bool = True, include_properties: bool = True,
                            include_activities: bool = False, include_fingerprints: bool = False,
-                           include_sets: bool = False, prefilter=None, shard_rows: int | None = None,
+                           include_sets: bool = False, include_marks: bool = True, prefilter=None, shard_rows: int | None = None,
                            progress=None, operation: str | None = None, tally: dict[str, int] | None = None,
                            staged=None, unique: bool = False) -> int:
     """Import selected ligand rows and transfer only the requested layers.
 
     ``include_sets``: each set of the source comes with the members imported, into the target set
-    of the same name when there is one.
+    of the same name when there is one. ``include_marks``: an excluded ligand stays excluded, for
+    the same reason.
 
     ``unique``: one entry per InChIKey (the prefilter must compute it). A ligand the target has
     already is not added again; its activities and missing properties are merged onto that entry."""
@@ -105,7 +106,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                 n = _import(target, source, retained if mode == "reference" else None, selected, ranges,
                             original=include_original, current=include_current, preparations=include_preparations,
                             descriptors=include_descriptors, properties=include_properties, activities=include_activities,
-                            fingerprints=include_fingerprints, sets=include_sets, policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
+                            fingerprints=include_fingerprints, sets=include_sets, marks=include_marks, policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
                             unique=unique)
                 if source.change_stamp() != start:
                     raise ValueError("The source project changed during import. Retry once its jobs finish.")
@@ -129,7 +130,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
 
 
 def _import(target, source, retained, selected, ranges, *, original, current, preparations,
-            descriptors, properties, activities, policy, fingerprints=False, sets=False, shard_rows, progress, tally, staged, unique=False):
+            descriptors, properties, activities, policy, fingerprints=False, sets=False, marks=True, shard_rows, progress, tally, staged, unique=False):
     if selected is not None and not selected and not ranges:
         return 0
     source_store, target_store = StrataMoleculeStore(source), StrataMoleculeStore(target)
@@ -151,12 +152,12 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
         if all(sources is not None for sources in ordered.values()):
             return _copy_columns(source_store, target_store, collections, ordered, structure_slots=structure_slots,
                                  preparations=preparations, descriptors=descriptors, properties=properties,
-                                 fingerprints=fingerprints, sets=sets, shard_rows=shard_rows, progress=progress, tally=tally)
+                                 fingerprints=fingerprints, sets=sets, marks=marks, shard_rows=shard_rows, progress=progress, tally=tally)
 
     total = len(selected) if selected and not ranges else sum(
         int(file["n_records"]) for files in collections.values() for file in files.values()
     )
-    columns = _candidate_columns(descriptors, properties or activities or policy is not None)
+    columns = _candidate_columns(descriptors, properties or activities or policy is not None, marks=marks)
     count = scanned = 0
     missing = set(selected or ())
     known = _known_keys(target_store) if unique else {}
@@ -271,8 +272,9 @@ def _merge_duplicates(source, store, duplicates, known, *, properties, activitie
                       for mid, props in merged.items() if props != current[mid]])
 
 
-def _candidate_columns(descriptors, properties):
-    return [name for name in (*MOLECULE_SCHEMA.names, "excluded", "exclusion_reason")
+def _candidate_columns(descriptors, properties, *, marks=True):
+    # The rows carry their exclusion: the store makes it a cut of the same reason.
+    return [name for name in (*MOLECULE_SCHEMA.names, *(("excluded", "exclusion_reason") if marks else ()))
             if name != "record" and (descriptors or name not in _DESCRIPTOR_FIELDS)
             and (properties or name != "properties_json")]
 
@@ -331,7 +333,7 @@ def _ordered_shards(files):
 
 
 def _copy_columns(source, target, collections, ordered, *, structure_slots, preparations, descriptors, properties,
-                  shard_rows, progress, tally, fingerprints=False, sets=False):
+                  shard_rows, progress, tally, fingerprints=False, sets=False, marks=True):
     """Transfer selected Strata groups as IPC and write the base columns in destination shards."""
     prepared_only = preparations and not structure_slots
     ready_by_family, available = {}, IdSet()
@@ -388,7 +390,7 @@ def _copy_columns(source, target, collections, ordered, *, structure_slots, prep
                 _publish_base(target, pending, kind, version, writer)
 
     advance_id_sequence(target.db, last_id)
-    for reason, ids in molecule_marks.by_reason(source.db).items():
+    for reason, ids in molecule_marks.by_reason(source.db).items() if marks else ():
         molecule_marks.exclude(target.db, selected & ids, reason)
     if prepared_only and (missing := scanned - len(selected)):
         bump(tally, NO_PREPARED_INPUT, missing)

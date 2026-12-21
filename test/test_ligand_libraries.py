@@ -40,7 +40,7 @@ def test_export_a_selection_and_import_the_library_into_another_project(tmp_path
         origin, ids = _origin(tmp_path, stack)
         row = create_ligand_library("set", "amdockvs.prepared", catalog=catalog)
         assert [r.name for r in list_libraries(app_id="amdockvs", catalog=catalog)] == ["set"]
-        assert export_ligands(origin, row.path, molecule_ids=ids[1:], catalog=catalog) == 2
+        assert export_ligands(origin, row.path, molecule_ids=ids[1:], marks="drop", catalog=catalog) == 2
         assert library_info(row.path)["revision"] == 1
 
         target = _project(tmp_path / "target" / "project.db", stack)
@@ -190,3 +190,30 @@ def test_fingerprints_and_sets_go_to_the_library_and_come_back(tmp_path, catalog
         assert [s["name"] for s in sets] == ["hits"]
         assert sorted(names[m] for m in MoleculeSetStore(target).members(sets[0]["id"])) == [
             "ethane", "ethanol", "methanol"]
+
+
+def test_an_export_takes_the_active_ligands_or_all_with_or_without_their_marks(tmp_path, catalog):
+    """Active (the default) = not excluded and, with a docking preparation chosen, prepared: what
+    passed every step, so a new project does not filter it again."""
+    from amdockvs.project import molecule_marks
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)  # ethane, ethanol (prepared), methanol
+        molecule_marks.exclude(origin, [ids[0]], "PAINS")
+
+        def exported(type_id, **options):
+            row = create_ligand_library(f"lib{len(list_libraries(catalog=catalog))}", type_id, catalog=catalog)
+            export_ligands(origin, row.path, catalog=catalog, **options)
+            library = ProjectStore.open_readonly(ProjectStore.resolve_db_path(row.path))
+            stack.callback(library.dispose)
+            names = {r.id: r.name for r in StrataMoleculeStore(library).iter_records()}
+            marked = {names[m]: reason for reason, got in molecule_marks.by_reason(library).items() for m in got.ids()}
+            return sorted(names.values()), marked
+
+        assert exported("amdockvs.prepared") == (["ethanol"], {})
+        assert exported("amdockvs.structures") == (["ethanol", "methanol"], {})
+        assert exported("amdockvs.structures", molecule_ids=ids[:2]) == (["ethanol"], {})
+        assert exported("amdockvs.structures", marks="keep") == (["ethane", "ethanol", "methanol"], {"ethane": "PAINS"})
+        assert exported("amdockvs.structures", marks="drop") == (["ethane", "ethanol", "methanol"], {})
+        with pytest.raises(ValueError, match="marks"):
+            exported("amdockvs.structures", marks="some")
