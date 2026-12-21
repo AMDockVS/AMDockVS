@@ -13,6 +13,7 @@ import pyarrow.compute as pc
 import numpy as np
 from numpy import bitwise_or
 from ms_flow.api import ProjectStore, resolve_project_store
+from ms_flow.library import record_use
 from ms_flow.payloads import Payload
 from ms_flow.strata import ContainerReferences, IdSet, Table, advance_id_sequence, id_high_water, unpack_entity_id
 
@@ -121,6 +122,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                 if source.change_stamp() != start:
                     raise ValueError("The source project changed during import. Retry once its jobs finish.")
                 retained.register()
+                record_use(target, source_db)  # a library: its revision, to say when it changes
 
             if operation:
                 target.publish_results("project-ligand-import", [(operation, None)], write)
@@ -190,6 +192,7 @@ def import_project_receptors(destination, source_path: str | Path, *, molecule_i
                             | {int(e["points_payload_id"]) for e in points.values() if e.get("points_payload_id")})
         id_map: dict[int, int] = dict(same)
         with target.publish():
+            record_use(target, source_path)
             n = import_project_ligands(target, source_path, mode="copy", molecule_ids=fresh, roles=ROLE_RECEPTOR,
                                        include_original=include_original, include_current=include_current,
                                        include_preparations=False, include_descriptors=False, id_map=id_map,

@@ -242,3 +242,25 @@ def test_a_library_set_picks_the_ligands_an_import_brings(tmp_path, catalog):
         assert job.status == "completed", repr(job.error)
         names = sorted(r.name for r in StrataMoleculeStore(runtime.workspace.project_db).iter_records())
         assert names == ["ethane", "methanol"]
+
+
+def test_a_project_hears_once_that_a_library_it_imported_from_changed_or_is_gone(tmp_path, catalog):
+    import shutil
+
+    from ms_flow.library import library_changes
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("set", "amdockvs.prepared", catalog=catalog)
+        export_ligands(origin, row.path, molecule_ids=ids[:1], marks="drop", catalog=catalog)
+        target = _project(tmp_path / "target" / "project.db", stack)
+        import_project_ligands(target, row.path, mode="copy")
+        assert library_changes(target, catalog=catalog) == []
+
+        export_ligands(origin, row.path, molecule_ids=ids[1:], marks="drop", catalog=catalog)
+        change, = library_changes(target, acknowledge=True, catalog=catalog)
+        assert (change["name"], change["revision"], change["now"]) == ("set", 1, 2)
+        assert library_changes(target, catalog=catalog) == []  # heard once
+
+        shutil.rmtree(row.path)
+        assert library_changes(target, catalog=catalog)[0]["now"] is None

@@ -172,6 +172,16 @@ class JobFeedbackController:
                                                                 open=self.w._show_project_summary),
                   owner=self.notification_log)
 
+    def _check_libraries(self) -> None:
+        """Tell once of each library this project took data from that changed or is gone."""
+        def done(notes) -> None:
+            for level, title, text in notes:
+                self.post_notification(title, text, level)
+
+        run_async(self.w.runtime.library_changes, done,
+                  on_error=lambda exc: self.post_notification("Library check failed", str(exc), WARNING),
+                  owner=self.notification_log)
+
     def _compact_storage(self) -> None:
         """When the last job ends, release the structures no row uses and fold the containers."""
         def done(stats) -> None:
@@ -332,6 +342,7 @@ class JobFeedbackController:
         self._interactive_dirty = False
         self._filter_job_ids.clear()
         self._check_storage()
+        self._check_libraries()
         self._shown_failure_jobs.clear()
         self._pending_failure_jobs.clear()
         self.failure_summary_timer.stop()

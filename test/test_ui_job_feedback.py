@@ -137,14 +137,17 @@ def test_opening_a_project_checks_its_storage_off_the_gui_thread_and_reports_to_
         assert healthy[0] == "info"  # a healthy check stays out of the log; a problem gets in
         leftovers = ("warning", "Project storage has leftovers", "2 unused entries can be cleared by a repair.")
         monkeypatch.setattr(runtime, "check_storage", lambda: (seen.append(threading.current_thread()), leftovers)[1])
+        assert runtime.library_changes() == []  # took data from no library
+        gone = [("warning", "Library 'hits' is gone", "This project took data from /x, which no longer exists.")]
+        monkeypatch.setattr(runtime, "library_changes", lambda: gone)
         window.jobs.notifications.clear()
         window.jobs.on_monitor_project_changed(SimpleNamespace(project_id="another-project"))
         deadline = time.monotonic() + 10
-        while not window.jobs.notifications and time.monotonic() < deadline:
+        while len(window.jobs.notifications) < 2 and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(0.01)
         assert seen and seen[0] is not threading.main_thread()
-        assert window.jobs.notifications[-1].title == "Project storage has leftovers"
+        assert {n.title for n in window.jobs.notifications} == {"Project storage has leftovers", "Library 'hits' is gone"}
         assert runtime.compact_storage_if_due() is None  # a new project has nothing dead
     finally:
         if window is not None:

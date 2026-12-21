@@ -384,6 +384,12 @@ class AMDockVSRuntime(AppRuntime):
         self._require_active_project()
         return self.read(_check_storage)
 
+    def library_changes(self) -> list[tuple[str, str, str]]:
+        """(level, title, text) for each library this project took data from that changed or is
+        gone since; each change is told once."""
+        self._require_active_project()
+        return self.read(_library_changes)
+
     def compact_storage_if_due(self) -> dict | None:
         """Once no job is active, release the structures no row uses and fold the containers; the
         stats, or None when nothing was due."""
@@ -971,3 +977,16 @@ def _check_storage(workspace):
     from amdockvs.project.storage import check_storage
 
     return check_storage(workspace.project_db)
+
+
+def _library_changes(workspace):
+    """`AMDockVSRuntime.library_changes` where the engine runs."""
+    from ms_flow.library import library_changes
+
+    return [
+        ("warning", f"Library '{c['name']}' is gone",
+         f"This project took data from {c['path']}, which no longer exists.") if c["now"] is None else
+        ("warning", f"Library '{c['name']}' changed",
+         f"It is at revision {c['now']}; this project took data from revision {c['revision']}.")
+        for c in library_changes(workspace.project_db, acknowledge=True)
+    ]

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from ms_flow.api import ProjectStore, resolve_project_store
-from ms_flow.library import create_library, edit_library, library_info
+from ms_flow.library import create_library, edit_library, library_info, record_use
 from ms_flow.strata import IdSet
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
@@ -223,6 +223,7 @@ def _copy_models(source_path: Path, target, model_ids, *, ligands: bool = True) 
             import_project_ligands(target, source_path, mode="copy", molecule_ids=ids, prefilter=policy, unique=True,
                                    include_marks=False, id_map=id_map, **LIBRARY_TYPES[QSAR_MODELS].parts)
         with target.publish():
+            record_use(target, source_path)
             for record in records:
                 row = record.model_dump(exclude={"id", "model_path", "created_at", "output_collection_id"})
                 saved = register_model(target, QSARModelRecord(**row), model_entrypoint(source, record).read_bytes())
