@@ -16,6 +16,7 @@ from amdockvs.core.jobs import JobDefinition
 WITHOUT_SINK = {
     "amdock_diagram_job": "writes no rows: it leaves PNG/SVG on disk.",
     "amdock_apply_molecule_filter_job": "writes no rows: cuts, state and filter sets go to Strata in its own publication.",
+    "amdock_export_ligands_job": "writes no project rows: the ligands go to the library, in its own edit.",
 }
 
 

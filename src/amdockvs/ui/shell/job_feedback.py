@@ -487,7 +487,9 @@ class JobFeedbackController:
             message = summarize(tally)
             self.w.statusBar().showMessage(message, 8000)
             skipped = sum(int(v or 0) for k, v in tally.items() if k != IMPORTED)
-            self.post_notification("Import summary", message, WARNING if skipped else INFO,
+            nothing = skipped and not tally.get(IMPORTED)  # every molecule skipped: an error, not a summary
+            self.post_notification("Nothing was imported" if nothing else "Import summary", message,
+                                   ERROR if nothing else WARNING if skipped else INFO,
                                    open=lambda: self.w.open_or_focus_view(MOLECULES_VIEW_ID))
         if exported := drain_import_stats(storage, kind="export"):
             # Merged = already in the library, not a failure: an export summary is always INFO.

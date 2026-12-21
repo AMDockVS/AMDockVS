@@ -155,3 +155,38 @@ def test_loader_exports_from_the_active_project_as_a_job(tmp_path, catalog):
             assert drain_import_stats(stats, kind="export") == outcome
         assert library_info(row.path)["revision"] == 2
         assert drain_import_stats(stats) == {}  # an export is not reported as an import
+
+
+@pytest.mark.parametrize("pick", [None, "ids"])  # all: the column copy; ids: the row-by-row import
+def test_fingerprints_and_sets_go_to_the_library_and_come_back(tmp_path, catalog, pick):
+    from amdockvs.project.strata_store import FingerprintStore, MoleculeSetStore
+
+    bits = bytes(range(256))
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        FingerprintStore(origin).upsert([{"molecule_id": ids[1], "fp_type": "morgan", "nbits": 2048, "radius": 2,
+                                          "fp_binary": bits}])
+        MoleculeSetStore(origin).create("hits", ids[1:])
+        row = create_ligand_library("lib", "amdockvs.structures", catalog=catalog)
+        export_ligands(origin, row.path, parts={"include_sets": True}, catalog=catalog)
+
+        # A duplicate exported later in a set of its own lands on the entry the library has.
+        other = _project(tmp_path / "other" / "project.db", stack)
+        again, = StrataMoleculeStore(other).append([{"name": "ethane twin", "format": "smi", "record": b"CC"}])
+        MoleculeSetStore(other).create("hits", [again])
+        export_ligands(other, row.path, parts={"include_sets": True}, catalog=catalog)
+
+        target = _project(tmp_path / "target" / "project.db", stack)
+        MoleculeSetStore(target).create("hits")  # one of that name already: members go into it
+        everything = dict(include_fingerprints=True, include_sets=True)
+        library = ProjectStore.open_readonly(ProjectStore.resolve_db_path(row.path))
+        stack.callback(library.dispose)
+        chosen = None if pick is None else [r.id for r in StrataMoleculeStore(library).iter_records()]
+        assert import_project_ligands(target, row.path, mode="copy", molecule_ids=chosen, **everything) == 3
+        names = {r.id: r.name for r in StrataMoleculeStore(target).iter_records()}
+        fp, = FingerprintStore(target).list()
+        assert (names[fp["molecule_id"]], fp["fp_type"], fp["radius"], fp["fp_binary"]) == ("ethanol", "morgan", 2, bits)
+        sets = MoleculeSetStore(target).list_sets()
+        assert [s["name"] for s in sets] == ["hits"]
+        assert sorted(names[m] for m in MoleculeSetStore(target).members(sets[0]["id"])) == [
+            "ethane", "ethanol", "methanol"]

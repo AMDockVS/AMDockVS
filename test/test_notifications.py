@@ -127,3 +127,23 @@ def test_storage_and_import_entries_open_where_the_problem_is(monkeypatch, tmp_p
     assert opened == ["summary", MOLECULES_VIEW_ID]
     assert feedback.notifications[-1].title == "Export summary"
     assert "2 new" in feedback.notifications[-1].text and "1 already there" in feedback.notifications[-1].text
+
+
+def test_an_import_that_brings_nothing_is_an_error(monkeypatch, tmp_path):
+    """Every molecule skipped is not a summary to skim: the bell turns red."""
+    from types import SimpleNamespace
+
+    import amdockvs.io.import_stats as import_stats
+    from amdockvs.ui.shell import job_feedback
+
+    window = SimpleNamespace(runtime=SimpleNamespace(get_project_resource_path=lambda _name: tmp_path),
+                             statusBar=lambda: SimpleNamespace(showMessage=lambda *_a: None))
+    feedback = object.__new__(job_feedback.JobFeedbackController)
+    feedback.w, feedback.notifications = window, []
+    feedback.notification_log = SimpleNamespace(append=lambda _n: None, isVisible=lambda: True)
+    tallies = {"import": {import_stats.NO_PREPARED_INPUT: 256}, "export": {}}
+    monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path, kind="import": tallies[kind])
+    feedback._report_import_summary()
+    note, = feedback.notifications
+    assert (note.title, note.level) == ("Nothing was imported", ERROR)
+    assert "256 without a prepared PDBQT" in note.text

@@ -63,6 +63,23 @@ _REFERENCE_TIP = (
 )
 
 
+def _library_type(path: str) -> str | None:
+    """The title of the library type of the catalog at ``path``; None for a project."""
+    from ms_flow.library import TYPE, open_library
+
+    from amdockvs.project.libraries import LIBRARY_TYPES
+
+    try:
+        store = open_library(path)
+    except Exception:  # noqa: BLE001 - not a library (or unreadable): it stays a project row
+        return None
+    try:
+        type_id = store.project_metadata(TYPE) or ""
+    finally:
+        store.dispose()
+    return LIBRARY_TYPES[type_id].title if type_id in LIBRARY_TYPES else type_id or "Library"
+
+
 class _FileRowsModel(QAbstractTableModel):
     """The dropped files as plain rows [path, kind, reference]; the view paints only what it shows."""
 
@@ -72,6 +89,7 @@ class _FileRowsModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.entries: list[list] = []
+        self.libraries: dict[str, str] = {}  # library catalog path -> its type title
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.entries)
@@ -91,6 +109,8 @@ class _FileRowsModel(QAbstractTableModel):
         column = index.column()
         if self.is_project(path):
             if role == Qt.DisplayRole:
+                if path in self.libraries:
+                    return (Path(path).parent.name, "Library", self.libraries[path], path, None)[column]
                 return (Path(path).parent.name, "Project", "Strata", path, None)[column]
             return path if role == Qt.ToolTipRole else None
         if role == Qt.CheckStateRole and column == self.REFERENCE:
@@ -129,9 +149,13 @@ class _FileRowsModel(QAbstractTableModel):
 
     @staticmethod
     def is_project(path: str) -> bool:
+        """A Strata catalog: another project, or a library."""
         return Path(path).name == "project.db"
 
     def append(self, paths: list[str]) -> None:
+        for path in paths:
+            if self.is_project(path) and (kind := _library_type(path)) is not None:
+                self.libraries[path] = kind
         start = len(self.entries)
         self.beginInsertRows(QModelIndex(), start, start + len(paths) - 1)
         self.entries.extend([
@@ -235,7 +259,11 @@ class FileDropTable(QTableView):
         return {path for path, _kind, reference in self.model().entries if reference}
 
     def project_paths(self) -> list[str]:
-        return [path for path, _kind in self.rows() if self.model().is_project(path)]
+        return [path for path, _kind in self.rows()
+                if self.model().is_project(path) and path not in self.model().libraries]
+
+    def library_paths(self) -> list[str]:
+        return [path for path, _kind in self.rows() if path in self.model().libraries]
 
     def has_small_molecule(self) -> bool:
         return any(kind == MoleculeType.SMALL_MOLECULE for _, kind in self.rows())
@@ -314,10 +342,12 @@ class LigandImportDialog(QDialog):
         # --- option tabs (separate scopes) ---
         self.tabs = QTabWidget(self)
         self.project_form = ProjectLigandSelectionForm(self)
+        self.library_form = ProjectLigandSelectionForm(self, library=True)
         self.filters_form = ImportFilterCriteriaForm(self)
         self.prepare_form = ImportPrepareForm(self)
         self.activity_form = ImportActivityForm(self)
         self.tabs.addTab(self.project_form, "Project selection")
+        self.tabs.addTab(self.library_form, "Library selection")
         self.tabs.addTab(self.filters_form, "Filters")
         self.tabs.addTab(self.prepare_form, "Prepare")
         self.tabs.addTab(
@@ -368,15 +398,16 @@ class LigandImportDialog(QDialog):
         from amdockvs.ui.catalog.libraries import add_library_source
 
         if path := add_library_source(self, self.table):
-            self.project_form.select(path)
-            self.tabs.setCurrentWidget(self.project_form)
+            self.library_form.select(path)
+            self.tabs.setCurrentWidget(self.library_form)
 
     def _project_row_selected(self, index, _previous) -> None:
         if index.isValid():
             path = self.table.rows()[index.row()][0]
             if self.table.model().is_project(path):
-                self.project_form.select(path)
-                self.tabs.setCurrentWidget(self.project_form)
+                form = self.library_form if path in self.table.model().libraries else self.project_form
+                form.select(path)
+                self.tabs.setCurrentWidget(form)
 
     def _placeholder_tab(self, message: str) -> QLabel:
         label = QLabel(message, self)
@@ -444,13 +475,14 @@ class LigandImportDialog(QDialog):
     def _sync_tabs_enabled(self) -> None:
         # Item 9: every option tab is off until a small-molecule candidate exists.
         self.tabs.setEnabled(self.table.has_small_molecule())
-        projects = self.table.project_paths()
-        self.project_form.set_projects(projects)
-        project_tab = self.tabs.indexOf(self.project_form)
-        was_visible = self.tabs.isTabVisible(project_tab)
-        self.tabs.setTabVisible(project_tab, bool(projects))
-        if projects and not was_visible:
-            self.tabs.setCurrentWidget(self.project_form)
+        for form, paths in ((self.project_form, self.table.project_paths()),
+                            (self.library_form, self.table.library_paths())):
+            form.set_projects(paths)
+            tab = self.tabs.indexOf(form)
+            was_visible = self.tabs.isTabVisible(tab)
+            self.tabs.setTabVisible(tab, bool(paths))
+            if paths and not was_visible:
+                self.tabs.setCurrentWidget(form)
         self._sync_activity_tab()
 
     def _policy_mapping(self, *, reference: bool = False):
@@ -472,7 +504,7 @@ class LigandImportDialog(QDialog):
         try:
             policy = self._policy_mapping()
             reference_policy = self._policy_mapping(reference=True)
-            projects = self.project_form.options()
+            projects = {**self.project_form.options(), **self.library_form.options()}
         except ValueError as exc:  # a contradictory or unknown filter: say so instead of importing
             QMessageBox.warning(self, "Import Ligands", str(exc))
             return None
@@ -529,8 +561,7 @@ class LigandImportDialog(QDialog):
             nudge_monitor(self.parent())
             self.accept()
 
-        projects = set(self.table.project_paths())
-        files = [path for path, _kind in self.table.rows() if path not in projects]
+        files = [path for path, _kind in self.table.rows() if not self.table.model().is_project(path)]
         submit_import(self, "Import Ligands", self.runtime, files, submitted)
 
 __all__ = ["FileDropTable", "LigandImportDialog"]

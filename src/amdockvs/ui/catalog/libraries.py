@@ -77,12 +77,16 @@ PARTS = (
     ("include_descriptors", "Descriptors",
      "Computed descriptors (molecular weight, logP, TPSA, H-bond donors/acceptors, rings…), "
      "the RDKit 2D block and the PAINS alerts."),
+    ("include_fingerprints", "Fingerprints",
+     "The fingerprints computed for similarity, clustering and QSAR (Morgan, MACCS…), every kind."),
     ("include_properties", "Properties",
      "The fields that came with the ligand: SD tags, CSV columns."),
     ("include_preparations", "Docking preparation",
      "The prepared PDBQT, so the ligand docks without being prepared again."),
     ("include_activities", "Activities",
      "Measured activities (IC50, Ki, Kd…) and their units, for QSAR."),
+    ("include_sets", "Sets",
+     "The sets these ligands belong to, by name: the library set of that name gains them."),
 )
 _STRUCTURE_PARTS = ("include_original", "include_current", "include_preparations")
 
@@ -166,7 +170,7 @@ def export_to_library(parent, runtime, objects) -> None:
 
 
 def add_library_source(parent, table) -> str | None:
-    """A library added to the Import list: it reads as a project (its ``project.db``)."""
+    """A library added to the Import list (its ``project.db``): a Library row with its own options."""
     dialog = LibraryDialog(parent, title="Add a library")
     if dialog.exec() != QDialog.Accepted or not (library := dialog.chosen()):
         return None

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import numpy as np
 from numpy import bitwise_or
 from ms_flow.api import ProjectStore, resolve_project_store
 from ms_flow.payloads import Payload
@@ -25,8 +26,8 @@ from amdockvs.project.input_links import input_links, read_input_places, write_l
 from amdockvs.project.molecule_schema import DESCRIPTOR_COLUMNS, MOLECULE_COLLECTIONS, MOLECULE_SCHEMA, ROLE_LIGAND, ROLE_REFERENCE
 from amdockvs.project.storage import LAYOUT
 from amdockvs.project.strata_store import (
-    LIGAND_FAMILIES, RDKIT2D, STRUCTURE_SLOTS, ActivityStore, DescriptorBlockStore,
-    LigandPrepStore, StrataMoleculeStore, StructureStore,
+    LIGAND_FAMILIES, RDKIT2D, STRUCTURE_SLOTS, ActivityStore, DescriptorBlockStore, FingerprintStore,
+    LigandPrepStore, MoleculeSetStore, StrataMoleculeStore, StructureStore,
 )
 
 _ROLES = ROLE_LIGAND | ROLE_REFERENCE
@@ -65,10 +66,14 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                            molecule_ids=None, molecule_ranges=(), include_preparations: bool = True,
                            include_original: bool = True, include_current: bool = True,
                            include_descriptors: bool = True, include_properties: bool = True,
-                           include_activities: bool = False, prefilter=None, shard_rows: int | None = None,
+                           include_activities: bool = False, include_fingerprints: bool = False,
+                           include_sets: bool = False, prefilter=None, shard_rows: int | None = None,
                            progress=None, operation: str | None = None, tally: dict[str, int] | None = None,
                            staged=None, unique: bool = False) -> int:
     """Import selected ligand rows and transfer only the requested layers.
+
+    ``include_sets``: each set of the source comes with the members imported, into the target set
+    of the same name when there is one.
 
     ``unique``: one entry per InChIKey (the prefilter must compute it). A ligand the target has
     already is not added again; its activities and missing properties are merged onto that entry."""
@@ -100,7 +105,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
                 n = _import(target, source, retained if mode == "reference" else None, selected, ranges,
                             original=include_original, current=include_current, preparations=include_preparations,
                             descriptors=include_descriptors, properties=include_properties, activities=include_activities,
-                            policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
+                            fingerprints=include_fingerprints, sets=include_sets, policy=policy, shard_rows=shard_rows, progress=progress, tally=counts, staged=staged,
                             unique=unique)
                 if source.change_stamp() != start:
                     raise ValueError("The source project changed during import. Retry once its jobs finish.")
@@ -124,7 +129,7 @@ def import_project_ligands(destination, source_path: str | Path, *, mode: str,
 
 
 def _import(target, source, retained, selected, ranges, *, original, current, preparations,
-            descriptors, properties, activities, policy, shard_rows, progress, tally, staged, unique=False):
+            descriptors, properties, activities, policy, fingerprints=False, sets=False, shard_rows, progress, tally, staged, unique=False):
     if selected is not None and not selected and not ranges:
         return 0
     source_store, target_store = StrataMoleculeStore(source), StrataMoleculeStore(target)
@@ -146,7 +151,7 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
         if all(sources is not None for sources in ordered.values()):
             return _copy_columns(source_store, target_store, collections, ordered, structure_slots=structure_slots,
                                  preparations=preparations, descriptors=descriptors, properties=properties,
-                                 shard_rows=shard_rows, progress=progress, tally=tally)
+                                 fingerprints=fingerprints, sets=sets, shard_rows=shard_rows, progress=progress, tally=tally)
 
     total = len(selected) if selected and not ranges else sum(
         int(file["n_records"]) for files in collections.values() for file in files.values()
@@ -156,6 +161,8 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
     missing = set(selected or ())
     known = _known_keys(target_store) if unique else {}
     duplicates = []  # (source id, key, properties_json)
+    # ponytail: a Python dict of every imported id, only when sets travel; an IdSet pair if it grows big
+    id_map = {} if sets else None
     for kind, files in collections.items():
         if not files:
             continue
@@ -185,7 +192,8 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
                     chunk = pending[offset:min(full, offset + 16 * size)]
                     count += _remember(chunk, _store(target_store, source, kind, chunk, writer, retained,
                                                      original, current, preparations, descriptors, properties,
-                                                     activities, applicable, target_last, source_last), known)
+                                                     activities, applicable, target_last, source_last,
+                                                     fingerprints=fingerprints, id_map=id_map), known)
                 if full:
                     del pending[:full]
                 if progress and total:
@@ -193,12 +201,17 @@ def _import(target, source, retained, selected, ranges, *, original, current, pr
             if pending:
                 count += _remember(pending, _store(target_store, source, kind, pending, writer, retained,
                                                    original, current, preparations, descriptors, properties,
-                                                   activities, applicable, target_last, source_last), known)
+                                                   activities, applicable, target_last, source_last,
+                                                   fingerprints=fingerprints, id_map=id_map), known)
     if missing:
         raise ValueError(f"{len(missing)} selected ligand(s) could not be found in the source.")
     if duplicates:
         bump(tally, DUPLICATE, len(duplicates))
         _merge_duplicates(source, target_store, duplicates, known, properties=properties, activities=activities)
+    if sets:
+        id_map.update((mid, known[key]) for mid, key, _props in duplicates)
+        _import_sets(source, target_store.db,
+                     lambda ids: np.array([id_map[i] for i in ids.tolist() if i in id_map], dtype=np.int64))
     return count
 
 
@@ -318,7 +331,7 @@ def _ordered_shards(files):
 
 
 def _copy_columns(source, target, collections, ordered, *, structure_slots, preparations, descriptors, properties,
-                  shard_rows, progress, tally):
+                  shard_rows, progress, tally, fingerprints=False, sets=False):
     """Transfer selected Strata groups as IPC and write the base columns in destination shards."""
     prepared_only = preparations and not structure_slots
     ready_by_family, available = {}, IdSet()
@@ -390,6 +403,12 @@ def _copy_columns(source, target, collections, ordered, *, structure_slots, prep
     if descriptors:
         src_blocks, dst_blocks = DescriptorBlockStore(source.db), DescriptorBlockStore(target.db)
         _transfer_group(src_blocks.groups, dst_blocks.groups, RDKIT2D, selected, "rdkit")
+    if fingerprints:  # the ids are kept on this path
+        src_fp, dst_fp = FingerprintStore(source.db), FingerprintStore(target.db)
+        for kind in src_fp.kinds():
+            _transfer_group(src_fp._table(*kind), dst_fp._table(*kind), "bits", selected, "fp_binary")
+    if sets:
+        _import_sets(source.db, target.db, lambda ids: ids[selected.contains(ids)])
     if progress:
         progress(98)
     return len(selected)
@@ -511,7 +530,7 @@ def _candidates(rows, places, kind, passes, prepare, identity):
 
 
 def _store(store, source, kind, candidates, writer, retained, original, current, preparations,
-           descriptors, properties, activities, policy, target_last, source_last):
+           descriptors, properties, activities, policy, target_last, source_last, *, fingerprints=False, id_map=None):
     source_ids, records, activity_indices = [], [], {}
     places = {slot: {} for slot in STRUCTURE_SLOTS}
     for index, candidate in enumerate(candidates):
@@ -575,6 +594,10 @@ def _store(store, source, kind, candidates, writer, retained, original, current,
         _import_preparations(LigandPrepStore(source), LigandPrepStore(store.db), mapped, retained)
     if mapped and descriptors:
         _import_descriptors(source, store.db, mapped)
+    if mapped and fingerprints:
+        _import_fingerprints(source, store.db, mapped)
+    if id_map is not None:
+        id_map.update(zip(source_ids, local_ids))
     if derived_activities:
         ActivityStore(store.db).insert([{**row, "id": None, "molecule_id": local_ids[index]}
                                         for index, row in derived_activities])
@@ -603,6 +626,33 @@ def _import_descriptors(source, target, mapped):
     if table.num_rows:
         ids = pa.array([mapped[mid] for mid in table["id"].to_pylist()], type=pa.int64())
         dst.groups.write(RDKIT2D, table.set_column(0, "id", ids))
+
+
+def _import_fingerprints(source, target, mapped):
+    src, dst = FingerprintStore(source), FingerprintStore(target)
+    ids = IdSet.from_ids(list(mapped))
+    for kind in src.kinds():
+        table = src._table(*kind).read(["fp_binary"], ids=ids)
+        table = table.filter(pc.is_valid(table["fp_binary"]))
+        if table.num_rows:
+            local = pa.array([mapped[mid] for mid in table["id"].to_pylist()], type=pa.int64())
+            dst._table(*kind).write("bits", table.set_column(0, "id", local))
+
+
+def _import_sets(source, target, translate):
+    """Each set of ``source`` with its members ``translate``d to target ids (the ones not imported
+    dropped), into the target set of the same name or a new one."""
+    src, dst = MoleculeSetStore(source), MoleculeSetStore(target)
+    have = {item["name"]: item["id"] for item in dst.list_sets()}
+    for item in src.list_sets():
+        members = translate(src.member_ids(item["id"]).astype(np.int64)).tolist()
+        if not members:
+            continue
+        if item["name"] in have:
+            dst.add(have[item["name"]], members)
+        else:
+            have[item["name"]] = dst.create(item["name"], members, purpose=item["purpose"],
+                                            description=item["description"])
 
 
 def _import_preparations(source, target, mapped, retained):

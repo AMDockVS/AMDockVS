@@ -25,7 +25,8 @@ class LibraryType:
     parts: dict = field(default_factory=dict)  # the include_* switches of `import_project_ligands`
 
 
-_STRUCTURES = dict(include_original=True, include_current=True, include_descriptors=True, include_properties=True)
+_STRUCTURES = dict(include_original=True, include_current=True, include_descriptors=True, include_properties=True,
+                   include_fingerprints=True, include_sets=False)
 LIBRARY_TYPES = {
     "amdockvs.structures": LibraryType(
         "Ligand structures", "Ligands as imported and as last edited, with descriptors and properties.",

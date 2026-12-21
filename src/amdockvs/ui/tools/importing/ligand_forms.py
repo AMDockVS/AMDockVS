@@ -75,15 +75,21 @@ def finalize_import_prefilter_policy(policy: dict[str, Any]) -> dict[str, Any] |
 
 
 class ProjectLigandSelectionForm(QWidget):
-    """The selection and transfer options for each project in the import list."""
+    """The selection and transfer options for each project in the import list. With ``library``,
+    for each library instead: its ligands come whole (both structures), every part it holds checked."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, library: bool = False):
         super().__init__(parent)
         layout = QFormLayout(self)
+        self.library = library
         self.source = QComboBox(self)
         self.mode = QComboBox(self)
-        self.mode.addItem("Copy data", "copy")
-        self.mode.addItem("Link to source project", "reference")
+        if library:
+            self.mode.addItem("Copy into this project", "copy")
+            self.mode.addItem("Use by reference (read from the library; copied when sent to a cluster)", "reference")
+        else:
+            self.mode.addItem("Copy data", "copy")
+            self.mode.addItem("Link to source project", "reference")
         self.ids = QLineEdit(self)
         self.ids.setPlaceholderText("All ligands, or e.g. 12, 34, 100-200")
         self.layers = {
@@ -91,23 +97,36 @@ class ProjectLigandSelectionForm(QWidget):
             "include_current": _checkbox("Current structures", checked=True),
             "include_preparations": _checkbox("Docking preparations (PDBQT)", checked=True),
             "include_descriptors": _checkbox("Molecular descriptors", checked=True),
+            "include_fingerprints": _checkbox("Fingerprints", checked=True),
             "include_properties": _checkbox("Imported properties", checked=True),
             "include_activities": _checkbox("Experimental activities"),
+            "include_sets": _checkbox("Sets (members join the set of the same name)"),
         }
         self.layers["include_preparations"].setToolTip(
             "With both structure layers unchecked, import ligands that have a prepared PDBQT "
             "or receive a new structure during import."
         )
+        self._defaults = {name: library or name not in ("include_activities", "include_sets") for name in self.layers}
         self.apply_policy = _checkbox("Apply the Filters and Prepare tabs")
         self._current = None
         self._settings = {}
         self.source.currentIndexChanged.connect(self._source_changed)
-        layout.addRow("Source project", self.source)
+        layout.addRow("Source library" if library else "Source project", self.source)
         layout.addRow("Import mode", self.mode)
-        layout.addRow("IDs and ranges", self.ids)
+        if library:  # an entry id means nothing outside the library: the whole of it comes
+            self.ids.hide()
+            note = QLabel("Every ligand comes with its structure as imported and as last edited, "
+                          "its name and identity. A part the library does not hold brings nothing.")
+            note.setWordWrap(True)
+            layout.addRow(note)
+        else:
+            layout.addRow("IDs and ranges", self.ids)
         layout.addRow(self.apply_policy)
-        for checkbox in self.layers.values():
-            layout.addRow(checkbox)
+        for name, checkbox in self.layers.items():
+            if library and name in ("include_original", "include_current"):
+                checkbox.hide()  # checked, never shown: a library entry is its structure
+            else:
+                layout.addRow(checkbox)
 
     def set_projects(self, paths: list[str]) -> None:
         if paths == [self.source.itemData(index) for index in range(self.source.count())]:
@@ -144,7 +163,7 @@ class ProjectLigandSelectionForm(QWidget):
         self.ids.setText(settings.get("selection", ""))
         self.apply_policy.setChecked(settings.get("apply_policy", False))
         for name, box in self.layers.items():
-            box.setChecked(settings.get(name, name != "include_activities"))
+            box.setChecked(settings.get(name, self._defaults[name]))
 
     def options(self) -> dict[str, dict]:
         from amdockvs.project.interchange import parse_project_selection

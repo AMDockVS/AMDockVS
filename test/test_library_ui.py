@@ -98,12 +98,39 @@ def test_the_ligands_toolbar_exports_next_to_import():
     assert labels == ["Import…", "Export…"]
 
 
-def test_a_library_is_added_to_the_import_list_as_a_project(monkeypatch):
-    from amdockvs.ui.tools.importing.ligands import FileDropTable
+def test_a_library_is_an_import_source_of_its_own(monkeypatch, tmp_path):
+    """A library row reads as a Library with its type, opens its own tab (not the project one) and
+    always brings both structures, so an import from it never comes in empty."""
+    from amdockvs.ui.tools.importing import LigandImportDialog
 
     row = create_ligand_library("hits", "amdockvs.structures")
+    project = tmp_path / "other" / "project.db"
+    from ms_flow.api import ProjectStore
+    from amdockvs.project.storage import open_strata_storage
+    store = ProjectStore.open_at(project, storage_mode="strata")
+    open_strata_storage(store)
+    store.dispose()
     monkeypatch.setattr(ui.LibraryDialog, "exec", lambda self: QDialog.Accepted)
     monkeypatch.setattr(ui.LibraryDialog, "chosen", lambda self: row.path)
-    table = FileDropTable()
-    path = ui.add_library_source(None, table)
-    assert path == str(Path(row.path) / "project.db") and table.project_paths() == [path]
+    dialog = LigandImportDialog(runtime=SimpleNamespace(), defer=True)
+    dialog._on_import_library()
+    dialog.table.add_files([str(project)])
+    path = str(Path(row.path) / "project.db")
+    model = dialog.table.model()
+    assert [model.index(0, c).data() for c in range(3)] == ["hits", "Library", LIBRARY_TYPES["amdockvs.structures"].title]
+    assert model.index(1, 1).data() == "Project"
+    assert dialog.table.library_paths() == [path] and dialog.table.project_paths() == [str(project)]
+    form = dialog.library_form
+    assert dialog.tabs.currentWidget() is form or dialog.tabs.isTabVisible(dialog.tabs.indexOf(form))
+    assert form.ids.isHidden() and form.layers["include_original"].isHidden()
+    assert form.mode.itemText(1).startswith("Use by reference")
+    for name in ("include_original", "include_current", "include_preparations"):
+        dialog.project_form.layers[name].setChecked(False)  # what the user did to a project row once
+    calls = {}
+    submit, _ = dialog.workflow_submit()
+    submit(SimpleNamespace(loader=SimpleNamespace(
+        submit_project_ligands=lambda source, **options: calls.setdefault(source, options) and "job")))
+    assert calls[path]["include_original"] and calls[path]["include_current"]
+    assert calls[path]["include_fingerprints"] and calls[path]["include_sets"] and calls[path]["include_activities"]
+    assert calls[str(project)]["include_sets"] is False
+    dialog.close()
