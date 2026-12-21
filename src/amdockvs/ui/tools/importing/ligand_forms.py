@@ -92,6 +92,7 @@ class ProjectLigandSelectionForm(QWidget):
             self.mode.addItem("Link to source project", "reference")
         self.ids = QLineEdit(self)
         self.ids.setPlaceholderText("All ligands, or e.g. 12, 34, 100-200")
+        self.from_set = QComboBox(self)  # a library's ligands: all, or the members of one of its sets
         self.layers = {
             "include_original": _checkbox("Original structures", checked=True),
             "include_current": _checkbox("Current structures", checked=True),
@@ -119,6 +120,7 @@ class ProjectLigandSelectionForm(QWidget):
                           "its name and identity. A part the library does not hold brings nothing.")
             note.setWordWrap(True)
             layout.addRow(note)
+            layout.addRow("Ligands", self.from_set)
         else:
             layout.addRow("IDs and ranges", self.ids)
         layout.addRow(self.apply_policy)
@@ -151,6 +153,7 @@ class ProjectLigandSelectionForm(QWidget):
             self._settings[self._current] = {
                 "mode": self.mode.currentData(),
                 "selection": self.ids.text(),
+                "from_set": self.from_set.currentData(),
                 "apply_policy": self.apply_policy.isChecked(),
                 **{name: box.isChecked() for name, box in self.layers.items()},
             }
@@ -161,9 +164,25 @@ class ProjectLigandSelectionForm(QWidget):
         settings = self._settings.get(self._current, {})
         self.mode.setCurrentIndex(self.mode.findData(settings.get("mode", "copy")))
         self.ids.setText(settings.get("selection", ""))
+        if self.library:
+            self._list_sets(settings.get("from_set"))
         self.apply_policy.setChecked(settings.get("apply_policy", False))
         for name, box in self.layers.items():
             box.setChecked(settings.get(name, self._defaults[name]))
+
+    def _list_sets(self, chosen) -> None:
+        from amdockvs.project.libraries import library_sets
+
+        self.from_set.clear()
+        self.from_set.addItem("All ligands", None)
+        # ponytail: read on the GUI thread (set rows + one sidecar size each); run_async if a library has many sets
+        try:
+            sets = library_sets(self._current) if self._current else []
+        except Exception:  # noqa: BLE001 - an unreadable library lists no sets; the import says why
+            sets = []
+        for entry in sets:
+            self.from_set.addItem(f"Set {entry['name']} ({entry['n_members']})", entry["id"])
+        self.from_set.setCurrentIndex(max(0, self.from_set.findData(chosen)))
 
     def options(self) -> dict[str, dict]:
         from amdockvs.project.interchange import parse_project_selection
@@ -174,6 +193,9 @@ class ProjectLigandSelectionForm(QWidget):
             path = self.source.itemData(index)
             values = self._settings.get(path, {"mode": "copy"}).copy()
             ids, ranges = parse_project_selection(values.pop("selection", ""))
+            from_set = values.pop("from_set", None)
+            if from_set is not None and self.library:
+                values["from_set"] = from_set
             out[path] = {**values, "molecule_ids": ids, "molecule_ranges": ranges}
         return out
 

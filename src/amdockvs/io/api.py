@@ -157,9 +157,14 @@ class LoaderAPI:
                                 progress=True)
 
     def submit_project_ligands(self, source: PathLike, *, depends_on=None, **options) -> str:
-        """Queue a project source through the same job monitor as file imports."""
+        """Queue a project source through the same job monitor as file imports. ``from_set``: the
+        id of a set of the source; only its members come."""
         from amdockvs.io.jobs import import_project_ligands_job
 
+        if (set_id := options.pop("from_set", None)) is not None:
+            from amdockvs.project.libraries import set_selection
+
+            options["molecule_ids"], options["molecule_ranges"] = set_selection(source, set_id)
         options.setdefault("shard_rows", app_config(self.runtime).imports.ligand_shard_rows)
         params = {"source_path": str(Path(source).expanduser().resolve()), "operation": uuid4().hex, "options": options}
         return self._submit_job(import_project_ligands_job, params=params, executor_name="compute",

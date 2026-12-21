@@ -217,3 +217,28 @@ def test_an_export_takes_the_active_ligands_or_all_with_or_without_their_marks(t
         assert exported("amdockvs.structures", marks="drop") == (["ethane", "ethanol", "methanol"], {})
         with pytest.raises(ValueError, match="marks"):
             exported("amdockvs.structures", marks="some")
+
+
+def test_a_library_set_picks_the_ligands_an_import_brings(tmp_path, catalog):
+    from pathlib import Path
+
+    from amdockvs.project.libraries import library_sets
+    from amdockvs.project.strata_store import MoleculeSetStore
+    from amdockvs.runtime import AMDockVSRuntime
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        MoleculeSetStore(origin).create("ends", [ids[0], ids[2]])
+        row = create_ligand_library("lib", "amdockvs.structures")
+        export_ligands(origin, row.path, parts={"include_sets": True})
+        sets = {s["name"]: s for s in library_sets(row.path)}
+        assert sets["ends"]["n_members"] == 2
+
+        runtime = AMDockVSRuntime()
+        runtime.create_project("importing project", tmp_path / "local")
+        stack.callback(runtime.close_project)
+        job = runtime.wait_for_job(runtime.loader.submit_project_ligands(
+            Path(row.path) / "project.db", mode="copy", from_set=sets["ends"]["id"]))
+        assert job.status == "completed", repr(job.error)
+        names = sorted(r.name for r in StrataMoleculeStore(runtime.workspace.project_db).iter_records())
+        assert names == ["ethane", "methanol"]

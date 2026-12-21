@@ -183,3 +183,25 @@ def test_a_library_is_an_import_source_of_its_own(monkeypatch, tmp_path):
     assert calls[path]["include_fingerprints"] and calls[path]["include_sets"] and calls[path]["include_activities"]
     assert calls[str(project)]["include_sets"] is False
     dialog.close()
+
+
+def test_the_library_form_brings_all_ligands_or_one_set_of_the_library(tmp_path):
+    from ms_flow.api import ProjectStore
+
+    from amdockvs.project.storage import open_strata_storage
+    from amdockvs.project.strata_store import MoleculeSetStore, StrataMoleculeStore
+    from amdockvs.ui.tools.importing.ligand_forms import ProjectLigandSelectionForm
+
+    row = create_ligand_library("hits", "amdockvs.structures")
+    path = str(Path(row.path) / "project.db")
+    store = ProjectStore.open_at(path, storage_mode="strata")
+    open_strata_storage(store)
+    ids = StrataMoleculeStore(store).append([{"name": "x", "format": "smi", "record": b"CC"}])
+    set_id = MoleculeSetStore(store).create("best", ids)
+    store.dispose()
+    form = ProjectLigandSelectionForm(library=True)
+    form.set_projects([path])
+    assert [form.from_set.itemText(i) for i in range(form.from_set.count())] == ["All ligands", "Set best (1)"]
+    assert "from_set" not in form.options()[path]
+    form.from_set.setCurrentIndex(1)
+    assert form.options()[path]["from_set"] == set_id

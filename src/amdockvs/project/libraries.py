@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 from ms_flow.api import ProjectStore, resolve_project_store
 from ms_flow.library import create_library, edit_library, library_info
 from ms_flow.strata import IdSet
@@ -158,6 +159,34 @@ def library_entries(library: Path | str) -> list[tuple[int, str]]:
         return [(int(r.id), r.name) for r in StrataMoleculeStore(source).iter_records(role_mask_any=ROLE_RECEPTOR)]
     finally:
         source.dispose()
+
+
+def library_sets(library: Path | str) -> list[dict]:
+    """The sets a library (or project) holds, read only: ``id``, ``name``, ``n_members``."""
+    from amdockvs.project.strata_store import MoleculeSetStore
+
+    source = ProjectStore.open_readonly(_db_path(library))
+    try:
+        return MoleculeSetStore(source).list_sets()
+    finally:
+        source.dispose()
+
+
+def set_selection(library: Path | str, set_id: int) -> tuple[list[int] | None, list[tuple[int, int]]]:
+    """A set's members as ``(molecule_ids, molecule_ranges)`` for `import_project_ligands`: runs of
+    consecutive ids, so a big set stays small; an empty set selects nothing."""
+    from amdockvs.project.strata_store import MoleculeSetStore
+
+    source = ProjectStore.open_readonly(_db_path(library))
+    try:
+        ids = np.sort(MoleculeSetStore(source).member_ids(int(set_id)).astype(np.int64))
+    finally:
+        source.dispose()
+    if not ids.size:
+        return [], []
+    breaks = np.flatnonzero(np.diff(ids) != 1)
+    starts, ends = ids[np.r_[0, breaks + 1]], ids[np.r_[breaks, ids.size - 1]]
+    return None, list(zip(starts.tolist(), ends.tolist()))
 
 
 def import_models(project, library: Path | str, *, model_ids=None, with_ligands: bool = True) -> int:
