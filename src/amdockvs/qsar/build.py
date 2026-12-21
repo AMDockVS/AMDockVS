@@ -350,13 +350,14 @@ class BuildMixin:
         self.runtime._require_active_project()
         return self.runtime.read(export_models, str(library), model_ids=[self._model_id(m) for m in models])
 
-    def import_models_from_library(self, *, library: PathLike, with_ligands: bool = True) -> int:
-        """The models of a QSAR model library this project lacks; how many. They are pickles: only
-        from libraries you trust."""
+    def import_models_from_library(self, *, library: PathLike, with_ligands: bool = True, model_ids=None) -> int:
+        """The models of a QSAR model library (all when None; ids from
+        `amdockvs.project.libraries.library_entries`) this project lacks; how many. They are
+        pickles: only from libraries you trust."""
         from amdockvs.project.libraries import import_models
 
         self.runtime._require_active_project()
-        return self.runtime.read(import_models, str(library), with_ligands=with_ligands)
+        return self.runtime.read(import_models, str(library), with_ligands=with_ligands, model_ids=model_ids)
 
     def import_model(self, *, path: PathLike, name: str = "") -> dict[str, Any]:
         """A bundle written by ``export_model``. Its members are matched to this project's molecules

@@ -122,14 +122,29 @@ def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monke
     monkeypatch.setattr(ui, "pick_library", lambda *a, **k: asked.append(k["type_id"]) or "/lib")
     monkeypatch.setattr(ui, "run_async", lambda work, done, on_error: done(work()))
     monkeypatch.setattr(ui.QMessageBox, "information", lambda *a: None)
+    monkeypatch.setattr(ui, "library_entries", lambda library: [(5, "1abc"), (6, "2xyz")])
+    picks = iter([[6], None])
+    monkeypatch.setattr(ui, "pick_entries", lambda parent, *, title, entries: next(picks))
     runtime = SimpleNamespace(loader=SimpleNamespace(
         export_receptors=lambda library, *, molecule_ids: calls.append((library, molecule_ids)) or 1,
-        import_receptors=lambda library: calls.append((library, "in")) or 2))
+        import_receptors=lambda library, *, molecule_ids: calls.append((library, molecule_ids)) or 2))
     ui.export_receptors_to_library(None, runtime, [SimpleNamespace(id=3)])
     ui.export_receptors_to_library(None, runtime, [])
     ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))
-    assert asked == ["amdockvs.receptors"] * 3
-    assert calls == [("/lib", [3]), ("/lib", None), ("/lib", "in")] and refreshed == [True]
+    ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))  # the pick is canceled
+    assert asked == ["amdockvs.receptors"] * 4
+    assert calls == [("/lib", [3]), ("/lib", None), ("/lib", [6])] and refreshed == [True]
+
+
+def test_the_entries_of_a_library_are_picked_from_a_checked_list():
+    dialog = ui.EntriesDialog(None, title="Pick", entries=[(5, "1abc"), (6, "2xyz"), (7, "3pqr")])
+    assert dialog.checked() == [5, 6, 7]  # all, until unchecked
+    dialog.items.item(1).setCheckState(Qt.Unchecked)
+    assert dialog.checked() == [5, 7]
+    dialog.none_button.click()
+    assert dialog.checked() == [] and not dialog.ok.isEnabled()
+    dialog.all_button.click()
+    assert dialog.checked() == [5, 6, 7] and dialog.ok.isEnabled()
 
 
 def test_a_library_is_an_import_source_of_its_own(monkeypatch, tmp_path):

@@ -10,11 +10,13 @@ from ms_flow.library import library_info
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
-    QPushButton, QRadioButton, QVBoxLayout,
+    QListWidget, QListWidgetItem, QPushButton, QRadioButton, QVBoxLayout,
 )
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
-from amdockvs.project.libraries import LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, create_ligand_library
+from amdockvs.project.libraries import (
+    LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, create_ligand_library, library_entries,
+)
 from amdockvs.ui.common.async_query import run_async
 
 
@@ -226,19 +228,70 @@ def export_receptors_to_library(parent, runtime, objects) -> None:
               on_error=lambda exc: QMessageBox.warning(parent, "Export to library", str(exc)))
 
 
+class EntriesDialog(QDialog):
+    """The ``(id, name)`` entries of a library, read only, each checked until unchecked."""
+
+    def __init__(self, parent, *, title: str, entries):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(420, 480)
+        layout = QVBoxLayout(self)
+        self.items = QListWidget(self)
+        for entry_id, name in entries:
+            item = QListWidgetItem(name, self.items)
+            item.setData(Qt.UserRole, int(entry_id))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+        layout.addWidget(self.items, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        self.ok = buttons.button(QDialogButtonBox.Ok)
+        self.all_button = buttons.addButton("All", QDialogButtonBox.ResetRole)
+        self.none_button = buttons.addButton("None", QDialogButtonBox.ResetRole)
+        self.all_button.clicked.connect(lambda: self._check_all(Qt.Checked))
+        self.none_button.clicked.connect(lambda: self._check_all(Qt.Unchecked))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.items.itemChanged.connect(lambda _item: self.ok.setEnabled(bool(self.checked())))
+
+    def _check_all(self, state) -> None:
+        for row in range(self.items.count()):
+            self.items.item(row).setCheckState(state)
+
+    def checked(self) -> list[int]:
+        return [self.items.item(r).data(Qt.UserRole) for r in range(self.items.count())
+                if self.items.item(r).checkState() == Qt.Checked]
+
+
+def pick_entries(parent, *, title: str, entries) -> list[int] | None:
+    """The ids of the entries checked, or None when canceled."""
+    dialog = EntriesDialog(parent, title=title, entries=entries)
+    return dialog.checked() if dialog.exec() == QDialog.Accepted else None
+
+
 def import_receptors_from_library(parent, runtime, done=None) -> None:
-    """Every receptor of a receptor library into the project, each a new entry, with its binding
-    sites and docking preparations."""
+    """The receptors picked from a receptor library into the project, with their binding sites,
+    docking preparations and complexes; one the project holds already gains what it lacks."""
     if not (library := pick_library(parent, title="Import receptors from a library", create=False, type_id=RECEPTORS)):
         return
+
     def _done(n):
         QMessageBox.information(parent, "Import from library", f"{n} receptor(s) imported.")
         if done:
             done()
 
-    run_async(lambda: runtime.loader.import_receptors(library), _done,
+    def _picked(entries):
+        if not entries:
+            QMessageBox.information(parent, "Import from library", "That library holds no receptors.")
+            return
+        if (ids := pick_entries(parent, title="Receptors to import", entries=entries)) is None:
+            return
+        run_async(lambda: runtime.loader.import_receptors(library, molecule_ids=ids), _done,
+                  on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
+
+    run_async(lambda: library_entries(library), _picked,
               on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
 
 
-__all__ = ["ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_receptors_to_library", "export_to_library",
-           "import_receptors_from_library", "pick_library", "pick_model_library"]
+__all__ = ["EntriesDialog", "ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_receptors_to_library", "export_to_library",
+           "import_receptors_from_library", "pick_entries", "pick_library", "pick_model_library"]

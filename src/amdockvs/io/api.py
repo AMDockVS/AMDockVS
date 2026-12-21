@@ -136,12 +136,13 @@ class LoaderAPI:
         self.runtime._require_active_project()
         return self.runtime.read(export_receptors, str(library), molecule_ids=molecule_ids)
 
-    def import_receptors(self, library: PathLike) -> int:
-        """Every receptor of a receptor library into the active project, each a new entry. How many."""
+    def import_receptors(self, library: PathLike, *, molecule_ids=None) -> int:
+        """The receptors of a receptor library (all when None; ids from
+        `amdockvs.project.libraries.library_entries`) into the active project. How many are new."""
         from amdockvs.project.interchange import import_project_receptors
 
         self.runtime._require_active_project()
-        return self.runtime.read(import_project_receptors, str(library))
+        return self.runtime.read(import_project_receptors, str(library), molecule_ids=molecule_ids)
 
     def submit_export_ligands(self, library: PathLike, *, molecule_ids=None, parts=None, marks="active") -> str:
         """Queue an export of the active project's ligands (all when ``molecule_ids`` is None) into a

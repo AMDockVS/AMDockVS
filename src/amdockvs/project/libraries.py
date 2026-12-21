@@ -16,7 +16,7 @@ from ms_flow.strata import IdSet
 from amdockvs.core.constants import AMDOCKVS_APP_ID
 from amdockvs.io.payloads import validate_prefilter
 from amdockvs.project.interchange import import_project_ligands, import_project_receptors
-from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_REFERENCE
+from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_RECEPTOR, ROLE_REFERENCE
 from amdockvs.project.storage import LAYOUT, open_strata_storage
 from amdockvs.project.strata_store import LIGAND_FAMILIES, LigandPrepStore, StrataMoleculeStore
 
@@ -140,6 +140,24 @@ def export_models(project, library: Path | str, *, model_ids, catalog=None) -> i
     with edit_library(library, catalog=catalog) as store:
         open_strata_storage(store)
         return _copy_models(_db_path(project), store, model_ids)
+
+
+def library_entries(library: Path | str) -> list[tuple[int, str]]:
+    """``(id, name)`` of what a receptor or QSAR model library holds, read only: the ids that pick
+    entries for `import_project_receptors` or `import_models`."""
+    kind = library_info(library)["type_id"]
+    if kind not in (RECEPTORS, QSAR_MODELS):
+        raise ValueError("Only receptor and QSAR model libraries list their entries.")
+    source = ProjectStore.open_readonly(_db_path(library))
+    try:
+        if kind == QSAR_MODELS:
+            from amdockvs.models import QSARModelRecord
+
+            return [(int(r.id), r.name or f"model {r.id}") for r in source.select(QSARModelRecord, order=("id",))]
+        # ponytail: every receptor as a Python row; a paged list if proteome-sized libraries make it slow
+        return [(int(r.id), r.name) for r in StrataMoleculeStore(source).iter_records(role_mask_any=ROLE_RECEPTOR)]
+    finally:
+        source.dispose()
 
 
 def import_models(project, library: Path | str, *, model_ids=None, with_ligands: bool = True) -> int:

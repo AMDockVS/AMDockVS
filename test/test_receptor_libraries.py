@@ -6,7 +6,7 @@ from ms_flow.api import ProjectStore
 from ms_flow.core.database import MasterDB
 
 from amdockvs.project.interchange import import_project_receptors
-from amdockvs.project.libraries import create_ligand_library, export_receptors
+from amdockvs.project.libraries import create_ligand_library, export_receptors, library_entries
 from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_RECEPTOR
 from amdockvs.project.storage import open_strata_storage
 from amdockvs.project.strata_store import BindingSiteStore, BlobStore, ComplexStore, ReceptorPrepStore, StrataMoleculeStore
@@ -124,3 +124,18 @@ def test_the_same_receptor_again_merges_its_new_sites_and_preparations_into_the_
         assert sorted(BlobStore(library).get(p.rigid_payload_id) for p in preps) == [b"p2 pdbqt", b"rigid pdbqt"]
         assert len(ComplexStore(library).list_records()) == 1
         assert len(list(StrataMoleculeStore(library).iter_records(role_mask_any=ROLE_LIGAND))) == 1
+
+
+def test_a_library_lists_its_entries_and_only_the_picked_ones_come(tmp_path, catalog):
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("targets", "amdockvs.receptors", catalog=catalog)
+        export_receptors(origin, row.path, catalog=catalog)
+        entries = library_entries(row.path)
+        assert [name for _id, name in entries] == ["1abc", "2xyz"]  # the reference ligand is not an entry
+        target = _project(tmp_path / "target" / "project.db", stack)
+        assert import_project_receptors(target, row.path, molecule_ids=[entries[1][0]]) == 1
+        receptor, = StrataMoleculeStore(target).iter_records(role_mask_any=ROLE_RECEPTOR)
+        assert receptor.name == "2xyz" and not ComplexStore(target).list_records()
+        with pytest.raises(ValueError, match="entries"):
+            library_entries(create_ligand_library("hits", "amdockvs.structures", catalog=catalog).path)

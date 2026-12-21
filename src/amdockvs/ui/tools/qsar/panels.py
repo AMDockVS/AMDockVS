@@ -633,7 +633,7 @@ class QSARModelsWidget(QWidget):
                   on_error=lambda exc: QMessageBox.warning(self, "Export QSAR models", str(exc)))
 
     def _import_from_library(self) -> None:
-        from amdockvs.ui.catalog.libraries import pick_model_library
+        from amdockvs.ui.catalog.libraries import library_entries, pick_entries, pick_model_library
 
         if not (library := pick_model_library(self, title="Import QSAR models from a library", create=False)):
             return
@@ -652,8 +652,17 @@ class QSARModelsWidget(QWidget):
             self.status.setText(f"{n} model(s) imported." if n else "This project has every model of that library.")
             self.refresh()
 
-        run_async(lambda: self.runtime.qsar.import_models_from_library(library=library, with_ligands=with_ligands),
-                  _done,
+        def _picked(entries):
+            if not entries:
+                self.status.setText("That library holds no models.")
+                return
+            if (ids := pick_entries(self, title="QSAR models to import", entries=entries)) is None:
+                return
+            run_async(lambda: self.runtime.qsar.import_models_from_library(library=library, with_ligands=with_ligands,
+                                                                           model_ids=ids),
+                      _done, on_error=lambda exc: QMessageBox.warning(self, "Import QSAR models", str(exc)))
+
+        run_async(lambda: library_entries(library), _picked,
                   on_error=lambda exc: QMessageBox.warning(self, "Import QSAR models", str(exc)))
 
     # --- the table ------------------------------------------------------------

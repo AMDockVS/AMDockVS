@@ -393,7 +393,7 @@ def test_identical_training_reuses_the_stored_model(qsar_runtime):
 
 
 def test_a_model_goes_to_a_library_with_its_training_ligands_and_comes_back(qsar_runtime, tmp_path):
-    from amdockvs.project.libraries import create_ligand_library
+    from amdockvs.project.libraries import create_ligand_library, library_entries
     from amdockvs.project.strata_store import QSARModelMemberStore
 
     runtime = qsar_runtime
@@ -405,7 +405,9 @@ def test_a_model_goes_to_a_library_with_its_training_ligands_and_comes_back(qsar
     runtime.close_project()
     runtime.create_project(name="other", folder=tmp_path / "other")
 
-    assert runtime.qsar.import_models_from_library(library=library) == 1
+    [(entry, name)] = library_entries(library)
+    assert name == model.name
+    assert runtime.qsar.import_models_from_library(library=library, model_ids=[entry]) == 1
     [record] = runtime.qsar.list_models()
     assert record.metrics["identity"] == model.metrics["identity"]
     assert runtime.qsar._model_file(record).is_file()
