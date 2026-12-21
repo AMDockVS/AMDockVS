@@ -440,9 +440,11 @@ class AMDockVSMainWindow(QMainWindow):
 
         from amdockvs.ui.catalog.ligands import import_ligands_from_file
         from amdockvs.ui.catalog.receptors import import_receptors_from_file
+        from amdockvs.ui.catalog.libraries import manage_libraries
 
         file_menu = menu_bar.addMenu("&File")
         file_menu.addAction(load_icon("catalog.svg"), "Projects…", self._app_widget.open_projects)
+        file_menu.addAction(load_icon("catalog.svg"), "Libraries…", lambda: manage_libraries(self))
         file_menu.addSeparator()
         self._project_actions = [
             file_menu.addAction(load_icon("ligands.svg"), "Import Ligands…",

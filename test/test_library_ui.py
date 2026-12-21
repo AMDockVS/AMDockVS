@@ -205,3 +205,23 @@ def test_the_library_form_brings_all_ligands_or_one_set_of_the_library(tmp_path)
     assert "from_set" not in form.options()[path]
     form.from_set.setCurrentIndex(1)
     assert form.options()[path]["from_set"] == set_id
+
+
+def test_the_manager_edits_a_library_in_the_library_editor(monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    hits = create_ligand_library("hits", "amdockvs.structures")
+    create_ligand_library("models", "amdockvs.qsar_models")
+    manager = ui.LibrariesManager(None)
+    assert _wait(lambda: manager.libraries.items.rowCount() == 2)
+    assert manager.libraries.edit_button.isVisibleTo(manager) and manager.libraries.delete_button.isVisibleTo(manager)
+    opened = []
+    monkeypatch.setattr(ui.QDialog, "exec", lambda self: opened.append(self) or QDialog.Rejected)
+    manager.libraries.edit_requested.emit(hits.path)
+    editor, = opened
+    assert isinstance(editor.editor.contents, ui.LibraryContents) and editor.editor.contents.path == Path(hits.path)
+
+    told = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: told.append(args[2]))
+    manager.libraries.edit_requested.emit(str(library_home() / "models"))
+    assert len(opened) == 1 and "cannot be edited" in told[0]

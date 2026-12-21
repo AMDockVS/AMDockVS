@@ -139,3 +139,22 @@ def test_a_library_lists_its_entries_and_only_the_picked_ones_come(tmp_path, cat
         assert receptor.name == "2xyz" and not ComplexStore(target).list_records()
         with pytest.raises(ValueError, match="entries"):
             library_entries(create_ligand_library("hits", "amdockvs.structures", catalog=catalog).path)
+
+
+def test_deleting_a_library_receptor_takes_its_sites_preparations_and_complexes(tmp_path, catalog):
+    from amdockvs.project.libraries import LibraryContents
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("targets", "amdockvs.receptors", catalog=catalog)
+        export_receptors(origin, row.path, catalog=catalog)
+        contents = LibraryContents(row.path, catalog=catalog)
+        assert contents.groups() is None  # receptors keep no sets
+        total, rows = contents.entries(text="", group=None, offset=0, limit=10)
+        assert total == 2 and [name for _id, name in rows] == ["1abc", "2xyz"]  # no reference ligand
+        contents.delete([rows[0][0]])
+        library = ProjectStore.open_readonly(ProjectStore.resolve_db_path(row.path))
+        stack.callback(library.dispose)
+        assert [r.name for r in StrataMoleculeStore(library).iter_records()] == ["2xyz"]
+        assert not BindingSiteStore(library).list() and not ReceptorPrepStore(library).list()
+        assert not ComplexStore(library).list_records()

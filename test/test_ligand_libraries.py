@@ -264,3 +264,34 @@ def test_a_project_hears_once_that_a_library_it_imported_from_changed_or_is_gone
 
         shutil.rmtree(row.path)
         assert library_changes(target, catalog=catalog)[0]["now"] is None
+
+
+def test_the_editor_pages_searches_deletes_and_keeps_sets_of_a_library(tmp_path, catalog):
+    from ms_flow.library import library_info
+
+    from amdockvs.project.libraries import LibraryContents, library_sets
+
+    with ExitStack() as stack:
+        origin, ids = _origin(tmp_path, stack)
+        row = create_ligand_library("set", "amdockvs.prepared", catalog=catalog)
+        export_ligands(origin, row.path, marks="drop", catalog=catalog)
+        contents = LibraryContents(row.path, catalog=catalog)
+        assert contents.groups() == []
+        total, rows = contents.entries(text="", group=None, offset=0, limit=2)
+        assert total == 3 and [r[1] for r in rows] == ["ethane", "ethanol"]
+        assert contents.entries(text="ETHAN", group=None, offset=0, limit=10)[0] == 3  # case-blind
+        assert [r[1] for r in contents.entries(text="meth", group=None, offset=0, limit=10)[1]] == ["methanol"]
+        by_name = {r[1]: r[0] for r in contents.entries(text="", group=None, offset=0, limit=10)[1]}
+
+        contents.create_group("alcohols", [by_name["ethanol"]])
+        (group, name, n), = contents.groups()
+        assert (name, n) == ("alcohols", 1)
+        contents.add(group, [by_name["methanol"]])
+        contents.remove(group, [by_name["ethanol"]])
+        assert [r[1] for r in contents.entries(text="", group=group, offset=0, limit=10)[1]] == ["methanol"]
+        contents.delete([by_name["methanol"]])  # it leaves its sets too
+        assert contents.entries(text="", group=None, offset=0, limit=10)[0] == 2
+        assert library_sets(row.path)[0]["n_members"] == 0
+        contents.delete_group(group)
+        assert contents.groups() == []
+        assert library_info(row.path)["revision"] == 6  # the export, then one per edit

@@ -161,6 +161,101 @@ def library_entries(library: Path | str) -> list[tuple[int, str]]:
         source.dispose()
 
 
+class LibraryContents:
+    """What `ms_components.ms_libraries.LibraryEditor` edits in a ligand or receptor library:
+    its entries (ligands, or receptors with their sites, preparations and complexes) and, for
+    ligands, their sets. Reads are read-only; each write is one edit of the library, one revision."""
+
+    columns = ("Name",)
+
+    def __init__(self, library: Path | str, *, catalog=None):
+        self.path, self.catalog = Path(library), catalog
+        kind = library_info(library)["type_id"]
+        if kind == QSAR_MODELS:
+            raise ValueError("QSAR model libraries cannot be edited yet.")
+        self.role = ROLE_RECEPTOR if kind == RECEPTORS else ROLE_LIGAND
+        self.has_sets = kind != RECEPTORS
+
+    def _read(self, function):
+        store = ProjectStore.open_readonly(_db_path(self.path))
+        try:
+            return function(store)
+        finally:
+            store.dispose()
+
+    def _edit(self, function):
+        with edit_library(self.path, catalog=self.catalog) as store:
+            open_strata_storage(store)
+            return function(store)
+
+    def entries(self, *, text: str, group, offset: int, limit: int):
+        """``(total, [(id, name), ...])``: the page from ``offset``, names holding ``text``
+        (any case), of ``group`` (a set id) or all."""
+        import pyarrow.compute as pc
+
+        from amdockvs.project.strata_store import MoleculeSetStore
+
+        def read(store):
+            members = None if group is None else IdSet.from_ids(np.sort(MoleculeSetStore(store).member_ids(int(group))))
+            if members is not None and not len(members):
+                return 0, []
+            total, rows = 0, []
+            # ponytail: a scan of ids and names per page; ms_flow's order index if million-entry libraries page slowly
+            for batch in StrataMoleculeStore(store)._molecule_batches(
+                    role_mask_any=self.role, include_excluded=True, columns=("id", "name"), ids=members, derive_ro5=False):
+                if text:
+                    batch = batch.filter(pc.fill_null(pc.match_substring(batch["name"], text, ignore_case=True), False))
+                start = max(0, offset - total)
+                if start < batch.num_rows and len(rows) < limit:
+                    part = batch.slice(start, limit - len(rows))
+                    rows.extend(zip(part["id"].to_pylist(), part["name"].to_pylist()))
+                total += batch.num_rows
+            return total, rows
+
+        return self._read(read)
+
+    def delete(self, ids) -> int:
+        from amdockvs.project.deletion import delete_molecules
+
+        def delete(store):
+            n = delete_molecules(store, ids)
+            if self.role == ROLE_RECEPTOR:  # its ligands are here for its complexes only
+                from amdockvs.project.strata_store import ComplexStore
+
+                used = {int(c["ligand_molecule_id"]) for c in ComplexStore(store).list()}
+                orphans = [int(r["id"]) for r in StrataMoleculeStore(store).iter_molecules(
+                    role_mask_any=ROLE_LIGAND, include_excluded=True, columns=("id",)) if int(r["id"]) not in used]
+                delete_molecules(store, orphans)
+            return n
+
+        return self._edit(delete)
+
+    def groups(self):
+        """``[(id, name, n_members), ...]`` of the library's sets; None for receptors."""
+        from amdockvs.project.strata_store import MoleculeSetStore
+
+        if not self.has_sets:
+            return None
+        return self._read(lambda store: [(s["id"], s["name"], s["n_members"]) for s in MoleculeSetStore(store).list_sets()])
+
+    def _sets(self, function):
+        from amdockvs.project.strata_store import MoleculeSetStore
+
+        return self._edit(lambda store: function(MoleculeSetStore(store)))
+
+    def create_group(self, name: str, ids) -> int:
+        return self._sets(lambda sets: sets.create(name, ids))
+
+    def delete_group(self, group) -> None:
+        self._sets(lambda sets: sets.delete(int(group)))
+
+    def add(self, group, ids) -> int:
+        return self._sets(lambda sets: sets.add(int(group), ids))
+
+    def remove(self, group, ids) -> int:
+        return self._sets(lambda sets: sets.remove(int(group), ids))
+
+
 def library_sets(library: Path | str) -> list[dict]:
     """The sets a library (or project) holds, read only: ``id``, ``name``, ``n_members``."""
     from amdockvs.project.strata_store import MoleculeSetStore

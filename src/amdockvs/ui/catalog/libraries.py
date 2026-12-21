@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ms_components.ms_libraries import LibrariesWidget
+from ms_components.ms_libraries import LibrariesWidget, LibraryEditor
 from ms_flow.library import library_info
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
 from amdockvs.project.libraries import (
-    LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, create_ligand_library, library_entries,
+    LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, LibraryContents, create_ligand_library, library_entries,
 )
 from amdockvs.ui.common.async_query import run_async
 
@@ -73,6 +73,54 @@ class LibraryDialog(QDialog):
         for n in range(self.libraries.items.rowCount()):
             if self.libraries.items.item(n, 0).data(Qt.UserRole)[1] == row.path:
                 self.libraries.items.selectRow(n)
+
+
+class LibrariesManager(QDialog):
+    """AMDockVS's libraries to rename, delete or edit."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Libraries")
+        self.resize(820, 440)
+        layout = QVBoxLayout(self)
+        self.libraries = LibrariesWidget(run=run_async, app_id=AMDOCKVS_APP_ID, editable=True,
+                                         type_ids={k: t.title for k, t in LIBRARY_TYPES.items()}, parent=self)
+        self.libraries.edit_requested.connect(lambda path: edit_library_contents(self, path))
+        self.libraries.library_chosen.connect(lambda path: edit_library_contents(self, path))
+        layout.addWidget(self.libraries, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.libraries.refresh()
+
+
+def manage_libraries(parent) -> None:
+    LibrariesManager(parent).exec()
+
+
+def edit_library_contents(parent, path: str) -> None:
+    """The library at ``path`` in the library editor; each change is saved as it is made."""
+    try:
+        contents = LibraryContents(path)
+    except (OSError, ValueError) as exc:
+        QMessageBox.information(parent, "Edit library", str(exc))
+        return
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(f"Edit library — {Path(path).name}")
+    dialog.resize(860, 560)
+    layout = QVBoxLayout(dialog)
+    note = QLabel("Each change is saved to the library as it is made. Projects that imported from "
+                  "it are told it changed the next time they open.", dialog)
+    note.setWordWrap(True)
+    layout.addWidget(note)
+    dialog.editor = LibraryEditor(contents, run=run_async, parent=dialog)
+    layout.addWidget(dialog.editor, 1)
+    buttons = QDialogButtonBox(QDialogButtonBox.Close, dialog)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    dialog.exec()
+    if isinstance(parent, LibrariesManager):
+        parent.libraries.refresh()  # the revision moved
 
 
 # What a ligand can carry into a library: (include_* switch, label, what it is).
@@ -293,5 +341,5 @@ def import_receptors_from_library(parent, runtime, done=None) -> None:
               on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
 
 
-__all__ = ["EntriesDialog", "ExportDialog", "LibraryDialog", "PARTS", "add_library_source", "export_receptors_to_library", "export_to_library",
-           "import_receptors_from_library", "pick_entries", "pick_library", "pick_model_library"]
+__all__ = ["EntriesDialog", "ExportDialog", "LibrariesManager", "LibraryDialog", "PARTS", "add_library_source", "export_receptors_to_library", "export_to_library",
+           "import_receptors_from_library", "edit_library_contents", "manage_libraries", "pick_entries", "pick_library", "pick_model_library"]
