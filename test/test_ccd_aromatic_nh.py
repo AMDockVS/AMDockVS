@@ -102,7 +102,7 @@ def test_build_keeps_serotonin_aromatic(tmp_path, method, with_3d):
 
     assert result["failures"] == []
     [update] = result["updates"]
-    mol = Chem.MolFromMolBlock(update["current_payload_id"].data.decode(), removeHs=False)
+    mol = Chem.MolFromMolBlock(update["current_structure"].data.decode(), removeHs=False)
     assert update["descriptors"]["aromatic_ring_count"] == 2
     # The skeleton, whatever charges the tool gave it.
     heavy = Chem.RemoveHs(mol)

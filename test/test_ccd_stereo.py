@@ -93,7 +93,7 @@ def test_build_keeps_the_enantiomer_through_3d(tmp_path, monkeypatch, method, sm
     )
 
     assert result["failures"] == []
-    mol = Chem.MolFromMolBlock(result["updates"][0]["current_payload_id"].data.decode(), removeHs=False)
+    mol = Chem.MolFromMolBlock(result["updates"][0]["current_structure"].data.decode(), removeHs=False)
     Chem.AssignStereochemistryFrom3D(mol)
     heavy = Chem.RemoveHs(mol)
     for atom in heavy.GetAtoms():
