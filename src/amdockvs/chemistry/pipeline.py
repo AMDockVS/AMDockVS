@@ -21,6 +21,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Callable, Iterable, Sequence
 
+from amdockvs.core import rdkit_log
 from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S, generate_conformer_ensemble
 from amdockvs.chemistry.protonation import protonate_molecule_batch
 from amdockvs.chemistry.tools import (
@@ -59,12 +60,14 @@ def _lift(core: Callable[..., Any]) -> Step:
             if isinstance(mol, Exception) or mol is None:
                 out.append(mol)
             else:
+                rdkit_log.about(rdkit_log.label_of(mol))
                 try:
                     out.append(core(mol, **kwargs))
                 except Exception as exc:  # noqa: BLE001 — the slot carries it to the caller
                     out.append(exc)
             if progress is not None:
                 progress(len(out) / len(mols))
+        rdkit_log.about(None)
         return out
 
     return step

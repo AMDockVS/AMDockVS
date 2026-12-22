@@ -45,6 +45,9 @@ workspaces = weakref.WeakKeyDictionary()
 
 def jobs_setup(workspace) -> None:
     """`Workspace.jobs_setup`: says in `configs` what the jobs of the active project are given of it."""
+    from amdockvs.core import rdkit_log
+
+    rdkit_log.install()  # where the jobs run: RDKit to rdkit.log, not to the console
     workspaces[workspace.project_db] = weakref.ref(workspace)
     configs[workspace.project_db] = {
         "project_db": workspace.project_db,

@@ -14,6 +14,7 @@ from amdockvs.chemistry.state import molecule_state_metadata
 from amdockvs.io._common import normalize_kind
 from amdockvs.io.parsers import count_import_records, read_record_span
 from amdockvs.io.payloads import ImportBatchPayload, MultithreadedSDFImportPayload
+from amdockvs.core import rdkit_log
 from amdockvs.core.vocab import (
     BindingSiteSource,
     FileFormat,
@@ -119,6 +120,7 @@ def materialize_multithreaded_sdf_file(
         processed += 1
         record_id = int(getattr(supplier, "GetLastRecordId")() or 0)
         source_index = max(0, (record_id - 1) if record_id > 0 else fallback_index)
+        rdkit_log.about(f"{batch.file_path.name}#{source_index}")
         if mol is None:
             bump(tally, UNREADABLE)
             captured = min(expected_records, max(captured, processed))
@@ -163,6 +165,7 @@ def materialize_multithreaded_sdf_file(
         if captured >= expected_records:
             break
 
+    rdkit_log.about(None)
     write_import_stats(batch.storage_dir, tally)
     return [row for _, rows in sorted(rows_by_index.items(), key=lambda item: item[0]) for row in rows]
 

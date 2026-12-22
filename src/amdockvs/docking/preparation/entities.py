@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 from ms_flow.payloads import scratch_file
 
+from amdockvs.core import rdkit_log
 from amdockvs.core.constants import SERIES_PREPARED
 from amdockvs.core.payloads import structure_payload
 from amdockvs.docking.preparation.adtools import (
@@ -177,6 +178,7 @@ def prepare_entities_rows(
 
     for index, row in enumerate(rows, start=1):
         entity_id = int(row.get("id") or 0)
+        rdkit_log.about(f"{entity_kind} {entity_id}")
         try:
             if entity_id <= 0:
                 raise ValueError(f"Invalid {entity_kind} row: missing entity id.")
@@ -198,6 +200,7 @@ def prepare_entities_rows(
                              "binding_site_id": int(row.get("binding_site_id") or 0)})
         if progress_cb is not None:
             progress_cb((index / max(1, len(rows))) * 100.0)
+    rdkit_log.about(None)
     return {
         "entity_kind": str(entity_kind),
         "engine": str(engine),

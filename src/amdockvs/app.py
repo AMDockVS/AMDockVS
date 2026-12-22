@@ -250,7 +250,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         qt_app = QApplication(["amdockvs"])
     use_en_us_numbers()
+    from amdockvs.core import rdkit_log
 
+    rdkit_log.install(rotate=True)  # RDKit to rdkit.log, not to the console
     watchdog = install_freeze_watchdog(qt_app)  # noqa: F841 - the timer must outlive this scope
 
     # Ctrl+C / kill in the terminal: the default handlers would raise inside whatever Python slot
