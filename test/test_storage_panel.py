@@ -156,8 +156,8 @@ def test_compacting_the_project_merges_its_small_containers(tmp_path, monkeypatc
     try:
         runtime.create_project(name="merge", folder=tmp_path / "merge", description="")
         db = runtime.workspace.project_db
-        gen = catalog.create_generation(db, step="import")
-        catalog.activate_generation(db, gen)
+        gen = catalog.create_version(db, step="import")
+        catalog.activate_version(db, gen)
         with catalog.ContainerWriter(db, tmp_path / "merge" / "made", generation_id=gen, role="prepared:x",
                                      prefix="s:") as writer:
             for i in range(3):
