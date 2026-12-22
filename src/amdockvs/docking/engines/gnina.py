@@ -65,8 +65,9 @@ def gnina_recipe(runtime=None) -> Recipe:
 
 
 def gnina_binary(runtime=None) -> str:
-    """The usable executable. Resolved per run, in the worker, so it reads the global config
-    layer (not a project one). Runs the recipe check in a subprocess: keep it off the GUI thread."""
+    """The usable executable. Resolved per run, in the worker, where the project layer comes
+    from the default project root the task set. Runs the recipe check in a subprocess: keep it
+    off the GUI thread."""
     state, executable = locate(gnina_recipe(runtime))
     if state != READY:
         raise RuntimeError(
