@@ -482,3 +482,41 @@ def test_external_tools_get_scratch_files_that_are_gone_afterwards(tmp_path):
     assert set(result) == {5} and result[5].GetNumAtoms() == 9  # ethanol with every H
     for name in (tmp_path / "seen").read_text().split():
         assert not Path(name).exists()
+
+@pytest.mark.parametrize("method", ["dimorphite", "explicit_hs"])
+@pytest.mark.parametrize("bad_at", [0, 1, 3])
+def test_a_ligand_the_tool_skips_does_not_shift_the_others(method, bad_at):
+    """Answers were paired by position: a skipped ligand gave each later one its neighbour's
+    molecule, under its own id and with no error."""
+    ligands = ["CCN", "CC(=O)O", "OCCO"]
+    molecules = [Chem.MolFromSmiles(smiles) for smiles in ligands]
+    molecules.insert(bad_at, Chem.Mol())
+    good = [index for index in range(4) if index != bad_at]
+
+    result = protonate_molecule_batch(
+        [(index + 1, molecule) for index, molecule in enumerate(molecules)],
+        method=method, params={"ph": 7.4},
+    )
+
+    charges = {"CCN": 1, "CC(=O)O": -1, "OCCO": 0} if method == "dimorphite" else dict.fromkeys(ligands, 0)
+    for index, smiles in zip(good, ligands):
+        heavy = Chem.RemoveHs(result[index + 1])
+        assert Chem.GetFormalCharge(heavy) == charges[smiles]
+        for atom in heavy.GetAtoms():
+            atom.SetFormalCharge(0)
+            atom.SetNoImplicit(False)
+            atom.SetNumExplicitHs(0)
+        assert Chem.MolToSmiles(heavy) == Chem.CanonSmiles(smiles)
+    if method == "dimorphite":
+        assert bad_at + 1 not in result  # the pipeline fails that ligand, by name
+
+
+def test_the_pipeline_fails_only_the_ligand_dimorphite_skipped():
+    from amdockvs.chemistry.pipeline import run_pipeline
+
+    batch = [Chem.MolFromSmiles("CCN"), Chem.Mol(), Chem.MolFromSmiles("CC(=O)O")]
+    first, skipped, last = run_pipeline(batch, [("protonate", {"method": "dimorphite", "ph": 7.4})])
+
+    assert Chem.MolToSmiles(Chem.RemoveHs(first)) == "CC[NH3+]"
+    assert isinstance(skipped, ValueError)
+    assert Chem.MolToSmiles(Chem.RemoveHs(last)) == "CC(=O)[O-]"
