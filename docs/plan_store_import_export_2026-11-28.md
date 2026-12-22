@@ -1,6 +1,8 @@
 # Plan de implementación de `ms_library` e intercambio selectivo sobre Strata
 
-**Estado al 2026-12-15.** El intercambio entre proyectos dispone de una primera implementación para ligandos. La biblioteca y las demás secciones de intercambio siguen pendientes.
+> **Sustituido el 2026-12-20:** las bibliotecas viven en `ms_flow.library`, no en un paquete `ms_library` aparte.
+
+**Estado al 2026-12-19.** H0 cerrado: `ms_library` es un paquete hermano (repo local, sin publicar) y el almacén es un catálogo Strata normal. H1 hecho (núcleo agnóstico, `ms_library.Library`). El intercambio entre proyectos tiene una primera implementación para ligandos. H2 en adelante sigue pendiente.
 **Documentos relacionados:** [plan_molsuite_strata.md](plan_molsuite_strata.md) · [strata-layout.md](strata-layout.md) · [strata-ranges.md](strata-ranges.md) · [plan_ipc_stream_containers_2026-11-22.md](plan_ipc_stream_containers_2026-11-22.md).
 
 ---
@@ -95,6 +97,25 @@ Reglas vigentes que no se rompen:
 | **D4** | Acceso a colecciones de la biblioteca | Vincular una versión sellada en solo lectura o materializar una copia local cuando se necesite autonomía. | H2 incluye la vinculación para reutilizar preparados desde varios proyectos. |
 | **D5** | Intercambio entre proyectos | Copiar la selección al catálogo y contenedores de destino o vincularla directamente al catálogo del proyecto origen en solo lectura. | Ambos modos admiten un proyecto nuevo o existente. La copia a un proyecto Strata ordinario permite trasladar la selección. |
 | **D6** | `MOLECULE_SCHEMA` vs capa `descriptors.basic` al exportar | Hoy `StrataMoleculeStore` almacena las 13 columnas de [`MolecularDescriptors`](../src/amdockvs/core/record_fields.py#L5-L22) junto a los metadatos de molécula en `amd_molecules` por rapidez de vista. Al publicar en `ms_library`: **A)** Separarlas limpiamente en la capa `descriptors.basic` (sin duplicarlas en `intrinsic_state` ni `structures`).<br>**B)** Mantenerlas duplicadas en la colección raíz. | **A**: cumple estrictamente tu criterio de que MW/LogP/TPSA/PAINS viven solo en descriptores y permite importar moléculas con o sin descriptores elegidos. |
+
+### Decisiones cerradas en H0 (2026-12-19)
+
+Verificadas con `tmp_probe/probe_library_contract.py` y `tmp_probe/probe_library_layers.py` contra `ms_flow` 0.13.1.dev61.
+
+- **D1 = A.** Repositorio hermano `ms_library` (`~/PycharmProjects/ms_library`), que solo depende de `ms_flow`, sin Qt ni química. Mario lo confirmó el 2026-12-19.
+- **D2 = B.** Por defecto `$MOLSUITE_HOME/library` (`~/.molsuite/library`), override con `$MOLSUITE_LIBRARY_HOME` (`ms_library.library_home()`). El ajuste visible va en **Toolbox → Settings → MolSuite** (ver H8.1).
+- **D3. El almacén es un catálogo Strata normal**, no un `store.db` propio: `<home>/project.db` + `data/`, marcado con `claim_layout("ms_library", "1")` (`ms_library.open_library()`). Así se reutiliza, sin reimplementarlo:
+  - publicación atómica y limpieza al fallar: `ProjectStore.publish()` (la sonda confirma que un fallo antes del commit deja el catálogo intacto). `staging/` y el `fsync` manual de H1.2 sobran;
+  - lectura desde una app: `open_library(readonly=True)` → `ProjectStore.open_readonly` + `Table`;
+  - vinculación desde un proyecto: `ContainerReferences` funciona con la biblioteca abierta en solo lectura y con el proyecto en **otro sistema de archivos**, porque los hard links se crean dentro de la carpeta de la biblioteca (`.strata-references/`);
+  - copia: volver a publicar con `Table.upsert` en el destino. La copia cruda de contenedores (H1.6) se deja para cuando una medición la pida.
+- **D6 = A** (descriptores solo en `descriptors.basic`).
+- **ID de biblioteca = `id` int64 de la tabla raíz**, asignado por `strata.allocate` en el catálogo de la biblioteca (nunca reutilizado, marca de agua alta). Una **capa** es su propia `Table` con filas indexadas por ese mismo `id` (`folder=collections/<uid>/layers/<capa>`). Añadir un grupo a una tabla ya publicada también funciona, pero una tabla por capa permite borrarla o vincularla por separado y mantiene S2. La copia a un proyecto asigna IDs locales y guarda `(library uuid, library_entity_id)` como procedencia. La referencia conserva los IDs de la biblioteca.
+
+**Huecos encontrados (no bloquean H1):**
+- **G1.** `ProjectStore.open_readonly` falla si la carpeta no admite escritura (`attempt to write a readonly database`: WAL necesita `-shm`). Una biblioteca compartida en un montaje de solo lectura (HPC) necesitaría en `ms_flow` un respaldo con `immutable=1`. Se arregla cuando exista ese caso.
+- **G2.** Vincular requiere permiso de escritura en la carpeta de la biblioteca (`.strata-references/`). En una biblioteca ajena o de solo lectura, solo se puede copiar.
+- **G3.** Las colecciones que registra `Table` (`<tabla>:<grupo>`, dominio `grouped`) quedan con `parent_collection_id = NULL`. La relación raíz ↔ capa la registra `ms_library` (en H1, `lib_layers`).
 
 ### Identidad y procedencia
 
@@ -493,9 +514,9 @@ Flujo de trabajo: **un hito (o sub-hito) por sesión, tests primero viéndolos f
 
 **Objetivo.** Cerrar las decisiones técnicas que siguen abiertas y confirmar la superficie mínima de las APIs de MolSuite para catálogo, transferencia y referencias.
 
-- [ ] **H0.1** Resolver las decisiones técnicas pendientes de D1–D3 y D6 y elegir la representación física del ID de biblioteca.
-- [ ] **H0.2** Verificar el contrato de lectura y publicación de `ms_library` sobre `ProjectStore` y `Table`, incluyendo apertura del origen en solo lectura, adopción de contenedores y resolución de referencias, según M7b.
-- [ ] **H0.3** Crear el esqueleto del paquete `ms_library` (si D1 = A) con `pyproject.toml`, tests base y configuración `pytest` en `MSDD_312`.
+- [x] **H0.1** Resolver las decisiones técnicas pendientes de D1–D3 y D6 y elegir la representación física del ID de biblioteca. → §4 "Decisiones cerradas en H0".
+- [x] **H0.2** Verificar el contrato de lectura y publicación de `ms_library` sobre `ProjectStore` y `Table`, incluyendo apertura del origen en solo lectura, adopción de contenedores y resolución de referencias, según M7b. → sondas en `tmp_probe/`; huecos G1–G3.
+- [x] **H0.3** Crear el esqueleto del paquete `ms_library` (si D1 = A) con `pyproject.toml`, tests base y configuración `pytest` en `MSDD_312`. → `library_home()`, `open_library()`, 7 tests (incluye S1: sin palabras de dominio), instalado editable en `MSDD_312`.
 
 **Criterio de cierre de H0.** Contrato de IDs y APIs acordado y esqueleto de `ms_library` importable en `MSDD_312`.
 
@@ -505,24 +526,37 @@ Flujo de trabajo: **un hito (o sub-hito) por sesión, tests primero viéndolos f
 
 **Objetivo.** Implementar el almacén genérico sobre `ms_flow.strata` con el contrato de acceso y publicación que confirme H0.
 
-**Tareas:**
-- [ ] **H1.1 — `LibraryStore` y esquema `store.db`:**
+**Hecho 2026-12-19 — cómo quedó (difiere del borrador de abajo):**
+- Una clase `Library` (`ms_library/library.py`) en lugar de `LibraryStore` + funciones sueltas. Item = colección, dataset o modelo (`item_kind`); uid `col_`/`ds_`/`mdl_`/`cat_` + uuid4.
+- Esquema consolidado en 6 tablas: `lib_items`, `lib_kv` (owner, key; tipos str/int/float/bool/json), `lib_layers` (esquema Arrow en IPC con el grupo en los metadatos del campo; n_rows, n_bytes, sha256), `lib_links` (también cubrirá fuentes de datasets y datasets de modelos), `lib_catalogs` (árbol por `parent`), `lib_catalog_items`. Sin `lib_schema_version`: lo cubre `claim_layout("ms_library", "1")`. Sin lock propio: lo da `publish()`.
+- Cada capa es un `Table` propio (`<uid>.<capa>`, carpeta `<kind>s/<uid>/<capa>/`) con el `id` de la raíz. Capas aditivas (`extend`); una capa existente no se reescribe nunca.
+- Sin Pydantic: `manifest.json` se deriva de las filas y se escribe dentro de la publicación (atómico con `os.replace`; un rollback restaura el anterior). Su sha256 va en `lib_items`. `catalogs.json` guarda catálogos y pertenencias.
+- `sha256` por capa = hash de las líneas `ruta:sha256` de sus contenedores vivos + `.arrows.index`.
+- `rebuild_index()` reconstruye solo `lib_*`; las filas `ms_*` de Strata no (hueco G4b).
+- `duckdb(uid)` registra en memoria las capas sin columnas binarias (ponytail: pasar a `scan()` cuando no quepan).
+- `remove(uid)` rechaza si otro item lo enlaza; borra filas, roles Strata y carpeta.
+- Gate: `examples/gate_h1.py` — 1M filas, 3 capas: publicar 0,82 s, join DuckDB 0,20 s, verify completo 0,15 s, byte corrupto detectado, índice reconstruido. 18 tests verdes.
+- H1.6 (copia cruda) no se hizo: `GroupedTable.copy_group_from` ya cubre el caso cuando una medición lo pida.
+- **G4.** `ms_flow` no tiene `Table.drop` público: `remove` usa el interno `catalog.remove(db, role)` y deja las filas de `ms_collections`. **G4b.** Reconstruir las filas `ms_*` desde disco necesitaría soporte en `ms_flow`.
+
+**Tareas (borrador original):**
+- [x] **H1.1 — `LibraryStore` y esquema `store.db`:**
   - Abrir o inicializar el catálogo con las APIs confirmadas en H0 y registrar sus tablas ligeras `lib_*`.
   - Versionado de esquema (`lib_schema_version = 1`), rechazo explícito de versiones futuras y lock de escritura único (`store.lock` vía `ms_flow.engine.journal.own`).
-- [ ] **H1.2 — Contratos Pydantic de `manifest.json` y publicación atómica:**
+- [x] **H1.2 — Contratos Pydantic de `manifest.json` y publicación atómica:**
   - Modelos `CollectionManifest`, `DatasetManifest`, `ModelManifest`, `LayerSpec`, `ContainerRef`, `ItemLinkSpec`.
   - Publicación atómica desde `staging/` (`fsync`, `sha256` por archivo incluyendo companions `.arrows` + `.arrows.index`, `os.replace`, `dir fsync`, commit único en `store.db`).
   - Registro automático de las capas como `StrataCollection` hijas (`parent_collection_id`) en `ms_collections` + `lib_layers`.
-- [ ] **H1.3 — Resolvedor del DAG de capas (`resolve_layer_plan`)**
+- [x] **H1.3 — Resolvedor del DAG de capas (`resolve_layer_plan`)**
   - A partir del catálogo y las `layer_id` seleccionadas por el usuario, el resolvedor realiza estas operaciones.
     - Incluye `required=True` y la clausura transitiva de `depends_on`.
     - Detecta ciclos o dependencias faltantes.
     - Devuelve orden topológico, contenedores implicados y bytes totales estimados.
-- [ ] **H1.4 — API de Catálogos, KV y consultas con DuckDB:**
+- [x] **H1.4 — API de Catálogos, KV y consultas con DuckDB:**
   - CRUD de `lib_catalogs` (árbol jerárquico + respaldo en `catalogs.json`) y `*_kv` tipadas (`str`, `num`, `bool`, `json`).
   - Buscador agnóstico de colecciones/datasets/modelos por `kind`, `origin`, filtros KV (`eq`, `in`, `gte`, `lte`, `contains`) y presencia de capas en `lib_layers` (`has_layer`, `semantic_type`).
   - Helper `open_library_duckdb(store, ...)` que expone cualquier conjunto de colecciones/capas Arrow IPC como vistas DuckDB bajo demanda.
-- [ ] **H1.5 — Verificación (`verify_store`) y reconstrucción (`rebuild_index`):**
+- [x] **H1.5 — Verificación (`verify_store`) y reconstrucción (`rebuild_index`):**
   - `verify_store(full=False|True)`: comprueba presencia de archivos, `sha256` del manifiesto y (si `full=True`) CRC32 de shards en `.arrows`.
   - `rebuild_index()`: reconstruye `store.db` (`ms_*` + `lib_*`) escaneando `catalogs.json` y todos los `manifest.json` en `data/`.
 - [ ] **H1.6 — Primitiva de copia/exportación de colecciones en `ms_flow.strata` (D3 / coordinado con H6 de Strata):**
@@ -723,11 +757,13 @@ Flujo de trabajo: **un hito (o sub-hito) por sesión, tests primero viéndolos f
 
 ### H8 — Integración UI (AMDockVS + explorador reutilizable en `ms_components`)
 
-**Objetivo:** Exponer todo el flujo en UI sin bloquear Qt (`run_async` + jobs `ms_flow` + `JobFollower`), manteniendo los widgets del navegador de catálogos/datasets/modelos agnósticos de dominio en `ms_components` para poder reutilizarlos en el Control Center (`ms_projects`).
+**Objetivo:** Exponer todo el flujo en UI sin bloquear Qt (`run_async` + jobs `ms_flow` + `JobFollower`), manteniendo los widgets del navegador de catálogos/datasets/modelos agnósticos de dominio en `ms_components` para poder reutilizarlos en el Toolbox (`ms_toolbox`).
 
 **Tareas:**
-- [ ] **H8.1 — Configuración del almacén global:**
-  - Añadir `library_home` (default D2) en `AppSettingsPanel` + acciones de mantenimiento (*Verify library*, *Rebuild index*, estadísticas de espacio).
+- [ ] **H8.1 — La biblioteca en MolSuite Toolbox (`ms_toolbox`):**
+  - Pestaña **Libraries** junto a Projects, Apps y Settings: colecciones, datasets y modelos con su tamaño, versión y ubicación; renombrar y borrar, con aviso si algún proyecto conocido la vincula. Toolbox no gana química: la creación y publicación desde datos de una app siguen en esa app.
+  - `library_home` (default D2) en **Settings → MolSuite**, con las acciones de mantenimiento (*Verify library*, *Rebuild index*, espacio usado).
+  - Las apps siguen sin depender de Toolbox: leen la misma ubicación con `ms_library.library_home()`.
 - [ ] **H8.2 — Intercambio selectivo entre proyectos**
   - Árbol de secciones/nodos y capas disponibles en el proyecto Strata v2 actual con conteos y tamaño estimado.
   - Checkboxes con resolución automática del DAG `depends_on` y explicación visual de dependencias añadidas.
@@ -777,12 +813,12 @@ Flujo de trabajo: **un hito (o sub-hito) por sesión, tests primero viéndolos f
 
 | Hito | Estado | Fecha | Evidencia / Gate |
 |---|---|---|---|
-| H0 | pendiente | — | D4 y D5 revisadas. Contrato de APIs y tipo físico del ID pendientes. |
-| H1 | pendiente | — | Usa el contrato de acceso y publicación de H0 |
+| H0 | hecho | 2026-12-19 | D1–D3, D6 e ID cerrados (§4); sondas `tmp_probe/probe_library_*.py`; `ms_library` importable en `MSDD_312`, 7 tests verdes |
+| H1 | hecho | 2026-12-19 | `ms_library.Library`; 18 tests verdes; gate `examples/gate_h1.py` (1M filas: publicar 0,82 s, DuckDB 0,20 s, byte corrupto detectado, índice reconstruido); H1.6 aplazado |
 | H2 | pendiente | — | Identidad, procedencia y prueba con ChEMBL definidos en el plan |
 | H3 | pendiente | — | — |
 | H4 | pendiente | — | — |
 | H5 | pendiente | — | — |
 | H6 | parcial | 2026-12-15 | Copia y referencia de ligandos, con preparados opcionales y resultados locales |
 | H7 | pendiente | — | — |
-| H8 | pendiente | — | — |
+| H8 | parcial | 2026-12-19 | H8.1: pestaña Libraries en `ms_toolbox` (rama local `feat/libraries-tab`: listar, renombrar, borrar, verificar, reconstruir índice, abrir carpeta); ajuste `home` de `ms_library` (`library.toml`) en Settings → MolSuite |
