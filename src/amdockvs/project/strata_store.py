@@ -2716,8 +2716,12 @@ class MoleculeSetStore:
             self.db.delete(MoleculeSet, filters={"id": int(set_id)})
 
     def list_sets(self) -> list[dict[str, Any]]:
+        from sqlalchemy import inspect
+
         from amdockvs.models import MoleculeSet
 
+        if not inspect(self.db._sqlite.engine).has_table(MoleculeSet.__tablename__):
+            return []  # a library nothing was exported to, opened read only
         rows = self.db.select(MoleculeSet, order=("id",))
         return [
             {

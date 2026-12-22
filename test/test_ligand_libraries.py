@@ -220,6 +220,16 @@ def test_an_export_takes_the_active_ligands_or_all_with_or_without_their_marks(t
             exported("amdockvs.structures", marks="some")
 
 
+def test_a_library_nothing_was_exported_to_has_no_sets(tmp_path, catalog):
+    from amdockvs.project.libraries import LibraryContents, library_sets
+
+    row = create_ligand_library("empty", "amdockvs.structures", catalog=catalog)
+    assert library_sets(row.path) == []
+    contents = LibraryContents(row.path, catalog=catalog)
+    assert contents.groups() == []
+    assert contents.entries(text="", group=None, offset=0, limit=2) == (0, [])
+
+
 def test_a_library_set_picks_the_ligands_an_import_brings(tmp_path, catalog):
     from pathlib import Path
 
