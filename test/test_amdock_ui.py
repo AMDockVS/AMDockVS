@@ -225,6 +225,13 @@ def test_amdock_ui_jobs_dialog_is_one_window_and_the_indicator_steps_aside(tmp_p
         assert not window._status_bar.jobs_indicator.isVisible()
         assert window.open_jobs_monitor() is dialog  # single instance
 
+        # Settings: the machines' charts change layout in the open window.
+        charts = lambda: len(dialog.monitor_widget._hosts._cards["local"].charts)  # noqa: E731
+        assert charts() == 2
+        runtime.amdock_configuration.set_value("monitor.charts", "separate")
+        window._on_app_settings_saved()
+        assert charts() == 4
+
         dialog.close()
         app.processEvents()
         # Closed -> the status-bar indicator is back, so a monitor indicator is always visible.

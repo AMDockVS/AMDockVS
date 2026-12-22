@@ -537,6 +537,8 @@ class AMDockVSMainWindow(QMainWindow):
         # Refresh what's open; saving settings shouldn't pop tabs the user didn't ask for.
         self.views.refresh_open_views_once()
         self.diagram_dock.apply_settings()
+        if self.jobs_dialog is not None:
+            self.jobs_dialog.apply_settings()
 
     _DOCS_URL = "https://amdockvs.github.io/AMDockVS"  # AMDockVS docs; the old link pointed at AMDock 1.6.x
     _WEB_URL = "https://amdockvs.github.io"  # AMDockVS docs; the old link pointed at AMDock 1.6.x
@@ -680,9 +682,10 @@ class AMDockVSMainWindow(QMainWindow):
     def open_jobs_monitor(self) -> JobsDialog:
         """One non-modal Jobs window: raised if already open, built once, hidden on close."""
         if self.jobs_dialog is None:
-            self.jobs_dialog = JobsDialog(bridge=self.monitor_bridge, parent=self)
+            self.jobs_dialog = JobsDialog(bridge=self.monitor_bridge, runtime=self.runtime, parent=self)
             self.jobs_dialog.finished.connect(lambda _result: self.jobs.update_jobs_statusbar())
         self._status_bar.jobs_indicator.set_attention(False)  # seen it — clear the red cue
+        self.jobs_dialog.apply_settings()  # another project may have its own
         self.jobs_dialog.show()
         self.jobs_dialog.raise_()
         self.jobs_dialog.activateWindow()
