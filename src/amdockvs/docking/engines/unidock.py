@@ -46,8 +46,8 @@ _CUDA_UNAVAILABLE = ("cudaErrorUnknown", "cudaErrorNoDevice", "cudaErrorInsuffic
 
 
 def unidock_recipe(runtime=None) -> Recipe:
-    """Where Uni-Dock is looked up: $AMDOCK_UNIDOCK, Settings > Docking > Uni-Dock, the managed
-    install, then PATH."""
+    """Where Uni-Dock is looked up: $AMDOCK_UNIDOCK, Settings > Docking > Uni-Dock, then the managed
+    install: the AMDockVS build, whose seeded runs repeat. Never PATH, where upstream's would be found."""
     registered = [os.environ.get("AMDOCK_UNIDOCK"), app_config(runtime).docking.unidock.path]
     return tool_spec("unidock").recipe(
         str(tools_home(runtime)),

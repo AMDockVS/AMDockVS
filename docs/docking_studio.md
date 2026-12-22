@@ -42,6 +42,8 @@ In this section, the users set the docking mode, select the docking programs to 
 
 Available programs include AutoDock Vina, QuickVina 2, gnina, AutoDock-GPU and Uni-Dock. Program-specific settings appear when you select a program. The user can choose to run more than one program in parallel, and the docking results will be organized by program in the results view.
 
+Uni-Dock is installed as the [AMDockVS build of Uni-Dock](https://github.com/AMDockVS/Uni-Dock), which needs only an NVIDIA GPU and its driver. With a nonzero seed, its results repeat on the same GPU model whatever the number of pairs per task. They differ from those of upstream Uni-Dock, so do not mix the two in one analysis. To use another Uni-Dock, set its path in **Settings > Docking > Uni-Dock** or in `$AMDOCK_UNIDOCK`; a `unidock` found on `PATH` is not used.
+
 ![Docking Studio Programs step](images/AMDockVS_docking_studio_programs.png)
 
 ## 2. Prepare ligands {#ligands}
