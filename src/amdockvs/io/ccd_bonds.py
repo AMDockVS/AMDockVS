@@ -154,7 +154,41 @@ def ligand_from_cif(source_file: Path, ligand_pdb: Path, resname: str) -> Any | 
                 mol = Chem.RemoveHs(with_h)
             except Exception:  # noqa: BLE001 - RDKit sanitization errors
                 mol = None
+    if mol is None and _has_every_aromatic_atom(heavy[0], bonds):
+        # A deposited PDB lists no hydrogens, so an indole or pyrazole NH still has nowhere to go.
+        # The component's own single/double bonds say where. Only a retry: a component drawn with
+        # charged ring atoms (JZ8) sanitizes as aromatic bonds and not as these.
+        mol = _mol_from_named_atoms(heavy[0], [(a, b, order, False) for a, b, order, _ in bonds])
+        # Another component that shares the atom names can pass the bond count with loose pieces.
+        if mol is not None and len(Chem.GetMolFrags(mol)) > 1:
+            mol = None
+    if mol is not None:
+        _assign_stereo(mol)
     return mol
+
+
+def _assign_stereo(mol) -> None:
+    """Mark the stereo the coordinates show, as RDKit's own file readers do.
+
+    A Mol built atom by atom carries coordinates and no chiral tags: its SMILES is flat, and 3D
+    generation from it picks an enantiomer.
+    """
+    from rdkit import Chem
+
+    Chem.AssignStereochemistryFrom3D(mol)
+    # Which oxygen of a phosphate or sulfonate is drawn =O is arbitrary: not a stereocenter.
+    acids = [atom for atom in mol.GetAtoms() if atom.GetSymbol() in {"P", "S"}
+             and sum(n.GetSymbol() == "O" and n.GetDegree() == 1 for n in atom.GetNeighbors()) > 1]
+    for atom in acids:
+        atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    if acids:
+        Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+
+
+def _has_every_aromatic_atom(model, bonds: list[tuple[str, str, str, bool]]) -> bool:
+    """False when a ring atom is unresolved: its single/double bonds would pass as an open chain."""
+    names = {atom.name for chain in model for residue in chain for atom in residue}
+    return all(a in names and b in names for a, b, _order, aromatic in bonds if aromatic)
 
 
 def _mol_from_named_atoms(model, bonds: list[tuple[str, str, str, bool]]) -> Any | None:
