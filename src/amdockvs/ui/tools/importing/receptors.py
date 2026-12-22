@@ -943,6 +943,11 @@ class ReceptorImportDialog(QDialog):
 
         buttons = QDialogButtonBox(self)
         self.import_button = buttons.addButton("Import", QDialogButtonBox.AcceptRole)
+        # The other source of receptors: entries of a receptor library instead of files.
+        self.library_button = buttons.addButton("From library…", QDialogButtonBox.ActionRole)
+        self.library_button.setToolTip("Import the receptors of a receptor library, with their "
+                                      "binding sites and docking preparations")
+        self.library_button.clicked.connect(self._on_from_library)
         buttons.addButton(QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
@@ -993,6 +998,19 @@ class ReceptorImportDialog(QDialog):
             return [j for j in job_ids if j]
 
         return submit, f"Import {len(files)} receptor file(s)"
+
+    def _on_from_library(self) -> None:
+        """The library import runs on its own (no files, no preview): it closes this dialog."""
+        from amdockvs.ui.catalog.libraries import import_receptors_from_library
+
+        def imported() -> None:
+            window = self.parent()
+            view = window.open_or_focus_view(RECEPTOR_VIEW_ID) if hasattr(window, "open_or_focus_view") else None
+            if view is not None:
+                view.refresh()  # the library import wrote the rows itself: no job to follow
+            self.accept()
+
+        import_receptors_from_library(self, self.runtime, done=imported)
 
     def _on_accept(self) -> None:
         if self._defer:

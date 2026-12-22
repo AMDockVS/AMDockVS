@@ -117,7 +117,8 @@ def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monke
     from amdockvs.ui.catalog.receptors import _receptor_table_config
 
     labels = [action.label for action in _receptor_table_config(runtime=None, window=lambda: None).toolbar_left]
-    assert labels == ["Import…", "From library…", "Export…", "Show Complexes"]
+    # Importing from a library is an option of the import dialog, not of the table.
+    assert labels == ["Import…", "Export…", "Show Complexes"]
     asked, calls, refreshed = [], [], []
     monkeypatch.setattr(ui, "pick_library", lambda *a, **k: asked.append(k["type_id"]) or "/lib")
     monkeypatch.setattr(ui, "run_async", lambda work, done, on_error: done(work()))
@@ -137,6 +138,28 @@ def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monke
     assert asked == ["amdockvs.receptors"] * 4
     assert calls == [("/lib", [3]), ("/lib", None), ("/lib", [6])] and refreshed == [True]
     assert any(t.startswith("2 receptor(s) imported.") and t.endswith("Made with ms_adtools 0.1") for t in told)
+
+
+def test_the_receptor_import_dialog_offers_a_library_as_the_source(monkeypatch):
+    """"From library…" lives beside Import and Cancel: it imports the library's receptors,
+    refreshes the receptors table and closes the dialog."""
+    from amdockvs.ui.tools.importing.receptors import ReceptorImportDialog
+    from amdockvs.ui.view_ids import RECEPTOR_VIEW_ID
+
+    asked, refreshed, opened = [], [], []
+    view = SimpleNamespace(refresh=lambda: refreshed.append(True))
+    window = SimpleNamespace(open_or_focus_view=lambda view_id: opened.append(view_id) or view)
+    monkeypatch.setattr(ui, "import_receptors_from_library",
+                        lambda parent, runtime, done: asked.append((parent, runtime)) or done())
+    dialog = ReceptorImportDialog(runtime=None)
+    monkeypatch.setattr(type(dialog), "parent", lambda self: window)
+    try:
+        assert not dialog.import_button.isEnabled()  # no files yet; the library button still works
+        dialog.library_button.click()
+        assert asked == [(dialog, None)] and refreshed == [True] and opened == [RECEPTOR_VIEW_ID]
+        assert not dialog.isVisible() and dialog.result() == QDialog.Accepted
+    finally:
+        dialog.deleteLater()
 
 
 def test_the_entries_of_a_library_are_picked_from_a_checked_list():
