@@ -13,6 +13,7 @@ from amdockvs.core.jobs import job
 from amdockvs.io.tasks import (
     export_ligands_task,
     import_project_ligands_task,
+    import_project_receptors_task,
     materialize_import_rows,
     materialize_multithreaded_sdf_rows,
     write_ligand_span_task,
@@ -479,6 +480,18 @@ def import_project_ligands_job(params: dict, config: dict) -> Iterator[dict]:
             yield {**params, **chunk}
     else:
         yield {**params, "destination": destination, "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
+
+
+class ImportProjectReceptorsParams(BaseModel):
+    source_path: str
+    molecule_ids: list[int] | None = None
+
+
+@job(name="amdock_import_project_receptors_job", task=import_project_receptors_task,
+     params_model=ImportProjectReceptorsParams, executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS)
+def import_project_receptors_job(params: dict, config: dict) -> Iterator[dict]:
+    yield {**params, "destination": str(config["project_store"].db_path),
+           "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
 
 
 class ExportLigandsParams(BaseModel):

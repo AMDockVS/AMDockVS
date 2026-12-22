@@ -35,7 +35,7 @@ from amdockvs.ui.common.drop_area import (
 )
 from amdockvs.io.formats import QT_FILE_FILTER as _LIGAND_FILTER, normalized_suffix
 from amdockvs.ui.view_ids import LIGANDS_VIEW_ID
-from amdockvs.ui.tools.importing.common import land_on_view, nudge_monitor, submit_import
+from amdockvs.ui.tools.importing.common import land_on_view, library_type, nudge_monitor, submit_import
 from amdockvs.ui.tools.importing.download import download_into, file_label, file_tip
 from amdockvs.ui.tools.importing.ligand_forms import (
     ImportActivityForm,
@@ -61,23 +61,6 @@ _REFERENCE_TIP = (
     "Curated set (cocrystals, measured actives): the only files the Activity tab reads "
     "measurements from."
 )
-
-
-def _library_type(path: str) -> str | None:
-    """The title of the library type of the catalog at ``path``; None for a project."""
-    from ms_flow.library import TYPE, open_library
-
-    from amdockvs.project.libraries import LIBRARY_TYPES
-
-    try:
-        store = open_library(path)
-    except Exception:  # noqa: BLE001 - not a library (or unreadable): it stays a project row
-        return None
-    try:
-        type_id = store.project_metadata(TYPE) or ""
-    finally:
-        store.dispose()
-    return LIBRARY_TYPES[type_id].title if type_id in LIBRARY_TYPES else type_id or "Library"
 
 
 class _FileRowsModel(QAbstractTableModel):
@@ -154,7 +137,7 @@ class _FileRowsModel(QAbstractTableModel):
 
     def append(self, paths: list[str]) -> None:
         for path in paths:
-            if self.is_project(path) and (kind := _library_type(path)) is not None:
+            if self.is_project(path) and (kind := library_type(path)) is not None:
                 self.libraries[path] = kind
         start = len(self.entries)
         self.beginInsertRows(QModelIndex(), start, start + len(paths) - 1)

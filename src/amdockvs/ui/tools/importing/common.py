@@ -25,7 +25,21 @@ def nudge_monitor(window) -> None:
         bridge.request_refresh()
 
 
-__all__ = ["land_on_view", "nudge_monitor", "submit_import"]
+def library_type(path: str) -> str | None:
+    """The title of the library type of the catalog at ``path``; None for a project."""
+    from ms_flow.library import TYPE, open_library
+
+    from amdockvs.project.libraries import LIBRARY_TYPES
+
+    try:
+        store = open_library(path)
+    except Exception:  # noqa: BLE001 - not a library (or unreadable): it stays a project row
+        return None
+    try:
+        type_id = store.project_metadata(TYPE) or ""
+    finally:
+        store.dispose()
+    return LIBRARY_TYPES[type_id].title if type_id in LIBRARY_TYPES else type_id or "Library"
 
 
 def submit_import(dialog, title: str, runtime, files, on_submitted) -> None:
@@ -61,3 +75,6 @@ def submit_import(dialog, title: str, runtime, files, on_submitted) -> None:
         submit(False)  # workflow_submit says what is missing
         return
     run_async(lambda: runtime.loader.duplicate_imports(files), checked, failed, busy=dialog)
+
+
+__all__ = ["land_on_view", "library_type", "nudge_monitor", "submit_import"]

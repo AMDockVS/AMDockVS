@@ -175,20 +175,30 @@ def export_models(project, library: Path | str, *, model_ids, catalog=None) -> i
     return note["n"]
 
 
+def receptor_entries(source_path: Path | str) -> list[tuple[int, str]]:
+    """``(id, name)`` of the receptors of a project or library, read only: the ids that pick entries
+    for `import_project_receptors`."""
+    source = ProjectStore.open_readonly(_db_path(source_path))
+    try:
+        # ponytail: every receptor as a Python row; a paged list if proteome-sized libraries make it slow
+        return [(int(r.id), r.name) for r in StrataMoleculeStore(source).iter_records(role_mask_any=ROLE_RECEPTOR)]
+    finally:
+        source.dispose()
+
+
 def library_entries(library: Path | str) -> list[tuple[int, str]]:
     """``(id, name)`` of what a receptor or QSAR model library holds, read only: the ids that pick
     entries for `import_project_receptors` or `import_models`."""
     kind = library_info(library)["type_id"]
     if kind not in (RECEPTORS, QSAR_MODELS):
         raise ValueError("Only receptor and QSAR model libraries list their entries.")
+    if kind == RECEPTORS:
+        return receptor_entries(library)
+    from amdockvs.models import QSARModelRecord
+
     source = ProjectStore.open_readonly(_db_path(library))
     try:
-        if kind == QSAR_MODELS:
-            from amdockvs.models import QSARModelRecord
-
-            return [(int(r.id), r.name or f"model {r.id}") for r in source.select(QSARModelRecord, order=("id",))]
-        # ponytail: every receptor as a Python row; a paged list if proteome-sized libraries make it slow
-        return [(int(r.id), r.name) for r in StrataMoleculeStore(source).iter_records(role_mask_any=ROLE_RECEPTOR)]
+        return [(int(r.id), r.name or f"model {r.id}") for r in source.select(QSARModelRecord, order=("id",))]
     finally:
         source.dispose()
 

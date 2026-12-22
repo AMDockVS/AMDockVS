@@ -171,6 +171,16 @@ class LoaderAPI:
                                 depends_on=depends_on, total_chunks=None if options.get("prefilter") else 1,
                                 progress=True)
 
+    def submit_project_receptors(self, source: PathLike, *, molecule_ids=None, depends_on=None) -> str:
+        """Queue the receptors (all when ``molecule_ids`` is None) of another project or of a library,
+        with their binding sites, docking preparations and complexes."""
+        from amdockvs.io.jobs import import_project_receptors_job
+
+        params = {"source_path": str(Path(source).expanduser().resolve()),
+                  "molecule_ids": None if molecule_ids is None else list(molecule_ids)}
+        return self._submit_job(import_project_receptors_job, params=params, executor_name="compute",
+                                depends_on=depends_on, total_chunks=1, progress=True)
+
     def _batches(self, files, *, force: bool, kind: str = ImportKind.ROWS, labels=None, **extra) -> dict:
         """One import batch per file, registered before the job exists (the job carries the ids).
         Raises `DuplicateImportError` for a file imported completely before, unless `force`."""

@@ -15,8 +15,7 @@ from PySide6.QtWidgets import (
 
 from amdockvs.core.constants import AMDOCKVS_APP_ID
 from amdockvs.project.libraries import (
-    LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, LibraryContents, create_ligand_library, library_entries,
-    protocol_warning,
+    LIBRARY_TYPES, LIGAND_TYPES, QSAR_MODELS, RECEPTORS, LibraryContents, create_ligand_library, protocol_warning,
 )
 from amdockvs.ui.common.async_query import run_async
 
@@ -280,19 +279,20 @@ def export_receptors_to_library(parent, runtime, objects) -> None:
 
 
 class EntriesDialog(QDialog):
-    """The ``(id, name)`` entries of a library, read only, each checked until unchecked."""
+    """The ``(id, name)`` entries of a library or project, read only: checked all, or ``checked`` only."""
 
-    def __init__(self, parent, *, title: str, entries):
+    def __init__(self, parent, *, title: str, entries, checked=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(420, 480)
         layout = QVBoxLayout(self)
         self.items = QListWidget(self)
+        chosen = None if checked is None else set(checked)
         for entry_id, name in entries:
             item = QListWidgetItem(name, self.items)
             item.setData(Qt.UserRole, int(entry_id))
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked)
+            item.setCheckState(Qt.Checked if chosen is None or entry_id in chosen else Qt.Unchecked)
         layout.addWidget(self.items, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
         self.ok = buttons.button(QDialogButtonBox.Ok)
@@ -314,37 +314,11 @@ class EntriesDialog(QDialog):
                 if self.items.item(r).checkState() == Qt.Checked]
 
 
-def pick_entries(parent, *, title: str, entries) -> list[int] | None:
+def pick_entries(parent, *, title: str, entries, checked=None) -> list[int] | None:
     """The ids of the entries checked, or None when canceled."""
-    dialog = EntriesDialog(parent, title=title, entries=entries)
+    dialog = EntriesDialog(parent, title=title, entries=entries, checked=checked)
     return dialog.checked() if dialog.exec() == QDialog.Accepted else None
 
 
-def import_receptors_from_library(parent, runtime, done=None) -> None:
-    """The receptors picked from a receptor library into the project, with their binding sites,
-    docking preparations and complexes; one the project holds already gains what it lacks."""
-    if not (library := pick_library(parent, title="Import receptors from a library", create=False, type_id=RECEPTORS)):
-        return
-
-    def _done(n):
-        warning = protocol_warning(library)
-        QMessageBox.information(parent, "Import from library", f"{n} receptor(s) imported."
-                                + (f"\n\n{warning}" if warning else ""))
-        if done:
-            done()
-
-    def _picked(entries):
-        if not entries:
-            QMessageBox.information(parent, "Import from library", "That library holds no receptors.")
-            return
-        if (ids := pick_entries(parent, title="Receptors to import", entries=entries)) is None:
-            return
-        run_async(lambda: runtime.loader.import_receptors(library, molecule_ids=ids), _done,
-                  on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
-
-    run_async(lambda: library_entries(library), _picked,
-              on_error=lambda exc: QMessageBox.warning(parent, "Import from library", str(exc)))
-
-
 __all__ = ["EntriesDialog", "ExportDialog", "LibrariesManager", "LibraryDialog", "PARTS", "add_library_source", "export_receptors_to_library", "export_to_library",
-           "import_receptors_from_library", "edit_library_contents", "manage_libraries", "pick_entries", "pick_library", "pick_model_library"]
+           "edit_library_contents", "manage_libraries", "pick_entries", "pick_library", "pick_model_library"]

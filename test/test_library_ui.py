@@ -113,53 +113,92 @@ def test_the_ligands_toolbar_exports_next_to_import():
     assert labels == ["Import…", "Export…"]
 
 
-def test_the_receptors_toolbar_exports_and_imports_from_a_receptor_library(monkeypatch):
+def test_the_receptors_toolbar_exports_to_a_receptor_library(monkeypatch):
     from amdockvs.ui.catalog.receptors import _receptor_table_config
 
     labels = [action.label for action in _receptor_table_config(runtime=None, window=lambda: None).toolbar_left]
     # Importing from a library is an option of the import dialog, not of the table.
     assert labels == ["Import…", "Export…", "Show Complexes"]
-    asked, calls, refreshed = [], [], []
+    asked, calls = [], []
     monkeypatch.setattr(ui, "pick_library", lambda *a, **k: asked.append(k["type_id"]) or "/lib")
     monkeypatch.setattr(ui, "run_async", lambda work, done, on_error: done(work()))
-    told = []
-    monkeypatch.setattr(ui.QMessageBox, "information", lambda parent, title, text: told.append(text))
-    monkeypatch.setattr(ui, "protocol_warning", lambda library: "Made with ms_adtools 0.1")
-    monkeypatch.setattr(ui, "library_entries", lambda library: [(5, "1abc"), (6, "2xyz")])
-    picks = iter([[6], None])
-    monkeypatch.setattr(ui, "pick_entries", lambda parent, *, title, entries: next(picks))
+    monkeypatch.setattr(ui.QMessageBox, "information", lambda *args: None)
     runtime = SimpleNamespace(loader=SimpleNamespace(
-        export_receptors=lambda library, *, molecule_ids: calls.append((library, molecule_ids)) or 1,
-        import_receptors=lambda library, *, molecule_ids: calls.append((library, molecule_ids)) or 2))
+        export_receptors=lambda library, *, molecule_ids: calls.append((library, molecule_ids)) or 1))
     ui.export_receptors_to_library(None, runtime, [SimpleNamespace(id=3)])
     ui.export_receptors_to_library(None, runtime, [])
-    ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))
-    ui.import_receptors_from_library(None, runtime, done=lambda: refreshed.append(True))  # the pick is canceled
-    assert asked == ["amdockvs.receptors"] * 4
-    assert calls == [("/lib", [3]), ("/lib", None), ("/lib", [6])] and refreshed == [True]
-    assert any(t.startswith("2 receptor(s) imported.") and t.endswith("Made with ms_adtools 0.1") for t in told)
+    assert asked == ["amdockvs.receptors"] * 2 and calls == [("/lib", [3]), ("/lib", None)]
 
 
-def test_the_receptor_import_dialog_offers_a_library_as_the_source(monkeypatch):
-    """"From library…" lives beside Import and Cancel: it imports the library's receptors,
-    refreshes the receptors table and closes the dialog."""
-    from amdockvs.ui.tools.importing.receptors import ReceptorImportDialog
-    from amdockvs.ui.view_ids import RECEPTOR_VIEW_ID
+def test_projects_and_libraries_are_sources_of_the_receptor_importer(monkeypatch, tmp_path):
+    """Each is a row of the table with its receptors to choose, imported by a job after the files'."""
+    from ms_flow.api import ProjectStore
 
-    asked, refreshed, opened = [], [], []
-    view = SimpleNamespace(refresh=lambda: refreshed.append(True))
-    window = SimpleNamespace(open_or_focus_view=lambda view_id: opened.append(view_id) or view)
-    monkeypatch.setattr(ui, "import_receptors_from_library",
-                        lambda parent, runtime, done: asked.append((parent, runtime)) or done())
-    dialog = ReceptorImportDialog(runtime=None)
-    monkeypatch.setattr(type(dialog), "parent", lambda self: window)
-    try:
-        assert not dialog.import_button.isEnabled()  # no files yet; the library button still works
-        dialog.library_button.click()
-        assert asked == [(dialog, None)] and refreshed == [True] and opened == [RECEPTOR_VIEW_ID]
-        assert not dialog.isVisible() and dialog.result() == QDialog.Accepted
-    finally:
-        dialog.deleteLater()
+    from amdockvs.project.molecule_schema import ROLE_RECEPTOR
+    from amdockvs.project.storage import open_strata_storage
+    from amdockvs.project.strata_store import StrataMoleculeStore
+    from amdockvs.ui.common import async_query
+    from amdockvs.ui.tools.importing import receptors
+    from amdockvs.ui.tools.importing.receptors import ReceptorImportDialog, ReceptorImportPanel
+
+    library = create_ligand_library("kinases", "amdockvs.receptors")
+    paths = [Path(library.path) / "project.db", tmp_path / "other" / "project.db", tmp_path / "bare" / "project.db"]
+    for path, names in zip(paths, (("1abc", "2xyz"), ("3pqr",), ())):
+        store = ProjectStore.open_at(path, storage_mode="strata")
+        open_strata_storage(store)
+        if names:
+            StrataMoleculeStore(store).append([{"name": n, "format": "pdb", "record": n.encode()} for n in names],
+                                              molecule_type="protein", role_mask=ROLE_RECEPTOR)
+        store.dispose()
+    kinases, other, bare = map(str, paths)
+    told = []
+    monkeypatch.setattr(async_query, "run_async", lambda work, done, **_: done(work()))
+    monkeypatch.setattr(ReceptorImportPanel, "start_scan", lambda self: None)
+    monkeypatch.setattr(receptors.QMessageBox, "information", lambda parent, title, text: told.append(text))
+    monkeypatch.setattr(ui, "pick_library", lambda *a, **k: library.path)
+    monkeypatch.setattr(receptors.QFileDialog, "getOpenFileNames", lambda *a, **k: ([other, bare], ""))
+
+    dialog = ReceptorImportDialog(runtime=None, defer=True)
+    panel = dialog.panel
+    panel._on_add_library()
+    panel._on_add_project()
+    panel._on_add_project()  # one listed already is not listed twice
+    cells = [[panel.table.item(row, column).text() for column in (0, 1)] for row in range(panel.table.rowCount())]
+    assert cells == [["kinases", "Library"], ["other", "Project"]]
+    assert all("bare: it has no receptors." in text for text in told) and dialog.import_button.isEnabled()
+    button = panel.table.cellWidget(0, 2)
+    assert button.text() == "All 2 receptors…"
+    first, second = (entry_id for entry_id, _name in panel._sources[kinases]["entries"])
+    monkeypatch.setattr(ui, "pick_entries", lambda parent, *, title, entries, checked: [second])
+    button.click()
+    assert button.text() == "1 of 2 receptors…"
+
+    file = tmp_path / "4uwg.pdb"
+    file.touch()
+    panel._add_paths([str(file)])  # files go before the sources, which stay
+    assert [panel.table.item(row, 0).text() for row in range(3)] == ["4uwg.pdb", "kinases", "other"]
+    assert not dialog.import_button.isEnabled()  # its scan is pending
+    assert panel.table.cellWidget(1, 2).text() == "1 of 2 receptors…"
+    calls = []
+    submit, _name = dialog.workflow_submit()
+    jobs = submit(SimpleNamespace(loader=SimpleNamespace(
+        load_receptors=lambda files, **_: calls.append(files) or ["files"],
+        submit_project_receptors=lambda source, *, molecule_ids, depends_on: calls.append(
+            (source, molecule_ids, depends_on)) or Path(source).parent.name)))
+    assert calls[:2] == [[str(file)], (kinases, [second], ["files"])] and jobs == ["files", "kinases", "other"]
+    assert calls[2][0] == other and calls[2][2] == ["files", "kinases"]
+
+    panel._scan_complete = True
+    panel.table.selectRow(1)
+    panel._on_remove_selected_files()
+    assert panel.file_paths == [str(file)] and list(panel.source_picks) == [other]
+    panel.table.selectRow(0)
+    panel._on_remove_selected_files()
+    assert panel.is_ready() and panel.table.item(0, 0).text() == "other"  # a source alone is enough
+    panel.table.selectRow(0)
+    panel._on_remove_selected_files()
+    assert not panel.is_ready() and panel.table.rowCount() == 0
+    dialog.close()
 
 
 def test_the_entries_of_a_library_are_picked_from_a_checked_list():
@@ -171,6 +210,7 @@ def test_the_entries_of_a_library_are_picked_from_a_checked_list():
     assert dialog.checked() == [] and not dialog.ok.isEnabled()
     dialog.all_button.click()
     assert dialog.checked() == [5, 6, 7] and dialog.ok.isEnabled()
+    assert ui.EntriesDialog(None, title="Pick", entries=[(5, "1abc"), (6, "2xyz")], checked=[6]).checked() == [6]
 
 
 def test_a_library_is_an_import_source_of_its_own(monkeypatch, tmp_path):

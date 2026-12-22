@@ -63,6 +63,24 @@ def export_ligands_task(payload: dict, progress) -> int:
     return count
 
 
+def import_project_receptors_task(payload: dict, progress) -> int:
+    """Import receptors of another project or of a library, with their sites, preparations and complexes."""
+    from ms_flow.api import ProjectStore
+
+    from amdockvs.io.import_stats import write_import_stats
+    from amdockvs.project.interchange import import_project_receptors
+
+    target = ProjectStore.open_at(payload["destination"], storage_mode="strata")
+    try:
+        tally = {}
+        count = import_project_receptors(target, payload["source_path"], molecule_ids=payload["molecule_ids"],
+                                         progress=progress, tally=tally)
+        write_import_stats(payload["stats_dir"], tally)
+        return count
+    finally:
+        target.dispose()
+
+
 def import_project_ligands_task(payload: dict, progress) -> int:
     """Import the ligands of another AMDockVS project, or filter one staged chunk of them."""
     if "stage_path" in payload:

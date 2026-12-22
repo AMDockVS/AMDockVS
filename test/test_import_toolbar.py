@@ -13,7 +13,8 @@ def test_receptor_import_toolbar_shows_icon_and_text():
     panel = ReceptorImportPanel(show_file_controls=True)
     (bar,) = panel.findChildren(QToolBar)
     assert bar.orientation() == Qt.Vertical and bar.toolButtonStyle() == Qt.ToolButtonTextUnderIcon
-    assert [a.text() for a in bar.actions() if not a.isSeparator()] == ["Add files", "Add folder", "Add sequence", "Download", "Remove"]
+    assert [a.text() for a in bar.actions() if not a.isSeparator()] == [
+        "Add files", "Add folder", "Add sequence", "Download", "Add project", "Add library", "Remove"]
     assert panel.add_files_action.isEnabled() and not panel.remove_files_action.isEnabled()  # nothing to remove yet
 
 
@@ -156,4 +157,46 @@ def test_switching_to_large_receptor_list_clears_preview_widgets(tmp_path):
     assert panel.table.cellWidget(0, 1) is None
     assert panel._scan_thread is None and panel.is_ready()
     assert panel.table.rowCount() == 51 and panel.table.item(0, 11).text() == paths[0]
+    panel.close()
+
+
+def test_only_the_receptors_added_are_processed(tmp_path, monkeypatch):
+    import amdockvs.core.configuration  # noqa: F401 - pydantic before PySide6
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from amdockvs.ui.tools.importing import receptors
+
+    QApplication.instance() or QApplication(["toolbar-test"])
+    atoms = "".join(f"ATOM  {n:5d}  CA  ALA {chain}{n:4d}    {n * 3.8:8.3f}{0:8.3f}{0:8.3f}  1.00 20.00           C\n"
+                    for chain in "AB" for n in range(1, 4))
+    files = [tmp_path / f"r{n}.pdb" for n in range(3)]
+    for file in files:
+        file.write_text(atoms + "END\n")
+    files = [str(file) for file in files]
+    scanned = []
+    worker = receptors._ReceptorScanWorker
+    monkeypatch.setattr(receptors, "_ReceptorScanWorker",
+                        lambda *, file_paths: scanned.append(file_paths) or worker(file_paths=file_paths))
+    panel = receptors.ReceptorImportPanel(show_file_controls=True)
+
+    def add(paths):
+        loop = QEventLoop()
+        panel.ready_changed.connect(lambda ready: ready and loop.quit())
+        QTimer.singleShot(60_000, loop.quit)
+        panel._add_paths(paths)
+        loop.exec()
+        assert panel.is_ready()
+
+    add(files[:1])
+    chains = panel.table.cellWidget(0, 2)
+    chains.set_items(["A", "B"], selected=["A"])
+    panel._add_paths(files[:1])  # nothing new: nothing is processed, and it says so
+    assert panel.is_ready() and "Already in the list: r0.pdb" in panel.status_label.text()
+    add(files)
+
+    assert scanned == [files[:1], files[1:]] and panel.file_paths == files
+    assert panel.table.cellWidget(0, 2) is chains and chains.selected_items() == ["A"]  # its picks stay
+    assert panel.table.cellWidget(2, 2).selected_items() == ["A", "B"]
+    assert set(panel.import_request()["scans"]) == set(files)
     panel.close()

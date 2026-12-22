@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QProgressBar,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -56,7 +57,7 @@ from amdockvs.models.molecules import MoleculeType
 from amdockvs.ui.common.naming import name_list
 from amdockvs.ui.common.widgets import WrapCombo, help_button
 from ms_components.chips import ChipsSelect
-from amdockvs.ui.tools.importing.common import land_on_view, nudge_monitor, submit_import
+from amdockvs.ui.tools.importing.common import land_on_view, library_type, nudge_monitor, submit_import
 from amdockvs.ui.tools.importing.download import download_into, file_label, file_tip
 
 
@@ -121,6 +122,10 @@ class ReceptorImportPanel(QWidget):
         self.setAcceptDrops(self._show_file_controls)
         self._ready = False
         self._file_paths = [str(Path(path).expanduser().resolve()) for path in (file_paths or [])]
+        # Projects and libraries receptors come from: project.db → {kind, entries, chosen}. Their rows
+        # follow those of the files, so a row below len(_file_paths) is always that file.
+        self._sources: dict[str, dict] = {}
+        self._reading_sources = 0  # reads of them still running
         self._source_labels: dict[str, str] = {}  # temp carrier path → real origin ("user input")
         self.downloaded: set[str] = set()  # the host deletes the temporary ones it does not import
         self._enable_preview = len(self._file_paths) <= RECEPTOR_PREVIEW_MAX_FILES
@@ -262,6 +267,12 @@ class ReceptorImportPanel(QWidget):
             self.download_action = tool_action(
                 toolbar, "cloud.svg", "Download", "Download from RCSB PDB, AlphaFold DB, ESM Atlas or UniProt", self._on_download
             )
+            self.add_project_action = tool_action(
+                toolbar, "folder-plus.svg", "Add project", "Add the receptors of another AMDockVS project", self._on_add_project
+            )
+            self.add_library_action = tool_action(
+                toolbar, "folder-plus.svg", "Add library", "Add a MolSuite library of AMDockVS receptors", self._on_add_library
+            )
             toolbar.addSeparator()
             self.remove_files_action = tool_action(
                 toolbar, "shredder.svg", "Remove", "Remove the selected files", self._on_remove_selected_files
@@ -309,8 +320,9 @@ class ReceptorImportPanel(QWidget):
         self._apply_preview_visibility()
         self._emit_ready(False)
         if not self._file_paths:
-            self.table.setRowCount(0)
-            self.status_label.setText("No receptor files selected.")
+            self._prime_table()
+            self.refresh_preview()
+            self._sync_ready()
             self._sync_file_controls()
             return
         self._prime_table()
@@ -320,12 +332,17 @@ class ReceptorImportPanel(QWidget):
             QTimer.singleShot(0, self.start_scan)
         else:
             self.refresh_preview()
-            self._emit_ready(True)
+            self._sync_ready()
             self._sync_file_controls()
 
     @property
     def file_paths(self) -> list[str]:
         return list(self._file_paths)
+
+    @property
+    def source_picks(self) -> dict[str, list[int]]:
+        """The receptors chosen of each project or library added: its project.db → their ids."""
+        return {path: list(source["chosen"]) for path, source in self._sources.items()}
 
     @property
     def preview_running(self) -> bool:
@@ -348,7 +365,11 @@ class ReceptorImportPanel(QWidget):
         return marked
 
     def is_ready(self) -> bool:
-        return bool(self._ready) and bool(self._file_paths)
+        return bool(self._ready) and bool(self._file_paths or self._sources)
+
+    def _sync_ready(self) -> None:
+        self._emit_ready(not self._reading_sources
+                         and (self._scan_complete if self._file_paths else bool(self._sources)))
 
     def _emit_ready(self, ready: bool) -> None:
         self._ready = bool(ready)
@@ -380,6 +401,8 @@ class ReceptorImportPanel(QWidget):
         self.add_folder_action.setEnabled(can_edit)
         self.add_text_action.setEnabled(can_edit)
         self.download_action.setEnabled(can_edit)
+        self.add_project_action.setEnabled(can_edit)
+        self.add_library_action.setEnabled(can_edit)
         self.remove_files_action.setEnabled(can_edit and self.table.rowCount() > 0)
 
     def _on_add_files(self) -> None:
@@ -421,9 +444,117 @@ class ReceptorImportPanel(QWidget):
         self._add_paths([path for path, _label in files])
 
     def _add_paths(self, paths) -> None:
-        resolved = expand_folders(paths or [], file_filter=QT_RECEPTOR_FILE_FILTER)
-        if resolved:
-            self.set_files(list(dict.fromkeys(self._file_paths + resolved)))
+        resolved = list(dict.fromkeys(expand_folders(paths or [], file_filter=QT_RECEPTOR_FILE_FILTER)))
+        self._add_sources([path for path in resolved if Path(path).name == "project.db"])
+        files = [path for path in resolved if Path(path).name != "project.db"]
+        listed = set(self._file_paths)
+        new = [path for path in files if path not in listed]
+        if not new:
+            if files:
+                self.status_label.setText(f"Already in the list: {name_list([Path(p).name for p in files], len(files))}")
+            return
+        if not self._file_paths or len(self._file_paths) + len(new) > RECEPTOR_PREVIEW_MAX_FILES:
+            self.set_files(self._file_paths + new)
+            return
+        # Only the new files are scanned: the rows already there keep their widgets and picks.
+        for path in new:
+            row = len(self._file_paths)
+            self.table.insertRow(row)
+            self._file_paths.append(path)
+            self._prime_row(row, path)
+        self._scan_complete = False
+        self._emit_ready(False)
+        self._sync_file_controls()
+        QTimer.singleShot(0, self.start_scan)
+
+    # ---- receptors of other projects and libraries ----------------------------
+    def _on_add_project(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add AMDockVS projects",
+                                                self.file_dialog_directory, "Project catalog (project.db)")
+        self._add_sources([str(Path(path).resolve()) for path in paths])
+
+    def _on_add_library(self) -> None:
+        from amdockvs.project.libraries import RECEPTORS, protocol_warning
+        from amdockvs.ui.catalog.libraries import pick_library
+
+        library = pick_library(self, title="Add a library", create=False, type_id=RECEPTORS)
+        if library is None:
+            return
+        self._add_sources([str((Path(library) / "project.db").resolve())])
+        if warning := protocol_warning(library):  # warn, the import still goes ahead
+            QMessageBox.warning(self, "Library protocol", warning)
+
+    def _add_sources(self, paths: list[str]) -> None:
+        """A row for each project.db, with all its receptors chosen."""
+        paths = [path for path in paths if path not in self._sources]
+        if not paths:
+            return
+        from amdockvs.project.libraries import receptor_entries
+        from amdockvs.ui.common.async_query import run_async
+
+        def read() -> list[tuple]:
+            found = []
+            for path in paths:
+                try:
+                    found.append((path, library_type(path), receptor_entries(path), ""))
+                except Exception as exc:  # noqa: BLE001 - said for that one; the others are added
+                    found.append((path, None, [], str(exc) or type(exc).__name__))
+            return found
+
+        def add(found) -> None:
+            self._reading_sources -= 1
+            problems = []
+            for path, library, entries, error in found:
+                if not entries:
+                    problems.append(f"{Path(path).parent.name}: {error or 'it has no receptors.'}")
+                    continue
+                self._sources[path] = {"kind": "Library" if library else "Project", "entries": entries,
+                                       "chosen": [entry_id for entry_id, _name in entries]}
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                self._prime_source_row(row, path)
+            self.refresh_preview()
+            self._sync_ready()
+            self._sync_file_controls()
+            if problems:
+                QMessageBox.information(self, "Import Receptors", "Not added:\n\n" + "\n".join(problems))
+
+        self._reading_sources += 1
+        self._sync_ready()  # the import waits for what is being added
+        run_async(read, add, busy=self, busy_text="Reading the receptors…", owner=self)
+
+    def _prime_source_row(self, row: int, path: str) -> None:
+        source = self._sources[path]
+        self._set_item(row, 0, Path(path).parent.name, tip=path)
+        self._set_item(row, 1, source["kind"], tip=path)
+        self._set_item(row, 10, source["kind"])
+        button = QPushButton(self._picked_text(path), self.table)
+        button.setFlat(True)
+        button.setToolTip("Choose which receptors to import. They come as they are there, with their binding "
+                          "sites, docking preparations and complexes: the options below are for files.")
+        button.clicked.connect(lambda: self._pick_receptors(path, button))
+        button.setStyleSheet("text-align: left;")
+        if self._enable_preview:  # over Chains, Ligands and Metals: they say nothing of a source
+            self.table.setSpan(row, 2, 1, 3)
+        self.table.setCellWidget(row, 2 if self._enable_preview else 11, button)
+
+    def _picked_text(self, path: str) -> str:
+        chosen, total = len(self._sources[path]["chosen"]), len(self._sources[path]["entries"])
+        return f"All {total} receptors…" if chosen == total > 1 else f"{chosen} of {total} receptor{'s' * (total != 1)}…"
+
+    def _pick_receptors(self, path: str, button: QPushButton) -> None:
+        from amdockvs.ui.catalog.libraries import pick_entries
+
+        source = self._sources[path]
+        ids = pick_entries(self, title="Receptors to import", entries=source["entries"], checked=source["chosen"])
+        if ids is not None:
+            source["chosen"] = ids
+            button.setText(self._picked_text(path))
+            self.refresh_preview()
+
+    def _sources_text(self) -> str:
+        count = sum(len(source["chosen"]) for source in self._sources.values())
+        return f"{count} receptor(s) from projects or libraries" if self._sources else ""
 
     def _can_edit_files(self) -> bool:
         return bool(self._show_file_controls) and (self._scan_complete or not self._file_paths)
@@ -448,8 +579,14 @@ class ReceptorImportPanel(QWidget):
         if not self._can_edit_files():
             return
         rows = sorted({index.row() for index in self.table.selectionModel().selectedIndexes()}, reverse=True)
+        for r in [r for r in rows if r >= len(self._file_paths)]:  # sources, from the last up
+            del self._sources[list(self._sources)[r - len(self._file_paths)]]
+            self.table.removeRow(r)
         rows = [r for r in rows if 0 <= r < len(self._file_paths)]
         if not rows:
+            self.refresh_preview()
+            self._sync_ready()
+            self._sync_file_controls()
             return
         # Drop only the selected rows in place. removeRow keeps the other rows' cell widgets
         # (so their ligand/chain picks survive) and the by-path caches stay valid — no re-scan,
@@ -594,10 +731,14 @@ class ReceptorImportPanel(QWidget):
         return widget if isinstance(widget, QLineEdit) else None
 
     def refresh_preview(self) -> None:
+        if not self._file_paths:
+            self.status_label.setText(self._sources_text() or "No receptor files selected.")
+            return
+        sources = f" | {self._sources_text()}" if self._sources else ""
         if not self._enable_preview:
             mode = "receptor"
             self.status_label.setText(
-                f"{len(self._file_paths)} receptor(s) | mode: {mode} | preview skipped"
+                f"{len(self._file_paths)} receptor(s) | mode: {mode} | preview skipped{sources}"
             )
             return
         if not self._scan_complete:
@@ -655,7 +796,7 @@ class ReceptorImportPanel(QWidget):
             )
             self.status_label.setText(
                 f"{len(self._scan_cache_by_path)}/{len(self._file_paths)} receptor(s) processed | "
-                f"ligand candidates in {candidate_count} file(s) | review: {needs_review or 'none'}"
+                f"ligand candidates in {candidate_count} file(s) | review: {needs_review or 'none'}{sources}"
             )
         finally:
             self._refreshing = False
@@ -669,13 +810,19 @@ class ReceptorImportPanel(QWidget):
         # Plain items only: the per-row widgets are built when that row's scan lands
         # (_ensure_row_widgets), so thousands of files don't stall before the first row shows.
         self.table.clearContents()
-        self.table.setRowCount(len(self._file_paths))
+        self.table.clearSpans()
+        self.table.setRowCount(len(self._file_paths) + len(self._sources))
         for row_index, path in enumerate(self._file_paths):
-            self._set_item(row_index, 0, file_label(path, Path(path).name), tip=file_tip(path))
-            self._set_item(row_index, 6, "...")
-            if not self._enable_preview:
-                self._set_item(row_index, 10, Path(path).suffix[1:].upper())
-                self._set_item(row_index, 11, path, tip=file_tip(path))
+            self._prime_row(row_index, path)
+        for row_index, path in enumerate(self._sources, start=len(self._file_paths)):
+            self._prime_source_row(row_index, path)
+
+    def _prime_row(self, row_index: int, path: str) -> None:
+        self._set_item(row_index, 0, file_label(path, Path(path).name), tip=file_tip(path))
+        self._set_item(row_index, 6, "...")
+        if not self._enable_preview:
+            self._set_item(row_index, 10, Path(path).suffix[1:].upper())
+            self._set_item(row_index, 11, path, tip=file_tip(path))
 
     def _ensure_row_widgets(self, row_index: int) -> None:
         if self.table.cellWidget(row_index, 1) is not None:
@@ -729,10 +876,13 @@ class ReceptorImportPanel(QWidget):
     def start_scan(self) -> None:
         if not self._enable_preview or not self._file_paths or self._scan_thread is not None:
             return
-        self.status_label.setText(f"Processing 0/{len(self._file_paths)} receptor(s)...")
+        pending = [path for path in self._file_paths if path not in self._scan_cache_by_path]
+        self.status_label.setText(f"Processing 0/{len(pending)} receptor(s)...")
+        self.progress_bar.setRange(0, max(1, len(pending)))
+        self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
         self._scan_thread = QThread(self)
-        self._scan_worker = _ReceptorScanWorker(file_paths=self._file_paths)
+        self._scan_worker = _ReceptorScanWorker(file_paths=pending)
         self._scan_worker.moveToThread(self._scan_thread)
         self._scan_thread.started.connect(self._scan_worker.run)
         self._scan_worker.progress.connect(self._on_scan_progress)
@@ -800,7 +950,7 @@ class ReceptorImportPanel(QWidget):
         self._scan_worker = None
         self._scan_thread = None
         self.refresh_preview()
-        self._emit_ready(True)
+        self._sync_ready()
         self._sync_file_controls()
 
     def _set_item(self, row: int, column: int, value: str, tip: str = "") -> None:
@@ -943,11 +1093,6 @@ class ReceptorImportDialog(QDialog):
 
         buttons = QDialogButtonBox(self)
         self.import_button = buttons.addButton("Import", QDialogButtonBox.AcceptRole)
-        # The other source of receptors: entries of a receptor library instead of files.
-        self.library_button = buttons.addButton("From library…", QDialogButtonBox.ActionRole)
-        self.library_button.setToolTip("Import the receptors of a receptor library, with their "
-                                      "binding sites and docking preparations")
-        self.library_button.clicked.connect(self._on_from_library)
         buttons.addButton(QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
@@ -975,8 +1120,9 @@ class ReceptorImportDialog(QDialog):
         """(submit, name) capturing the receptor import (+ any dimer ligand-role files) as a deferred
         job, or None if empty. Runs when the workflow runs."""
         files = list(self.panel.file_paths)
-        if not files:
-            QMessageBox.information(self, "Import Receptors", "Add at least one receptor file.")
+        sources = self.panel.source_picks
+        if not files and not sources:
+            QMessageBox.information(self, "Import Receptors", "Add at least one receptor file, project or library.")
             return None
         import_request = self.panel.import_request()
         ligand_role_files = self.panel.ligand_role_files()
@@ -985,9 +1131,10 @@ class ReceptorImportDialog(QDialog):
             job_ids: list = []
             # A temporary download both jobs read is the ligand job's to delete.
             shared = set(ligand_role_files)
-            res = rt.loader.load_receptors(
-                files, **import_request, temporary_files=[path for path in files if path not in shared], force=force)
-            job_ids.extend(res if isinstance(res, (list, tuple)) else [res])
+            if files:
+                res = rt.loader.load_receptors(
+                    files, **import_request, temporary_files=[path for path in files if path not in shared], force=force)
+                job_ids.extend(res if isinstance(res, (list, tuple)) else [res])
             # Dimer case: flagged receptors also enter the general screening set as biopolymer ligands.
             if ligand_role_files:
                 res2 = rt.loader.load_ligands(
@@ -995,22 +1142,11 @@ class ReceptorImportDialog(QDialog):
                     source_labels=import_request.get("source_labels"), force=force,
                 )
                 job_ids.extend(res2 if isinstance(res2, (list, tuple)) else [res2])
+            for path, ids in sources.items():
+                job_ids.append(rt.loader.submit_project_receptors(path, molecule_ids=ids, depends_on=list(job_ids)))
             return [j for j in job_ids if j]
 
-        return submit, f"Import {len(files)} receptor file(s)"
-
-    def _on_from_library(self) -> None:
-        """The library import runs on its own (no files, no preview): it closes this dialog."""
-        from amdockvs.ui.catalog.libraries import import_receptors_from_library
-
-        def imported() -> None:
-            window = self.parent()
-            view = window.open_or_focus_view(RECEPTOR_VIEW_ID) if hasattr(window, "open_or_focus_view") else None
-            if view is not None:
-                view.refresh()  # the library import wrote the rows itself: no job to follow
-            self.accept()
-
-        import_receptors_from_library(self, self.runtime, done=imported)
+        return submit, f"Import {len(files) + len(sources)} receptor source(s)"
 
     def _on_accept(self) -> None:
         if self._defer:

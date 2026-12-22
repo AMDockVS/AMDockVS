@@ -633,7 +633,8 @@ class QSARModelsWidget(QWidget):
                   on_error=lambda exc: QMessageBox.warning(self, "Export QSAR models", str(exc)))
 
     def _import_from_library(self) -> None:
-        from amdockvs.ui.catalog.libraries import library_entries, pick_entries, pick_model_library
+        from amdockvs.project.libraries import library_entries
+        from amdockvs.ui.catalog.libraries import pick_entries, pick_model_library
 
         if not (library := pick_model_library(self, title="Import QSAR models from a library", create=False)):
             return

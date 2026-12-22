@@ -6,7 +6,7 @@ from ms_flow.api import ProjectStore
 from ms_flow.core.database import MasterDB
 
 from amdockvs.project.interchange import import_project_receptors
-from amdockvs.project.libraries import create_ligand_library, export_receptors, library_entries
+from amdockvs.project.libraries import create_ligand_library, export_receptors, library_entries, receptor_entries
 from amdockvs.project.molecule_schema import ROLE_LIGAND, ROLE_RECEPTOR
 from amdockvs.project.storage import open_strata_storage
 from amdockvs.project.strata_store import BindingSiteStore, BlobStore, ComplexStore, ReceptorPrepStore, StrataMoleculeStore
@@ -139,6 +139,30 @@ def test_a_library_lists_its_entries_and_only_the_picked_ones_come(tmp_path, cat
         assert receptor.name == "2xyz" and not ComplexStore(target).list_records()
         with pytest.raises(ValueError, match="entries"):
             library_entries(create_ligand_library("hits", "amdockvs.structures", catalog=catalog).path)
+
+
+def test_the_receptors_of_another_project_come_as_a_job(tmp_path, catalog):
+    from amdockvs.core.constants import RESOURCE_IMPORT_STATS
+    from amdockvs.io.import_stats import drain_import_stats
+    from amdockvs.runtime import AMDockVSRuntime
+
+    with ExitStack() as stack:
+        origin, _ids = _origin(tmp_path, stack)
+        entries = receptor_entries(origin.db_path)  # of a project, as of a library
+        assert [name for _id, name in entries] == ["1abc", "2xyz"]
+        runtime = AMDockVSRuntime()
+        runtime.create_project("receiving project", tmp_path / "local")
+        stack.callback(runtime.close_project)
+        stats = runtime.get_project_resource_path(RESOURCE_IMPORT_STATS)
+        for ids, outcome in (([entries[0][0]], {"imported": 1, "duplicate": 0}), (None, {"imported": 1, "duplicate": 1})):
+            job = runtime.wait_for_job(runtime.loader.submit_project_receptors(origin.db_path, molecule_ids=ids))
+            assert job.status == "completed", repr(job.error)
+            assert drain_import_stats(stats) == outcome
+        target = runtime.workspace.project_db
+        found = StrataMoleculeStore(target).iter_records(role_mask_any=ROLE_RECEPTOR)
+        assert [r.name for r in found] == ["1abc", "2xyz"]
+        assert len(BindingSiteStore(target).list()) == len(ReceptorPrepStore(target).list()) == 1
+        assert len(ComplexStore(target).list()) == 1
 
 
 def test_deleting_a_library_receptor_takes_its_sites_preparations_and_complexes(tmp_path, catalog):
