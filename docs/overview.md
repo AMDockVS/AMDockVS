@@ -63,7 +63,7 @@ Next, we describe the tools and panels available in AMDockVS.
 
 ### Secondary analysis tools
 
-- <span class="tool-list-icon tool-list-icon--build" aria-hidden="true"></span> **[Build](build.md)** — Prepare small molecules and proteins, including 3D conformer generation.
+- <span class="tool-list-icon tool-list-icon--build" aria-hidden="true"></span> **[Compute](build.md)** — Prepare small molecules and proteins (including 3D conformer generation) and compute small-molecule properties on demand.
 - <span class="tool-list-icon tool-list-icon--binding-site" aria-hidden="true"></span> **[Pocket Detection](pocket_detection.md)** — Predict potential binding sites.
 - <span class="tool-list-icon tool-list-icon--filter" aria-hidden="true"></span> **[Filter](filter.md)** — Apply criteria to small-molecule records.
 - <span class="tool-list-icon tool-list-icon--diversity" aria-hidden="true"></span> **[Diversity](diversity.md)** — Cluster compounds by molecular similarity and choose representatives.

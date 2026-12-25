@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+from heapq import nlargest
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+from uuid import uuid4
 
 from amdockvs.io.jobs import (
     MAX_SHARD_RECORDS,
     estimate_import_chunks,
+    SHARD_IMPORT_SPAN_RECORDS,
+    SHARD_MAX_BYTES,
     shard_ligands_job,
     load_molecules_file_job,
     load_ligands_file_job,
@@ -16,37 +19,25 @@ from amdockvs.io.jobs import (
 )
 from amdockvs.core.normalize import PathLike, group_files, normalize_files, resolved_path
 from amdockvs.core.configuration import app_config
-from amdockvs.core.constants import RESOURCE_IMPORT_STATS, RESOURCE_SHARDS
-from amdockvs.core.vocab import ImportKind
+from amdockvs.core.constants import RESOURCE_IMPORT_STATS
+from amdockvs.io.parsers import count_import_records
+from amdockvs.io.loaders import source_version
+from amdockvs.io.shards import _ID_LIMIT, SHARD_RECORDS, _over_the_bits, fan_out
+from amdockvs.core.vocab import ImportKind, MoleculeType
 from amdockvs.io.batches import register_batches, stamp_job
+from amdockvs.io.formats import normalized_suffix
 from amdockvs.io.payloads import validate_prefilter
 from amdockvs.models.docking import box_error
 
+_RECEPTOR_WINDOW = 96
+_RECEPTOR_WINDOW_SOURCE_BYTES = 192 << 20
 
-# Chunks in flight beyond one per CPU: 2 per CPU up to this many CPUs, then the share drops
-# toward 1 per CPU, so a big machine or a Ray cluster does not hold 2x its CPUs in RAM.
+
 def import_max_inflight(runtime=None) -> int | None:
     """Chunks in flight per import job: `imports.max_inflight` when set, else None: ms_flow's
     default window (two chunks per worker on a small executor, toward one on a big one)."""
     configured = app_config(runtime).imports.max_inflight
     return None if configured is None else int(configured)
-
-
-def default_shard_size(*, runtime=None) -> int:
-    """Physical records per shard, independent of the source file format."""
-    return int(app_config(runtime).shards.records_per_shard)
-
-
-def shard_suggest_records(*, runtime=None) -> int:
-    """Queued molecules above which the importer proposes shards instead of rows.
-
-    Read at call time from the runtime's settings (project > global > packaged default), so a
-    value changed in the Configuration dialog applies without a restart. The env var still wins.
-    """
-    override = os.environ.get("AMDOCK_SHARD_SUGGEST_RECORDS")
-    if override:
-        return int(override)
-    return int(app_config(runtime).shards.suggest_records)
 
 
 def _checked_prefilter(prefilter: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -56,6 +47,25 @@ def _checked_prefilter(prefilter: Mapping[str, Any] | None) -> dict[str, Any] | 
         return None
     validate_prefilter(prefilter)
     return dict(prefilter)
+
+
+def _local_id_capacities(files: list[Path], prefilter) -> dict[str, int]:
+    """A record id is its ordinal times F (`io.shards.fan_out`) and fits 32 bits: a source with
+    more records cannot be imported as one batch. The count is the cheap estimate; the worker
+    checks the exact ordinals too."""
+    from amdockvs.io.payloads import ImportPrefilterPolicy
+
+    width = fan_out(ImportPrefilterPolicy.model_validate(prefilter) if prefilter else None)
+    capacities = {}
+    for file_path in files:
+        try:
+            records = count_import_records(file_path, approx=True)
+        except Exception:  # noqa: BLE001 - the worker checks the exact ordinals
+            continue
+        if records * width > _ID_LIMIT:
+            raise ValueError(_over_the_bits(file_path, records, width))
+        capacities[str(file_path)] = records * width
+    return capacities
 
 
 def _total_import_chunks(files: list[Path], *, batch_size: int, ramp: bool = True) -> int:
@@ -88,13 +98,13 @@ class LoaderAPI:
         **kwargs,
     ) -> str:
         self.runtime._require_active_project()
+        kwargs.setdefault("max_inflight_tasks", import_max_inflight(self.runtime))
         job_id = job_def.submit_with_options(
             self.runtime,
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
-            max_inflight_tasks=import_max_inflight(self.runtime),
-            grow_window=False,  # chunks of whole records: read ahead no more than the default
+            grow_window=False,  # retain the chosen limit on whole records in flight
             **kwargs,
         )
         if params.get("import_batch_ids"):
@@ -107,6 +117,69 @@ class LoaderAPI:
 
         self.runtime._require_active_project()
         return duplicate_imports(self.runtime.workspace.project_db, files)
+
+    def import_project_ligands(self, source: PathLike, *, mode: str, molecule_ids=None,
+                               include_preparations: bool = True, **options) -> int:
+        """Bring ligands from another project into the active project."""
+        from amdockvs.project.interchange import import_project_ligands
+
+        self.runtime._require_active_project()
+        options.setdefault("shard_rows", app_config(self.runtime).imports.ligand_shard_rows)
+        return self.runtime.read(import_project_ligands, source, mode=mode, molecule_ids=molecule_ids,
+                                 include_preparations=include_preparations, **options)
+
+    def export_receptors(self, library: PathLike, *, molecule_ids=None) -> int:
+        """The active project's receptors (all when None) into a receptor library, with their binding
+        sites and docking preparations (`amdockvs.project.libraries.export_receptors`). How many."""
+        from amdockvs.project.libraries import export_receptors
+
+        self.runtime._require_active_project()
+        return self.runtime.read(export_receptors, str(library), molecule_ids=molecule_ids)
+
+    def import_receptors(self, library: PathLike, *, molecule_ids=None) -> int:
+        """The receptors of a receptor library (all when None; ids from
+        `amdockvs.project.libraries.library_entries`) into the active project. How many are new."""
+        from amdockvs.project.interchange import import_project_receptors
+
+        self.runtime._require_active_project()
+        return self.runtime.read(import_project_receptors, str(library), molecule_ids=molecule_ids)
+
+    def submit_export_ligands(self, library: PathLike, *, molecule_ids=None, parts=None, marks="active") -> str:
+        """Queue an export of the active project's ligands (all when ``molecule_ids`` is None) into a
+        MolSuite library, one entry per InChIKey (`amdockvs.project.libraries.export_ligands`).
+        ``marks``: "active" (only the ligands that passed every filter), "keep" or "drop" (all, with or
+        without their exclusion marks). Its tally (new / merged) is drained as ``kind="export"`` import stats when it ends."""
+        from amdockvs.io.jobs import export_ligands_job
+
+        params = {"library": str(library), "molecule_ids": None if molecule_ids is None else list(molecule_ids),
+                  "parts": dict(parts or {}), "marks": marks}
+        return self._submit_job(export_ligands_job, params=params, executor_name="compute", total_chunks=1,
+                                progress=True)
+
+    def submit_project_ligands(self, source: PathLike, *, depends_on=None, **options) -> str:
+        """Queue a project source through the same job monitor as file imports. ``from_set``: the
+        id of a set of the source; only its members come."""
+        from amdockvs.io.jobs import import_project_ligands_job
+
+        if (set_id := options.pop("from_set", None)) is not None:
+            from amdockvs.project.libraries import set_selection
+
+            options["molecule_ids"], options["molecule_ranges"] = set_selection(source, set_id)
+        options.setdefault("shard_rows", app_config(self.runtime).imports.ligand_shard_rows)
+        params = {"source_path": str(Path(source).expanduser().resolve()), "operation": uuid4().hex, "options": options}
+        return self._submit_job(import_project_ligands_job, params=params, executor_name="compute",
+                                depends_on=depends_on, total_chunks=None if options.get("prefilter") else 1,
+                                progress=True)
+
+    def submit_project_receptors(self, source: PathLike, *, molecule_ids=None, depends_on=None) -> str:
+        """Queue the receptors (all when ``molecule_ids`` is None) of another project or of a library,
+        with their binding sites, docking preparations and complexes."""
+        from amdockvs.io.jobs import import_project_receptors_job
+
+        params = {"source_path": str(Path(source).expanduser().resolve()),
+                  "molecule_ids": None if molecule_ids is None else list(molecule_ids)}
+        return self._submit_job(import_project_receptors_job, params=params, executor_name="compute",
+                                depends_on=depends_on, total_chunks=1, progress=True)
 
     def _batches(self, files, *, force: bool, kind: str = ImportKind.ROWS, labels=None, **extra) -> dict:
         """One import batch per file, registered before the job exists (the job carries the ids).
@@ -123,6 +196,20 @@ class LoaderAPI:
         candidates = [path for path in (files if temporary_files is None else temporary_files) if is_temporary(path)]
         found = temporary_in(candidates, self.runtime.get_project_paths()["project_root"]) if candidates else []
         return {"temporary_files": found} if found else {}
+
+    def _catalog_import_params(self, files, *, role, context, kind, prefilter, force,
+                               temporary_files=None, source_labels=None, **options):
+        return {
+            "file_paths": [str(path) for path in files],
+            **self._temporary(files, temporary_files),
+            "storage_resource": RESOURCE_IMPORT_STATS,
+            "primary_role": role,
+            "primary_context": context,
+            "molecule_kind": kind,
+            **self._batches(files, force=force, labels=source_labels, role=role, context=context),
+            **({"prefilter": prefilter} if prefilter is not None else {}),
+            **options,
+        }
 
     def download(self, source, ids: Iterable[str], *, keep: bool = True, progress=None, cancel=None):
         """Fetch ``ids`` from a download ``source`` (a key of ``amdockvs.io.downloads.SOURCES``).
@@ -154,19 +241,11 @@ class LoaderAPI:
             return []
         effective_prefilter = _checked_prefilter(prefilter)
         # One job streams all files (like receptors): N files no longer means N jobs.
-        params = {
-            "file_paths": [str(file_path) for file_path in normalized_files],
-            **self._temporary(normalized_files, temporary_files),
-            "batch_size": max(1, int(batch_size)),
-            "storage_resource": RESOURCE_IMPORT_STATS,
-            "primary_role": str(primary_role or ""),
-            "primary_context": str(primary_context or "general"),
-            "molecule_kind": str(molecule_kind or "unknown"),
-            **self._batches(normalized_files, force=force, role=str(primary_role or ""),
-                            context=str(primary_context or "general")),
-        }
-        if effective_prefilter is not None:
-            params["prefilter"] = effective_prefilter
+        params = self._catalog_import_params(
+            normalized_files, role=str(primary_role or ""), context=str(primary_context or "general"),
+            kind=str(molecule_kind or "unknown"), prefilter=effective_prefilter, force=force,
+            temporary_files=temporary_files, batch_size=max(1, int(batch_size)),
+        )
         return [
             self._submit_job(
                 load_molecules_file_job,
@@ -192,25 +271,26 @@ class LoaderAPI:
         source_labels: Mapping[str, str] | None = None,
         temporary_files: Iterable[PathLike] | None = None,
         force: bool = False,
+        as_shards: bool = True,
     ) -> list[str]:
+        """Import ligand structures into Strata. General small molecules take the bulk container path."""
+        context = str(primary_context or "general").strip().lower()
+        if as_shards and str(molecule_kind).strip().lower() == MoleculeType.SMALL_MOLECULE and context == "general":
+            return self.shard_ligands(
+                files, executor_name=executor_name, max_job_cpus=max_job_cpus, depends_on=depends_on,
+                molecule_kind=MoleculeType.SMALL_MOLECULE, prefilter=prefilter, source_labels=source_labels,
+                temporary_files=temporary_files, force=force,
+            )
         normalized_files = normalize_files(files, label="ligand files")
         if not normalized_files:
             return []
         effective_prefilter = _checked_prefilter(prefilter)
         # One job streams all files (like receptors): N files no longer means N jobs.
-        params = {
-            "file_paths": [str(file_path) for file_path in normalized_files],
-            **self._temporary(normalized_files, temporary_files),
-            "batch_size": max(1, int(batch_size)),
-            "storage_resource": RESOURCE_IMPORT_STATS,
-            "primary_role": "ligand",
-            "primary_context": str(primary_context or "general"),
-            "molecule_kind": str(molecule_kind or "small_molecule"),
-            **self._batches(normalized_files, force=force, labels=source_labels, role="ligand",
-                            context=str(primary_context or "general")),
-        }
-        if effective_prefilter is not None:
-            params["prefilter"] = effective_prefilter
+        params = self._catalog_import_params(
+            normalized_files, role="ligand", context=context, kind=str(molecule_kind or "small_molecule"),
+            prefilter=effective_prefilter, force=force, temporary_files=temporary_files,
+            source_labels=source_labels, batch_size=max(1, int(batch_size)),
+        )
         return [
             self._submit_job(
                 load_ligands_file_job,
@@ -227,72 +307,62 @@ class LoaderAPI:
         files: Iterable[PathLike],
         *,
         shard_size: int | None = None,
+        span_size: int | None = None,
         executor_name: str = "compute",
+        max_job_cpus: int | None = None,
         depends_on: list[str] | None = None,
         molecule_kind: str = "small_molecule",
         prefilter: Mapping[str, Any] | None = None,
+        source_labels: Mapping[str, str] | None = None,
         temporary_files: Iterable[PathLike] | None = None,
         force: bool = False,
     ) -> list[str]:
-        """The `htpvs` import: split the library into shards, materialize nothing.
+        """Append a screening library. ``span_size`` bounds input records per task independently of shard size."""
+        from ms_flow.strata import MAX_FILE_SHARDS as MAX_SHARDS
 
-        Same feed as `load_ligands` — the byte-span splitter — with the record cap read as
-        shard size. What changes is the worker: it writes the span back out as a file and
-        registers a `screening_shards` row instead of parsing molecules into the project db.
-        """
         normalized_files = normalize_files(files, label="ligand files")
         if not normalized_files:
             return []
-        records = (
-            default_shard_size(runtime=self.runtime)
-            if shard_size is None
-            else int(shard_size)
-        )
+        records = (app_config(self.runtime).imports.ligand_shard_rows or SHARD_RECORDS
+                   if shard_size is None else int(shard_size))
         records = max(1, min(records, MAX_SHARD_RECORDS))
+        span_records = (max(1, SHARD_IMPORT_SPAN_RECORDS // records) * records
+                        if span_size is None else int(span_size))
+        span_limit = min(MAX_SHARD_RECORDS, records * MAX_SHARDS)
+        if not 1 <= span_records <= span_limit:
+            raise ValueError(f"span_size must be between 1 and {span_limit} for a shard_size of {records}")
+        versions = {str(path): source_version(path) for path in normalized_files}
         params: dict[str, Any] = {
             "file_paths": [str(file_path) for file_path in normalized_files],
             **self._temporary(normalized_files, temporary_files),
             "batch_size": records,
             "molecule_kind": str(molecule_kind or "small_molecule"),
-            **self._batches(normalized_files, force=force, kind=ImportKind.SHARDS, role="ligand"),
-            "generation_id": self._import_generation_id(),  # opened after the batches: one duplicate opens none
+            **self._batches(normalized_files, force=force, labels=source_labels, kind=ImportKind.SHARDS,
+                            role="ligand", context="general"),
         }
         if prefilter := _checked_prefilter(prefilter):
             params["prefilter"] = prefilter
+        capacities = _local_id_capacities(normalized_files, prefilter)
+        # Every record gets its project-wide id from these ranges (one sequence with the molecules).
+        params.update(source_versions=versions, span_records=span_records, span_bytes=SHARD_MAX_BYTES)
+        params["strata_capacities"] = {
+            batch_id: capacities.get(path, 0)
+            for path, batch_id in (params.get("import_batch_ids") or {}).items()
+        }
+        params["run"] = uuid4().hex[:12]  # a resume of this job finds the parts it committed
         return [
             self._submit_job(
                 shard_ligands_job,
                 params=params,
                 executor_name=executor_name,
+                max_job_cpu=None if max_job_cpus is None else max(1, int(max_job_cpus)),
                 depends_on=depends_on,
                 # ramp=False, like the feed: an over-declared total never completes.
-                total_chunks=_total_import_chunks(normalized_files, batch_size=records, ramp=False),
+                total_chunks=_total_import_chunks(normalized_files, batch_size=span_records,
+                                                  ramp=False),
             )
         ]
 
-    def _import_generation_id(self) -> int:
-        """The generation an import writes into: the active one, or the first one.
-
-        An import adds shards; it does not rewrite the ones already there. So a second import
-        joins the library instead of replacing it, and only the very first one has a
-        generation to open.
-        """
-        from amdockvs.molecules.storage import (
-            activate_generation,
-            active_generation_id,
-            create_generation,
-        )
-
-        project_db = self.runtime.workspace.project_db
-        generation_id = active_generation_id(project_db)
-        if generation_id is None:
-            generation_id = create_generation(
-                project_db,
-                step="import",
-                shard_dir=self.runtime.get_project_resource_path(RESOURCE_SHARDS),
-            )
-            activate_generation(project_db, generation_id)
-        return generation_id
 
     def load_receptors(
         self,
@@ -377,21 +447,23 @@ class LoaderAPI:
                 if (problem := box_error(spec.get("center") or (), spec.get("size") or ())) is not None:
                     label = spec.get("name") or "binding site"
                     raise ValueError(f"{Path(path).name}, {label}: {problem}")
-        params = {
-            "file_paths": [str(file_path) for file_path in normalized_files],
-            **self._temporary(normalized_files, temporary_files),
-            "batch_size": max(1, int(batch_size)),
-            "storage_resource": RESOURCE_IMPORT_STATS,
-            "primary_role": "receptor",
-            "primary_context": str(primary_context or "general"),
-            "molecule_kind": str(molecule_kind or "protein"),
-            "extra_data_patch_by_file": extra_data_patch_map,
-            "binding_site_specs_by_file": binding_site_specs_map,
-            **self._batches(normalized_files, force=force, labels=source_labels, role="receptor",
-                            context=str(primary_context or "general")),
-        }
-        if effective_prefilter is not None:
-            params["prefilter"] = effective_prefilter
+        params = self._catalog_import_params(
+            normalized_files, role="receptor", context=str(primary_context or "general"),
+            kind=str(molecule_kind or "protein"), prefilter=effective_prefilter, force=force,
+            temporary_files=temporary_files, source_labels=source_labels, batch_size=max(1, int(batch_size)),
+            extra_data_patch_by_file=extra_data_patch_map, binding_site_specs_by_file=binding_site_specs_map,
+        )
+        # The receptor feed emits one chunk per structure file, including invalid PDBs.
+        # SDF and FASTA can emit zero or several. Leave their total to the feed.
+        total = len(normalized_files) if all(normalized_suffix(p) not in {".sdf", ".fasta"}
+                                             for p in normalized_files) else None
+        window = import_max_inflight(self.runtime)
+        if window is None and total is not None and total >= _RECEPTOR_WINDOW:
+            # Give the delivery thread room to batch durable appends even with a full worker pool.
+            # Keep the default for sets with large structures and honor an explicit setting.
+            largest = nlargest(_RECEPTOR_WINDOW, (path.stat().st_size for path in normalized_files))
+            if sum(largest) <= _RECEPTOR_WINDOW_SOURCE_BYTES:
+                window = _RECEPTOR_WINDOW
         return [
             self._submit_job(
                 load_receptors_file_job,
@@ -399,6 +471,8 @@ class LoaderAPI:
                 executor_name=executor_name,
                 max_job_cpu=None if max_job_cpus is None else max(1, int(max_job_cpus)),
                 depends_on=depends_on,
+                total_chunks=total,
+                max_inflight_tasks=window,
             )
         ]
 

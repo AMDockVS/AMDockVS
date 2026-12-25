@@ -89,7 +89,7 @@ def _receptor_rows(path):
 
 
 def _stored_atoms(row):
-    document = gemmi.cif.read_string(bytes(row["current_payload_id"].data).decode())
+    document = gemmi.cif.read_string(bytes(row["current_structure"].data).decode())
     return gemmi.make_structure_from_block(document.sole_block())[0].count_atom_sites()
 
 

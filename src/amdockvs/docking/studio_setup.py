@@ -25,7 +25,6 @@ DOCKING_JOBS = {
     "amdock_docking_job": "docking",
     "amdock_dock_shards_job": "docking",
     "amdock_dock_rows_campaign": "docking",  # on a cluster's queue
-    "amdock_dock_shards_campaign": "docking",
     "amdock_redocking_job": REDOCKING,
 }
 

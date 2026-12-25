@@ -23,7 +23,6 @@ from amdockvs.ui.view_ids import (
     DOCKING_VIEW_ID,
     PREP_STATUS_VIEW_ID,
     RECEPTOR_VIEW_ID,
-    SHARDS_VIEW_ID,
 )
 
 class _WheelGuard(QObject):
@@ -93,7 +92,7 @@ class DockingStudioWidget(
         # refresh + selection changes) flood the threadpool → CPU/RAM blowup + GIL thrash.
         self._refresh_inflight = False
         self._refresh_pending = False
-        self._refresh_pending_force = False
+        self._refresh_inputs = None
         # Memoize by (step, inputs): re-entering a step or a redundant refresh with the same
         # inputs is a no-op, so navigation/idle don't re-run the expensive count/check_required
         # scans. force=True (explicit/periodic refresh) bypasses it.
@@ -102,7 +101,7 @@ class DockingStudioWidget(
         # one query cascade instead of hammering the DB on the UI thread per event.
         self._req_preview_timer = QTimer(self)
         self._req_preview_timer.setSingleShot(True)
-        self._req_preview_timer.setInterval(200)
+        self._req_preview_timer.setInterval(100)
         self._req_preview_timer.timeout.connect(self._refresh_requirement_preview)
         # While a job runs, re-count so "prepared / total" climbs live instead of jumping at the
         # end — on a big set that wait is long. Runs only on the Run step; the monitor snapshot
@@ -210,14 +209,12 @@ class DockingStudioWidget(
         self._sync_prep_poll()
 
     def _sync_prep_status_role(self, *_args) -> None:
-        """The auxiliary zone follows the table: prepared ligands under Ligands, shards under
-        Shards, receptors under Receptors — on the tab on screen, not just the step's."""
+        """The auxiliary zone follows the step: prepared ligands, or receptors."""
         index = self.stepper.current_index
         aux = getattr(self.window(), "aux", None)
         if index not in (1, 2) or aux is None:
             return
-        current = self.window().central_widget.current_view_id()
-        role = "receptor" if index == 2 else "shard" if current == SHARDS_VIEW_ID else "ligand"
+        role = "receptor" if index == 2 else "ligand"
         aux.page_for(PREP_STATUS_VIEW_ID).set_role(role)
 
     def on_job_finished(self, *_args) -> None:
@@ -228,7 +225,7 @@ class DockingStudioWidget(
         if self.isVisible():
             self._sync_ligand_table_filter()  # the first ready ligand turns the "left" filter on
             self._dispatch_refresh(force=True)  # the prepared counts of the step on screen
-            self._check_requirements()
+            self._check_requirements(force=True)
 
     def on_jobs_snapshot(self, snapshot) -> None:
         """Monitor heartbeat: poll the counts only while something is actually running."""
@@ -263,7 +260,7 @@ class DockingStudioWidget(
         if self.isVisible():
             self._sync_receptor_table_filter()
             self._dispatch_refresh(force=True)
-            self._check_requirements()
+            self._check_requirements(force=True)
 
     def _on_receptor_clicked(self, receptor) -> None:
         self._focused_receptor_id = int(getattr(receptor, "id", 0) or 0) or None
@@ -303,16 +300,10 @@ class DockingStudioWidget(
         self._dispatch_refresh(force=True)
 
     def _on_shared_selection_changed(self, role: str) -> None:
-        # Picking or dropping a selection changes what the step's table lists (see
-        # _unprepared_clause). Off screen, showEvent does it.
-        if not self.isVisible():
-            return
-        if role == "ligand":
-            self._sync_ligand_table_filter()
-        elif role == "receptor":
-            self._sync_receptor_table_filter()
-        else:
-            self._dispatch_refresh()  # a shard selection only changes the counts
+        if self.isVisible():
+            self._req_preview_timer.start()
+            if role == "receptor" and self.stepper.current_index == self._PREP_STEP["receptor"]:
+                self._refresh_cofactor_notice()
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -326,7 +317,6 @@ class DockingStudioWidget(
         # GUI-thread only: the embedded tables load via their own (paged) models, and the
         # prep-target lists are cheap. Every counting/requirement query is pushed off-thread
         # by _dispatch_refresh so this never blocks, regardless of molecule-set size.
-        self._sync_ligand_source_choice()  # two one-row lookups: the choice follows the data
         self._sync_ligand_table_filter()
         self._sync_receptor_table_filter()
         self._refresh_prep_targets()

@@ -40,16 +40,28 @@ STATUS = {"waiting": "pending", "completed_with_errors": "failed", "interrupted"
 # The `config` of a chunker, by the store the engine hands the job of its project: filled where
 # the engine runs (`jobs_setup`), in its process when it has one.
 configs: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()
+workspaces = weakref.WeakKeyDictionary()
 
 
 def jobs_setup(workspace) -> None:
     """`Workspace.jobs_setup`: says in `configs` what the jobs of the active project are given of it."""
+    from amdockvs.core import rdkit_log
+
+    rdkit_log.install()  # where the jobs run: RDKit to rdkit.log, not to the console
+    workspaces[workspace.project_db] = weakref.ref(workspace)
     configs[workspace.project_db] = {
         "project_db": workspace.project_db,
         "project_store": workspace.advanced.project_store,
         "project_context": workspace.active_context,
         "project_resources": workspace.get_project_resource_map(),
     }
+
+
+def reads_setup(project_db) -> None:
+    """`Workspace.reads_setup`: where this project's data is, said in the process that reads it."""
+    from amdockvs.project.storage import configure_strata_storage
+
+    configure_strata_storage(project_db)
 
 
 def _takes(fn: Callable[..., Any]) -> int:
@@ -83,12 +95,18 @@ class _Relative:
         self._sink, self._root = sink, str(root) + os.sep
 
     def write(self, results: list) -> None:
+        self._sink.write([self._relative(result) for result in results])
+
+    def _relative(self, result):
         def cut(text: str) -> str:
             return text[len(self._root):] if text.startswith(self._root) else text
 
-        self._sink.write([swap(result, cut, str) for result in results])
+        return swap(result, cut, str)
 
     def __getattr__(self, name: str):  # `tables`, and `finish` when the sink has one
+        if name == "write_batch":
+            write = getattr(self._sink, name)
+            return lambda job_key, pairs: write(job_key, [(key, self._relative(result)) for key, result in pairs])
         return getattr(self._sink, name)
 
 
@@ -96,18 +114,22 @@ class _Counted:
     """A job's chunks that know how many are left: ms_flow reads `remaining()` at the first chunk
     and every `_RECOUNT` seconds after, which gives the job its total while it runs.
 
-    Counted once, when the engine first asks: that is after the jobs this one waits for have
-    ended, so a library they build or replace is the one counted, not the one at submit time.
+    The source can update its plan while it feeds. Otherwise the count is read once, after
+    the jobs this one waits for have ended.
     ms_flow makes the total exact once the feed ends, so a count that misses is only shown, never
     waited on.
     """
 
-    def __init__(self, definition: "JobDefinition", params: Any, project: Any):
+    def __init__(self, definition: "JobDefinition", params: Any, project: Any, executor=None):
         self._definition, self._params, self._project = definition, params, project
+        self._executor = executor
+        self._source = None
         self._count: Optional[int] = None
         self._given = 0
 
     def remaining(self) -> int:
+        if count := getattr(self._source, "remaining", None):
+            return count()
         if self._count is None:
             try:
                 self._count = self._definition.count_chunks(self._params, config=configs[self._project]) or 0
@@ -116,13 +138,15 @@ class _Counted:
         return max(0, self._count - self._given)
 
     def __iter__(self) -> Iterator[dict]:
-        for chunk in self._definition.build_chunks(self._params, config=configs[self._project]):
+        config = {**configs[self._project], "executor_name": self._executor}
+        self._source = self._definition.build_chunks(self._params, config=config)
+        for chunk in self._source:
             self._given += 1
             yield chunk
 
 
 # What of a declaration only the application reads: a copy that changes only these runs the same job.
-_APP_SIDE = frozenset({"executor", "supported_executors", "on_thread"})
+_APP_SIDE = frozenset({"executor", "supported_executors", "on_thread", "chunks_per_task"})
 
 
 @dataclass(frozen=True)
@@ -148,6 +172,15 @@ class JobDefinition:
     where: str = ""  # `module:qualname` of this declaration
     # What a chunk goes through, in order, a line each, or `(params) -> lines`: the monitor shows them.
     steps: Any = ()
+    chunks_per_task: int | None = None
+    max_consecutive_failures: int | None = None
+
+    def task_batch_options(self, executor: str, window: int | None = None) -> dict:
+        if self.chunks_per_task is not None:
+            # The thread executor already takes one chunk per task and rejects a batch size.
+            batch = min(self.chunks_per_task, window) if window is not None else self.chunks_per_task
+            return {"batch": None if executor == "thread" else batch, "autobatch": False}
+        return {}
 
     def with_options(self, **changes) -> "JobDefinition":
         known = {field.name for field in fields(self)}
@@ -186,21 +219,27 @@ class JobDefinition:
         # `batched` and `autobatch` are said by whoever submits (`runtime.submit_job`).
         run.__task__ = {"cpu": max(1, int(self.cpu_required or 1)), "gpu": 0, "mem_mb": 0, "retries": 0,
                         "batch": None, "label": self.task_label, "steps": self.steps}
+        if self.max_consecutive_failures is not None:
+            run.__task__["max_consecutive_failures"] = self.max_consecutive_failures
 
-        def source(params, project) -> Iterable[dict]:
-            yield from self.build_chunks(params, config=configs[project])
+        def source(params, project, *, executor=None) -> Iterable[dict]:
+            yield from self.build_chunks(params, config={**configs[project], "executor_name": executor})
 
         if self.chunk_counter is not None:
             # Lazy as well: nothing is read until the engine starts feeding, after the jobs this
             # one waits for. The source also says what it has left, which gives the job a total.
-            def source(params, project) -> Iterable[dict]:  # noqa: F811
-                return _Counted(self, params, project)
+            def source(params, project, *, executor=None) -> Iterable[dict]:  # noqa: F811
+                return _Counted(self, params, project, executor)
 
         output = self.output_spec
         if self.result_handler_factory is not None:
             def output(params, project):
                 params = self.validate_params(params)
-                return _Handled(self.result_handler_factory(params, configs[project]))
+                handled = _Handled(self.result_handler_factory(params, configs[project]))
+                if self.relative_paths:
+                    root = Path(configs[project]["project_context"].path).expanduser().resolve()
+                    return _Relative(handled, root)
+                return handled
         elif self.relative_paths:
             def output(params, project):
                 root = Path(configs[project]["project_context"].path).expanduser().resolve()
@@ -232,8 +271,16 @@ class _Handled:
         self._handler, self._failed, self._closed = handler, 0, False
 
     def write(self, results: list) -> None:
+        if hasattr(self._handler, "write"):  # a group commit (`catalog.ContainerWriter`): the whole group
+            self._handler.write(results)
+            return
         for result in results:
             self._handler.handle("", result)
+
+    def __getattr__(self, name):
+        if name == "write_batch":
+            return getattr(self._handler, name)
+        raise AttributeError(name)
 
     def on_error(self, key, error) -> None:
         self._failed += 1
@@ -268,6 +315,7 @@ class JobSpec:
     output_spec: Any = None
     task_label: Any = None
     steps: Any = ()  # what a chunk goes through, in order, or `staticmethod((params) -> lines)`: the monitor shows them
+    max_consecutive_failures: int | None = None
 
     @staticmethod
     def build_chunks(params: dict, config: dict | None = None) -> Iterable[dict]:
@@ -279,8 +327,13 @@ class JobSpec:
 
     @classmethod
     def _own(cls, name: str) -> Callable[..., Any] | None:
-        value = getattr(cls, name) if name in cls.__dict__ else None
-        return value if callable(value) else None
+        for base in cls.__mro__:
+            if base is JobSpec:
+                break
+            if name in base.__dict__:
+                value = getattr(cls, name)
+                return value if callable(value) else None
+        return None
 
     @classmethod
     def to_job_definition(cls) -> JobDefinition:
@@ -301,12 +354,13 @@ class JobSpec:
             on_thread=cls._own("on_thread"),
             run_chunks=cls._own("run_chunks"),
             steps=cls.steps if callable(cls.steps) else tuple(cls.steps),
+            max_consecutive_failures=cls.max_consecutive_failures,
         )
         return cls.definition
 
 
 def task(*, name: Optional[str] = None, executor: str = "compute", supported_executors: Iterable[str] = (),
-         cpu_required: int = 1, **_described):
+         cpu_required: int = 1):
     """Mark `run_chunk`. It stays the plain function it is."""
     def mark(fn):
         fn.task_name, fn.executor = name or fn.__name__, executor
@@ -318,7 +372,7 @@ def task(*, name: Optional[str] = None, executor: str = "compute", supported_exe
 def job(*, task, name: Optional[str] = None, params_model: Any = None, executor: str = "",
         supported_executors: Iterable[str] = (), cpu_required: Optional[int] = None, finalize=None,
         output_spec: Any = None, result_handler_factory=None, task_label: Any = None,
-        relative_paths: bool = False, count_chunks=None, steps: Any = (), **_described):
+        relative_paths: bool = False, count_chunks=None, steps: Any = (), chunks_per_task: int | None = None):
     """Declare the job a chunker feeds: its payloads go to `task`. `steps`: what a chunk goes through,
     a line each, or `(params) -> lines`."""
     def declare(chunker) -> JobDefinition:
@@ -338,8 +392,19 @@ def job(*, task, name: Optional[str] = None, params_model: Any = None, executor:
             relative_paths=relative_paths,
             where=f"{chunker.__module__}:{chunker.__qualname__}",
             steps=steps if callable(steps) else tuple(steps),
+            chunks_per_task=chunks_per_task,
         )
     return declare
 
 
-__all__ = ["JobDefinition", "JobSpec", "STATUS", "configs", "job", "task"]
+def handler_output(spec) -> Callable[..., Any]:
+    """A `JobSpec`'s handler as the `output` of a job of ms_flow written by hand (a campaign of
+    that job: what comes back from the cluster goes to the same tables, `JobDefinition.engine`
+    does this for the job itself)."""
+    def output(params, project):
+        values = params.model_dump(mode="python") if hasattr(params, "model_dump") else dict(params or {})
+        return _Handled(spec.result_handler_factory(values, configs[project]))
+    return output
+
+
+__all__ = ["JobDefinition", "JobSpec", "STATUS", "configs", "handler_output", "job", "task"]

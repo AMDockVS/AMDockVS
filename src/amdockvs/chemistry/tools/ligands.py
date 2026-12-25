@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S, EmbeddingBudget, EmbeddingError
+
 
 _ORGANIC_ATOMIC_NUMBERS = {
     1,   # H
@@ -124,6 +126,7 @@ def generate_ligand_3d(
     fragment_mode: str = "largest_organic",
     filter_metals: bool = True,
     filter_simple_ions: bool = True,
+    timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
 ):
     from rdkit import Chem
     from rdkit.Chem import AllChem
@@ -145,22 +148,23 @@ def generate_ligand_3d(
     params.randomSeed = int(random_seed)
     params.numThreads = 1  # the executor already parallelizes by process
     num_confs = max(1, int(attempts))
-    conf_ids = list(AllChem.EmbedMultipleConfs(work_mol, numConfs=num_confs, params=params))
+    budget = EmbeddingBudget(timeout_s)
+    conf_ids = budget.embed(work_mol, params, num_conformers=num_confs)
     if not conf_ids:
         # Random starting coordinates rescue large molecules and macrocycles the default start fails on.
         params.useRandomCoords = True
-        conf_ids = list(AllChem.EmbedMultipleConfs(work_mol, numConfs=num_confs, params=params))
+        conf_ids = budget.embed(work_mol, params, num_conformers=num_confs)
     if not conf_ids:
         # Fused small rings often defeat ETKDG's chirality checks though the stereo is buildable:
         # embed without them and keep only conformers whose 3D stereo is the one asked for.
         params.enforceChirality = False
-        conf_ids = list(AllChem.EmbedMultipleConfs(work_mol, numConfs=num_confs, params=params))
+        conf_ids = budget.embed(work_mol, params, num_conformers=num_confs)
         conf_ids = [cid for cid in conf_ids if _stereo_matches(work_mol, cid)]
         for cid in [c.GetId() for c in work_mol.GetConformers()]:
             if cid not in conf_ids:
                 work_mol.RemoveConformer(cid)
     if not conf_ids:
-        raise ValueError(
+        raise EmbeddingError(
             "RDKit could not generate a 3D conformer: the stereochemistry given cannot be built "
             "(often an impossible ring fusion)."
         )

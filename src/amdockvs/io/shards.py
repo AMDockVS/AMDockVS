@@ -4,67 +4,80 @@ An `htpvs` import is the normal import minus the expensive half: the feed is the
 byte-level record splitter (`loaders.stream_import_payload_batches`), but the records end up
 in shard containers instead of being parsed into rows of the project database.
 
-The work is split in two. Workers **filter**: they parse their span only where a prefilter
-demands it, and hand back the survivors. A single parent-side queue (`ShardQueueWriter`)
-**cuts**: it packs exactly `shard_size` survivors per shard, so shards are uniform whatever
-the filter rejected, and ids run correlative across the whole import.
+Workers do the whole of it: each filters its span, encodes the survivors and writes them as a
+part (`write_ligand_span`); the parent only commits the parts (`ShardImportWriter`). A record's
+id is planned, not counted: its ordinal in the source file times F (`fan_out`), and a fragment
+split off it the next ids. So the ids depend neither on which task finished first nor on what a
+filter dropped, and a killed import resumes without duplicates. A filter leaves holes.
 
 A shard is not a file in the source's format: it is a container (`ms_flow.core.data.shard`)
 holding the raw record bytes, with the format in its header. Nothing downstream sniffs an
-extension. The ordinal a record had in its source file does not survive as its id — it lives
-in the shard's `source_indices` metadata, which is where provenance goes once the queue
-decides who sits next to whom.
+extension. The ordinal also stays in the `source_index` column.
 """
 
 from __future__ import annotations
 
 import io
-from dataclasses import replace
+import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterator
+from uuid import uuid4
 
-from ms_flow.core.data.shard import PayloadKind, Serializer, ShardWriter
+from ms_flow.strata_layout import SHARD_SUFFIX
+from amdockvs.core.constants import ShardKind
 
+from amdockvs.io.import_stats import (FILTERED_PREFILTER, IMPORTED, MULTI_MODEL_PDBQT, TOO_MANY_FRAGMENTS,
+                                      UNREADABLE, bump, write_import_stats)
 from amdockvs.io.parsers import iter_record_span
+from amdockvs.io.loaders import verify_source_version
 from amdockvs.io.payloads import ImportBatchPayload
 from amdockvs.io.rows import cull_mol, htp_mol_filter
-from amdockvs.core.constants import RESOURCE_SHARDS
 from amdockvs.core.vocab import FileFormat
 
-SHARD_SUFFIX = ".parquet"
+# Records per shard. Not a setting: the shard is the unit of retry and of the smallest task an
+# engine is handed (a GPU engine stacks several per task), and storage cost is flat across sizes
+# (measured 2026-11-19, docs/pending_stack_2026-11-19.md). A user value of 10 once turned a 3.8M
+# library into 385k shards. Callers that need another size (tests) pass `shard_size=`.
+SHARD_RECORDS = 256
 
 # What the container stamps in the header so a reader knows how to parse a record's bytes.
 _PAYLOAD_KIND = {
-    FileFormat.SDF: PayloadKind.SDF,
-    FileFormat.SMILES: PayloadKind.SMILES,
-    FileFormat.PDBQT: PayloadKind.PDBQT,
+    FileFormat.SDF: ShardKind.SDF,
+    FileFormat.SMILES: ShardKind.SMILES,
+    FileFormat.PDBQT: ShardKind.PDBQT,
 }
 
 
 def payload_kind_for(input_format: str) -> int:
-    return _PAYLOAD_KIND.get(str(input_format or ""), PayloadKind.GENERIC_BYTES)
+    return _PAYLOAD_KIND.get(str(input_format or ""), ShardKind.BYTES)
 
 
 FORMAT_FOR_KIND = {kind: fmt for fmt, kind in _PAYLOAD_KIND.items()}
 
-# A library molecule is (import batch, record id), and a run over the library that needs one int
-# per molecule (a fingerprint matrix, a prediction file) packs the pair into one int64.
-# ponytail: record ids below 2**32 per batch; a molecule row id never reaches 2**32, which is
-# what `is_shard_key` tells the two apart by.
-_RECORD_BITS = 32
+# A library record has a local id (its position in its import, the `id` column of its shard) and
+# a project-wide one: the import's ranges (`ms_flow.strata.reserve`) map one to the other, from the
+# same sequence the molecules take theirs from. So one int tells a library record from a molecule,
+# and the project-wide id is what a table, a set, a fingerprint matrix or a prediction file keeps.
 
 
-def shard_key(import_batch_id: int | None, record_id: int) -> int:
-    return (int(import_batch_id or 0) << _RECORD_BITS) | int(record_id)
+def library_id(ranges, local_id: int) -> int:
+    """The project-wide id of a record, from its import's ranges (`RecordRanges.for_scope`)."""
+    from ms_flow.strata import record_id
+
+    found = record_id(tuple(ranges), int(local_id))
+    if found is None:
+        raise KeyError(f"library record {local_id} has no project-wide id")
+    return found
 
 
-def split_shard_key(key: int) -> tuple[int, int]:
-    """`(import_batch_id, record_id)`; the record id is the molecule's `source_index`."""
-    return int(key) >> _RECORD_BITS, int(key) & ((1 << _RECORD_BITS) - 1)
-
-
-def is_shard_key(key: int) -> bool:
-    return int(key) >> _RECORD_BITS > 0
+def shard_number(row: Any) -> int | None:
+    """A catalog shard's number inside its file, as `Shard.open(shard=)` takes it (ids restart per
+    import, so they are no address); None = the whole file. Takes a shard row
+    (`ms_flow.core.data.catalog.shards`), a dict or an object."""
+    get = row.get if isinstance(row, Mapping) else (lambda key: getattr(row, key, None))
+    number = get("shard_index")
+    return None if number is None else int(number)
 
 
 def mol_from_record(raw: str, input_format: str):
@@ -133,8 +146,14 @@ def stored_record_format(input_format: str) -> str:
     return FileFormat.SMILES if input_format == FileFormat.SMILES else FileFormat.SDF
 
 
-def _span_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any]]:
-    """The records of a byte range of a library file (SDF, mol2, SMILES table)."""
+def _span_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any, dict | None]]:
+    """The records of a byte range of a library file (SDF, mol2, SMILES table), each with the
+    extra columns of a SMILES table (None for the other formats: their tags are on the molecule)."""
+    from amdockvs.io.transformers.smiles import smiles_table_columns, smiles_tokens
+
+    config = dict(batch.parse_config or {})
+    header = [str(name or "").strip() for name in config.get("header_names") or ()]
+    used = set(smiles_table_columns(config))
     for record in iter_record_span(
         file_path=batch.file_path,
         input_format=batch.input_format,
@@ -144,19 +163,22 @@ def _span_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any]
         delimiter=str((batch.parse_config or {}).get("delimiter") or " "),
     ):
         raw = str(record.get("raw") or "")
-        mol = None
+        mol, columns = None, None
         if batch.input_format == FileFormat.SMILES:
-            raw = smiles_record(raw, dict(batch.parse_config or {}))
+            tokens = smiles_tokens(raw, config) if header else ()
+            columns = {name: tokens[i] for i, name in enumerate(header)
+                       if name and i not in used and i < len(tokens) and tokens[i]}
+            raw = smiles_record(raw, config)
         if batch.input_format == FileFormat.MOL2:
             # Parsed once: the molecule the filter judges is the one that was written out, so
             # the filter decides on chemistry and a filtered import stores what an unfiltered
             # one would.
             mol = mol_from_record(raw, FileFormat.MOL2)
             raw = _sdf_record(mol)
-        yield int(record["source_index"]), raw, mol
+        yield int(record["source_index"]), raw, mol, columns
 
 
-def _structure_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any]]:
+def _structure_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str, Any, None]]:
     """The records of a feed that carries no byte range.
 
     A format with no record separator — one mol/mdl block, a PDB, a PDBQT, an mmCIF — is fed as
@@ -176,11 +198,13 @@ def _structure_candidates(batch: ImportBatchPayload) -> Iterator[tuple[int, str,
     first_index = int((list(batch.records) or list(batch.entries) or [{}])[0].get("source_index") or 0)
     stored = 0
     for position, mol in enumerate(read_mols(batch.file_path)):
+        if mol is not None and not (mol.HasProp("_Name") and mol.GetProp("_Name").strip()):  # a PDB(QT) names none
+            mol.SetProp("_Name", Path(batch.file_path).stem)
         record = _sdf_record(mol)
         if not record:
             continue
         stored += 1
-        yield first_index + position, record, mol
+        yield first_index + position, record, mol, None
     if not stored:
         # Silence here would be an import that completes with nothing in it: this file is the
         # whole record, so failing to read it is a failed import, not a filtered-out molecule.
@@ -197,6 +221,8 @@ def filter_ligand_span(payload: dict[str, Any]) -> list[dict[str, Any]]:
     so it runs in parallel; the surviving bytes travel back to the parent, which is the only
     process that writes shards.
     """
+    from amdockvs.io.transformers.sdf import _mol_source_properties
+
     batch = ImportBatchPayload.model_validate(payload)
     passes = htp_mol_filter(batch.prefilter, batch.molecule_kind)
     record_format = stored_record_format(batch.input_format)  # what each candidate's bytes are in
@@ -205,31 +231,89 @@ def filter_ligand_span(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if prepare is not None and _needs_sdf(batch.prefilter):
         stored_format = FileFormat.SDF  # explicit Hs and 3D coordinates don't survive a SMILES
     spanned = batch.span_count > 0 and batch.span_offset >= 0
+    small = str(batch.molecule_kind or "small_molecule") == "small_molecule"
     records: list[tuple[int, str]] = []
-    for source_index, raw, mol in (_span_candidates(batch) if spanned else _structure_candidates(batch)):
+    info: list[dict[str, Any]] = []  # per record: its structure fields, properties and activities
+    tally: dict[str, int] = {}
+    identity = batch.prefilter.identity_keys() if batch.prefilter else ()
+    # A PDBQT file already is the ad4 input: kept to register it as prepared (no re-preparation).
+    pdbqt = FileFormat.PDBQT if str(batch.input_format) == FileFormat.PDBQT and not spanned else None
+    if pdbqt and _pdbqt_models(batch.file_path) > 1:
+        # Several models of one molecule are poses, a docking result: not a ligand to screen.
+        return [{"import_batch_id": batch.import_batch_id, "input_format": stored_format,
+                 "records": [], "info": [], "tally": {MULTI_MODEL_PDBQT: 1}}]
+    for source_index, raw, mol, columns in (_span_candidates(batch) if spanned else _structure_candidates(batch)):
         if not raw:
             continue
         # Every record is parsed, filter or not: one that does not read is not a molecule, and
         # a library that looks clean but isn't costs more at docking time than the parse here.
         mol = mol if mol is not None else mol_from_record(raw, record_format)
-        if mol is None:
+        if mol is None or not mol.GetNumAtoms():  # an empty block parses, but is no molecule
+            bump(tally, UNREADABLE)
             continue
+        properties = columns if columns is not None else _mol_source_properties(mol)
         kept = passes is None or passes(cull_mol(mol, batch))
         if prepare is None:
-            if kept:
-                records.append((source_index, raw))
-            continue
-        # Each molecule of the record is judged on its own, as a row import judges it: the
-        # record's own may be filtered out while a fragment split off it is kept.
-        texts = prepare(mol, batch.molecule_kind, stored_format, keep_record=kept, passes=passes)
-        records.extend((source_index, text) for text in texts)
+            if not kept:
+                bump(tally, FILTERED_PREFILTER)
+                continue
+            out = [(_largest_fragment(mol) if small else mol, True)]
+        else:
+            # Each molecule of the record is judged on its own, as a row import judges it: the
+            # record's own may be filtered out while a fragment split off it is kept.
+            out, reason = prepare(mol, batch.molecule_kind, keep_record=kept, passes=passes)
+            if not kept or reason:
+                bump(tally, reason or FILTERED_PREFILTER)
+        for stored, own in out:
+            text = raw if stored is mol and stored_format == record_format else _stored_record(stored, stored_format)
+            if not text:
+                continue
+            records.append((source_index, text))
+            info.append(_record_info(stored, properties, prefilter=batch.prefilter if own else None))
+            if identity:
+                from amdockvs.io.rows import identity_fields
+
+                info[-1]["identity"] = identity_fields(stored, identity)
+            # Only the file's own molecule, unchanged: a cut or a preparation made another one.
+            info[-1]["prepared"] = pdbqt and stored is mol and prepare is None
+    if pdbqt and len(info) == 1 and info[0]["prepared"]:
+        info[0]["prepared"] = Path(batch.file_path).read_text()
+    else:
+        for item in info:
+            item["prepared"] = None
     return [
         {
             "import_batch_id": batch.import_batch_id,
             "input_format": stored_format,
             "records": records,
+            "info": info,
+            "tally": tally,
         }
     ]
+
+
+def _pdbqt_models(path) -> int:
+    import re
+
+    return len(re.findall(rb"^MODEL\b", Path(path).read_bytes(), flags=re.MULTILINE))
+
+
+def _record_info(mol, properties: dict[str, str], *, prefilter) -> dict[str, Any]:
+    """What a molecule row keeps of a stored molecule besides its bytes: the structure fields
+    (read off the molecule already parsed: no extra parse), the record's properties (SD tags or
+    a table's extra columns: external ids, assay values) and, for the record's own molecule, the
+    activities the import maps from them."""
+    from amdockvs.chemistry.state import molecule_state_metadata
+
+    state = molecule_state_metadata(mol)["state"]
+    activities = []
+    if prefilter is not None and properties:
+        listed = [{"key": key, "value_text": value} for key, value in properties.items()]
+        activities = [spec for spec in prefilter.activity_specs_from_properties(listed) or ()
+                      if spec.get("value") is not None]
+    return {"n_atoms": int(mol.GetNumAtoms()), "has_3d": bool(state["has_3d"]),
+            "has_hs": bool(state["has_hs"]), "conformer_count": int(state["conformer_count"]),
+            "properties": properties, "activities": activities}
 
 
 def _preparation(prefilter):
@@ -244,33 +328,54 @@ def _preparation(prefilter):
     if prefilter is None or not (prefilter.prep_active() or prefilter.split_fragments):
         return None
 
-    def prepare(mol, molecule_kind: str, stored_format: str, *, keep_record: bool = True, passes=None) -> list[str]:
-        """``keep_record``: the record's own molecule passed the filter. ``passes`` is that
+    def prepare(mol, molecule_kind: str, *, keep_record: bool = True, passes=None):
+        """-> ([(molecule, is the record's own)], why the record's own was dropped or None).
+        ``keep_record``: the record's own molecule passed the filter. ``passes`` is that
         filter, which every split-off fragment has to pass on its own too."""
         from amdockvs.io.rows import evaluate_ligand_mol, prep_ligand_mol
         from amdockvs.molecules.fragments import extra_fragment_molecules
 
         name = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
-        out = []
+        out, reason = [], None
         if keep_record:
-            decision, _reason = evaluate_ligand_mol(mol=mol, metadata=None, prefilter=prefilter, molecule_kind=molecule_kind)
+            decision, reason = evaluate_ligand_mol(mol=mol, metadata=None, prefilter=prefilter, molecule_kind=molecule_kind)
             if decision is not None:
                 kept = decision.kept_mol
                 for key in mol.GetPropNames():  # the record's SD tags (activity, ids) stay on what it keeps
                     if not kept.HasProp(key):
                         kept.SetProp(key, mol.GetProp(key))
                 kept.SetProp("_Name", name)
-                out.append(kept)
+                out.append((kept, True))
         if prefilter.split_fragments:
             for fragment_index, fragment in extra_fragment_molecules(mol):
                 if passes is not None and not passes(fragment):
                     continue
                 fragment = prep_ligand_mol(fragment, prefilter)
                 fragment.SetProp("_Name", f"{name} [frag{fragment_index:02d}]")
-                out.append(fragment)
-        return [text for text in (_stored_record(m, stored_format) for m in out) if text]
+                out.append((fragment, False))
+        return out, reason
 
     return prepare
+
+
+def _largest_fragment(mol):
+    """The molecule itself when it is one, else its largest ligand fragment (the one a row
+    import keeps, `largest_ligand_fragment`) with the record's name and SD tags."""
+    from rdkit import Chem
+
+    from amdockvs.molecules.fragments import largest_ligand_fragment
+
+    if len(Chem.GetMolFrags(mol, sanitizeFrags=False)) <= 1:
+        return mol
+    kept = largest_ligand_fragment(mol)
+    if kept is mol:
+        return mol
+    for key in mol.GetPropNames():
+        if not kept.HasProp(key):
+            kept.SetProp(key, mol.GetProp(key))
+    if mol.HasProp("_Name"):
+        kept.SetProp("_Name", mol.GetProp("_Name"))
+    return kept
 
 
 def _needs_sdf(prefilter) -> bool:
@@ -286,196 +391,230 @@ def _stored_record(mol, stored_format: str) -> str:
     return _sdf_record(mol)
 
 
-class ShardQueueWriter:
-    """The parent-side queue: survivors in, uniform shards out.
+# Ids a record may take: its own and its fragments' (ordinal * F + k). F = 1 without fan-out.
+FAN_OUT = 8
+STRATA_BLOCK = 65_536  # Local positions reserved when an input grows beyond its estimate.
+_ID_LIMIT = 1 << 32  # local ids of one import (the project-wide ones are int64)
 
-    Replaces the job's output sink (a shard is a file plus a row, and only this side of the
-    process boundary can decide where a record lands). Runs on the executor's result thread,
-    one shard at a time, which is what buys exact record counts and correlative ids.
 
-    ponytail: not idempotent, by decision. A retried span is re-filtered and lands wherever
-    the queue happens to be, so shard boundaries differ between runs and a re-import appends
-    rather than upserting — a failed import is restarted from the beginning, not resumed.
-    Resuming would need the queue to checkpoint (span -> shard) receipts.
+def fan_out(prefilter) -> int:
+    return FAN_OUT if prefilter is not None and getattr(prefilter, "split_fragments", False) else 1
+
+
+def write_ligand_span(payload: dict[str, Any], progress_cb=None) -> list[dict[str, Any]]:
+    """One span of a source file -> one part of molecule rows, written here; its receipt goes back.
+
+    ``payload["part"]``: where (``dir``), as what (``id``, ``role``, ``generation_id``), how big
+    (``shard_records`` rows a shard) and the import's id ranges (``ranges``: [start, stop, first
+    id] of its local ids, reserved by the feed). A row's project id is its local one (ordinal * F
+    + k) through those ranges, so it depends neither on task order nor on what a filter dropped.
+    More than F molecules from one record: the record is skipped, the import goes on.
+    """
+    from ms_flow.strata import RecordRange, Table, record_id
+
+    from amdockvs.core.vocab import MoleculeType, MoleculeUsageClass
+    from amdockvs.project.molecule_schema import ROLE_LIGAND, write_part
+
+    payload = dict(payload)
+    part = dict(payload.pop("part"))
+    batch = ImportBatchPayload.model_validate(payload)
+    version = part.get("source_version")
+    if version is not None:
+        verify_source_version(batch.file_path, version)
+    width = fan_out(batch.prefilter)
+    if batch.span_count > 0 and batch.span_offset >= 0:
+        end = batch.span_first_index + batch.span_count
+        if end * width > _ID_LIMIT:
+            raise ValueError(_over_the_bits(batch.file_path, end, width))
+    (group,) = filter_ligand_span(payload)
+    if version is not None:
+        verify_source_version(batch.file_path, version)
+    records, info, tally = group["records"], group["info"], group["tally"]
+    fmt = group["input_format"]
+    scope = int(batch.import_batch_id)
+    ranges = tuple(RecordRange(scope, *map(int, item)) for item in part["ranges"])
+    mtype = str(batch.molecule_kind or MoleculeType.SMALL_MOLECULE)
+    from amdockvs.io.rows import identity_representations
+
+    rows, activities, preps, representations, at = [], [], [], [], 0
+    while at < len(records):
+        ordinal, first = records[at][0], at
+        while at < len(records) and records[at][0] == ordinal:
+            at += 1
+        if at - first > width:  # its ids would run into the next record's
+            bump(tally, TOO_MANY_FRAGMENTS)
+            continue
+        for k in range(at - first):
+            text, fields = records[first + k][1], info[first + k]
+            mid = record_id(ranges, ordinal * width + k)
+            if mid is None:
+                raise ValueError(f"{Path(batch.file_path).name}: record {ordinal} has no reserved id")
+            name, smiles = _record_name(text, fmt)
+            properties = fields["properties"]
+            rows.append({
+                "id": mid, "name": name, "molecule_type": mtype, "usage_class": MoleculeUsageClass.GENERAL,
+                "role_mask": ROLE_LIGAND, "format": fmt, "record": text.encode("utf-8"),
+                "import_batch_id": scope, "source_index": ordinal, "n_atoms": fields["n_atoms"],
+                "has_3d": fields["has_3d"], "has_hs": fields["has_hs"], "is_minimized": False,
+                "conformer_count": fields["conformer_count"], "extra_data_json": "{}", "smiles": smiles,
+                "inchikey": "", "properties_json": json.dumps(properties) if properties else None,
+            })
+            activities += [{**spec, "molecule_id": mid} for spec in fields["activities"]]
+            representations += identity_representations(fields.get("identity") or {}, molecule_id=mid)
+            if fields.get("prepared"):
+                preps.append({"molecule_id": mid, "family": "ad4", "pdbqt": fields["prepared"]})
+    bump(tally, IMPORTED, len(rows))
+    # ponytail: a retried span counts twice, as in the rows path; count in the sink if that matters
+    write_import_stats(batch.storage_dir, tally)
+    if not rows:
+        return []
+    path = Path(part["dir"]) / f".part-{uuid4().hex[:16]}.arrows"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_part(path, rows, molecule_type=mtype, shard_size=max(1, int(part["shard_records"])), scope=scope)
+    receipt = Table.part_receipt(path, part=str(part["id"]), role=str(part["role"]), generation_id=part["generation_id"])
+    receipt["import_batch_id"] = scope
+    if activities:
+        receipt["activities"] = activities
+    if preps:
+        receipt["preps"] = preps
+    if representations:
+        receipt["representations"] = representations
+    return [receipt]
+
+
+def _record_name(text: str, fmt: str) -> tuple[str, str]:
+    """(name, smiles) read off a stored record's text, without parsing it."""
+    if fmt == FileFormat.SMILES:
+        tokens = text.strip().split(maxsplit=1)
+        return (tokens[1].strip() if len(tokens) > 1 else ""), (tokens[0] if tokens else "")
+    return text.split("\n", 1)[0].strip(), ""
+
+
+def _over_the_bits(path, records: int, width: int) -> str:
+    return (f"{Path(path).name}: {records} records do not fit the record ids of one source "
+            f"(at most {_ID_LIMIT // width} with {width} id(s) a record). Split the file.")
+
+
+class ShardImportWriter:
+    """The import's sink: the parts the workers wrote, committed into the molecule containers of
+    their ``(version, role)`` (one table writer each), idempotent by part id. Holds
+    no row.
+
+    A batch's `n_imported` is what its committed shards hold, read from the catalog when the job
+    ends or stops: set, never added to, so a replay or a resume counts nothing twice.
     """
 
-    def __init__(
-        self,
-        *,
-        project_db: Any,
-        shard_dir: str | Path,
-        shard_size: int,
-        generation_id: int | None = None,
-    ) -> None:
-        self._project_db = project_db
-        self._shard_dir = Path(shard_dir).expanduser().resolve()
-        self._shard_dir.mkdir(parents=True, exist_ok=True)
-        # Opened by the caller (io/api.py), like the chemistry step's. An import *adds* to the
-        # library, so it joins the active generation rather than forking one: only a rewrite
-        # has a previous state worth being able to fall back to.
-        self._generation_id = generation_id
-        self._shard_size = max(1, int(shard_size))
-        # One bucket per (batch, format): mixing two files in one shard would leave the
-        # `import_batch_id` of its inventory row a lie.
-        self._pending: dict[tuple[int | None, str], list[tuple[int, str]]] = {}
-        self._next_id = 0
-        self._shard_index = 0
+    def __init__(self, *, project_db: Any, generation_id: int | None, prefix: str = "") -> None:
+        self._project_db, self._generation_id, self._prefix = project_db, generation_id, prefix
+        self._writers: dict[tuple[int, str], Any] = {}
+        self._batches: set[int] = set()
+        self._role: str | None = None
+        self._activities: dict[tuple[int, str], dict] = {}  # by (molecule, endpoint): a replay adds none
+        self.failed: list[str] = []
 
-    def handle(self, chunk_id: str, result: Any) -> None:
-        for group in list(result or []):
-            key = (group.get("import_batch_id"), str(group.get("input_format") or ""))
-            bucket = self._pending.setdefault(key, [])
-            bucket.extend((int(index), str(raw)) for index, raw in group.get("records") or [])
-            while len(bucket) >= self._shard_size:
-                self._write_shard(key, bucket[: self._shard_size])
-                del bucket[: self._shard_size]
+    def write(self, results: list) -> None:
+        from ms_flow.strata import Table
 
-    def on_error(self, chunk_id: str, error: str) -> None:
-        """A failed span contributes no records. Nothing to undo — see the class note."""
+        from amdockvs.project.molecule_schema import ROLE_LIGAND
+        from amdockvs.project.strata_store import _molecule_index_summary
 
-    def flush(self) -> None:
-        """Called once the job is done: write what is left, one partial shard per source."""
-        for key, bucket in list(self._pending.items()):
-            if bucket:
-                self._write_shard(key, bucket)
-            self._pending.pop(key, None)
+        groups: dict[tuple[int, str], list[dict]] = {}
+        activities: dict[str, list[dict]] = {}
+        preps: dict[str, list[dict]] = {}
+        representations: dict[str, list[dict]] = {}
+        for result in results:
+            for receipt in list(result or []):
+                if receipt.get("activities") or receipt.get("preps") or receipt.get("representations"):
+                    receipt = dict(receipt)
+                    activities[str(receipt["part"])] = receipt.pop("activities", None) or []
+                    preps[str(receipt["part"])] = receipt.pop("preps", None) or []
+                    representations[str(receipt["part"])] = receipt.pop("representations", None) or []
+                if receipt.get("import_batch_id") is not None:
+                    self._batches.add(int(receipt["import_batch_id"]))
+                groups.setdefault((int(receipt["generation_id"]), str(receipt["role"])), []).append(receipt)
+                self._role = str(receipt["role"])
+        for (version, role), receipts in groups.items():
+            writer = self._writers.get((version, role))
+            if writer is None:
+                library = Table.versioned(self._project_db, role)
+                # The job's own folder, named by its run so a resume finds what it committed: two
+                # jobs writing one collection at once (a library imported while receptors bring
+                # their cofactors, or two libraries) never meet on its lock.
+                writer = self._writers[(version, role)] = library.part_writer(
+                    Path(receipts[0]["path"]).parent, segment=self._prefix, version=version,
+                    prefix=self._prefix, index_summary=_molecule_index_summary, isolated=True)
+            done = writer.commit(receipts, role_mask=ROLE_LIGAND)
+            self.failed += [r["error"] for r in done if r.get("error")]
+            for r in done:
+                for spec in activities.get(str(r["part"]), ()) if not r.get("error") else ():
+                    self._activities[(int(spec["molecule_id"]), str(spec.get("activity_type") or ""))] = spec
+            committed = [str(r["part"]) for r in done if not r.get("error")]
+            self._store_preps([p for part in committed for p in preps.get(part, ())])
+            identity = [row for part in committed for row in representations.get(part, ())]
+            if identity:  # where the alerts job and the rows path put them, so every reader finds them
+                from amdockvs.project.strata_store import MoleculeRepresentationStore
 
-    def _write_shard(self, key: tuple[int | None, str], records: list[tuple[int, str]]) -> None:
-        import_batch_id, input_format = key
-        shard_index = self._shard_index
-        base_id = self._next_id
-        self._shard_index += 1
-        self._next_id += len(records)
-        from amdockvs.models import ScreeningShard
+                MoleculeRepresentationStore(self._project_db).upsert(identity)
 
-        # Named by the row's global id, not the index: every import restarts the index at 0
-        # in the same directory, so `shard_00000` of a second import overwrote the first's.
-        # The row is flushed for its id and committed only once the file is written.
-        with self._project_db.get_session() as session:
-            row = ScreeningShard(
-                generation_id=self._generation_id,
-                import_batch_id=import_batch_id,
-                shard_index=shard_index,
-                n_records=len(records),
-            )
-            session.add(row)
-            session.flush()
-            path = self._shard_dir / f"shard_{int(row.id):06d}{SHARD_SUFFIX}"
-            with ShardWriter(
-                path,
-                dataset_id=None,
-                shard_id=int(row.id),
-                base_id=base_id,
-                kind=payload_kind_for(input_format),
-                serializer=Serializer.UTF8,
-                slot_count=len(records),
-                metadata={
-                    "import_batch_id": import_batch_id,
-                    "input_format": input_format,
-                    # Dense ids, so this is the only place the source ordinal survives.
-                    "source_indices": [index for index, _raw in records],
-                },
-            ) as writer:
-                for offset, (_index, raw) in enumerate(records):
-                    writer.add(base_id + offset, raw.encode("utf-8"))
-            row.path = str(path)
-            session.commit()
-
-
-def shard_queue_writer(params: dict, config: dict) -> ShardQueueWriter:
-    """`result_handler_factory` of the import: shards of `batch_size` records each, in the
-    project's shard directory, into `generation_id`."""
-    return ShardQueueWriter(
-        project_db=config["project_db"],
-        shard_dir=config["project_resources"][RESOURCE_SHARDS]["path"],
-        shard_size=params["batch_size"],
-        generation_id=params.get("generation_id"),
-    )
-
-
-class ShardGenerationWriter:
-    """The result sink of any step that rewrites the library: new shards, new generation.
-
-    Replaces an upsert on `(source, shard_index)`. That upsert repointed the inventory one
-    chunk at a time, so a job that died at shard 600 of 1000 left a library that was 60% the
-    new step and 40% the old one, with no way to tell which was which.
-
-    Here the rows land in a generation nothing reads yet, and `flush()` — which MolSuite
-    calls once, when the job actually completes — is the only thing that makes them the
-    library. A failed job leaves an inert generation behind, not a corrupted one.
-    """
-
-    def __init__(self, *, project_db: Any, generation_id: int) -> None:
-        self._project_db = project_db
-        self._generation_id = int(generation_id)
-
-    def handle(self, chunk_id: str, result: Any) -> None:
-        from amdockvs.models import ScreeningShard
-
-        rows = [dict(row) for row in (result or [])]
-        if not rows:
+    def _store_preps(self, preps: list[dict]) -> None:
+        """Imported PDBQT files, registered as their molecules' ad4 preparation, as the rows path
+        does. Written as they commit, not held: a PDBQT library is all of them."""
+        if not preps:
             return
-        with self._project_db.get_session() as session:
-            for row in rows:
-                session.add(
-                    ScreeningShard(
-                        generation_id=self._generation_id,
-                        import_batch_id=row.get("import_batch_id"),
-                        shard_index=int(row.get("shard_index") or 0),
-                        path=str(row.get("path") or ""),
-                        n_records=int(row.get("n_records") or 0),
-                        error=str(row.get("error") or ""),
-                    )
-                )
-            session.commit()
+        from amdockvs.project.strata_store import LigandPrepStore
+
+        LigandPrepStore(self._project_db).upsert(
+            [{"molecule_id": p["molecule_id"], "family": p["family"], "pdbqt": p["pdbqt"]} for p in preps])
+
+    def handle(self, chunk_id: str, result: Any) -> None:
+        self.write([result])
 
     def on_error(self, chunk_id: str, error: str) -> None:
-        """A failed shard contributes no row, so it is simply absent from the generation.
-
-        ponytail: the generation is still activated with a hole in it. Whether a partial
-        rewrite should be rejected outright is a policy question — today a failed shard is
-        reported per chunk and the user re-runs the step, which refills it.
-        """
+        """A failed span wrote no part: nothing to undo, a resume runs it again."""
 
     def flush(self) -> None:
-        """The switch. One UPDATE, and the grandparent is forgotten.
+        try:
+            self.close()
+            if self.failed:
+                raise RuntimeError(f"{len(self.failed)} part(s) not committed, first: {self.failed[0]}")
+        finally:
+            self._count()
 
-        Refuses an empty generation. A step where every molecule failed reports a clean chunk
-        per shard — `n_records=0` is a valid shard — so without this check the job completes
-        and the switch silently replaces the library with nothing. That is the one outcome a
-        rewrite must never be allowed to reach.
-        """
-        from amdockvs.molecules.storage import ShardStore, activate_generation, shard_scope_spec
+    def close(self) -> None:
+        """What a stopped job keeps: what committed, counted."""
+        for writer in self._writers.values():
+            writer.close()
+        self._writers.clear()
+        if self._activities:  # the import's activities, as the rows path stores them
+            from amdockvs.project.strata_store import ActivityStore
 
-        spec = shard_scope_spec()
-        store = ShardStore(self._project_db)
-        written = store.record_count(replace(spec, filters={**spec.filters, "generation_id": self._generation_id}))
-        if written <= 0:
-            raise RuntimeError(
-                f"Shard generation {self._generation_id} ended with 0 molecules: refusing to "
-                "replace the library with an empty one. Every molecule failed the step; the "
-                "previous generation is still the library."
-            )
-        activate_generation(self._project_db, self._generation_id)
+            ActivityStore(self._project_db).upsert(list(self._activities.values()))
+            self._activities.clear()
+        self._count()
+
+    def _count(self) -> None:
+        from amdockvs.io.batches import set_imported
+
+        if self._role is not None:
+            set_imported(self._project_db, self._batches, role=self._role, generation_id=self._generation_id)
 
 
-def shard_generation_writer(params: dict, config: dict) -> ShardGenerationWriter:
-    """`result_handler_factory` of a step that rewrites the library into `generation_id`."""
-    return ShardGenerationWriter(project_db=config["project_db"], generation_id=params["generation_id"])
+def shard_import_writer(params: dict, config: dict) -> ShardImportWriter:
+    """`result_handler_factory` of the import."""
+    return ShardImportWriter(project_db=config["project_db"], generation_id=params.get("generation_id"),
+                             prefix=f"{params.get('run') or ''}:")
 
 
 __all__ = [
     "FORMAT_FOR_KIND",
     "SHARD_SUFFIX",
-    "ShardGenerationWriter",
-    "ShardQueueWriter",
-    "shard_generation_writer",
+    "ShardImportWriter",
+    "fan_out",
+    "library_id",
     "filter_ligand_span",
-    "is_shard_key",
     "mol_from_record",
     "payload_kind_for",
-    "shard_key",
-    "shard_queue_writer",
+    "shard_import_writer",
+    "write_ligand_span",
     "smiles_record",
-    "split_shard_key",
 ]

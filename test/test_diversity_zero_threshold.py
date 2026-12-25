@@ -9,6 +9,8 @@ from unittest.mock import Mock
 from amdockvs.runtime import AMDockVSRuntime  # noqa: F401 - pydantic before PySide6
 from PySide6.QtWidgets import QApplication
 
+_REFERENCE = {"usage_class": "reference"}  # cocrystal rows; no scope would mean the library
+
 
 def _completed(runtime, job_id):
     status, = runtime.wait_for_jobs([job_id], timeout_s=120).values()
@@ -22,13 +24,13 @@ def test_a_zero_threshold_run_matches_its_one_cluster_preview(tmp_path, monkeypa
         runtime.create_project(name="zero_threshold", folder=tmp_path / "project")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\nCCCC c\nc1ccccc1 d\nCC(=O)O e\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], executor_name="thread"), timeout_s=120)
+        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], primary_context="reference", executor_name="thread"), timeout_s=120)
 
         preview = runtime.diversity.analyze(method="bitbirch", threshold=0.0)
         assert len(set(preview.labels)) == 1  # the preview: one cluster
 
         _completed(runtime, runtime.diversity.cluster_job(
-            method="bitbirch", threshold=0.0, cluster_run_id="zero_threshold", num_cpus=1, executor_name="thread",
+            molecule_filters=_REFERENCE, method="bitbirch", threshold=0.0, cluster_run_id="zero_threshold", num_cpus=1, executor_name="thread",
         ))
         run = runtime.diversity.get_run("zero_threshold")
         assert len(run) == 5

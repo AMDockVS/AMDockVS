@@ -1,0 +1,585 @@
+"""Strata reads for AMDockVS over Arrow (table expressions, bitsets), no SQL engine. Qt-free.
+
+The high-cardinality domain datasets live in Strata containers; ``project.db`` holds only the
+``ms_*`` catalog tables and the small ``amd_*`` control tables. This module exposes:
+
+1. ``strata_rows`` / ``strata_count`` / ``strata_pages`` / ``strata_ids`` — executors for any
+   ``ms_flow.query.QuerySpec`` (filters as table expressions, subqueries as bitsets).
+2. ``plan_frame`` / ``plan_rows`` / ``plan_count`` / ``plan_columns`` — the table plans the UI views
+   and the domain reads run (``ms_flow.table.Expr`` columns, filters and order).
+3. ``StrataScope`` — an external table clause: an expression plus, optionally, its bitset form.
+
+The ``SmartTableView`` query builder on top of it is ``ui.catalog.strata_query_builder``.
+"""
+from __future__ import annotations
+
+import importlib
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterable, Iterator, Mapping, Sequence
+
+import pyarrow as pa
+import pyarrow.compute as pc
+from ms_flow import table as table_protocol
+from ms_flow.strata import IdSet, Table, is_dense
+from ms_flow.query import QuerySpec, db_arrow
+
+from amdockvs.models import (
+    BindingSite,
+    ComplexRecord,
+    DescriptorBlockRecord,
+    DockingResult,
+    FingerprintRecord,
+    InteractionsResult,
+    LigandActivity,
+    LigandPrep,
+    MoleculeModel,
+    MoleculeRecord,
+    MoleculeRepresentation,
+    QSARModelMember,
+    QSARPrediction,
+    ReceptorPrep,
+    ScreeningTarget,
+)
+from amdockvs.project.strata_store import (
+    MOLECULE_TABLE_SCHEMA,
+    ActivityStore,
+    BindingSiteStore,
+    ComplexStore,
+    DescriptorBlockStore,
+    DockingResultStore,
+    FingerprintStore,
+    InteractionStore,
+    LigandPrepStore,
+    MoleculeModelStore,
+    MoleculeRepresentationStore,
+    MoleculeSetStore,
+    QSARModelMemberStore,
+    QSARPredictionStore,
+    ReceptorPrepStore,
+    ScreeningTargetStore,
+    StrataMoleculeStore,
+    _molecule_record_from_dict,
+)
+
+
+# ---------------------------------------------------------------------------
+# Declarative Expression & Scope descriptors (replacing SQLAlchemy clauses)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class StrataScope:
+    """A clause passed to ``SmartTableView.set_external_clause``: a table expression
+    (``ms_flow.table.Expr``) over the main table."""
+
+    expr: Any
+    # The same predicate as bitsets, for readers that skip the expression: the ids every one of
+    # these relation specs selects are out. Empty: the expression is the only form.
+    not_in_all: tuple[Any, ...] = field(default=(), compare=False)
+
+    def __and__(self, other: "StrataScope") -> "StrataScope":
+        return StrataScope(self.expr & other.expr)
+
+    def __or__(self, other: "StrataScope") -> "StrataScope":
+        return StrataScope(self.expr | other.expr)
+
+    @classmethod
+    def from_ids(cls, ids: Iterable[int], *, column: str = "id") -> "StrataScope":
+        idset = ids if isinstance(ids, IdSet) else IdSet.from_ids([x for x in ids if x is not None])
+        if not len(idset):
+            return cls(table_protocol.lit(False))
+        return cls(table_protocol.col(column.split(".")[-1]).in_ids(idset))
+
+
+# ---------------------------------------------------------------------------
+# Strata table registry & DTO hydration
+# ---------------------------------------------------------------------------
+
+STRATA_TABLES: frozenset[str] = frozenset({
+    "amd_molecules",
+    "amd_molecule_models",
+    "amd_molecule_representations",
+    "amd_binding_sites",
+    "amd_complexes",
+    "amd_ligand_activities",
+    "amd_fingerprint_records",
+    "amd_descriptor_blocks",
+    "amd_ligand_preps",
+    "amd_receptor_preps",
+    "amd_screening_targets",
+    "amd_docking_results",
+    "amd_interaction_results",
+    "amd_qsar_model_members",
+    "amd_qsar_predictions",
+    "amd_molecule_set_members",
+})
+
+SQLITE_CONTROL_TABLES: frozenset[str] = frozenset({
+    "amd_codes",
+    "amd_import_batches",
+    "amd_docking_runs",
+    "amd_qsar_models",
+    "amd_clustering_runs",
+    "amd_molecule_sets",
+    "ms_containers",
+    "ms_collections",
+    "ms_collection_versions",
+    "ms_payloads",
+    "ms_artifacts",
+    "ms_project_meta",
+})
+
+ALL_KNOWN_TABLES: frozenset[str] = STRATA_TABLES | SQLITE_CONTROL_TABLES
+
+
+def is_strata_model(model_class: type | None) -> bool:
+    if model_class is None:
+        return False
+    tname = str(getattr(model_class, "__tablename__", "") or "")
+    return tname in STRATA_TABLES
+
+
+_MOLECULE_ALIASES = {"pains_matches": ("pains_matches_json", "COALESCE(pains_matches_json, 'null')"),
+                     "extra_data": ("extra_data_json", "extra_data_json")}
+
+
+# The tables of plain rows (`RowStore`): the columns asked for are the ones read.
+_ROW_STORES = {
+    "amd_molecule_models": MoleculeModelStore, "amd_binding_sites": BindingSiteStore, "amd_complexes": ComplexStore,
+    "amd_ligand_activities": ActivityStore, "amd_receptor_preps": ReceptorPrepStore,
+    "amd_screening_targets": ScreeningTargetStore, "amd_docking_results": DockingResultStore,
+    "amd_interaction_results": InteractionStore, "amd_qsar_model_members": QSARModelMemberStore,
+    "amd_qsar_predictions": QSARPredictionStore,
+}
+
+
+def _load_strata_arrow_table(project_db, table_name: str, columns: Iterable[str] | None = None,
+                             ids: Iterable[int] | None = None) -> pa.Table:
+    """A Strata dataset as one Arrow table, as stored (see ``_with_aliases`` for the view columns).
+    ``columns`` (at least those) and ``ids`` narrow the tables of plain rows only."""
+    if (store := _ROW_STORES.get(table_name)) is not None:
+        names = store.SCHEMA.names
+        if columns is not None:
+            names = [n for n in names if n in set(columns)] or names[:1]
+        return store(project_db).table(names, ids=None if ids is None else IdSet.from_ids(ids))
+    stores = {
+        "amd_molecule_representations": MoleculeRepresentationStore, "amd_fingerprint_records": FingerprintStore,
+        "amd_descriptor_blocks": DescriptorBlockStore, "amd_ligand_preps": LigandPrepStore,
+    }
+    if table_name == "amd_molecules":
+        return StrataMoleculeStore(project_db).table(include_excluded=True)
+    if table_name in stores:
+        return stores[table_name](project_db).table()
+    if table_name == "amd_molecule_set_members":
+        schema = pa.schema([("set_id", pa.int64()), ("molecule_id", pa.int64())])
+        batches = []
+        ms = MoleculeSetStore(project_db)
+        for srow in ms.list_sets():
+            sid = srow["id"]
+            members = pa.array(ms.member_ids(sid), pa.int64())
+            if len(members):
+                batches.append(pa.record_batch([pa.repeat(pa.scalar(sid, pa.int64()), len(members)), members],
+                                               schema=schema))
+        return pa.Table.from_batches(batches, schema=schema)
+    raise KeyError(f"Unknown Strata table '{table_name}'.")
+
+
+def _load_sqlite_control_table(project_db, table_name: str, columns=None) -> pa.Table:
+    return db_arrow(project_db, QuerySpec(table=table_name, fields=tuple(sorted(columns or ()))))
+
+
+# ---------------------------------------------------------------------------
+# Drop-in Strata executors for ms_flow.query.QuerySpec
+# ---------------------------------------------------------------------------
+
+def _as_spec(
+    table: str | QuerySpec = "",
+    *,
+    fields: Sequence[str] | None = None,
+    filters: Mapping[str, Any] | None = None,
+    order: Sequence[str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> QuerySpec:
+    if isinstance(table, QuerySpec):
+        return table
+    return QuerySpec(table=str(table or ""), fields=tuple(fields or ()), filters=dict(filters or {}),
+                     order=tuple(order or ()), limit=limit, offset=offset)
+
+
+def strata_rows(
+    project_db,
+    table: str | QuerySpec = "",
+    *,
+    fields: Sequence[str] | None = None,
+    filters: Mapping[str, Any] | None = None,
+    order: Sequence[str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Execute a ``QuerySpec`` against Strata + SQLite control tables."""
+    spec = _table_spec(_as_spec(table, fields=fields, filters=filters, order=order, limit=limit, offset=offset))
+    if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
+        return list(rows)
+    return _spec_table(project_db, spec).to_pylist()
+
+
+def strata_count(
+    project_db,
+    table: str | QuerySpec = "",
+    *,
+    filters: Mapping[str, Any] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> int:
+    """Count rows matching a ``QuerySpec`` against Strata + SQLite control tables."""
+    spec = _table_spec(_as_spec(table, filters=filters, limit=limit, offset=offset))
+    if spec.limit is None and not spec.offset:
+        return sum(t.num_rows for t in _filtered(project_db, spec, ("id",)))  # reads only what it filters
+    return _spec_table(project_db, spec).num_rows
+
+
+def strata_pages(
+    project_db,
+    spec: QuerySpec,
+    *,
+    key: str = "id",
+    page_size: int = 500,
+) -> Iterator[dict[str, Any]]:
+    """Yield rows matching ``spec`` (drop-in replacement for ``ms_flow.query.db_pages``)."""
+    if spec.table == "amd_molecules" and (rows := _molecule_rows_by_id(project_db, spec)) is not None:
+        yield from rows
+        return
+    spec = _table_spec(spec)
+    stream = ((_spec_table(project_db, spec),) if spec.order or spec.limit is not None or spec.offset
+              else _filtered(project_db, spec, spec.fields))
+    for table in stream:
+        for batch in table.to_batches(max_chunksize=max(1, int(page_size))):
+            yield from batch.to_pylist()
+
+
+def _table_spec(spec: QuerySpec) -> QuerySpec:
+    if not spec.table:
+        raise ValueError("Raw SQL QuerySpecs are not supported: name a table (or a derived_spec).")
+    return spec
+
+
+# -- QuerySpec over Arrow: filters as table expressions, subqueries as bitsets ------------------
+
+# The view columns a table adds to what it stores: alias -> (stored column, fill for a null).
+_VIEW_ALIASES: dict[str, dict[str, tuple[str, Any]]] = {
+    "amd_molecules": {"pains_matches": ("pains_matches_json", "null"), "extra_data": ("extra_data_json", None)},
+    "amd_binding_sites": {"flex_residues": ("flex_residues_json", None), "extra_data": ("extra_data_json", None)},
+    "amd_complexes": {"metadata": ("metadata_json", None)},
+    "amd_screening_targets": {"receptor_molecule_id": ("receptor_entity_id", None)},
+    "amd_docking_results": {"extra": ("extra_json", None)},
+    "amd_interaction_results": {"geometry": ("geometry_json", None)},
+}
+
+
+def _with_aliases(table_name: str, table: pa.Table) -> pa.Table:
+    for alias, (src, fill) in _VIEW_ALIASES.get(table_name, {}).items():
+        if src in table.schema.names and alias not in table.schema.names:
+            table = table.append_column(alias, table[src] if fill is None else pc.fill_null(table[src], fill))
+    return table
+
+
+def _arrow_tables(project_db, table_name: str, columns: set[str] | None) -> Iterator[pa.Table]:
+    """``table_name`` as a stream of Arrow tables with its view aliases. ``columns``: at least
+    these (None: all); ``amd_molecules`` comes one shard batch at a time."""
+    if columns is not None:  # what an alias shows is the column it names
+        columns = {*columns, *(src for alias, (src, _fill) in _VIEW_ALIASES.get(table_name, {}).items() if alias in columns)}
+    if table_name.startswith("amdockvs."):  # a derived table: a QuerySpec may read one too
+        yield arrow_table(project_db, table_name)
+    elif table_name == "amd_molecules":
+        wanted = None if columns is None else [n for n in MOLECULE_TABLE_SCHEMA.names if n in columns] or ["id"]
+        for batch in StrataMoleculeStore(project_db).reader(columns=wanted):
+            yield _with_aliases(table_name, pa.Table.from_batches([batch]))
+    elif table_name in STRATA_TABLES:
+        yield _with_aliases(table_name, _load_strata_arrow_table(project_db, table_name, columns))
+    elif table_name in SQLITE_CONTROL_TABLES:
+        yield _load_sqlite_control_table(project_db, table_name, columns)
+    else:
+        raise KeyError(f"Unknown table '{table_name}'.")
+
+
+def _order(spec: QuerySpec) -> list[tuple[str, str]]:
+    return [(o[1:], "descending") if o.startswith("-") else (o, "ascending") for o in spec.order]
+
+
+def _filtered(project_db, spec: QuerySpec, fields: Sequence[str]) -> Iterator[pa.Table]:
+    """The tables of ``spec.table`` whose rows match ``spec.filters``, holding at least ``fields``,
+    the filtered and the ordered columns (all of them when ``fields`` is empty)."""
+    from ms_flow.query import filters_expr
+
+    where = filters_expr(spec.filters, table=spec.table,
+                         subquery=lambda sub: _subquery_values(project_db, sub))
+    columns = None if not fields else {*fields, *(where.columns if where is not None else ()),
+                                       *(name for name, _ in _order(spec))}
+    name = ":".join((spec.table, *map(str, spec.meta.get("derived_args", ()))))  # see derived_spec
+    for table in _arrow_tables(project_db, name, columns):
+        if where is not None and table.num_rows:
+            table = table.filter(where.mask(table))
+        if table.num_rows:
+            yield table
+
+
+def _spec_table(project_db, spec: QuerySpec) -> pa.Table:
+    """The rows ``spec`` selects (its fields, all columns when none), ordered and paged as SQLite
+    would (nulls first ascending, last descending; ties in stored order)."""
+    fields = list(dict.fromkeys(spec.fields))
+    stream, order = _filtered(project_db, spec, fields), _order(spec)
+    stop = None if spec.limit is None else spec.offset + spec.limit
+    if order and stop is not None:
+        out = table_protocol.top(stream, order, stop)
+    else:
+        tables = []
+        for table in stream:
+            tables.append(table)
+            if not order and stop is not None and sum(t.num_rows for t in tables) >= stop:
+                break
+        out = pa.concat_tables(tables, promote_options="default") if tables else None
+        if out is not None and order:
+            out = out.take(table_protocol.sort_indices(out, order))
+    if out is None:
+        return pa.table({name: pa.array([], pa.null()) for name in fields})
+    out = out.slice(spec.offset, spec.limit)
+    return out.select(fields) if fields else out
+
+
+def _subquery_values(project_db, spec: QuerySpec):
+    """The non-null values of a one-field subquery: a bitset when they are ids that fit one."""
+    if len(spec.fields) != 1:
+        raise ValueError("Subquery filters require a spec projecting exactly one field.")
+    values = _spec_table(project_db, spec).column(0).drop_null()
+    if pa.types.is_integer(values.type) and len(values):
+        ids = values.to_numpy()
+        if int(ids.min()) >= 0 and is_dense(ids):
+            return IdSet.from_ids(ids)
+    return values.to_pylist()
+
+
+# -- Table plans: what a UI table shows, read over Arrow ------------------------------------------
+
+def derived(build, *args) -> str:
+    """The name expressions :func:`ms_flow.table.lookup` a table by that ``build(project_db,
+    *args)`` makes per read (an aggregate the main rows look up). The name carries the function's
+    import path, so the engine's process resolves it without the view's module imported; ``args``
+    are text, ``:`` not allowed."""
+    return ":".join((f"{build.__module__}.{build.__qualname__}", *map(str, args)))
+
+
+def derived_spec(build, *args, **spec) -> QuerySpec:
+    """A :class:`QuerySpec` over a :func:`derived` table: the args travel in ``meta`` (a QuerySpec
+    table is an identifier, ``:`` not allowed)."""
+    return QuerySpec(table=f"{build.__module__}.{build.__qualname__}",
+                     meta={"derived_args": [str(a) for a in args]}, **spec)
+
+
+def arrow_table(project_db, name: str, columns: Iterable[str] | None = None,
+                ids: Iterable[int] | None = None) -> pa.Table:
+    """A table by name (Strata, control or :func:`derived`) with its view aliases. ``columns``
+    (at least these) and ``ids`` (None: all) narrow the molecules and the tables of plain rows."""
+    path, *args = name.split(":")
+    if path.startswith("amdockvs."):  # derived: only this package's functions are ever imported
+        module, _, function = path.rpartition(".")
+        return Table.cached_read(project_db, (name,),
+                     lambda: getattr(importlib.import_module(module), function)(project_db, *args))
+    if name == "amd_molecules" and ids is not None:
+        aliases = _VIEW_ALIASES[name]
+        wanted = None if columns is None else [
+            *(n for n in MOLECULE_TABLE_SCHEMA.names if n in set(columns)),
+            *(src for alias, (src, _fill) in aliases.items() if alias in set(columns))]
+        return _with_aliases(name, StrataMoleculeStore(project_db).table(
+            include_excluded=True, columns=wanted, ids=ids if isinstance(ids, IdSet) else IdSet.from_ids(ids)))
+    if name in _ROW_STORES and ids is not None:
+        return _with_aliases(name, _load_strata_arrow_table(project_db, name, None, ids))
+    if name == "amd_qsar_models":
+        return db_arrow(project_db, QuerySpec(table=name, fields=tuple(sorted(columns or ()))), decode=True)
+    tables = list(_arrow_tables(project_db, name, None if columns is None else set(columns)))
+    if not tables:
+        return MOLECULE_TABLE_SCHEMA.empty_table() if name == "amd_molecules" else pa.table({})
+    return pa.concat_tables(tables, promote_options="default")
+
+
+_FEW_MOLECULES = 10_000  # more of them than this are read as a filtered scan
+
+
+def _lookup(project_db, name, columns, keys, base):
+    if name != "amd_molecules":
+        return arrow_table(project_db, name, columns)
+    # A key that is itself a lookup is not narrowed by.
+    ids = [pc.unique(_array(key.evaluate(base))) for key in keys if not key.tables]
+    ids = pa.concat_arrays([a.cast(pa.int64()) for a in ids]).drop_null() if ids else pa.array([], pa.int64())
+    if len(ids) <= _FEW_MOLECULES or not is_dense(ids):
+        return arrow_table(project_db, name, columns, ids=ids.to_pylist())
+    keep = table_protocol.col("id").in_ids(IdSet.from_ids(ids.to_numpy()))
+    return pa.concat_tables([t.filter(keep.mask(t)) for t in _arrow_tables(project_db, name, columns)])
+
+
+def _array(value):
+    return value if not isinstance(value, pa.Scalar) else pa.array([value.as_py()])
+
+
+def _by_id(table: str) -> bool:
+    """Whether the rows of ``table`` can be read by id."""
+    return table == "amd_molecules" or (table in _ROW_STORES and "id" in _ROW_STORES[table].SCHEMA.names)
+
+
+def _keyed(project_db, table: str):
+    """The keyed table behind ``table``, whose order indexes answer its sorted pages."""
+    store = _ROW_STORES.get(table)
+    return None if store is None or "id" not in store.SCHEMA.names else store(project_db).rows
+
+
+_planner = Table.query_plan(arrow_table, by_id=_by_id, lookup=_lookup, narrow=("amd_molecules",), table=_keyed)
+plan_frame = _planner.frame
+plan_rows = _planner.rows
+
+
+def scan_molecule_ids(project_db, where):
+    columns = {"id", *(where.columns if where is not None else ())}
+    for table in _planner.scan(project_db, _arrow_tables(project_db, "amd_molecules", columns), ["id"], where=where):
+        yield from table["id"].to_pylist()
+
+
+plan_count = _planner.count
+plan_columns = _planner.columns
+
+
+def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]] | None:
+    """`molecule_tables` as dicts."""
+    tables = molecule_tables(project_db, spec)
+    return None if tables is None else (row for table in tables for row in table.to_pylist())
+
+
+def molecule_tables(project_db, spec: QuerySpec) -> Iterable[pa.Table] | None:
+    """Read a molecule scope answered by bitsets in bounded ID windows.
+
+    Each window loads only its shards and looks up state for its matching IDs.
+    """
+    from amdockvs.molecules import scope_ids
+
+    fields = tuple(spec.fields or ())
+    if (spec.query or spec.offset or tuple(spec.order) not in ((), ("id",))
+            or not set(fields) <= {*MOLECULE_TABLE_SCHEMA.names, *_MOLECULE_ALIASES, "record"}):
+        return None
+    try:
+        ids = scope_ids.spec_ids(project_db, spec)
+    except (scope_ids.Unsupported, ValueError):
+        return None
+    columns = [_MOLECULE_ALIASES[n][0] if n in _MOLECULE_ALIASES else n for n in fields] or None
+
+    def stream():
+        store = StrataMoleculeStore(project_db)
+        remaining = spec.limit
+        for ids_batch in ids.batches():
+            if remaining is not None and remaining <= 0:
+                break
+            wanted = ids_batch[:remaining]
+            if fields == ("id",):
+                yield pa.table({"id": pa.array(wanted, pa.int64())})
+            else:
+                table = store.table(include_excluded=True, columns=columns, ids=IdSet.from_ids(wanted))
+                for alias, (src, _expr) in _MOLECULE_ALIASES.items():
+                    if src in table.schema.names and alias not in table.schema.names:
+                        values = table[src] if alias == "extra_data" else pc.fill_null(table[src], "null")
+                        table = table.append_column(alias, values)
+                table = table.sort_by("id")
+                if fields:
+                    table = table.select(list(dict.fromkeys(fields)))
+                yield table
+            if remaining is not None:
+                remaining -= len(wanted)
+
+    return stream()
+
+
+def strata_ids(project_db, spec: QuerySpec, *, key: str = "id") -> list[int]:
+    """Return integer IDs matching ``spec``."""
+    id_spec = replace(spec, fields=(key,)) if spec.table else spec
+    return [int(r[key]) for r in strata_rows(project_db, id_spec) if r.get(key) is not None]
+
+
+# ---------------------------------------------------------------------------
+# DTO hydration from flat row dicts
+# ---------------------------------------------------------------------------
+
+def _hydrate_dto(model_class: type, row: Mapping[str, Any]) -> Any:
+    tname = str(getattr(model_class, "__tablename__", "") or "")
+    if tname == "amd_molecules":
+        return _molecule_record_from_dict(row)
+    if tname == "amd_molecule_models":
+        return MoleculeModelStore.to_record(row)
+    if tname == "amd_molecule_representations":
+        return MoleculeRepresentationStore.to_record(row)
+    if tname == "amd_binding_sites":
+        return BindingSiteStore.to_record(row)
+    if tname == "amd_complexes":
+        return ComplexStore.to_record(row)
+    if tname == "amd_ligand_activities":
+        return ActivityStore.to_record(row)
+    if tname == "amd_fingerprint_records":
+        return FingerprintStore.to_record(row)
+    if tname == "amd_descriptor_blocks":
+        return DescriptorBlockStore.to_record(row)
+    if tname == "amd_ligand_preps":
+        return LigandPrepStore.to_record(row)
+    if tname == "amd_receptor_preps":
+        return ReceptorPrepStore.to_record(row)
+    if tname == "amd_screening_targets":
+        return ScreeningTargetStore.to_record(row)
+    if tname == "amd_docking_results":
+        return DockingResultStore.to_record(row)
+    if tname == "amd_interaction_results":
+        return InteractionStore.to_record(row)
+    if tname == "amd_qsar_model_members":
+        return QSARModelMemberStore.to_record(row)
+    if tname == "amd_qsar_predictions":
+        return QSARPredictionStore.to_record(row)
+    fields = getattr(model_class, "model_fields", {})
+    clean = {k: v for k, v in row.items() if k in fields}
+    if tname == "amd_qsar_models":
+        import json
+
+        if isinstance(clean.get("metrics"), str):
+            clean["metrics"] = json.loads(clean["metrics"])
+        return model_class.model_validate(clean)
+    return model_class(**clean)
+
+
+def _pk_name_for(model_class: type | None) -> str | None:
+    if model_class is None:
+        return None
+    tname = str(getattr(model_class, "__tablename__", "") or "")
+    if tname in (
+        "amd_molecules", "amd_molecule_models", "amd_binding_sites", "amd_complexes",
+        "amd_ligand_activities", "amd_receptor_preps", "amd_docking_results",
+        "amd_interaction_results", "amd_qsar_predictions",
+    ):
+        return "id"
+    if tname in ("amd_ligand_preps", "amd_molecule_representations", "amd_fingerprint_records", "amd_descriptor_blocks"):
+        return "molecule_id"
+    if tname == "amd_screening_targets":
+        return "receptor_entity_id"
+    if tname == "amd_qsar_model_members":
+        return "molecule_id"
+    try:
+        pks = list(model_class.__table__.primary_key.columns)
+        if pks:
+            return str(pks[0].name)
+    except Exception:
+        pass
+    return "id" if "id" in getattr(model_class, "model_fields", {}) else None
+
+
+__all__ = [
+    "ALL_KNOWN_TABLES",
+    "SQLITE_CONTROL_TABLES",
+    "STRATA_TABLES",
+    "StrataScope",
+    "is_strata_model",
+    "strata_count",
+    "strata_ids",
+    "strata_pages",
+    "strata_rows",
+]

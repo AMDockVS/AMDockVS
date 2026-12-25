@@ -21,7 +21,7 @@ from amdockvs.ui.registry import (
 )
 from amdockvs.ui.resources.icons import icon as load_icon
 from ms_components.ms_dockwidget.widget import Region
-from amdockvs.ui.view_ids import LIGANDS_VIEW_ID, SHARDS_VIEW_ID, WORKFLOW_VIEW_ID
+from amdockvs.ui.view_ids import WORKFLOW_VIEW_ID
 
 
 class ViewCoordinator:
@@ -182,26 +182,6 @@ class ViewCoordinator:
         self.w.dock_manager.left_toolbar.layout().insertWidget(0, ToolbarSeparator())
 
     def sync_catalog_availability(self) -> None:
-        """Which catalog tables this project has anything to say with.
-
-        Refreshed on project open and after every finished job: a shard import is what
-        brings the Shards button.
-
-        Never a rename: a table always means the same thing. Shards only exist in a project
-        whose library was imported sharded, so its button is absent everywhere else. Ligands
-        stays — it is the reference cocrystals (redocking, QSAR) and the hits promoted out of
-        a campaign — but in a sharded project it is greyed until one of those exists, because
-        the screening library is *not* in it and its empty state would offer the wrong import.
-        """
-        shards_action = self.catalog_actions.get(SHARDS_VIEW_ID)
-        ligands_action = self.catalog_actions.get(LIGANDS_VIEW_ID)
-        sharded, ligand_rows = self._library_shape()
-        if shards_action is not None:
-            shards_action.setVisible(sharded)
-            if not sharded:
-                self.w.central_widget.close_view(SHARDS_VIEW_ID)
-        if ligands_action is not None:
-            ligands_action.setEnabled(bool(ligand_rows) or not sharded)
         self._sync_contextual_chrome()
 
     def _sync_contextual_chrome(self) -> None:
@@ -222,19 +202,6 @@ class ViewCoordinator:
             return bar.addWidget(widget)
 
         return pad(), bar.addSeparator(), pad()
-
-    def _library_shape(self) -> tuple[bool, int]:
-        """`(library is sharded, any ligand row exists)` — two one-row lookups.
-
-        ponytail: read on every badge sync (project open + end of each job) rather than cached;
-        both flip exactly when a job finishes, which is when this runs.
-        """
-        if not self.w._has_active_project():
-            return False, 0
-        try:
-            return self.w.runtime.molecules.library_shape()
-        except Exception:  # noqa: BLE001 - a project that cannot be read shows the plain bar
-            return False, 0
 
     def _add_data_action(self, bar, label: str, view_id: str, icon_name: str, before=None):
         action = QAction(load_icon(icon_name), label, bar)

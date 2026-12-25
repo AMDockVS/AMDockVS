@@ -14,6 +14,7 @@ from amdockvs.chemistry.state import molecule_state_metadata
 from amdockvs.io._common import normalize_kind
 from amdockvs.io.parsers import count_import_records, read_record_span
 from amdockvs.io.payloads import ImportBatchPayload, MultithreadedSDFImportPayload
+from amdockvs.core import rdkit_log
 from amdockvs.core.vocab import (
     BindingSiteSource,
     FileFormat,
@@ -27,6 +28,7 @@ from amdockvs.io.rows import (
 )
 from amdockvs.core.constants import SERIES_PROPERTIES
 from amdockvs.core.payloads import series_for, structure_payload
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
 from amdockvs.core.paths import molecule_storage_key
 from amdockvs.io.transformers.rows import (
     is_small_molecule_ligand,
@@ -118,6 +120,7 @@ def materialize_multithreaded_sdf_file(
         processed += 1
         record_id = int(getattr(supplier, "GetLastRecordId")() or 0)
         source_index = max(0, (record_id - 1) if record_id > 0 else fallback_index)
+        rdkit_log.about(f"{batch.file_path.name}#{source_index}")
         if mol is None:
             bump(tally, UNREADABLE)
             captured = min(expected_records, max(captured, processed))
@@ -162,11 +165,12 @@ def materialize_multithreaded_sdf_file(
         if captured >= expected_records:
             break
 
+    rdkit_log.about(None)
     write_import_stats(batch.storage_dir, tally)
     return [row for _, rows in sorted(rows_by_index.items(), key=lambda item: item[0]) for row in rows]
 
 def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
-    """Move the heavy per-molecule SDF tags out of the graph payload into one parquet payload
+    """Move the heavy per-molecule SDF tags out of the graph payload into one Arrow payload
     for the batch, load-on-demand. source_properties are ~34 rows/mol (~97% of all import
     rows) and are almost never viewed and never used hot — persisting them into the
     project DB is what makes the single sqlite writer the import bottleneck.
@@ -178,7 +182,7 @@ def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
     src_idx: list[int] = []
     keys: list[str] = []
     vals: list[str] = []
-    # Split fragments repeat their parent's tags under the same source_index; the parquet holds
+    # Split fragments repeat their parent's tags under the same source_index; the stream holds
     # the record's tags once, and both rows read them back through it.
     seen: set[tuple[int, str]] = set()
     for row in rows:
@@ -195,14 +199,11 @@ def offload_source_properties(rows: list[dict[str, Any]]) -> Any:
     if not src_idx:
         return None
 
-    import io
-
     import pyarrow as pa
-    import pyarrow.parquet as pq
+    from ms_flow.strata import pack_table
 
-    buffer = io.BytesIO()
-    pq.write_table(pa.table({"source_index": src_idx, "key": keys, "value": vals}), buffer, compression="zstd")
-    payload = structure_payload(buffer.getvalue(), "parquet", SERIES_PROPERTIES)
+    table = pa.table({"source_index": src_idx, "key": keys, "value": vals})
+    payload = structure_payload(pack_table(table), "arrow", SERIES_PROPERTIES)
     for row in rows:
         row["source_properties"] = []
         row["properties_payload_id"] = payload
@@ -229,12 +230,14 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
         molecule_ref = f"molecule::{source_file}::{source_index}" + (f"::{variant}" if variant else "")
         role = str(row.get("primary_role") or "").strip().lower()
         metadata_map = metadata_map_from_row(row)
-        structure = row.get("current_payload_id") or row.get("stored_payload_id")
-        if bool(row.get("has_3d")) and structure is not None:
+        if bool(row.get("has_3d")) and (row.get("current_structure") or row.get("stored_structure")) is not None:
+            # The imported model is the stored structure, unless the import changed it (a kept
+            # fragment): then its own bytes, as the next Build replaces the current one.
+            current = row.get("current_structure")
             molecule_models.append(
                 {
                     "molecule_ref": molecule_ref,
-                    "payload_id": structure,
+                    **({"slot": "stored"} if current is None else {"structure": current}),
                     "source": row.get("model_source") or ModelSource.IMPORTED,
                 }
             )
@@ -245,23 +248,11 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
             "source_index": source_index,
             "is_receptor": role == "receptor",
             "is_ligand": role == "ligand",
-            "stored_payload_id": row.get("stored_payload_id"),
-            "current_payload_id": row.get("current_payload_id"),
+            "stored_structure": row.get("stored_structure"),
+            "current_structure": row.get("current_structure"),
             "properties_payload_id": row.get("properties_payload_id"),
             "n_atoms": int(row.get("n_atoms") or 0),
-            "mw": row.get("mw"),
-            "logp": row.get("logp"),
-            "hbd": row.get("hbd"),
-            "hba": row.get("hba"),
-            "tpsa": row.get("tpsa"),
-            "rotatable_bonds": row.get("rotatable_bonds"),
-            "fragment_count": row.get("fragment_count"),
-            "ring_count": row.get("ring_count"),
-            "aromatic_ring_count": row.get("aromatic_ring_count"),
-            "hetero_atom_count": row.get("hetero_atom_count"),
-            "heavy_atom_count": row.get("heavy_atom_count"),
-            "formal_charge": row.get("formal_charge"),
-            "fraction_csp3": row.get("fraction_csp3"),
+            **{field: row.get(field) for field in BASIC_DESCRIPTOR_FIELDS},
             "pains_matches": None if row.get("pains_matches") is None else list(row["pains_matches"]),
             "conformer_count": int(row.get("conformer_count") or 0),
             "has_3d": bool(row.get("has_3d")),
@@ -327,9 +318,10 @@ def build_import_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dic
             )
         for prep_spec in list(row.get("prep_specs") or []):
             prep_role = "receptor" if str(prep_spec.get("role_type") or role) == "receptor" else "ligand"
-            payload_key = "rigid_payload_id" if prep_role == "receptor" else "payload_id"
+            prepared = ({"rigid_payload_id": prep_spec.get("payload_id")} if prep_role == "receptor"
+                        else {"pdbqt": prep_spec.get("pdbqt")})
             preps[prep_role].append({"molecule_ref": molecule_ref, "family": str(prep_spec.get("family") or "ad4"),
-                                     payload_key: prep_spec.get("payload_id")})
+                                     **prepared})
         active_position = row.get("active_binding_site_position")
         for position, site_spec in enumerate(list(row.get("binding_site_specs") or [])):
             center = tuple(site_spec.get("center") or (None, None, None))

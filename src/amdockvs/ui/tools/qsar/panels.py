@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -519,6 +518,11 @@ class QSARModelsWidget(QWidget):
                           tooltip="Add a model exported from AMDockVS (a .zip bundle)."),
             ToolbarAction(label="Export model…", on_click=lambda _objs: self._export_model(),
                           tooltip="Save the selected model as a .zip bundle another project can import."),
+            ToolbarAction(label="Import from library…", on_click=lambda _objs: self._import_from_library(),
+                          tooltip="Add the models of a QSAR model library (the ones this project lacks)."),
+            ToolbarAction(label="Export to library…", on_click=lambda _objs: self._export_to_library(),
+                          tooltip="Copy the selected models, with the ligands they were trained on, "
+                                  "into a QSAR model library."),
         ])
         self.models_table.setMaximumHeight(240)
         self.models_table.selection_changed.connect(self._on_selection)
@@ -612,6 +616,55 @@ class QSARModelsWidget(QWidget):
 
         run_async(lambda: self.runtime.qsar.import_model(path=path), _done,
                   on_error=lambda exc: QMessageBox.warning(self, "Import QSAR model", str(exc)))
+
+    def _export_to_library(self) -> None:
+        from amdockvs.ui.catalog.libraries import pick_model_library
+
+        models = self._selected_models()
+        if not models:
+            QMessageBox.information(self, "QSAR", "Select the models to export.")
+            return
+        if not (library := pick_model_library(self, title="Export QSAR models to a library", create=True)):
+            return
+        ids = [int(m.id) for m in models]
+        run_async(lambda: self.runtime.qsar.export_models_to_library(models=ids, library=library),
+                  lambda n: self.status.setText(f"{n} model(s) added to the library"
+                                                + (f", {len(ids) - n} it had already." if n < len(ids) else ".")),
+                  on_error=lambda exc: QMessageBox.warning(self, "Export QSAR models", str(exc)))
+
+    def _import_from_library(self) -> None:
+        from amdockvs.project.libraries import library_entries
+        from amdockvs.ui.catalog.libraries import pick_entries, pick_model_library
+
+        if not (library := pick_model_library(self, title="Import QSAR models from a library", create=False)):
+            return
+        # warn, do not block: joblib runs code while loading
+        ask = QMessageBox(QMessageBox.Question, "Import QSAR models",
+                          "A library model is a pickled model: loading it can run code. Import only from "
+                          "libraries you trust.\n\nImport its models?", QMessageBox.Yes | QMessageBox.No, self)
+        ligands = QCheckBox("Add the ligands they were trained on (merged by InChIKey onto the ones here)", ask)
+        ligands.setChecked(True)
+        ask.setCheckBox(ligands)
+        if ask.exec() != QMessageBox.Yes:
+            return
+        with_ligands = ligands.isChecked()
+
+        def _done(n):
+            self.status.setText(f"{n} model(s) imported." if n else "This project has every model of that library.")
+            self.refresh()
+
+        def _picked(entries):
+            if not entries:
+                self.status.setText("That library holds no models.")
+                return
+            if (ids := pick_entries(self, title="QSAR models to import", entries=entries)) is None:
+                return
+            run_async(lambda: self.runtime.qsar.import_models_from_library(library=library, with_ligands=with_ligands,
+                                                                           model_ids=ids),
+                      _done, on_error=lambda exc: QMessageBox.warning(self, "Import QSAR models", str(exc)))
+
+        run_async(lambda: library_entries(library), _picked,
+                  on_error=lambda exc: QMessageBox.warning(self, "Import QSAR models", str(exc)))
 
     # --- the table ------------------------------------------------------------
     def refresh(self) -> None:
@@ -1205,7 +1258,7 @@ class PredictionsWidget(QWidget):
 
 
 class QSARPredictWidget(QWidget):
-    """The tool's Predict tab: score ligands or shards with the ticked models. Reading the
+    """The tool's Predict tab: score ligands with the ticked models. Reading the
     predictions is the QSAR Analysis view's Result analysis tab."""
 
     def __init__(self, *, runtime, parent=None):
@@ -1219,11 +1272,6 @@ class QSARPredictWidget(QWidget):
         row = QHBoxLayout()
         for text, tip, slot in (
             ("Predict all ligands", "Score every ligand with each ticked model.", self._predict),
-            ("Predict shards", "Score the screening library in its shards with each ticked model, as a "
-             "job. The scores stay by reference until 'Promote top…' turns the best into ligand rows.",
-             self._predict_shards),
-            ("Promote top…", "The ticked model's best shard scores become ligand rows, with their "
-             "predictions (tick one; run 'Predict shards' first).", self._promote_shards),
         ):
             button = QPushButton(text, self)
             button.setToolTip(tip)
@@ -1288,38 +1336,6 @@ class QSARPredictWidget(QWidget):
             return [(mid, name, statuses[job].status) for mid, name, job in jobs]
 
         run_async(_work, self._on_predicted, on_error=lambda exc: QMessageBox.warning(self, "QSAR predict", str(exc)))
-
-    def _predict_shards(self) -> None:
-        checked = self._require_checked()
-        if not checked:
-            return
-        try:
-            jobs = [self.runtime.qsar.predict_shards(model=int(m.id)) for m in checked]
-        except Exception as exc:  # noqa: BLE001 — a project without shards, a missing model file
-            QMessageBox.warning(self, "QSAR predict shards", str(exc))
-            return
-        self.status.setText(f"Scoring the shards: {len(jobs)} job(s) - see Jobs. Then 'Promote top…'.")
-
-    def _promote_shards(self) -> None:
-        checked = self._require_checked(exactly_one=True)
-        if not checked:
-            return
-        model_id = int(checked[0].id)
-        top_n, ok = QInputDialog.getInt(self, "Promote top", "Best-scored shard molecules to make ligand rows:",
-                                        100, 1, 1_000_000, 10)
-        if not ok:
-            return
-        higher = checked[0].task != "regression" or QMessageBox.question(
-            self, "Promote top", "Is a higher predicted value better?") == QMessageBox.Yes
-        run_async(
-            lambda: self.runtime.qsar.promote_shard_predictions(model=model_id, top_n=int(top_n),
-                                                                higher_is_better=higher),
-            lambda res: self.status.setText(f"#{model_id}: {res['kept']} of {res['scored']} shard "
-                                            f"molecules promoted to ligand rows, with their predictions."),
-            on_error=lambda exc: QMessageBox.warning(self, "QSAR promote", str(exc)),
-            busy=self,
-        )
-
 
 def _breathe(tabs: QTabWidget) -> None:
     """Room around a tab bar nested in a view, so it doesn't sit flush on the view's own tabs."""

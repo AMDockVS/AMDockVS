@@ -94,6 +94,7 @@ class MainContentWidget(QStackedWidget):
         self.main_content_tabs = _CurrentPageTabs(self)
         self.main_content_tabs.setTabsClosable(True)
         self.main_content_tabs.setMovable(True)
+        self._current_tab_widget = None
         self.main_content_tabs.currentChanged.connect(self._on_current_tab_changed)
         self.main_content_tabs.tabCloseRequested.connect(self.on_tab_close)
         self._preview_style.setParent(self.main_content_tabs)  # style is not owned by the widget
@@ -278,6 +279,11 @@ class MainContentWidget(QStackedWidget):
 
     def _on_current_tab_changed(self, _index: int) -> None:
         view_id = self.current_view_id()
+        # Dragging the current tab moves its index and Qt reports a change: same view, nothing
+        # to sync (the viewer would reload the table's first row over the user's selection).
+        if self.main_content_tabs.currentWidget() is self._current_tab_widget:
+            return
+        self._current_tab_widget = self.main_content_tabs.currentWidget()
         if view_id is not None and view_id in self._stale:
             self.refresh_open_view(view_id)
         self.current_view_changed.emit(view_id)

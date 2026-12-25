@@ -4,17 +4,18 @@ What is worth a test is the contract the redesign rests on: the tool's scope is 
 Ligands table, a run changes nothing by itself, and its ligands become the shared selection (or
 get excluded) only when asked.
 """
+import gc
 import sys
 import time
 from pathlib import Path
 from unittest import mock
+from weakref import ref
 
-import pandas as pd
 import pytest
 
 pytest.importorskip("PySide6")
 pytest.importorskip("rdkit")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication
 from sqlmodel import select
 
@@ -66,22 +67,19 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         runtime.create_project(name="clusters", folder=tmp_path / "clusters", description="clusters view")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\nCCCC c\nc1ccccc1 d\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], batch_size=4, executor_name="thread"), timeout_s=120)
-        with runtime.workspace.project_db.get_session() as session:
-            ids = sorted(session.exec(select(MoleculeRecord.id)).all())
+        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], primary_context="reference",
+                                                   batch_size=4, executor_name="thread"), timeout_s=120)
+        from amdockvs.project.strata_store import StrataMoleculeStore
+
+        ids = sorted(int(m.id) for m in StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=True))
         assert len(ids) == 4
 
         # Two clusters: {ids[0] (rep), ids[1]} and {ids[2] (rep), ids[3]}.
         layout = [(ids[0], 0, True), (ids[1], 0, False), (ids[2], 1, True), (ids[3], 1, False)]
         run_id = runtime.diversity.save_clustering_result(
             points=[(float(i), 0.0, mid, cid, rep) for i, (mid, cid, rep) in enumerate(layout)],
-            cluster_stats=[{"cluster_id": 0, "size": 2, "tightness": 0.0}, {"cluster_id": 1, "size": 2, "tightness": 0.0}],
             evr=[0.5, 0.2], method="bitbirch", threshold=0.35, scope_label="All ligands",
         )
-        with runtime.workspace.project_db.get_session() as session:
-            session.add_all(ClusteringResult(**row) for row in ClusteringResult.build_rows(
-                run_id, [{"molecule_id": m, "cluster_id": c, "is_centroid": r} for m, c, r in layout]))
-            session.commit()
 
         runtime.qsar.set_activity(ligand_id=ids[0], endpoint="pIC50", value=6.0)
         window = AMDockVSMainWindow(runtime=runtime)
@@ -94,11 +92,12 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         app.processEvents()
         ligands = window.central_widget.open_view(LIGANDS_VIEW_ID)
         assert window.central_widget.current_view_id() == LIGANDS_VIEW_ID
+        # Index 0 is the screening library; these ligands are reference rows, so that is the scope.
+        reference = tool.set_combo.findText("Reference")
+        tool.set_combo.setCurrentIndex(reference)
         _wait(app, lambda: "the 4 ligand(s)" in tool.scope_label.text())  # the scope, in words
-        tool.set_combo.setCurrentIndex(tool.set_combo.findText("Reference"))
         assert _filters(ligands)["usage_class"] == "reference"
         assert tool._scope_params()["molecule_filters"] == {"usage_class": "reference"}
-        tool.set_combo.setCurrentIndex(0)
         # Rows picked in the tool's table are what it works on: the choice follows them...
         window.selection.set("ligand", ids[:3])
         assert tool.set_combo.currentText() == "Current selection"
@@ -111,7 +110,7 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         tool.set_combo.setCurrentIndex(tool.set_combo.findText("Current selection"))
         monkeypatch.setattr("amdockvs.ui.tools.molecules.diversity.QMessageBox.information", lambda *a, **k: None)
         assert tool._scope_params() is None and "nothing selected" in tool.scope_label.text()
-        tool.set_combo.setCurrentIndex(0)
+        tool.set_combo.setCurrentIndex(reference)
         # The scope can be narrowed to the ligands measured for an activity.
         assert tool._scope_params()["with_activity"] == ""
         preview_errors = []
@@ -217,8 +216,11 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         assert not view.amount_spin.isEnabled() and view.rank_combo.findData("pIC50") >= 0
         view.apply_button.click()  # this run was saved without member rankings: it says so
         _wait(app, lambda: bool(errors) and "cluster again" in errors[0])
-        sidecar = runtime.diversity._project_root() / "clustering_runs" / f"{run_id}.parquet"
-        pd.read_parquet(sidecar).assign(similarity=[1.0, 0.5, 1.0, 0.5], centrality=float("nan")).to_parquet(sidecar)
+        from amdockvs.diversity import snapshots
+
+        db = runtime.workspace.project_db
+        frame = snapshots.read(db, run_id).assign(similarity=[1.0, 0.5, 1.0, 0.5], centrality=float("nan"))
+        snapshots.write(db, run_id, frame)
         view.apply_button.click()  # lowest and highest of two members: both
         _wait(app, lambda: view.table.item(0, 1).text() == "4")
         # Apply replaces the data of the already-selected Representatives row.
@@ -238,9 +240,9 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         assert window.selection.get("ligand") is None
         view.select_button.click()
         _wait(app, lambda: window.selection.get("ligand") == [ids[0], ids[2]])
-        # The tool is on "All ligands", so the table it borrows ignores the selection — a
+        # The tool is on "Reference", so the table it borrows ignores the selection — a
         # selection made here does not move its choice — until the tool gives the table back.
-        assert tool.set_combo.currentIndex() == 0 and "id" not in _filters(ligands)
+        assert tool.set_combo.currentIndex() == reference and "id" not in _filters(ligands)
         window.tools.on_tool_action(SELECTION_VIEW_ID, False)
         app.processEvents()
         assert _filters(ligands)["id"] == [ids[0], ids[2]]
@@ -253,9 +255,23 @@ def test_a_run_is_read_in_clusters_and_changes_nothing_until_asked(tmp_path, mon
         # ...and "Exclude non-representatives" is what excludes.
         view.exclude_button.click()
         _wait(app, lambda: "Excluded 2" in view.status.text())
-        with runtime.workspace.project_db.get_session() as session:
-            excluded = sorted(session.exec(select(MoleculeRecord.id).where(MoleculeRecord.excluded == True)).all())  # noqa: E712
+        excluded = sorted(
+            int(m.id)
+            for m in StrataMoleculeStore(runtime.workspace.project_db).iter_records(include_excluded=True)
+            if m.excluded
+        )
         assert excluded == [ids[1], ids[3]]
+
+        view_ref, members_ref = ref(view), ref(view.members)
+        del view
+        window.central_widget.close_view(CLUSTERS_VIEW_ID)
+
+        def released():
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            gc.collect()
+            return view_ref() is None and members_ref() is None
+
+        _wait(app, released)
     finally:
         if window is not None:
             window.close()

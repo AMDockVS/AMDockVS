@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator, Mapping
 
-from sqlalchemy import and_, update as sql_update
-from sqlmodel import select
-from ms_flow.query import QuerySpec, db_count, db_pages
+import pyarrow as pa
+from ms_flow.query import QuerySpec
 from ms_flow.selection import Selection
+from ms_flow.strata import IdSet, read_entity_set_bits
 
+from amdockvs.chemistry.filtering import SmallMoleculeFilterField
+from amdockvs.core.constants import (
+    DEFAULT_LOCAL_CPU_EXECUTOR, TABLE_BINDING_SITES, TABLE_LIGAND_ACTIVITIES, TABLE_MOLECULES,
+)
 from amdockvs.core.normalize import merge_filter_mappings, normalize_ids, normalize_set_name
-from amdockvs.models.docking import defined_box_filters
-from amdockvs.molecules.scopes import MoleculeScope, as_molecule_scope, is_molecule_scope
-from amdockvs.core.constants import TABLE_BINDING_SITES, TABLE_LIGAND_ACTIVITIES, TABLE_MOLECULES
-from amdockvs.core.payloads import molecule_payload_id
 from amdockvs.core.vocab import ModelSource
 from amdockvs.models import (
     BindingSite,
@@ -20,18 +20,32 @@ from amdockvs.models import (
     LigandActivity,
     MoleculeModel,
     MoleculeRecord,
-    MoleculeRepresentation,
     SetRecord,
 )
+from amdockvs.models.docking import defined_box_filters
 from amdockvs.models.molecules import sanitize_molecule_extra_data
 from amdockvs.molecules.fragments import fragment_entries_from_metadata
+from amdockvs.molecules.scopes import MoleculeScope, as_molecule_scope, is_molecule_scope, scope_payload
 from amdockvs.project.sets import (
     MoleculeSetRef,
     create_molecule_snapshot_set,
+    delete_molecule_set,
     get_molecule_set,
     molecule_set_spec,
     prepared_molecules_spec,
-    sync_all_molecule_in_set_flags,
+)
+from amdockvs.project import molecule_marks
+from amdockvs.project.strata_query import StrataScope, strata_count, strata_pages
+from amdockvs.project.strata_store import (
+    ActivityStore,
+    BindingSiteStore,
+    ComplexStore,
+    DockingResultStore,
+    MoleculeModelStore,
+    MoleculeRepresentationStore,
+    QSARPredictionStore,
+    StrataMoleculeStore,
+    _molecule_record_from_dict,
 )
 from amdockvs.workflows.rules import apply_workflow_filters
 
@@ -49,8 +63,7 @@ def ensure_molecule_set_ref(runtime: Any, source, *, name: str) -> MoleculeSetRe
 
 
 def _molecule_spec(scope: MoleculeScope | Selection[Any]) -> QuerySpec:
-    """MoleculeScope -> QuerySpec. Membership and preparation state live in other tables and are
-    declared as subqueries: the DB resolves them and no id list is ever materialised."""
+    """MoleculeScope -> QuerySpec executed against Strata."""
     scope = as_molecule_scope(scope)
     if scope is None:
         raise ValueError("A molecule scope is required.")
@@ -68,14 +81,11 @@ def _molecule_spec(scope: MoleculeScope | Selection[Any]) -> QuerySpec:
             not_in_specs.append(activities)
     has_search_box = filters.pop("has_search_box", None)
     if has_search_box is not None:
-        # A receptor docks inside its active site, and only a box `is_defined` accepts is one.
         boxes = QuerySpec(table=TABLE_BINDING_SITES, fields=("molecule_id",), filters={
             "is_active": True, **defined_box_filters(),
         })
         (in_specs if has_search_box else not_in_specs).append(boxes)
     prepared = filters.pop("prepared", None)
-    # Which preparation family the flag refers to (the `family` of ligand_preps / receptor_preps). Defaults to "ad4",
-    # the family Vina, gnina and AutoDock-GPU share (one PDBQT prep for all three).
     prep_engine = str(filters.pop("prepared_engine_key", "") or "ad4")
     if prepared is not None:
         role = ""
@@ -84,7 +94,6 @@ def _molecule_spec(scope: MoleculeScope | Selection[Any]) -> QuerySpec:
         elif filters.get("is_receptor") is True:
             role = "receptor"
         if role not in {"ligand", "receptor"}:
-            # With no role there is no preparation family to query: empty scope, as before.
             filters["id"] = 0
         else:
             in_specs.append(
@@ -105,6 +114,8 @@ def _molecule_spec(scope: MoleculeScope | Selection[Any]) -> QuerySpec:
 @dataclass
 class MoleculeAPI:
     runtime: Any
+    _preview_jobs: dict = field(default_factory=dict, init=False)
+    _filter_apply_jobs: dict = field(default_factory=dict, init=False)
 
     @dataclass(frozen=True)
     class Details:
@@ -113,90 +124,108 @@ class MoleculeAPI:
         receptor_complexes: tuple[ComplexRecord, ...]
         ligand_complexes: tuple[ComplexRecord, ...]
         activities: tuple[LigandActivity, ...]
-        current_model: MoleculeModel | None = None  # the model current_payload_id points at (metrics, files)
-        current_model_data: dict | None = None  # its data payload (plddt, ptm...), the PAE left out
-        plddt_model: MoleculeModel | None = None  # saved prediction, independent of later preparation
+        current_model: MoleculeModel | None = None
+        current_model_data: dict | None = None
+        plddt_model: MoleculeModel | None = None
         plddt_model_data: dict | None = None
+        properties: dict | None = None  # as imported: SD tags, a table's extra columns
 
     def get(self, molecule_id: int) -> MoleculeRecord | None:
-        """Return one molecule without exposing the project session to callers."""
+        """Return one molecule from Strata."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return session.get(MoleculeRecord, int(molecule_id))
+        return StrataMoleculeStore(self.runtime.workspace.project_db).get(int(molecule_id))
 
-    def excluded_ids(self) -> set[int]:
-        """Every excluded molecule (`idx_mol_excluded` holds only those): a run's "before"."""
+    def excluded_ids(self) -> IdSet:
+        """Every excluded molecule ID, as a bitset."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return set(session.exec(select(MoleculeRecord.id).where(MoleculeRecord.excluded == True)).all())  # noqa: E712
+        return molecule_marks.excluded(self.runtime.workspace.project_db)
 
-    def excluded_since(self, before: set[int], *, limit: int = 10_000) -> list[tuple[int, str, str]]:
-        """``(id, name, reason)`` of the molecules excluded now but not in ``before`` — what a run
-        failed. ponytail: a run alongside it mixes its failures in; per-job ids if that matters."""
-        new = sorted(self.excluded_ids() - set(before))[: int(limit)]
-        if not new:
-            return []
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(
-                select(MoleculeRecord.id, MoleculeRecord.name, MoleculeRecord.exclusion_reason)
-                .where(MoleculeRecord.id.in_(new))
-                .order_by(MoleculeRecord.id)
-            ).all()
-        return [(int(i), str(name or ""), str(reason or "")) for i, name, reason in rows]
+    def excluded_since(self, before: IdSet, *, role: str | None = None,
+                       limit: int = 10_000) -> list[tuple[int, str, str]]:
+        """``(id, name, reason)`` of molecules excluded now but not in ``before``; with ``role``
+        ("ligand"/"receptor") only those in that role, so a run sees none of what a run of the
+        other role excluded meanwhile."""
+        db = self.runtime.workspace.project_db
+        ids = (molecule_marks.excluded(db) - before).ids()[: int(limit)]
+        reasons = {"id": pa.array(ids)}
+        molecule_marks.Marks(db, ("exclusion_reason",)).apply(reasons)
+        records = StrataMoleculeStore(db).get_many(ids.tolist())
+        return [(int(mid), str(getattr(records.get(int(mid)), "name", "") or ""), str(why))
+                for mid, why in zip(ids.tolist(), reasons["exclusion_reason"].to_pylist())
+                if role is None or getattr(records.get(int(mid)), f"is_{role}", False)]
+
+    def cuts(self) -> list[tuple[str, int]]:
+        """Excluded molecules by reason, largest first (`filtering.cut_counts`)."""
+        from amdockvs.molecules.filtering import cut_counts
+
+        self.runtime._require_active_project()
+        return cut_counts(self.runtime.workspace.project_db)
+
+    def submit_undo_cut(self, reason: str):
+        """A job re-including every molecule excluded with exactly ``reason``; its id."""
+        from amdockvs.molecules.filter_jobs import undo_molecule_cut_job
+
+        self.runtime._require_active_project()
+        return self.runtime.submit_job(undo_molecule_cut_job, params={"reason": str(reason)})
 
     def details(self, molecule_id: int) -> Details | None:
         """Load the complete Details-panel projection for a molecule."""
         self.runtime._require_active_project()
+        project_db = self.runtime.workspace.project_db
         resolved_id = int(molecule_id)
-        with self.runtime.workspace.project_db.get_session() as session:
-            molecule = session.get(MoleculeRecord, resolved_id)
-            if molecule is None:
-                return None
-            binding_sites = tuple(session.exec(
-                select(BindingSite)
-                .where(BindingSite.molecule_id == resolved_id)
-                .order_by(BindingSite.id)
-            ).all())
-            receptor_complexes = tuple(session.exec(
-                select(ComplexRecord)
-                .where(ComplexRecord.receptor_molecule_id == resolved_id)
-                .order_by(ComplexRecord.id.desc())
-            ).all())
-            ligand_complexes = tuple(session.exec(
-                select(ComplexRecord)
-                .where(ComplexRecord.ligand_molecule_id == resolved_id)
-                .order_by(ComplexRecord.id.desc())
-            ).all())
-            activities = tuple(session.exec(
-                select(LigandActivity)
-                .where(LigandActivity.molecule_id == resolved_id)
-                .order_by(LigandActivity.id.desc())
-            ).all())
-            structure = molecule_payload_id(molecule)
-            current_model = None if structure is None else session.exec(
-                select(MoleculeModel)
-                .where(MoleculeModel.molecule_id == resolved_id)
-                .where(MoleculeModel.payload_id == int(structure))
-                .order_by(MoleculeModel.id.desc())
-            ).first()
-            plddt_model = current_model
-            if current_model is None or current_model.source != ModelSource.ESMFOLD:
-                plddt_model = session.exec(
-                    select(MoleculeModel)
-                    .where(MoleculeModel.molecule_id == resolved_id)
-                    .where(MoleculeModel.source == ModelSource.ESMFOLD)
-                    .where(MoleculeModel.payload_id.is_not(None))
-                    .order_by(MoleculeModel.id.desc())
-                ).first()
+        molecule = StrataMoleculeStore(project_db).get(resolved_id)
+        if molecule is None:
+            return None
+        binding_sites = tuple(
+            sorted(
+                BindingSiteStore(project_db).list_records(molecule_id=resolved_id),
+                key=lambda s: int(s.id or 0),
+            )
+        )
+        receptor_complexes = tuple(
+            sorted(
+                ComplexStore(project_db).list_records(receptor_molecule_id=resolved_id),
+                key=lambda c: int(c.id or 0),
+                reverse=True,
+            )
+        )
+        ligand_complexes = tuple(
+            sorted(
+                ComplexStore(project_db).list_records(ligand_molecule_id=resolved_id),
+                key=lambda c: int(c.id or 0),
+                reverse=True,
+            )
+        )
+        activities = tuple(
+            sorted(
+                ActivityStore(project_db).list_records(molecule_id=resolved_id),
+                key=lambda a: int(a.id or 0),
+                reverse=True,
+            )
+        )
+        models = [
+            MoleculeModelStore.to_record(r)
+            for r in MoleculeModelStore(project_db).list(molecule_id=resolved_id)
+        ]
+        models.sort(key=lambda m: int(m.id or 0), reverse=True)
+        # The model the molecule is now: its latest one when a Build or an edit wrote it a
+        # current structure, else the newest one that is not a Build (imported, predicted).
+        current_model = (models[0] if molecule.has_current and models else
+                         next((m for m in models if m.source not in ModelSource.BUILT), None))
+        plddt_model = current_model
+        if current_model is None or current_model.source != ModelSource.ESMFOLD:
+            plddt_model = next(
+                (m for m in models if m.source == ModelSource.ESMFOLD),
+                None,
+            )
 
         def model_data(model):
-            if model is None or model.data_payload_id is None:
+            raw = None if model is None else MoleculeModelStore(project_db).data(int(model.id))
+            if raw is None:
                 return None
             import json
 
-            from amdockvs.core.payloads import read_structure
-
-            data = json.loads(read_structure(self.runtime.workspace.project_db, model.data_payload_id)[0])
+            data = json.loads(raw)
             data.pop("pae", None)
             return data
 
@@ -211,16 +240,23 @@ class MoleculeAPI:
             current_model_data=current_data,
             plddt_model=plddt_model,
             plddt_model_data=current_data if plddt_model is current_model else model_data(plddt_model),
+            properties=self._properties(molecule),
         )
+
+    def _properties(self, molecule: MoleculeRecord) -> dict[str, str]:
+        """A container import keeps them on the row; a row import in its batch's payload."""
+        from amdockvs.io.properties import read_source_properties
+
+        project_db = self.runtime.workspace.project_db
+        return (StrataMoleculeStore(project_db).properties(int(molecule.id))
+                or read_source_properties(project_db, molecule.properties_payload_id, molecule.source_index))
 
     def list_sets(self) -> list[SetRecord]:
         """List saved molecule sets newest first."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            return list(session.exec(select(SetRecord).order_by(SetRecord.id.desc())).all())
+        return self.runtime.workspace.project_db.select(SetRecord, order=("-id",))
 
     def resolve_set(self, source: MoleculeSetRef | SetRecord | int) -> MoleculeSetRef:
-        """Resolve UI/catalog set values into the public typed set reference."""
         self.runtime._require_active_project()
         if isinstance(source, MoleculeSetRef):
             return source
@@ -230,22 +266,21 @@ class MoleculeAPI:
             raise ValueError(f"Molecule set {set_id} does not exist.")
         return MoleculeSetRef(id=set_id, kind="snapshot")
 
-    def sync_set_membership(self) -> None:
-        """Reconcile the denormalized ``in_set`` molecule flag."""
+    def delete_set(self, source: MoleculeSetRef | SetRecord | int) -> None:
+        """Delete a molecule set; its molecules stay."""
+        delete_molecule_set(self.runtime.workspace.project_db, self.resolve_set(source))
+
+    def scope_clause(
+        self, scope: MoleculeScope | Selection[Any], *, exclusion_reason_prefix: str = "",
+    ) -> StrataScope | None:
+        """Opaque SmartTable adapter returning a ``StrataScope`` for a molecule scope."""
         self.runtime._require_active_project()
-        sync_all_molecule_in_set_flags(self.runtime.workspace.project_db)
+        from amdockvs.molecules.filtering import scope_expr
 
-    def scope_clause(self, scope: MoleculeScope | Selection[Any]):
-        """Opaque SmartTable adapter for a public molecule scope.
-
-        ORM expressions stay behind the AMDock API; UI callers only pass the returned value to
-        SmartTableView's external-clause hook.
-        """
-        self.runtime._require_active_project()
-        from amdockvs.molecules import filtering as filter_sql
-
-        conditions = filter_sql.scope_conditions(self.runtime.workspace.project_db, as_molecule_scope(scope))
-        return and_(*conditions) if conditions else None
+        scope = as_molecule_scope(scope)
+        if scope.source_set_id is None and not scope.filters and not str(exclusion_reason_prefix or "").strip():
+            return None
+        return StrataScope(scope_expr(scope, exclusion_reason_prefix=exclusion_reason_prefix, set_lookup=True))
 
     def evaluate_filter(
         self,
@@ -254,15 +289,131 @@ class MoleculeAPI:
         *,
         exclusion_reason_prefix: str = "",
     ) -> dict[str, int]:
-        """Count filter outcomes without mutating molecules."""
-        self.runtime._require_active_project()
-        from amdockvs.molecules import filtering as filter_sql
+        preview, job_id = self.submit_filter_preview(
+            scope, criteria, exclusion_reason_prefix=exclusion_reason_prefix, compute_missing=False, reuse=False,
+        )
+        try:
+            self._wait_for_filter_job(job_id)
+            return preview.summary()
+        finally:
+            preview.discard()
 
-        conditions = filter_sql.scope_conditions(self.runtime.workspace.project_db, as_molecule_scope(scope))
-        prefix = str(exclusion_reason_prefix or "").strip()
-        if prefix:
-            conditions.append(MoleculeRecord.exclusion_reason.like(f"{prefix}%"))
-        return filter_sql.counts(self.runtime.workspace.project_db, conditions, criteria)
+    def submit_filter_preview(
+        self, scope, criteria, *, exclusion_reason_prefix="", persist_descriptors=True, compute_missing=True, reuse=True,
+    ):
+        """Return the saved preview and a job ID only if it still needs evaluation."""
+        from amdockvs.molecules.filter_jobs import (
+            FilterPreview, preview_containers, preview_molecule_filter_job, preview_part_count,
+        )
+
+        self.runtime._require_active_project()
+        preview = FilterPreview(
+            self.runtime.workspace.project_db, scope=scope_payload(scope), criteria=criteria.to_mapping(),
+            exclusion_reason_prefix=exclusion_reason_prefix, cached=reuse,
+            persist_descriptors=persist_descriptors, compute_missing=compute_missing,
+        )
+        if preview.ready():
+            preview.bind()
+            return preview, None
+        if running := self._running_filter_job(self._preview_jobs, preview.directory):
+            preview.bind()
+            return preview, running
+        files = preview_containers(self.runtime.workspace.project_db)
+        total = preview_part_count(files)
+        destinations = self.runtime.run_destinations(preview_molecule_filter_job)
+        if destinations:
+            executor = destinations[0][0]
+        else:
+            if total > 1:
+                raise RuntimeError("Start a local executor in Executors to preview this filter in parallel.")
+            executor = "thread"
+        preview.begin()
+        try:
+            job_id = self.runtime.submit_job(
+                preview_molecule_filter_job, params={**preview.params, "containers": files},
+                total_chunks=total,
+                executor_name=executor, grow_window=False,
+            )
+        except BaseException:
+            preview.discard()
+            raise
+        if reuse:
+            self._preview_jobs[preview.directory] = job_id
+        self.runtime.track_job_items(job_id, preview.measured_items, unit="molecules", estimate_from_items=True)
+        return preview, job_id
+
+    def _running_filter_job(self, jobs, directory):
+        if job_id := jobs.get(directory):
+            status = self.runtime.get_job_status(job_id)
+            if status is not None and status.status not in {"completed", "failed", "canceled"}:
+                return job_id
+            jobs.pop(directory, None)
+        return None
+
+    def submit_filter_application(self, preview, *, action, reason="", set_name=""):
+        from amdockvs.molecules.filter_jobs import apply_molecule_filter_job
+
+        self.runtime._require_active_project()
+        if preview.project_path != self.runtime.workspace.project_db.db_path:
+            raise ValueError("This preview belongs to another project.")
+        action = str(action or "").strip().lower()
+        if action not in {"enrich", "recover", "tag"}:
+            raise ValueError(f"Unsupported molecule-filter action: {action!r}")
+        if not preview.ready():
+            raise ValueError("The filter preview has already been applied or is incomplete.")
+        if self._running_filter_job(self._filter_apply_jobs, preview.directory):
+            raise ValueError("This filter preview is already being applied.")
+        (preview.directory / "cancelled").unlink(missing_ok=True)
+        job_id = self.runtime.submit_job(apply_molecule_filter_job, params={
+            **preview.params, "action": action, "reason": str(reason or ""),
+            "set_name": normalize_set_name(set_name, fallback="molecule_set"),
+        }, total_chunks=1)
+        self._filter_apply_jobs[preview.directory] = job_id
+        return job_id
+
+    def _wait_for_filter_job(self, job_id):
+        status = self.runtime.wait_for_job(job_id)
+        if status.status != "completed":
+            raise RuntimeError(status.error or f"The filter job {status.status}.")
+
+    def compute_filter_properties(
+        self,
+        scope: MoleculeScope | Selection[Any],
+        criteria,
+        *,
+        exclusion_reason_prefix: str = "",
+        executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
+    ) -> list[str]:
+        """Submit jobs for the properties missing in the filter's scope."""
+        from amdockvs.qsar.jobs import (
+            DescriptorJobParams,
+            calculate_molecule_alerts_job,
+            calculate_molecule_descriptors_job,
+        )
+
+        scope = as_molecule_scope(scope)
+        if scope is None:
+            raise ValueError("A molecule scope is required.")
+        properties = criteria.required_properties()
+        pains = SmallMoleculeFilterField.PAINS_MATCHES
+        basic = tuple(field for field in properties if field != pains)
+        jobs = []
+        for job, fields in (
+            (calculate_molecule_descriptors_job, basic),
+            (calculate_molecule_alerts_job, (pains,) if pains in properties else ()),
+        ):
+            if fields:
+                params = DescriptorJobParams(
+                    molecule_set_id=scope.source_set_id,
+                    molecule_filters=scope.filters,
+                    filter_properties=fields,
+                    exclusion_reason_prefix=exclusion_reason_prefix,
+                )
+                jobs.append(self.runtime.submit_job(
+                    job, params=params.model_dump(), executor_name=executor_name,
+                    max_inflight_tasks=4, grow_window=False,
+                ))
+        return jobs
 
     def apply_filter(
         self,
@@ -274,34 +425,16 @@ class MoleculeAPI:
         exclusion_reason_prefix: str = "",
         set_name: str = "",
     ) -> tuple[int, int | None]:
-        """Apply an evaluated filter or persist its matches as a molecule set."""
-        self.runtime._require_active_project()
-        from amdockvs.molecules import filtering as filter_sql
-
-        normalized_action = str(action or "").strip().lower()
-        if normalized_action not in {"enrich", "recover", "tag"}:
-            raise ValueError(f"Unsupported molecule-filter action: {action!r}")
-        conditions = filter_sql.scope_conditions(self.runtime.workspace.project_db, as_molecule_scope(scope))
-        prefix = str(exclusion_reason_prefix or "").strip()
-        if prefix:
-            conditions.append(MoleculeRecord.exclusion_reason.like(f"{prefix}%"))
-        if normalized_action == "tag":
-            ids = filter_sql.matched_ids(self.runtime.workspace.project_db, conditions, criteria)
-            ref = self.create_set(
-                ids,
-                name=set_name,
-                kind="filter",
-                metadata={"source": str(reason or "")},
-            )
-            return len(ids), int(ref.id)
-        return filter_sql.apply_state(
-            self.runtime.workspace.project_db,
-            conditions,
-            criteria,
-            activate_matches=normalized_action == "recover",
-            exclude_nonmatches=normalized_action == "enrich",
-            reason=str(reason or ""),
+        preview, job_id = self.submit_filter_preview(
+            scope, criteria, exclusion_reason_prefix=exclusion_reason_prefix, compute_missing=False, reuse=False,
         )
+        try:
+            self._wait_for_filter_job(job_id)
+            job_id = self.submit_filter_application(preview, action=action, reason=reason, set_name=set_name)
+            self._wait_for_filter_job(job_id)
+            return preview.applied()
+        finally:
+            preview.discard()
 
     def delete(self, molecule_ids: Iterable[int | str]) -> int:
         self.runtime._require_active_project()
@@ -309,8 +442,25 @@ class MoleculeAPI:
 
         return delete_molecules(self.runtime.workspace.project_db, normalize_ids(molecule_ids))
 
+    def structure(self, molecule, *, original: bool = False) -> tuple[bytes | None, str]:
+        """`(bytes, kind)` the molecule row is now (with `original`, as imported): its stored
+        structure, else its inline imported record."""
+        from amdockvs.chemistry.structures import molecule_structure
+
+        return molecule_structure(self.runtime.workspace.project_db, molecule, original=original)
+
+    def model_structure(self, model_id: int) -> tuple[bytes | None, str]:
+        """A model's structure (`MoleculeModelStore.structure`): bytes and format."""
+        return MoleculeModelStore(self.runtime.workspace.project_db).structure(int(model_id))
+
+    def structure_version(self, molecule_id: int):
+        """Which write the molecule's structure is (`StructureStore.versions`); None if none stored."""
+        from amdockvs.project.strata_store import StructureStore
+
+        mid = int(molecule_id)
+        return StructureStore(self.runtime.workspace.project_db).versions([mid]).get(mid)
+
     def molblock(self, molecule_id: int) -> str:
-        """The molecule's current structure as a molfile — what the 2D editor opens."""
         from rdkit import Chem
 
         from amdockvs.chemistry.structures import molecule_mol
@@ -322,44 +472,32 @@ class MoleculeAPI:
         return Chem.MolToMolBlock(mol)
 
     def dependents(self, molecule_id: int) -> dict[str, int]:
-        """What hangs from this molecule's structure and would go if an edit replaced it."""
-        from sqlalchemy import func, or_
-
-        from amdockvs.models import DockingResultRecord
-        from amdockvs.models.qsar import LigandActivity, QSARPrediction
-
-        counts = {}
-        with self.runtime.workspace.project_db.get_session() as session:
-            for label, model, clause in (
-                ("activities", LigandActivity, LigandActivity.molecule_id == molecule_id),
-                ("docking results", DockingResultRecord, or_(DockingResultRecord.ligand_molecule_id == molecule_id,
-                                                             DockingResultRecord.receptor_molecule_id == molecule_id)),
-                ("QSAR predictions", QSARPrediction, QSARPrediction.molecule_id == molecule_id),
-            ):
-                counts[label] = int(session.exec(select(func.count()).select_from(model).where(clause)).one())
+        project_db = self.runtime.workspace.project_db
+        mid = int(molecule_id)
+        counts = {
+            "activities": len(ActivityStore(project_db).list(molecule_id=mid)),
+            "docking results": len(
+                [
+                    r
+                    for r in DockingResultStore(project_db).list()
+                    if int(r["ligand_molecule_id"]) == mid or int(r["receptor_molecule_id"]) == mid
+                ]
+            ),
+            "QSAR predictions": len(QSARPredictionStore(project_db).list(molecule_ids=[mid])),
+        }
         return {label: n for label, n in counts.items() if n}
 
     def edit(self, molecule_id: int, molblock: str, *, copy: bool = False) -> int | None:
-        """Give a molecule an edited structure (a molfile from the 2D editor).
-
-        `copy=False` replaces it: everything computed from the old structure goes (`clear_derived`:
-        conformers, engine preparations, descriptors, fingerprints, docking results...) and so do its
-        activities, measured on the old compound; the imported original (stored_payload_id), sets and
-        complexes stay. `copy=True` leaves the molecule alone and adds the edit as a new one, with
-        nothing of the old one's but its role. Returns the id holding the edit, or None when the
-        drawing is still the same compound, which changes nothing."""
         self.runtime._require_active_project()
-        from sqlalchemy import delete as sql_delete
-
         from amdockvs.chemistry.structures import molecule_mol, sdf_payload
-        from amdockvs.core.payloads import payload_store
         from amdockvs.io.rows import identity_representations, structure_fields
-        from amdockvs.models.qsar import LigandActivity
         from amdockvs.molecules.editing import edited_structure
         from amdockvs.project.deletion import clear_derived
+        from amdockvs.project.transactions import atomic
 
         project_db = self.runtime.workspace.project_db
-        molecule = self.get(molecule_id)
+        mstore = StrataMoleculeStore(project_db)
+        molecule = mstore.get(int(molecule_id))
         if molecule is None:
             raise ValueError(f"Molecule {molecule_id} does not exist.")
         mol = edited_structure(molblock, molecule_mol(project_db, molecule))
@@ -367,40 +505,40 @@ class MoleculeAPI:
             return None
         fields = structure_fields(mol)
         identity = {key: fields.pop(key) for key in ("inchikey", "canonical_smiles")}
-        store = payload_store(project_db)
-        if not copy:
-            clear_derived(project_db, [molecule.id])
-        with project_db.get_session() as session:
-            edited_payload, = store.put(session, [sdf_payload(mol)])
+        with atomic(project_db):  # one transaction: a failure keeps the old structure and its data
+            if not copy:
+                clear_derived(project_db, [molecule.id])
+                ActivityStore(project_db).delete_for_molecules([int(molecule.id)])
+
+            edited_payload = sdf_payload(mol)
             if copy:
-                parent = session.get(MoleculeRecord, int(molecule.id))
-                row = MoleculeRecord(**parent.model_dump(exclude={"id", "ro5_violations"}))
-                row.name = f"{parent.name} (edited)"
-                row.stored_payload_id = edited_payload  # the edit is all this molecule ever had
-                row.in_set = False
-                metadata = {"edited_from": int(parent.id)}
-                replaced = None
+                row_dict = molecule.model_dump(exclude={"id", "ro5_violations"})
+                row_dict["name"] = f"{molecule.name} (edited)"
+                row_dict.pop("has_stored", None), row_dict.pop("has_current", None)
+                row_dict["stored_structure"] = edited_payload
+                row_dict["in_set"] = False
+                row_dict["is_minimized"] = False
+                row_dict["extra_data"] = {"edited_from": int(molecule.id), "edited": True}
+                row_dict.update(fields)
+                (edited_id,) = mstore.append_records([row_dict])
             else:
-                session.exec(sql_delete(LigandActivity).where(LigandActivity.molecule_id == int(molecule.id)))
-                row = session.get(MoleculeRecord, int(molecule.id))
-                metadata = sanitize_molecule_extra_data(row.extra_data)
-                for stale in ("chemistry", "history", "state"):  # described the structure that is gone
+                metadata = sanitize_molecule_extra_data(molecule.extra_data)
+                for stale in ("chemistry", "history", "state"):
                     metadata.pop(stale, None)
-                replaced = row.current_payload_id
-            row.current_payload_id = edited_payload
-            for key, value in fields.items():
-                setattr(row, key, value)
-            row.is_minimized = False
-            metadata["edited"] = True
-            row.extra_data = metadata
-            session.add(row)
-            session.flush()
-            for representation in identity_representations(identity, molecule_id=int(row.id)):
-                session.merge(MoleculeRepresentation(**representation))
-            session.commit()
-            edited_id = int(row.id)
-        if replaced:
-            store.release([replaced])  # an earlier edit's bytes; the import is still referenced, so it stays
+                metadata["edited"] = True
+                patch = {
+                    "id": int(molecule.id),
+                    "current_structure": edited_payload,
+                    "is_minimized": False,
+                    "extra_data": metadata,
+                    **fields,
+                }
+                mstore.update([patch])
+                edited_id = int(molecule.id)
+
+            reps = identity_representations(identity, molecule_id=edited_id)
+            if reps:
+                MoleculeRepresentationStore(project_db).upsert(reps)
         return edited_id
 
     def _selection(self, scope: MoleculeScope) -> Selection[MoleculeRecord]:
@@ -437,11 +575,10 @@ class MoleculeAPI:
     def _stream_scope(self, scope: MoleculeScope) -> Iterator[MoleculeRecord]:
         self.runtime._require_active_project()
         spec = _molecule_spec(scope)
-        for row in db_pages(self.runtime.workspace.project_db, spec):
-            yield MoleculeRecord.model_validate(row)
+        for row in strata_pages(self.runtime.workspace.project_db, spec):
+            yield _molecule_record_from_dict(row)
 
     def stream(self, scope: MoleculeScope | Selection[MoleculeRecord] | None = None) -> Iterator[MoleculeRecord]:
-        """Compatibility entry point; prefer iterating the returned Selection."""
         resolved = as_molecule_scope(scope) if scope is not None else as_molecule_scope(self.all())
         assert resolved is not None
         yield from self._stream_scope(resolved)
@@ -450,141 +587,86 @@ class MoleculeAPI:
         self.runtime._require_active_project()
         resolved = as_molecule_scope(scope) if scope is not None else as_molecule_scope(self.all())
         assert resolved is not None
-        spec = _molecule_spec(resolved)
-        spec = replace(spec, fields=("id",))
-        for row in db_pages(self.runtime.workspace.project_db, spec):
+        spec = replace(_molecule_spec(resolved), fields=("id",))
+        for row in strata_pages(self.runtime.workspace.project_db, spec):
             yield int(row.get("id") or 0)
 
     def _count_scope(self, scope: MoleculeScope) -> int:
-        return db_count(self.runtime.workspace.project_db, _molecule_spec(scope))
+        return self.runtime.read_data(count_spec, _molecule_spec(scope))
 
     def count(self, source: MoleculeSetRef | MoleculeScope | Selection[MoleculeRecord] | int | None = None) -> int:
         self.runtime._require_active_project()
-        project_db = self.runtime.workspace.project_db
         if source is None or is_molecule_scope(source):
             resolved = as_molecule_scope(source) if source is not None else as_molecule_scope(self.all())
             assert resolved is not None
             return self._count_scope(resolved)
         set_id = int(source.id if isinstance(source, MoleculeSetRef) else source)
-        return db_count(project_db, molecule_set_spec(set_id))
-
-    def library_shape(self) -> tuple[bool, bool]:
-        """`(the library is sharded, any ligand row exists)` — two one-row lookups.
-
-        What the catalog bar needs to know and the only thing it needs the db for: Shards is
-        there when there are shards, Ligands lights up when there is any ligand row at all.
-        """
-        from amdockvs.molecules.storage import has_ligand_rows, has_shards
-
-        self.runtime._require_active_project()
-        project_db = self.runtime.workspace.project_db
-        return bool(has_shards(project_db)), has_ligand_rows(project_db)
+        return self.runtime.read_data(set_size, set_id)
 
     def has_receptors(self) -> bool:
-        """Whether any receptor row exists — a one-row lookup."""
         from amdockvs.molecules.storage import has_receptor_rows
 
         self.runtime._require_active_project()
         return has_receptor_rows(self.runtime.workspace.project_db)
 
-    def shard_counts(self, *, engine: str = "ad4") -> dict[str, int]:
-        """Inventory of the sharded library: shards, molecules in them, and how many are prepared.
-
-        Preparation is engine-specific and does not rewrite the chemical inventory.
-        """
-        from amdockvs.molecules.storage import ShardStore, iter_prepared_shards, shard_scope_spec
+    def catalog_count(self) -> int:
+        from amdockvs.molecules.storage import catalog_molecule_count
 
         self.runtime._require_active_project()
-        store = ShardStore(self.runtime.workspace.project_db)
-        whole = shard_scope_spec()
-        prepared = list(iter_prepared_shards(self.runtime.workspace.project_db, engine=engine))
-        return {
-            "shards": store.count(whole),
-            "records": store.record_count(whole),
-            "prepared": len(prepared),
-            "prepared_records": sum(int(row.get("n_records") or 0) for row in prepared),
-        }
+        return catalog_molecule_count(self.runtime.workspace.project_db)
 
-    def library_stats(self):
-        """What the Project dialog shows of a sharded library: see `molecules.library_stats`."""
-        from amdockvs.core.constants import RESOURCE_SHARDS
-        from amdockvs.molecules.library_stats import library_stats
+    def has_ligands(self) -> bool:
+        from amdockvs.molecules.storage import has_ligand_rows
 
         self.runtime._require_active_project()
-        try:
-            shards_root = self.runtime.get_project_resource_path(RESOURCE_SHARDS)
-        except Exception:  # noqa: BLE001 — no folder: the size is left out
-            shards_root = None
-        return library_stats(self.runtime.workspace.project_db, shards_root)
-
-    def shard_preps(self, shard_id: int) -> dict[str, tuple[int, int]]:
-        """One shard's preparations: family -> (prepared records, failed records)."""
-        from sqlmodel import select
-
-        from amdockvs.models import ShardPrep
-
-        self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(select(ShardPrep).where(ShardPrep.shard_id == int(shard_id))).all()
-        return {str(row.family): (int(row.n_records), int(row.n_failed)) for row in rows}
+        return has_ligand_rows(self.runtime.workspace.project_db)
 
     def list_fragments(self, molecule_id: int) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            molecule = session.get(MoleculeRecord, int(molecule_id))
+        molecule = StrataMoleculeStore(self.runtime.workspace.project_db).get(int(molecule_id))
         if molecule is None:
             raise ValueError(f"Molecule {molecule_id} does not exist.")
         return fragment_entries_from_metadata(sanitize_molecule_extra_data(molecule.extra_data))
 
     def select_fragment(self, molecule_id: int, fragment_index: int) -> Any:
-        """Make another component of the imported original the molecule's current structure.
-
-        Fragments are not stored: this one is cut again from the original and written alone. What
-        was computed from the old structure goes (`clear_derived`); activities, measured on the
-        imported compound, stay."""
         self.runtime._require_active_project()
-        from amdockvs.chemistry.structures import molecule_mol, sdf_payload
-        from amdockvs.core.payloads import payload_store
+        from amdockvs.chemistry.structures import mol_from_bytes, molecule_structure, sdf_payload
         from amdockvs.io.rows import identity_representations, structure_fields
         from amdockvs.molecules.fragments import fragments_of
         from amdockvs.project.deletion import clear_derived
+        from amdockvs.project.transactions import atomic
 
         project_db = self.runtime.workspace.project_db
-        molecule = self.get(molecule_id)
+        mstore = StrataMoleculeStore(project_db)
+        molecule = mstore.get(int(molecule_id))
         if molecule is None:
             raise ValueError(f"Molecule {molecule_id} does not exist.")
-        original = molecule_mol(project_db, {"stored_payload_id": molecule.stored_payload_id})
+        original = mol_from_bytes(*molecule_structure(project_db, molecule, original=True))
         if original is None:
             raise ValueError(f"Molecule {molecule_id} has no imported original to take a fragment from.")
         fragment = fragments_of(original).get(int(fragment_index))
         if fragment is None:
             raise ValueError(f"Fragment {fragment_index} does not exist for molecule {molecule_id}.")
-        store = payload_store(project_db)
-        clear_derived(project_db, [molecule.id])
-        with project_db.get_session() as session:
-            fragment_payload, = store.put(session, [sdf_payload(fragment)])
-            row = session.get(MoleculeRecord, int(molecule.id))
-            replaced = row.current_payload_id
-            metadata = sanitize_molecule_extra_data(row.extra_data)
-            if isinstance(metadata.get("fragmentation"), dict):  # a copy: in place, the JSON column sees no change
+        with atomic(project_db):  # one transaction: a failure keeps the current structure and its data
+            clear_derived(project_db, [molecule.id])
+            metadata = sanitize_molecule_extra_data(molecule.extra_data)
+            if isinstance(metadata.get("fragmentation"), dict):
                 metadata["fragmentation"] = {**metadata["fragmentation"], "selected_fragment_index": int(fragment_index)}
-            for stale in ("chemistry", "history", "state"):  # described the structure that is gone
+            for stale in ("chemistry", "history", "state"):
                 metadata.pop(stale, None)
-            row.extra_data = metadata
-            row.current_payload_id = fragment_payload
-            row.is_minimized = False
             fields = structure_fields(fragment)
             identity = {key: fields.pop(key) for key in ("inchikey", "canonical_smiles")}
-            for key, value in fields.items():
-                setattr(row, key, value)
-            session.add(row)
-            for representation in identity_representations(identity, molecule_id=int(row.id)):
-                session.merge(MoleculeRepresentation(**representation))
-            session.commit()
-            session.refresh(row)
-        if replaced:
-            store.release([replaced])  # a no-op while it is still the import or a model's
-        return row
+            mstore.update([{
+                "id": int(molecule.id),
+                "extra_data": metadata,
+                "current_structure": sdf_payload(fragment),
+                "is_minimized": False,
+                **fields,
+            }])
+            reps = identity_representations(identity, molecule_id=int(molecule.id))
+            if reps:
+                MoleculeRepresentationStore(project_db).upsert(reps)
+        return mstore.get(int(molecule.id))
 
     def select(
         self,
@@ -683,9 +765,10 @@ class MoleculeAPI:
         metadata: dict | None = None,
     ) -> MoleculeSetRef:
         self.runtime._require_active_project()
+        project = self.runtime.workspace.project_db
         molecule_ids = list(self.stream_ids(source)) if is_molecule_scope(source) else normalize_ids(source)
         return create_molecule_snapshot_set(
-            self.runtime.workspace.project_db,
+            project,
             name=normalize_set_name(name, fallback="molecule_set"),
             molecule_ids=molecule_ids,
             kind=kind,
@@ -704,22 +787,10 @@ class MoleculeAPI:
         resolved_ids = normalize_ids(molecule_ids)
         if not resolved_ids:
             return 0
-        updated = 0
-        values = {
-            "excluded": bool(excluded),
-            "exclusion_reason": str(reason or "") if bool(excluded) else "",
-        }
-        with self.runtime.workspace.project_db.get_session() as session:
-            for start in range(0, len(resolved_ids), max(1, int(chunk_size))):
-                chunk = resolved_ids[start : start + max(1, int(chunk_size))]
-                result = session.exec(
-                    sql_update(MoleculeRecord)
-                    .where(MoleculeRecord.id.in_(chunk))
-                    .values(**values)
-                )
-                updated += int(getattr(result, "rowcount", 0) or 0)
-            session.commit()
-        return updated
+        db = self.runtime.workspace.project_db
+        if excluded:
+            return molecule_marks.exclude(db, resolved_ids, str(reason or ""))
+        return molecule_marks.include(db, resolved_ids)
 
 
 __all__ = [
@@ -728,3 +799,18 @@ __all__ = [
     "MoleculeSetRef",
     "ensure_molecule_set_ref",
 ]
+
+
+def count_spec(workspace, spec) -> int:
+    """How many molecules `spec` selects (a `runtime.read`): bitsets and the page index, SQL for the rest."""
+    from amdockvs.molecules import scope_ids
+
+    try:
+        return scope_ids.count(workspace.project_db, spec)
+    except (scope_ids.Unsupported, ValueError):  # a JSON path, packed ids: SQL answers
+        return strata_count(workspace.project_db, spec)
+
+
+def set_size(workspace, set_id: int) -> int:
+    """How many members the molecule set has (a `runtime.read`)."""
+    return len(read_entity_set_bits(workspace.project_db, f"set:{int(set_id)}"))

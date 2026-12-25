@@ -105,21 +105,30 @@ def test_api_lists_the_receptors_the_method_hides(monkeypatch, tmp_path):
 
     runtime = AMDockVSRuntime()
     runtime.create_project(name="p", folder=tmp_path / "p", description="")
-    from payload_seed import seed_payload
+    from strata_seed import seed_structure, strata_add
 
-    rec = seed_payload(runtime.workspace.project_db, _receptor(tmp_path).read_text(), "pdb")
+    rec = _receptor(tmp_path).read_text()
     ids = {}
-    with runtime.workspace.project_db.get_session() as session:
-        for name, (center, size) in {"zinc": ZINC_BOX, "plain": EMPTY_BOX, "nobox": (None, None)}.items():
-            row = MoleculeRecord(name=name, is_receptor=True, current_payload_id=rec)
-            session.add(row)
-            session.commit()
-            if center is not None:
-                site = BindingSite(molecule_id=row.id, name="active", center_x=center[0], center_y=center[1],
-                                   center_z=center[2], size_x=size[0], size_y=size[1], size_z=size[2], is_active=True)
-                session.add(site)
-                session.commit()
-            ids[name] = row.id
+    db = runtime.workspace.project_db
+    for name, (center, size) in {"zinc": ZINC_BOX, "plain": EMPTY_BOX, "nobox": (None, None)}.items():
+        row = strata_add(db, MoleculeRecord(name=name, is_receptor=True))
+        seed_structure(db, row.id, rec, "pdb")
+        if center is not None:
+            strata_add(
+                db,
+                BindingSite(
+                    molecule_id=row.id,
+                    name="active",
+                    center_x=center[0],
+                    center_y=center[1],
+                    center_z=center[2],
+                    size_x=size[0],
+                    size_y=size[1],
+                    size_z=size[2],
+                    is_active=True,
+                ),
+            )
+        ids[name] = row.id
 
     assert runtime.docking.method_misfit_receptor_ids(method="standard") == [ids["zinc"]]
     assert runtime.docking.method_misfit_receptor_ids(method="zinc") == [ids["plain"]]  # no box: not judged
@@ -152,14 +161,20 @@ def test_receptor_table_hides_the_misfits():
     panel._receptor_type = lambda: "protein"
     panel._unprepared_clause = lambda _role: None
     panel._bind_receptor_table_signals = lambda _widget: None
-    widget = type("W", (), {"push_scope": lambda _self, _key, **kw: pushed.update(kw)})()
+    external = {}
+    table = type("Table", (), {
+        "_builder": type("Builder", (), {"_external": external})(),
+        "set_external_filters": lambda _self, key, filters: external.update({key: filters}),
+    })()
+    widget = type("W", (), {"push_scope": lambda _self, _key, **kw: pushed.update(kw), "table": table})()
 
     panel._misfit_receptors = ("standard", [7])  # computed for another method: not applied
     panel._push_receptor_scope(widget)
     assert [f.field for f in pushed["filters"]] == ["molecule_type"]
     panel._misfit_receptors = ("zinc", [7, 8])
     panel._push_receptor_scope(widget)
-    hidden = pushed["filters"][-1]
+    assert [f.field for f in pushed["filters"]] == ["molecule_type"]
+    hidden = external[f"{panel._SCOPE_KEY}-method"][0]
     assert (hidden.field, hidden.op, hidden.value) == ("id", FilterOperator.NOT_IN, [7, 8])
 
 

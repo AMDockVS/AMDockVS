@@ -18,30 +18,28 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
-from sqlalchemy import update as sql_update
-from sqlmodel import select
 
-from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, SHARDS_PRIORITY
-from amdockvs.io.shards import is_shard_key
-from amdockvs.molecules.storage import ShardStore
-from amdockvs.models import ClusteringResult, ClusteringRun, MoleculeRecord
+from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
+from amdockvs.models import ClusteringRun
 from amdockvs.models.sets import SetPurpose
 from amdockvs.project.sets import MoleculeSetRef, create_snapshot_set
+from amdockvs.project.strata_query import StrataScope
+from amdockvs.project.strata_store import StrataMoleculeStore
 from amdockvs.diversity.clustering import (
     CLUSTERING_METHODS,
     REPRESENTATIVE_MODES,
     cluster_and_select,
     pick_representatives,
 )
+from amdockvs.diversity import snapshots
+from amdockvs.chemistry.fingerprints import unpack_fingerprints
 from amdockvs.diversity.jobs import (
     SelectionClusterJobParams,
-    _fingerprint_from_structure,
+    fingerprints_for_rows,
     activity_values,
     scope_molecule_count,
     scope_molecule_rows,
     cluster_molecules_job,
-    shard_fingerprints_job,
-    stored_fingerprints_for_ids,
 )
 
 from amdockvs.core.configuration import (
@@ -184,7 +182,6 @@ class DiversityAPI:
         num_cpus: int | None = None,
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
-        shards: bool = False,
     ) -> str:
         """Submit the clustering job over the DB; results land in ``clustering_results``. Returns
         the job id. The run is tagged with ``cluster_run_id`` (auto if blank) — read it back with
@@ -196,12 +193,7 @@ class DiversityAPI:
 
         ``num_cpus`` sets the parallelism: >1 runs bblean multiround with that many processes and the
         job **requests exactly that many CPUs** (``cpu_required``) so mf schedules it correctly. When
-        None it is derived from the scope size via ``plan_cpus``.
-
-        ``shards`` clusters the library's shards instead (the scope arguments do not apply): a
-        fingerprint job packs them shard by shard, the clustering waits for it, and only the
-        representatives become molecule rows; every member stays in the run's sidecar by
-        ``io.shards.shard_key``. Both jobs run at ``SHARDS_PRIORITY``."""
+        None it is derived from the scope size via ``plan_cpus``."""
         self.runtime._require_active_project()
         if cluster_run_id and self._run_id_in_use(cluster_run_id):
             # The worker writes the run's graph sidecar before its rows reach the UNIQUE
@@ -210,8 +202,6 @@ class DiversityAPI:
                 f"Clustering run '{cluster_run_id}' already exists; choose another run id "
                 "(or leave it blank for a new one)."
             )
-        if num_cpus is None and shards:
-            num_cpus = plan_cpus(ShardStore(self.runtime.workspace.project_db).record_count())
         if num_cpus is None:
             num_cpus = plan_cpus(
                 self.scope_count(
@@ -232,22 +222,13 @@ class DiversityAPI:
             with_activity=with_activity,
             cluster_run_id=cluster_run_id or uuid.uuid4().hex,
             num_processes=num_cpus,
-            shards=shards,
         )
-        priority = {}
-        if shards:
-            priority = {"priority": SHARDS_PRIORITY}
-            depends_on = [self.runtime.submit_job(
-                shard_fingerprints_job, params=params.model_dump(mode="python"), executor_name=executor_name,
-                depends_on=depends_on, **priority,
-            )]
         return self.runtime.submit_job(
             cluster_molecules_job,
             params=params.model_dump(mode="python"),
             executor_name=executor_name,
             cpu_required=num_cpus,
             depends_on=depends_on,
-            **priority,
         )
 
     # --- inline preview: load once (sampled+projected), cluster many times ----
@@ -271,9 +252,7 @@ class DiversityAPI:
         overlay in one comparable space; otherwise fits a new basis and returns it. Heavy (DB read +
         PCA); call off the GUI thread. ``with_activity`` restricts the scope to ligands measured
         for that endpoint, as in ``cluster_job``. Cheap re-clustering then uses ``cluster_loaded``."""
-        import random
-
-        from amdockvs.diversity.clustering import fit_project_2d, fp_matrix_from_bitstrings, project_2d_onto
+        from amdockvs.diversity.clustering import fit_project_2d, project_2d_onto
 
         self.runtime._require_active_project()
         params = SelectionClusterJobParams(
@@ -293,19 +272,9 @@ class DiversityAPI:
             skip=skip,
         )
         sampled = eligible > int(sample_limit)
-        stored = stored_fingerprints_for_ids(
-            project_db, [int(r["id"]) for r in rows], radius=fp_radius, nbits=fp_nbits
-        )
-        ordered_ids: list[int] = []
-        bitstrings: list[bytes] = []
-        for row in rows:
-            mol_id = int(row["id"])
-            fp = stored.get(mol_id) or _fingerprint_from_structure(project_db, row, radius=fp_radius, nbits=fp_nbits)
-            if fp is None:
-                continue
-            ordered_ids.append(mol_id)
-            bitstrings.append(fp)
-        x_matrix = fp_matrix_from_bitstrings(bitstrings)
+        pairs = fingerprints_for_rows(project_db, list(rows), radius=fp_radius, nbits=fp_nbits)
+        ordered_ids = [key for key, _ in pairs]
+        x_matrix = unpack_fingerprints((fp for _, fp in pairs), fp_nbits)
         if basis is None:
             projection, evr, basis = fit_project_2d(x_matrix)
         else:
@@ -419,8 +388,7 @@ class DiversityAPI:
 
         from amdockvs.diversity.clustering import (
             fit_project_2d,
-            fp_matrix_from_bitstrings,
-            project_2d_onto,
+                    project_2d_onto,
         )
 
         self.runtime._require_active_project()
@@ -441,19 +409,9 @@ class DiversityAPI:
                 f"on the parallel clustering job (cluster_job), not the inline path."
             )
         total = len(rows)
-        stored = stored_fingerprints_for_ids(
-            project_db, [int(r["id"]) for r in rows], radius=fp_radius, nbits=fp_nbits
-        )
-        ordered_ids: list[int] = []
-        bitstrings: list[bytes] = []
-        for row in rows:
-            mol_id = int(row["id"])
-            fp = stored.get(mol_id) or _fingerprint_from_structure(project_db, row, radius=fp_radius, nbits=fp_nbits)
-            if fp is None:
-                continue
-            ordered_ids.append(mol_id)
-            bitstrings.append(fp)
-        x_matrix = fp_matrix_from_bitstrings(bitstrings)
+        pairs = fingerprints_for_rows(project_db, list(rows), radius=fp_radius, nbits=fp_nbits)
+        ordered_ids = [key for key, _ in pairs]
+        x_matrix = unpack_fingerprints((fp for _, fp in pairs), fp_nbits)
         universe = UniverseMatrix(
             molecule_ids=ordered_ids, x_matrix=x_matrix, projection=[],
             projection_variance=[0.0, 0.0], total_in_scope=total, sampled=False,
@@ -482,87 +440,85 @@ class DiversityAPI:
         fp_nbits: int = 2048,
     ) -> str:
         """Register a finished parallel run as a saved result WITHOUT recomputing anything: the job's
-        task already wrote the graph sidecar ``<root>/clustering_runs/<run_id>.parquet`` (PCA points +
-        cluster/centroid flags). Read it for the counts + aggregated cluster sizes and insert the
+        task already published the graph as a Strata table (PCA points + cluster/centroid flags).
+        Read it for the counts + aggregated cluster sizes and insert the
         compact ``ClusteringRun`` summary pointing at it. No fingerprints, no PCA here."""
-        import pandas as pd
-
         self.runtime._require_active_project()
-        snapshot = self._project_root() / "clustering_runs" / f"{cluster_run_id}.parquet"
-        if snapshot.exists():
-            frame = pd.read_parquet(snapshot)
+        db = self.runtime.workspace.project_db
+        frame = snapshots.read(db, cluster_run_id)
+        if frame is not None:
             n_molecules = int(len(frame))
             n_clusters = int(frame["cluster_id"].nunique()) if n_molecules else 0
             n_reps = int(frame["is_centroid"].sum()) if n_molecules else 0
-            cluster_stats = [
-                {"cluster_id": int(cid), "size": int(size), "tightness": 0.0}
-                for cid, size in frame.groupby("cluster_id").size().items()
-            ]
-            snapshot_path = str(snapshot)
             # Empty when the sidecar predates it: "not recorded", never a made-up 0.0%.
             evr = [float(value) for value in frame.attrs.get("evr") or []]
         else:  # sidecar missing (e.g. write failed) → counts-only summary, no graph
             n_molecules = n_clusters = n_reps = 0
-            cluster_stats = []
-            snapshot_path = ""
             evr = []
         row = ClusteringRun(
             run_id=cluster_run_id, method=str(method), threshold=float(threshold),
             scope_label=str(scope_label), fp_radius=int(fp_radius), fp_nbits=int(fp_nbits),
             n_molecules=n_molecules, n_clusters=n_clusters, n_reps=n_reps,
-            snapshot_path=snapshot_path, evr=evr, cluster_stats=cluster_stats,
+            snapshot_path="", evr=evr,
         )
-        with self.runtime.workspace.project_db.get_session() as session:
-            session.add(row)
-            session.commit()
+        self.runtime.workspace.project_db.insert(row, refresh=False)
         return cluster_run_id
 
     def _run_id_in_use(self, cluster_run_id: str) -> bool:
-        """Rows, a registered summary or a graph sidecar: any of them means a run has this id."""
+        """A registered summary or a graph sidecar: either means a run has this id."""
         run_id = str(cluster_run_id)
-        if (self._project_root() / "clustering_runs" / f"{run_id}.parquet").exists():
+        if snapshots.exists(self.runtime.workspace.project_db, run_id):
             return True
-        with self.runtime.workspace.project_db.get_session() as session:
-            return any(
-                session.exec(select(model.id).where(column == run_id).limit(1)).first() is not None
-                for model, column in (
-                    (ClusteringResult, ClusteringResult.cluster_run_id),
-                    (ClusteringRun, ClusteringRun.run_id),
-                )
-            )
+        return self.runtime.workspace.project_db.first(ClusteringRun, filters={"run_id": run_id}) is not None
 
     # --- reading persisted runs ----------------------------------------------
     def list_runs(self) -> list[dict[str, Any]]:
         """Persisted clustering runs, newest first: run id, method, cluster/centroid counts."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(select(ClusteringResult).order_by(ClusteringResult.id)).all()
-        runs: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            entry = runs.setdefault(
-                row.cluster_run_id,
-                {"cluster_run_id": row.cluster_run_id, "method": row.method,
-                 "n_molecules": 0, "n_clusters": set(), "n_centroids": 0},
-            )
-            entry["n_molecules"] += 1
-            entry["n_clusters"].add(int(row.cluster_id))
-            if row.is_centroid:
-                entry["n_centroids"] += 1
-        out = []
-        for entry in runs.values():
-            entry["n_clusters"] = len(entry["n_clusters"])
-            out.append(entry)
-        return out[::-1]  # runs in order of their first row: newest first
+        db = self.runtime.workspace.project_db
+        saved_meta = {str(row.run_id): row for row in db.select(ClusteringRun, order=("id",))}
+        run_ids = snapshots.list_run_ids(db)
+        for rid in saved_meta:
+            if rid not in run_ids:
+                run_ids.append(rid)
+        out: list[dict[str, Any]] = []
+        for rid in run_ids:
+            meta = saved_meta.get(rid)
+            frame = snapshots.read(db, rid, columns=["cluster_id", "is_centroid"])
+            if frame is not None:
+                n_molecules = int(len(frame))
+                n_clusters = int(frame["cluster_id"].nunique()) if n_molecules else 0
+                n_centroids = int(frame["is_centroid"].astype(bool).sum()) if n_molecules else 0
+                method = (meta.method if meta is not None else "") or str(frame.attrs.get("method") or "")
+            elif meta is not None:
+                n_molecules = int(meta.n_molecules)
+                n_clusters = int(meta.n_clusters)
+                n_centroids = int(meta.n_reps)
+                method = str(meta.method or "")
+            else:
+                continue
+            out.append({
+                "cluster_run_id": rid,
+                "method": method,
+                "n_molecules": n_molecules,
+                "n_clusters": n_clusters,
+                "n_centroids": n_centroids,
+            })
+        return out[::-1]
 
     def get_run(self, cluster_run_id: str) -> list[dict[str, Any]]:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(
-                select(ClusteringResult).where(ClusteringResult.cluster_run_id == str(cluster_run_id))
-            ).all()
+        db = self.runtime.workspace.project_db
+        frame = snapshots.read(db, str(cluster_run_id), columns=["molecule_id", "cluster_id", "is_centroid"])
+        if frame is None or len(frame) == 0:
+            return []
         return [
-            {"molecule_id": int(r.molecule_id), "cluster_id": int(r.cluster_id), "is_centroid": bool(r.is_centroid)}
-            for r in rows
+            {
+                "molecule_id": int(mid),
+                "cluster_id": int(cid),
+                "is_centroid": bool(is_c),
+            }
+            for mid, cid, is_c in frame.itertuples(index=False, name=None)
         ]
 
     @staticmethod
@@ -582,21 +538,16 @@ class DiversityAPI:
         again: the run already ranks every member, and this only reads that ranking (modes:
         see ``clustering.pick_representatives``). ``rank_by`` (an activity endpoint) replaces
         similarity as what 'extremes' / 'quartiles' / 'proportional' spread over. Rewrites the
-        run's representative flags; returns {"n_molecules", "n_clusters", "n_reps"}.
-
-        ponytail: in-process over the run's columns (~20 B/molecule) and one UPDATE per 900
-        picks. Make it a job when a run outgrows the tens of millions."""
-        import pandas as pd
-
+        run's representative flags; returns {"n_molecules", "n_clusters", "n_reps"}."""
         self.runtime._require_active_project()
         run_id = str(cluster_run_id)
-        sidecar = self._project_root() / "clustering_runs" / f"{run_id}.parquet"
-        frame = pd.read_parquet(sidecar) if sidecar.exists() else None
+        db = self.runtime.workspace.project_db
+        frame = snapshots.read(db, run_id)
         if frame is None or "similarity" not in frame:
             raise ValueError("This run keeps no member rankings (it predates them): cluster again once.")
         values = None
         if rank_by:
-            activity = activity_values(self.runtime.workspace.project_db, rank_by)
+            activity = activity_values(db, rank_by)
             values = frame["molecule_id"].map(activity).to_numpy(dtype=float)
         labels = frame["cluster_id"].to_numpy()
         picks = pick_representatives(
@@ -605,72 +556,39 @@ class DiversityAPI:
         )
         flags = np.zeros(len(frame), dtype=bool)
         flags[picks] = True
-        picked_ids = [int(i) for i in frame["molecule_id"].to_numpy()[picks]]
-        of_run = ClusteringResult.cluster_run_id == run_id
-        if picked_ids and is_shard_key(picked_ids[0]):
-            picked_ids = self._promote_picks(run_id, picked_ids, labels[picks])
-        with self.runtime.workspace.project_db.get_session() as session:
-            session.exec(sql_update(ClusteringResult).where(of_run).values(is_centroid=False))
-            for start in range(0, len(picked_ids), 900):
-                session.exec(
-                    sql_update(ClusteringResult)
-                    .where(of_run, ClusteringResult.molecule_id.in_(picked_ids[start:start + 900]))
-                    .values(is_centroid=True)
-                )
-            session.exec(sql_update(ClusteringRun).where(ClusteringRun.run_id == run_id).values(n_reps=len(picks)))
-            session.commit()
         frame["is_centroid"] = flags
-        frame.to_parquet(sidecar, index=False)
+        snapshots.write(db, run_id, frame)
+        db.update_where(ClusteringRun, filters={"run_id": run_id}, values={"n_reps": len(picks)})
         return {"n_molecules": len(frame), "n_clusters": int(len(np.unique(labels))), "n_reps": len(picks)}
-
-    def _promote_picks(self, run_id: str, keys: list[int], labels) -> list[int]:
-        """A run over shards: its picks are library records until they are promoted. A pick
-        without a row yet gets one (a representative row of a run is a molecule of it); one
-        promoted by an earlier pick keeps its row. Returns the picks' molecule ids."""
-        cluster_of = dict(zip(keys, (int(label) for label in labels)))
-        promoted = ShardStore(self.runtime.workspace.project_db).promote(keys)
-        of_run = ClusteringResult.cluster_run_id == run_id
-        with self.runtime.workspace.project_db.get_session() as session:
-            template = session.exec(select(ClusteringResult).where(of_run)).first()
-            known = set(session.exec(select(ClusteringResult.molecule_id).where(of_run)).all())
-            session.add_all(
-                ClusteringResult(
-                    molecule_id=molecule_id, cluster_run_id=run_id, cluster_id=cluster_of[key],
-                    method=getattr(template, "method", ""), fp_type=getattr(template, "fp_type", ""),
-                )
-                for key, molecule_id in promoted.items() if molecule_id not in known
-            )
-            session.commit()
-        return list(promoted.values())
 
     def centroid_ids(self, cluster_run_id: str) -> list[int]:
         return [r["molecule_id"] for r in self.get_run(cluster_run_id) if r["is_centroid"]]
 
-    def members_clause(self, cluster_run_id: str, cluster_id: int | None = None):
+    def members_clause(self, cluster_run_id: str, cluster_id: int | None = None) -> StrataScope:
         """Opaque SmartTable adapter: the molecules of one cluster, or the run's representatives
-        when no cluster is given. A subquery, so it costs the same for 10 members or 10^6."""
-        picked = select(ClusteringResult.molecule_id).where(
-            ClusteringResult.cluster_run_id == str(cluster_run_id)
-        )
+        when no cluster is given."""
+        db = self.runtime.workspace.project_db
+        frame = snapshots.read(db, str(cluster_run_id), columns=["molecule_id", "cluster_id", "is_centroid"])
+        if frame is None or len(frame) == 0:
+            return StrataScope.from_ids(())
         if cluster_id is None:
-            picked = picked.where(ClusteringResult.is_centroid == True)  # noqa: E712 - SQL, not Python
+            sub = frame.loc[frame["is_centroid"].astype(bool), "molecule_id"]
         else:
-            picked = picked.where(ClusteringResult.cluster_id == int(cluster_id))
-        return MoleculeRecord.id.in_(picked)
+            sub = frame.loc[frame["cluster_id"] == int(cluster_id), "molecule_id"]
+        return StrataScope.from_ids(sub.to_numpy())
 
     def exclude_non_representatives(self, cluster_run_id: str) -> int:
         """Mark every non-representative of a run as excluded (the flag Filter uses; reversible).
         Returns how many were marked."""
         self.runtime._require_active_project()
+        project_db = self.runtime.workspace.project_db
+        run = project_db.first(ClusteringRun, filters={"run_id": str(cluster_run_id)})
+        detail = f"{run.method}, t={run.threshold}" if run is not None else str(cluster_run_id)[:8]
+        reason = f"diversity: non-representative ({detail})"
         non_reps = [r["molecule_id"] for r in self.get_run(cluster_run_id) if not r["is_centroid"]]
         if not non_reps:
             return 0
-        with self.runtime.workspace.project_db.get_session() as session:
-            run = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(cluster_run_id))).first()
-        detail = f"{run.method}, t={run.threshold}" if run is not None else str(cluster_run_id)[:8]
-        return int(self.runtime.molecules.set_excluded_state(
-            non_reps, excluded=True, reason=f"diversity: non-representative ({detail})"
-        ))
+        return int(self.runtime.molecules.set_excluded_state(non_reps, excluded=True, reason=reason))
 
     # --- writing a set (via MolSuite/scopes, not raw DB) ----------------------
     def save_selection_as_set(self, molecule_ids: Iterable[int], *, name: str) -> MoleculeSetRef:
@@ -698,12 +616,11 @@ class DiversityAPI:
 
         self.runtime._require_active_project()
         project_db = self.runtime.workspace.project_db
-        with project_db.get_session() as session:
-            rec = session.get(MoleculeRecord, int(molecule_id))
+        rec = StrataMoleculeStore(project_db).get_record(int(molecule_id))
         mol = molecule_mol(project_db, rec, remove_hs=True) if rec is not None else None
         return Chem.MolToMolBlock(mol) if mol is not None else None
 
-    # --- saved results: durable summary row + parquet graph sidecar -----------
+    # --- saved results: durable summary row + Strata graph --------------------
     def _project_root(self) -> Path:
         db_path = getattr(self.runtime.workspace.project_db, "db_path", None)
         if not db_path:
@@ -714,7 +631,6 @@ class DiversityAPI:
         self,
         *,
         points: Iterable[tuple],
-        cluster_stats: list[dict[str, Any]],
         evr: Iterable[float],
         method: str,
         threshold: float,
@@ -726,7 +642,7 @@ class DiversityAPI:
         n_reps: int | None = None,
     ) -> str:
         """Persist an applied clustering as a durable run: the graph points (x, y, molecule_id,
-        cluster_id, is_centroid) to a parquet sidecar, and a compact ``ClusteringRun`` row (metadata
+        cluster_id, is_centroid) to a Strata table, and a compact ``ClusteringRun`` row (metadata
         + counts + the sidecar path). Returns the run id. Only the PCA + cluster flags are stored —
         fingerprints stay in their table, loaded by id if ever needed. Counts default to what the
         points imply; the parallel path passes them explicitly (it saves no graph sidecar yet)."""
@@ -734,31 +650,26 @@ class DiversityAPI:
 
         self.runtime._require_active_project()
         run_id = uuid.uuid4().hex
-        snap_dir = self._project_root() / "clustering_runs"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        snapshot = snap_dir / f"{run_id}.parquet"
+        db = self.runtime.workspace.project_db
         frame = pd.DataFrame(
             list(points), columns=["x", "y", "molecule_id", "cluster_id", "is_centroid"]
         )
-        frame.to_parquet(snapshot, index=False)
+        snapshots.write(db, run_id, frame)
         row = ClusteringRun(
             run_id=run_id, method=str(method), threshold=float(threshold), scope_label=str(scope_label),
             fp_radius=int(fp_radius), fp_nbits=int(fp_nbits),
             n_molecules=int(n_molecules if n_molecules is not None else len(frame)),
-            n_clusters=int(n_clusters if n_clusters is not None else len(cluster_stats or [])),
+            n_clusters=int(n_clusters if n_clusters is not None else frame["cluster_id"].nunique()),
             n_reps=int(n_reps if n_reps is not None else (frame["is_centroid"].sum() if len(frame) else 0)),
-            snapshot_path=str(snapshot), evr=list(evr or [0.0, 0.0]), cluster_stats=list(cluster_stats or []),
+            evr=list(evr or [0.0, 0.0]),
         )
-        with self.runtime.workspace.project_db.get_session() as session:
-            session.add(row)
-            session.commit()
+        self.runtime.workspace.project_db.insert(row, refresh=False)
         return run_id
 
     def list_clustering_results(self) -> list[dict[str, Any]]:
         """Saved runs, newest first — for the results table."""
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            rows = session.exec(select(ClusteringRun).order_by(ClusteringRun.id.desc())).all()
+        rows = self.runtime.workspace.project_db.select(ClusteringRun, order=("-id",))
         return [
             {"run_id": r.run_id, "created_at": r.created_at, "method": r.method, "threshold": r.threshold,
              "scope_label": r.scope_label, "n_molecules": r.n_molecules, "n_clusters": r.n_clusters,
@@ -772,13 +683,11 @@ class DiversityAPI:
         import pandas as pd
 
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            row = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(run_id))).first()
+        row = self.runtime.workspace.project_db.first(ClusteringRun, filters={"run_id": str(run_id)})
         if row is None:
             raise ValueError(f"Unknown clustering run: {run_id}")
-        if row.snapshot_path and Path(row.snapshot_path).exists():
-            frame = pd.read_parquet(row.snapshot_path)
-        else:
+        frame = snapshots.read(self.runtime.workspace.project_db, run_id)
+        if frame is None:
             frame = pd.DataFrame(columns=["x", "y", "molecule_id", "cluster_id", "is_centroid"])
         return {
             "run_id": row.run_id, "method": row.method, "threshold": row.threshold,
@@ -786,18 +695,22 @@ class DiversityAPI:
             # Runs registered before the variance was kept stored exactly [0.0, 0.0]; no real
             # projection explains nothing on both axes, so that reads as "not recorded".
             "n_reps": row.n_reps, "evr": list(row.evr) if any(row.evr or []) else [],
-            "cluster_stats": list(row.cluster_stats or []), "points": frame.to_dict("records"),
+            # Sizes from the run's own rows: one per cluster is data, not a catalog row's.
+            "cluster_stats": [{"cluster_id": int(cid), "size": int(size)}
+                              for cid, size in frame.groupby("cluster_id").size().items()],
+            "points": frame.to_dict("records"),
         }
 
     def delete_clustering_result(self, run_id: str) -> None:
         self.runtime._require_active_project()
-        with self.runtime.workspace.project_db.get_session() as session:
-            row = session.exec(select(ClusteringRun).where(ClusteringRun.run_id == str(run_id))).first()
+        db = self.runtime.workspace.project_db
+        with db.publish():
+            row = db.first(ClusteringRun, filters={"run_id": str(run_id)})
             if row is None:
                 return
             snapshot = row.snapshot_path
-            session.delete(row)
-            session.commit()
+            db.delete(ClusteringRun, filters={"id": row.id})
+        snapshots.remove(self.runtime.workspace.project_db, run_id)
         if snapshot:
             Path(snapshot).unlink(missing_ok=True)
 

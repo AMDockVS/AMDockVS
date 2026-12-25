@@ -5,50 +5,48 @@ correlation heatmap) and the train job's feed, which runs without the runtime.
 """
 from __future__ import annotations
 
+
 import numpy as np
-from sqlmodel import select
 
-from amdockvs.models import DescriptorBlockRecord, FingerprintRecord
+from amdockvs.chemistry.fingerprints import packed_fingerprint, unpack_fingerprints
 from amdockvs.models.descriptors import FingerprintType
+from amdockvs.project.strata_store import DescriptorBlockStore, FingerprintStore
 
 
-def fingerprint_matrix(session, ids, *, radius: int, nbits: int) -> dict[int, np.ndarray]:
-    """molecule_id -> 0/1 vector unpacked from the stored Morgan bitstring bytes (no RDKit)."""
+def fingerprint_bytes(db, ids, *, radius: int, nbits: int) -> dict[int, bytes]:
+    """Read packed Morgan fingerprints by molecule ID, including legacy rows."""
     fp_type = FingerprintType.ECFP6 if int(radius) >= 3 else FingerprintType.ECFP4
-    statement = (
-        select(FingerprintRecord)
-        .where(FingerprintRecord.fp_type == fp_type)
-        .where(FingerprintRecord.nbits == int(nbits))
-        .where(FingerprintRecord.radius == int(radius))
-    )
-    if ids is not None:
-        statement = statement.where(FingerprintRecord.molecule_id.in_([int(i) for i in ids]))
-    return {int(rec.molecule_id): np.frombuffer(rec.fp_binary, dtype=np.uint8) - ord("0")
-            for rec in session.exec(statement)}
+    id_list = None if ids is None else [int(i) for i in ids]
+    if id_list is not None and not id_list:
+        return {}
+    t = FingerprintStore(db).table(molecule_ids=id_list, fp_type=fp_type, nbits=int(nbits), radius=int(radius))
+    return {int(mid): fp for mid, data in zip(t["molecule_id"].to_pylist(), t["fp_binary"].to_pylist())
+            if (fp := packed_fingerprint(data, nbits)) is not None}
 
 
-def rdkit2d_blocks(session, ids) -> dict[int, dict[str, float]]:
+def fingerprint_matrix(db, ids, *, radius: int, nbits: int) -> dict[int, np.ndarray]:
+    """molecule_id -> 0/1 vector decoded from the stored Morgan fingerprints."""
+    packed = fingerprint_bytes(db, ids, radius=radius, nbits=nbits)
+    return dict(zip(packed, unpack_fingerprints(packed.values(), nbits)))
+
+
+def rdkit2d_blocks(db, ids) -> dict[int, dict[str, float]]:
     """{molecule_id: {descriptor: value}} for the molecules whose RDKit 2D block is stored."""
-    return {
-        int(r.molecule_id): dict(r.values_json or {})
-        for r in session.exec(
-            select(DescriptorBlockRecord)
-            .where(DescriptorBlockRecord.block == "rdkit2d")
-            .where(DescriptorBlockRecord.molecule_id.in_([int(i) for i in ids] or [0]))
-        )
-        if r.values_json
-    }
+    id_list = [int(i) for i in ids]
+    if not id_list:
+        return {}
+    return {r["molecule_id"]: r["values_json"] for r in DescriptorBlockStore(db).list(molecule_ids=id_list)}
 
 
-def design_matrix(session, ids, *, kind: str, names, fp_radius: int, fp_nbits: int):
+def design_matrix(db, ids, *, kind: str, names, fp_radius: int, fp_nbits: int):
     """(the ids that have the features, their rows, the feature names), in the order of ``ids``.
     rdkit2d gaps become NaN for the pipeline's imputer."""
     if kind == "rdkit2d":
-        block = rdkit2d_blocks(session, ids)
+        block = rdkit2d_blocks(db, ids)
         names = tuple(names)
         vectors = {mid: [float(values.get(n, np.nan)) for n in names] for mid, values in block.items()}
     else:
         names = tuple(f"bit_{i}" for i in range(int(fp_nbits)))
-        vectors = fingerprint_matrix(session, ids, radius=fp_radius, nbits=fp_nbits)
+        vectors = fingerprint_matrix(db, ids, radius=fp_radius, nbits=fp_nbits)
     kept = [int(i) for i in ids if int(i) in vectors]
     return kept, [vectors[i] for i in kept], names

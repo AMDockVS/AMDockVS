@@ -284,7 +284,8 @@ def _run_vina(command: list[str], progress: Callable[[float], None] | None = Non
 
         binary = Path(command[0]).name.lower()
         tool = "unidock" if "unidock" in binary else "qvina" if "qvina" in binary else "vina"
-        raise tool_failed(tool, process.returncode, stderr_text.strip() or stdout_text)
+        output = f"{stdout_text}\n{stderr_text}" if tool == "unidock" else stderr_text.strip() or stdout_text
+        raise tool_failed(tool, process.returncode, output)
     return stdout_text
 
 

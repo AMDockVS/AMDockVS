@@ -32,7 +32,8 @@ def _muted_label(text: str = "") -> QLabel:
     return label
 
 
-def _count_box(label: str, value: Optional[int]) -> QFrame:
+def _count_box(label: str, count: Callable[[], Any]) -> QFrame:
+    """A figure that reads `count` off the GUI thread: "…" until it lands, "—" if it fails."""
     box = QFrame()
     box.setObjectName("summaryCountBox")
     box.setStyleSheet(
@@ -42,7 +43,7 @@ def _count_box(label: str, value: Optional[int]) -> QFrame:
     lay = QVBoxLayout(box)
     lay.setContentsMargins(10, 8, 10, 8)
     lay.setSpacing(2)
-    num = QLabel("—" if value is None else f"{value:,}")
+    num = QLabel("…")
     num.setObjectName("summaryCountValue")
     num.setAlignment(Qt.AlignCenter)
     num.setStyleSheet("font-size:18px; font-weight:600;")
@@ -51,26 +52,30 @@ def _count_box(label: str, value: Optional[int]) -> QFrame:
     cap.setStyleSheet("color:palette(placeholder-text); font-size:11px;")
     lay.addWidget(num)
     lay.addWidget(cap)
+
+    def show(value) -> None:
+        num.setText("—" if value is None else f"{value:,}")
+
+    run_async(lambda: _safe_count(count), show, owner=num)
     return box
 
 
 def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
-    """Size and dead bytes of the structure volumes, with Check (reads every structure), Repair
-    (clears the leftovers a check finds), Compact (reclaims the dead bytes) and Clear queue files
+    """Size of the stored bytes, with Check (reads every stored value), Repair (clears the
+    leftovers a check finds), Compact (reclaims what deletions left on disk) and Clear queue files
     (what campaigns of rows packed for a cluster's queue). All of it runs off
     the GUI thread."""
     store = payload_store(runtime)
     layout = QVBoxLayout()
-    layout.addWidget(QLabel("Structure storage"))
-    if _safe_count(runtime.has_shards):
-        layout.addWidget(_muted_label("Structures of the rows. Shards are files of their own, counted above."))
+    layout.addWidget(QLabel("Strata structure storage"))
     text = _muted_label("Reading…")
     layout.addWidget(text)
     row = QHBoxLayout()
     check, repair, compact = QPushButton("Check"), QPushButton("Repair"), QPushButton("Compact")
-    repair.setToolTip("Delete structures no row points to any more, empty volumes and orphan files. Not while jobs run.")
+    repair.setToolTip("Delete structures no row points to any more and rows that point to something deleted. "
+                      "Not while jobs run.")
     transport = QPushButton("Clear queue files")
-    transport.setToolTip("Delete the ligands packed for a cluster's queue. A canceled or failed docking there can "
+    transport.setToolTip("Delete the plans of the dockings sent to a cluster's queue. A canceled or failed docking there can "
                          "no longer be resumed; dock it again and what is docked is skipped. Not while jobs run.")
     buttons = (check, repair, compact, transport)
     for button in buttons:  # equal shares of the full width: both edges line up with the rows above
@@ -106,33 +111,34 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
             text.setText("Storage could not be read.")
             done(f"Failed: {exc}")
 
-    def leftovers(stats) -> int:
-        report = stats.report
-        return len(report.unreferenced) + len(report.empty) + len(report.orphans)
-
     def checked() -> tuple:
-        stats = storage_stats(store, full=True)
+        stats = storage_stats(store, full=True, project=runtime)
         if not stats.healthy:
             return stats, "Check: problems found, see above."
-        found = leftovers(stats)
+        found = stats.leftovers
         return stats, (f"Check: every structure read; {found:,} leftover item(s), Repair clears them."
                        if found else "Check: every structure read, nothing to repair.")
 
     def repaired() -> tuple:
-        before = leftovers(storage_stats(store))
+        before = storage_stats(store, project=runtime).leftovers
         runtime.repair_storage()
-        stats = storage_stats(store)
-        cleared = before - leftovers(stats)
+        stats = storage_stats(store, project=runtime)
+        cleared = before - stats.leftovers
         return stats, f"Repair: cleared {cleared:,} leftover item(s)." if cleared else "Repair: nothing to clear."
 
     def compacted() -> tuple:
         before = storage_stats(store)
         report = compact_storage(store) or {}
+        dropped = runtime.repack_molecules()  # deleted molecules leave the base rows
+        merged = runtime.merge_containers()  # the small shard containers too, as bytes
         stats = storage_stats(store)
-        rewritten = int(report.get("volumes") or 0)
+        rewritten = len(report.get("tables") or ())
         freed = max(0, before.size - stats.size)
-        return stats, (f"Compact: rewrote {rewritten:,} volume(s), freed {freed / 1e6:,.1f} MB."
-                       if rewritten else "Compact: nothing to reclaim.")
+        said = [f"folded {rewritten:,} container(s), freed {freed / 1e6:,.1f} MB" if rewritten else "",
+                f"dropped {dropped:,} deleted molecule row(s)" if dropped else "",
+                f"merged {merged:,} container(s)" if merged else ""]
+        return stats, ("Compact: " + "; ".join(part for part in said if part) + "."
+                       if any(said) else "Compact: nothing to reclaim.")
 
     def cleared() -> tuple:
         freed = runtime.clear_transport()
@@ -148,56 +154,71 @@ def _storage_section(dlg: QDialog, runtime) -> QVBoxLayout:
     return layout
 
 
-def _library_section(dlg: QDialog, runtime) -> QVBoxLayout:
-    """A sharded project's library: the row counts above read zero for it, since its ligands
-    live in shard files. Read off the shard inventory, off the GUI thread."""
-    from amdockvs.molecules.library_stats import format_bytes
+def _confirm_clean(dlg: QDialog, name: str, plan: list[dict]) -> tuple[bool, bool]:
+    """What cleaning `name` would do, asked: whether to go, and whether to remove too what has no
+    copy here (its data is then lost)."""
+    from PySide6.QtWidgets import QCheckBox, QMessageBox
 
+    verified = sum(1 for row in plan if row["verified"])
+    alone = len(plan) - verified
+    box = QMessageBox(QMessageBox.Question, f"Clean {name}",
+                      f"{verified:,} container(s) on {name} have the same copy here: they are removed there.\n"
+                      f"{alone:,} have no copy here and stay there.", QMessageBox.Ok | QMessageBox.Cancel, dlg)
+    also = QCheckBox(f"Remove those {alone:,} too (their data is lost)")
+    if alone:
+        box.setCheckBox(also)
+    return box.exec() == QMessageBox.Ok, also.isChecked()
+
+
+def _queues_section(dlg: QDialog, runtime) -> QVBoxLayout:
+    """What the project has on clusters' queues, by executor: containers only there and those here
+    with a copy there, with Bring here (all of it, as far as it is made) and Clean (the copies there
+    that have one here; asked first). Off the GUI thread."""
     layout = QVBoxLayout()
-    layout.addWidget(QLabel("Screening library (shards)"))
-    grid = QGridLayout()
-    grid.setSpacing(8)
-    boxes = {}
-    for col, label in enumerate(("Ligands", "Shards", "Docked", "Hits")):
-        box = _count_box(label, None)
-        boxes[label] = box.findChild(QLabel, "summaryCountValue")
-        boxes[label].setText("…")
-        grid.addWidget(box, 0, col)
-    layout.addLayout(grid)
-    text = _muted_label("Reading…")
-    layout.addWidget(text)
+    layout.addWidget(QLabel("On cluster queues"))
+    result = _muted_label()
     open_ = [True]
     dlg.finished.connect(lambda _code: open_.__setitem__(0, False))
 
-    def show(stats) -> None:
-        if not open_[0]:
-            return
-        for label, value in (("Ligands", stats.ligands), ("Shards", stats.shards),
-                             ("Docked", stats.ligands_docked), ("Hits", stats.hits)):
-            boxes[label].setText(f"{value:,}")
-        lines = []
-        if stats.last_step:
-            lines.append(f"Last step: {stats.last_step}")
-        if stats.previous_step:
-            lines.append(f"Kept for a redo: {stats.previous_step}")
-        for family, (n_shards, n_ligands, n_failed) in sorted(stats.prepared.items()):
-            failed = f", {n_failed:,} failed" if n_failed else ""
-            lines.append(f"Prepared ({family}): {n_shards:,}/{stats.shards:,} shards · {n_ligands:,} ligands{failed}")
-        if stats.campaigns:
-            lines.append(f"Docked: {stats.campaigns:,} campaign(s) · {stats.receptors_docked:,} receptor(s)"
-                         " · counts are ligand-receptor pairs")
-        tail = [f"{format_bytes(stats.disk_bytes)} on disk"] if stats.disk_bytes else []
-        if stats.failed_shards:
-            tail.append(f"{stats.failed_shards:,} failed shard(s): their ligands are missing")
-        if tail:
-            lines.append(" · ".join(tail))
-        text.setText("\n".join(lines) or "No library yet.")
-
-    def fail(exc) -> None:
+    def said(text: str) -> None:
         if open_[0]:
-            text.setText(f"Library error: {exc}")
+            result.setText(f"{datetime.now():%H:%M:%S}  {text}")
+            result.show()
 
-    run_async(runtime.molecules.library_stats, show, on_error=fail)
+    def failed(exc) -> None:
+        said(f"Failed: {exc}")
+
+    def bring(name: str) -> None:
+        said(f"Bringing from {name}…")
+        run_async(lambda: runtime.bring_from(name), lambda ids: said(f"Brought {len(ids):,} container(s) from {name}."),
+                  on_error=failed)
+
+    def clean(name: str) -> None:
+        def planned(plan: list[dict]) -> None:
+            if not open_[0] or not plan:
+                said(f"{name}: nothing to clean.")
+                return
+            go, also = _confirm_clean(dlg, name, plan)
+            if go:
+                run_async(lambda: runtime.clean_host(name, confirm=also),
+                          lambda rows: said(f"{name}: removed {sum(r['removed'] for r in rows):,} copy(ies) there."),
+                          on_error=failed)
+
+        run_async(lambda: runtime.clean_host(name, dry=True), planned, on_error=failed)
+
+    for name, counts in sorted(runtime.queue_copies().items()):
+        row = QHBoxLayout()
+        row.addWidget(_muted_label(f"{name}: {counts['there']:,} only there, {counts['here_too']:,} here too"), 1)
+        here, gone = QPushButton("Bring here"), QPushButton(f"Clean {name}…")
+        here.setToolTip("Copy here what is only there, as far as it is made. Needs the executor active.")
+        gone.setToolTip("Remove the copies there that have the same copy here; asks first.")
+        here.clicked.connect(lambda _=False, n=name: bring(n))
+        gone.clicked.connect(lambda _=False, n=name: clean(n))
+        row.addWidget(here)
+        row.addWidget(gone)
+        layout.addLayout(row)
+    layout.addWidget(result)
+    result.hide()
     return layout
 
 
@@ -253,22 +274,31 @@ def show_project_summary(window) -> None:
     root.addWidget(line)
 
     mols = runtime.molecules
-    sharded = bool(_safe_count(runtime.has_shards))
+
+    # Every figure is read off the GUI thread: during a big job one count can take a second.
     counts = [
-        ("Molecules", _safe_count(mols.count)),
-        ("Receptors", _safe_count(lambda: mols.count(mols.select(role="receptor")))),
-        # In a sharded project these are the curated ones (cocrystals, activity sets), not the library.
-        ("Ligand rows" if sharded else "Ligands", _safe_count(lambda: mols.count(mols.select(role="ligand")))),
-        ("Complexes", _safe_count(runtime.complexes.count)),
+        ("Molecules", mols.count),
+        ("Ligands", lambda: mols.count(mols.select(role="ligand"))),
+        ("Prepared ligands", lambda: mols.count(mols.select(role="ligand", prepared=True))),
+        ("Excluded ligands", lambda: mols.count(mols.select(role="ligand", excluded=True))),
+        ("Receptors", lambda: mols.count(mols.select(role="receptor"))),
+        ("Docking results", runtime.docking.count_results),
+        ("Complexes", runtime.complexes.count),
     ]
     grid = QGridLayout()
     grid.setSpacing(8)
-    for col, (label, value) in enumerate(counts):
-        grid.addWidget(_count_box(label, value), 0, col)
+    for n, (label, count) in enumerate(counts):
+        grid.addWidget(_count_box(label, count), n // 4, n % 4)
     root.addLayout(grid)
-    if sharded:
-        root.addSpacing(6)
-        root.addLayout(_library_section(dlg, runtime))
+    queues = QVBoxLayout()  # filled when the read says the project has queue copies
+    root.addLayout(queues)
+
+    def show_queues(n) -> None:
+        if n:
+            queues.addSpacing(6)
+            queues.addLayout(_queues_section(dlg, runtime))
+
+    run_async(lambda: _safe_count(lambda: len(runtime.queue_copies())), show_queues, owner=dlg)
     root.addSpacing(6)
     root.addLayout(_storage_section(dlg, runtime))
 

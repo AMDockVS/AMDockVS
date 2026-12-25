@@ -2,8 +2,6 @@
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete
-from sqlmodel import select
 
 from amdockvs.docking.api import DockingAPI, _validated_engine_config
 from amdockvs.docking.engines.programs import get_docking_program
@@ -12,8 +10,14 @@ from amdockvs.docking.protocols import protocol_hash
 from amdockvs.docking.rerun import DockingProtocolConflictError, resolved_protocol
 from amdockvs.docking.results.repository import docking_run_id
 from amdockvs.docking.submission import DockingSubmissionService
-from amdockvs.models import DockingRun, DockingResultRecord, MoleculeRecord, ScreeningShard, ScreeningShardRun, ScreeningTarget
+from amdockvs.models import DockingRun, DockingResultRecord, ScreeningTarget
+from amdockvs.project.strata_store import (
+    DockingResultStore,
+    ScreeningTargetStore,
+    StrataMoleculeStore,
+)
 from amdockvs.molecules.scopes import MoleculeScope
+from strata_seed import strata_add
 from test_docking_skip_existing import _project
 
 
@@ -25,10 +29,13 @@ def _fixture(tmp_path, monkeypatch):
         run = session.get(DockingRun, 1)
         run.run_id, run.protocol, run.protocol_hash, run.protocol_label = "old", old, old["hash"], "Vina exh=8"
         session.add(run)
-        for molecule in session.exec(select(MoleculeRecord).where(MoleculeRecord.is_ligand == True)).all():
-            molecule.has_3d, molecule.molecule_type = True, "small_molecule"
-            session.add(molecule)
         session.commit()
+    mstore = StrataMoleculeStore(store)
+    mstore.update([
+        {"id": int(molecule.id), "has_3d": True, "molecule_type": "small_molecule"}
+        for molecule in mstore.iter_records()
+        if molecule.is_ligand
+    ])
     api = DockingAPI(SimpleNamespace(
         workspace=SimpleNamespace(project_db=store), _require_active_project=lambda: None, is_queue=lambda _name: False,
         track_chunk_items=lambda *_a, **_k: None,
@@ -43,8 +50,7 @@ def _fixture(tmp_path, monkeypatch):
 
 
 def _results(store):
-    with store.get_session() as session:
-        return list(session.exec(select(DockingResultRecord)).all())
+    return [DockingResultRecord(**row) for row in DockingResultStore(store).list()]
 
 
 def test_changed_configuration_blocks_before_deleting_or_submitting(tmp_path, monkeypatch):
@@ -86,16 +92,16 @@ def test_confirmed_change_deletes_old_docking_and_restarts_all_pairs(tmp_path, m
         docking_run_id(store, run_id="redocking", engine="vina", run_kind="redocking", protocol={"hash": "test"}),
         docking_run_id(store, run_id="other-program", engine="qvina", run_kind="screening", protocol={"hash": "qvina"}),
     ]
-    with store.get_session() as session:
-        session.add_all(DockingResultRecord(docking_run_id=run, receptor_molecule_id=1, ligand_molecule_id=3)
-                        for run in other_runs)
-        session.add(ScreeningTarget(docking_run_id=1, receptor_molecule_id=1, ligands_total=50))
-        session.commit()
+    strata_add(
+        store,
+        *(DockingResultRecord(docking_run_id=run, receptor_molecule_id=1, ligand_molecule_id=3)
+          for run in other_runs),
+        ScreeningTarget(docking_run_id=1, receptor_molecule_id=1, ligands_total=50),
+    )
     api.run(program="vina", exhaustiveness=1, num_modes=3, replace_existing=True,
             output_dir=tmp_path / "out", batch_size=8, box_center=(0, 0, 0), box_size=(12, 12, 12))
     assert {row.docking_run_id for row in _results(store)} == set(other_runs)
-    with store.get_session() as session:
-        assert session.exec(select(ScreeningTarget)).all() == []
+    assert ScreeningTargetStore(store).list() == []
     assert calls[0]["total_chunks"] == 13  # all 100 pairs, rather than the previous 70 pending.
     assert calls[0]["params"]["engine_config"]["exhaustiveness"] == 1
     assert calls[0]["params"]["engine_config"]["num_modes"] == 3
@@ -111,57 +117,17 @@ def test_invalid_replacement_keeps_previous_results(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         api.run(program="vina", exhaustiveness=1, replace_existing=True,
                 output_dir=tmp_path / "out", batch_size=8, box_center=(0, 0), box_size=(12, 12, 12))
-    with pytest.raises(RuntimeError, match="prepared shard"):
-        api.run_shards(program="vina", exhaustiveness=1, replace_existing=True,
-                       output_dir=tmp_path / "out", hit_threshold=0, hit_cap=5)
     assert len(_results(store)) == 30 and calls == []
     store.dispose()
 
 
-@pytest.mark.parametrize("sharded", [False, True])
-def test_changing_offtarget_configuration_requires_the_reference_to_be_rerun(tmp_path, monkeypatch, sharded):
+def test_changing_offtarget_configuration_requires_the_reference_to_be_rerun(tmp_path, monkeypatch):
     api, store, _old, calls = _fixture(tmp_path, monkeypatch)
     kwargs = dict(program="vina", exhaustiveness=1, replace_existing=True, run_id="experiment",
                   selected_from_receptor_id=1, selected_top_n=5)
     with pytest.raises(ValueError, match="reference stage"):
-        if sharded:
-            api.run_shards(**kwargs, hit_threshold=0, hit_cap=5)
-        else:
-            api.run(**kwargs)
+        api.run(**kwargs)
     assert len(_results(store)) == 30 and calls == []
-    store.dispose()
-
-
-def test_shard_replacement_clears_receipts_and_result_files(tmp_path, monkeypatch):
-    api, store, _old, calls = _fixture(tmp_path, monkeypatch)
-    fragment = tmp_path / "old.results.parquet"
-    fragment.write_text("previous results")
-    with store.get_session() as session:
-        session.add(ScreeningShard(id=1, path="source.mshard", n_records=5))
-        session.add(ScreeningShardRun(docking_run_id=1, shard_id=1, receptor_molecule_id=1,
-                                     engine="vina", ligands_scored=5, result_path=fragment.name, state="done"))
-        session.commit()
-    monkeypatch.setattr("amdockvs.docking.api.dock_shards_job", SimpleNamespace(count_chunks=lambda *_a, **_k: 1))
-    api.run_shards(program="vina", exhaustiveness=1, replace_existing=True,
-                   output_dir=tmp_path / "out", hit_threshold=0, hit_cap=5)
-    assert _results(store) == [] and not fragment.exists()
-    with store.get_session() as session:
-        assert session.exec(select(ScreeningShardRun)).all() == []
-        assert len(session.exec(select(ScreeningShard)).all()) == 1
-    assert len(calls) == 1 and calls[0]["priority"] == -1  # beside the table's jobs, below them
-    store.dispose()
-
-
-def test_shard_receipts_alone_are_enough_to_detect_a_configuration_change(tmp_path, monkeypatch):
-    api, store, _old, _calls = _fixture(tmp_path, monkeypatch)
-    with store.get_session() as session:
-        session.exec(delete(DockingResultRecord))
-        session.add(ScreeningShard(id=1, path="source.mshard", n_records=5))
-        session.add(ScreeningShardRun(docking_run_id=1, shard_id=1, receptor_molecule_id=1,
-                                     engine="vina", ligands_scored=5, state="done"))
-        session.commit()
-    with pytest.raises(DockingProtocolConflictError):
-        api.check_protocol(program="vina", engine_config={"exhaustiveness": 1})
     store.dispose()
 
 
@@ -181,11 +147,12 @@ def test_offtarget_replacement_happens_only_in_the_reference_stage():
         docking=SimpleNamespace(check_protocol=lambda **_kwargs: None,
                                 run=lambda **kwargs: calls.append(kwargs) or f"job-{len(calls)}"),
         molecules=SimpleNamespace(filter=lambda scope, **_kwargs: scope),
+        is_queue=lambda _name: False,
     )
     request = DockingRunRequest(run_kind="docking", ligand_scope=object(), receptor_scope=object(),
                                protocols=(DockingProtocol("vina", "Vina"),), replace_existing=True,
                                offtarget_reference_id=1, offtarget_top_n=5)
-    DockingSubmissionService(runtime).submit(request, ready_receptor_ids=(1, 2))
+    DockingSubmissionService(runtime).submit(request, receptor_ids=(1, 2))
     assert [call["replace_existing"] for call in calls] == [True, False]
     assert calls[1]["depends_on"] == ["job-1"]
 

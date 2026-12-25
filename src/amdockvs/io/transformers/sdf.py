@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 from typing import Any, Callable, Iterable
 
+from amdockvs.core import rdkit_log
 from amdockvs.chemistry.state import molecule_state_metadata
 from amdockvs.io.formats import mol_from_mol2_block
 from amdockvs.io.payloads import ImportBatchPayload
@@ -37,6 +38,7 @@ def _materialize_sdf_rows(
     total_entries = len(entries)
     for index, entry in enumerate(entries, start=1):
         source_index = int(entry.get("source_index") or 0)
+        rdkit_log.about(f"{batch.file_path.name}#{source_index}")
         raw = entry.get("raw")
         if raw is not None:
             # Worker-side parse of the raw SDF/mol2 record (the feed only sliced text).
@@ -86,6 +88,7 @@ def _materialize_sdf_rows(
             source_properties=entry.get("source_properties"), tally=tally,
         )
         _progress_update(progress_cb, index, total_entries)
+    rdkit_log.about(None)
 
 def _mol_source_properties(mol) -> dict[str, str]:
     properties: dict[str, str] = {}

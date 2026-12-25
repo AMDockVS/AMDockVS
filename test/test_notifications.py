@@ -87,6 +87,7 @@ def test_double_click_opens_the_whole_entry_with_its_traceback(app):
     assert log.entry_dialog.text() == "boom"
     assert log.entry_dialog.detailedText() == note.details
     log.entry_dialog.close()
+    assert not log.entry_dialog.isVisible()  # an open modal here hangs a later test's dialog helper
 
 
 def test_a_started_job_entry_opens_the_jobs_monitor_not_a_dialog(app):
@@ -114,11 +115,35 @@ def test_storage_and_import_entries_open_where_the_problem_is(monkeypatch, tmp_p
     feedback = object.__new__(job_feedback.JobFeedbackController)  # its timers want a real window
     feedback.w, feedback.notifications = window, []
     feedback.notification_log = SimpleNamespace(append=lambda _n: None, isVisible=lambda: True)
-    monkeypatch.setattr(job_feedback, "run_async", lambda fn, done, on_error=None: done(fn()))
-    monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path: {import_stats.IMPORTED: 4})
+    monkeypatch.setattr(job_feedback, "run_async", lambda fn, done, on_error=None, **_: done(fn()))
+    tallies = {"import": {import_stats.IMPORTED: 4}, "export": {import_stats.IMPORTED: 2, import_stats.DUPLICATE: 1}}
+    monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path, kind="import": tallies[kind])
 
     feedback._check_storage()
     feedback._report_import_summary()
     for note in feedback.notifications:
-        note.open()
+        if note.open:
+            note.open()
     assert opened == ["summary", MOLECULES_VIEW_ID]
+    assert feedback.notifications[-1].title == "Export summary"
+    assert "2 new" in feedback.notifications[-1].text and "1 already there" in feedback.notifications[-1].text
+
+
+def test_an_import_that_brings_nothing_is_an_error(monkeypatch, tmp_path):
+    """Every molecule skipped is not a summary to skim: the bell turns red."""
+    from types import SimpleNamespace
+
+    import amdockvs.io.import_stats as import_stats
+    from amdockvs.ui.shell import job_feedback
+
+    window = SimpleNamespace(runtime=SimpleNamespace(get_project_resource_path=lambda _name: tmp_path),
+                             statusBar=lambda: SimpleNamespace(showMessage=lambda *_a: None))
+    feedback = object.__new__(job_feedback.JobFeedbackController)
+    feedback.w, feedback.notifications = window, []
+    feedback.notification_log = SimpleNamespace(append=lambda _n: None, isVisible=lambda: True)
+    tallies = {"import": {import_stats.NO_PREPARED_INPUT: 256}, "export": {}}
+    monkeypatch.setattr(import_stats, "drain_import_stats", lambda _path, kind="import": tallies[kind])
+    feedback._report_import_summary()
+    note, = feedback.notifications
+    assert (note.title, note.level) == ("Nothing was imported", ERROR)
+    assert "256 without a prepared PDBQT" in note.text

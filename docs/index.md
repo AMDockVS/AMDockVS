@@ -58,7 +58,7 @@ AutoDock-GPU, and Uni-Dock. You can define a search box manually or use
 with P2Rank.
 
 The surrounding tools help you shape the study before docking.
-[Build](build.md) prepares molecular structures, [Filter](filter.md) applies
+[Compute](build.md) prepares molecular structures, [Filter](filter.md) applies
 property criteria, and [Diversity](diversity.md) groups similar compounds so
 you can choose representatives. When measured activities are available,
 [QSAR](qsar.md) provides a workflow for training and evaluating regression

@@ -1,166 +1,409 @@
-"""SQL fast-path for small-molecule filtering.
+"""Small-molecule filtering over the molecule table, in Arrow.
 
-The id-based FilterEngine streams and model-validates every candidate row through Python — fine for
-a few thousand molecules, a non-starter for millions. Since every filter field is a persisted
-MoleculeRecord column, the whole thing is a WHERE clause: counts are ``COUNT(*)`` and applying is a
-single ``UPDATE ... WHERE``, so nothing is ever materialized in Python.
-
-ponytail: SQLite-only — PAINS/Ro5 use ``json_array_length`` on the JSON list columns. Revisit if the
-project DB ever moves off SQLite.
+Filter rules and the MoleculeScope compile to ``ms_flow.table`` expressions, evaluated batch by batch
+with Arrow kernels: a rule whose properties are unknown gives null, and ``false AND null`` is false,
+so one failed rule decides even when others cannot be evaluated. Mutations write back through
+``StrataMoleculeStore``.
 """
-
 from __future__ import annotations
 
-from typing import Any
+import operator
+from typing import Mapping
 
-from sqlalchemy import and_, false, func, not_
-from sqlalchemy import update as sql_update
-from sqlmodel import select
+import numpy as np
+from ms_flow.table import Expr, all_of, coalesce, col, if_else, lookup
 
-from ms_flow.core.database import subquery_clause
-
+from amdockvs.chemistry.descriptors import DEFERRED_DESCRIPTOR_FIELDS
 from amdockvs.chemistry.filtering import (
     SmallMoleculeFilterCriteria,
     SmallMoleculeFilterField as F,
     SmallMoleculeFilterOperator as OP,
 )
-from amdockvs.models.molecules import MoleculeRecord as M
-from amdockvs.project.sets import molecule_set_spec
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS
+from amdockvs.models.molecules import MoleculeRecord
+from amdockvs.project import molecule_marks
+from amdockvs.project.strata_query import derived
+from amdockvs.molecules.scopes import MoleculeScope
 
-# "Has computed descriptors" proxy: the importer sets n_atoms>0 only when it computed properties, so
-# molecules imported without descriptors (n_atoms 0) are not evaluable — same skip the Python path did.
-EVALUABLE = M.n_atoms > 0
-# PAINS is computed on demand: a library import leaves it JSON null until the descriptor job runs.
-PAINS_KNOWN = func.json_type(M.pains_matches) == "array"
+_NUMERIC_OPS = {OP.LT: operator.lt, OP.LTE: operator.le, OP.GT: operator.gt, OP.GTE: operator.ge, OP.EQ: operator.eq}
+_SCOPE_OPS = {"eq": operator.eq, "ne": operator.ne, "gt": operator.gt, "gte": operator.ge,
+              "lt": operator.lt, "lte": operator.le}
 
-_NUMERIC_OPS = {
-    OP.LT: lambda c, v: c < v,
-    OP.LTE: lambda c, v: c <= v,
-    OP.GT: lambda c, v: c > v,
-    OP.GTE: lambda c, v: c >= v,
-    OP.EQ: lambda c, v: c == v,
+_FIELD_COST = {F.N_ATOMS: 0, **dict.fromkeys(DEFERRED_DESCRIPTOR_FIELDS, 2),
+               F.RO5_VIOLATIONS: 3, F.PAINS_MATCHES: 4}
+
+_ALLOWED_FIELDS: frozenset[str] = frozenset(MoleculeRecord.model_fields.keys()) | {
+    "ro5_violations",
+    "pains_matches",
+    "pains_matches_json",
+    "pains_any",
+    "extra_data",
+    "extra_data_json",
 }
 
-_SCOPE_OPS = {
-    "eq": lambda c, v: c == v,
-    "gt": lambda c, v: c > v,
-    "gte": lambda c, v: c >= v,
-    "lt": lambda c, v: c < v,
-    "lte": lambda c, v: c <= v,
-    "in": lambda c, v: c.in_(list(v) if v else [None]),
-}
+# Columns a batch gets before evaluation, and what they are read from.
+SET_MEMBER = "__in_source_set"
+_DERIVED = {SET_MEMBER: (), "pains_matches": ("pains_matches_json",), "extra_data": ("extra_data_json",)}
 
 
-def _json_len(col):
-    return func.coalesce(func.json_array_length(col), 0)
+def rule_passes(rule) -> Expr | None:
+    """Whether a molecule passes ``rule``, given its properties are known; None: not a rule we evaluate."""
+    if rule.field == F.PAINS_MATCHES:
+        return {OP.IS_EMPTY: col("pains_any") == False, OP.HAS_ANY: col("pains_any") == True}.get(rule.operator)  # noqa: E712
+    if rule.field == F.RO5_VIOLATIONS:
+        count = coalesce(col("ro5_violations"), 0)
+        return {OP.IS_EMPTY: count == 0, OP.HAS_ANY: count > 0}.get(rule.operator)
+    if rule.field not in _ALLOWED_FIELDS or rule.operator not in _NUMERIC_OPS or rule.value is None:
+        return None
+    return _NUMERIC_OPS[rule.operator](coalesce(col(rule.field), 0), rule.value)
 
 
-def criteria_conditions(criteria: SmallMoleculeFilterCriteria) -> list:
-    """SQLAlchemy conditions for the filter rules (ANDed). Numeric NULLs are coalesced to 0 so the
-    result matches the Python predicate, which treats a missing descriptor as 0."""
-    conds: list[Any] = []
+def property_available(field: str) -> Expr:
+    if field == F.N_ATOMS:
+        return coalesce(col("n_atoms"), 0) > 0
+    if field == F.PAINS_MATCHES:
+        return col("pains_any").is_valid()
+    if field in BASIC_DESCRIPTOR_FIELDS:
+        return col(field).is_valid()
+    raise ValueError(f"Unsupported filter property: {field!r}.")
+
+
+def evaluable(criteria: SmallMoleculeFilterCriteria) -> list[Expr]:
+    return [property_available(field) for field in criteria.required_properties()]
+
+
+def rule_verdict(criteria: SmallMoleculeFilterCriteria) -> Expr:
+    """True: passes every rule; false: fails one; null: none failed but some are unknown."""
+    tests = []
     for rule in criteria.rules:
-        if rule.field in (F.PAINS_MATCHES, F.RO5_VIOLATIONS):
-            count = _json_len(M.pains_matches) if rule.field == F.PAINS_MATCHES else M.ro5_violations
-            if rule.operator == OP.IS_EMPTY:
-                conds.append(count == 0)
-            elif rule.operator == OP.HAS_ANY:
-                conds.append(count > 0)
-            continue
-        col = getattr(M, rule.field, None)
-        make = _NUMERIC_OPS.get(rule.operator)
-        if col is None or make is None or rule.value is None:
-            continue
-        conds.append(make(func.coalesce(col, 0), rule.value))
-    return conds
+        passed = rule_passes(rule)
+        if passed is not None:
+            tests.append(if_else(all_of(evaluable(SmallMoleculeFilterCriteria((rule,)))), passed))
+    return all_of(tests)
 
 
-def evaluable(criteria: SmallMoleculeFilterCriteria) -> list:
-    """Rows the criteria can judge; the rest are counted as skipped, never as failing. A library
-    import leaves logP/HBA/rotatable bonds NULL until the descriptor job runs (`F.RO5_VIOLATIONS`
-    counts logP and HBA), so a rule on them skips those rows instead of reading 0."""
-    conds = [EVALUABLE, PAINS_KNOWN] if criteria.needs_pains() else [EVALUABLE]
-    return conds + [getattr(M, f).is_not(None) for f in sorted(criteria.deferred_fields())]
+def as_verdict(value: Expr) -> Expr:
+    """1 / 0 / -1 for true / false / null."""
+    return coalesce(if_else(value, 1, if_else(~value, 0)), -1)
 
 
-def scope_conditions(project_db, scope) -> list:
-    """Translate the filter UI's MoleculeScope (source set + molecule_type/excluded/in_set/usage_class)
-    into MoleculeRecord conditions. Raises on any unexpected key so a scope is never silently widened."""
-    conds: list[Any] = []
-    if getattr(scope, "source_set_id", None) is not None:
-        conds.append(M.id.in_(subquery_clause(molecule_set_spec(int(scope.source_set_id)), null_safe=False)))
+def set_members_table(project_db, set_id: str):
+    """The molecules of one set (``id``), for :func:`scope_expr`'s lookup."""
+    import pyarrow as pa
+
+    from amdockvs.project.strata_store import MoleculeSetStore
+
+    return pa.table({"id": pa.array(MoleculeSetStore(project_db).members(int(set_id)), pa.int64())})
+
+
+def scope_expr(scope, *, exclusion_reason_prefix: str = "", set_lookup: bool = False) -> Expr:
+    """MoleculeScope as an expression over the molecule table. A set scope reads ``SET_MEMBER``,
+    or with ``set_lookup`` looks the set's members up (a table view, which has no such column)."""
+    conds: list[Expr] = []
+    if (set_id := getattr(scope, "source_set_id", None)) is not None:
+        conds.append(lookup(col("id"), derived(set_members_table, int(set_id)), "id", "id").is_valid()
+                     if set_lookup else col(SET_MEMBER))
     for key, value in dict(getattr(scope, "filters", None) or {}).items():
         field, _, op = str(key).partition("__")
-        col = getattr(M, field, None)
-        make = _SCOPE_OPS.get(op or "eq")
-        if col is None or make is None:
-            raise ValueError(f"SQL filter can't translate scope key '{key}'.")
-        conds.append(make(col, value))
-    return conds
+        op = op or "eq"
+        if field not in _ALLOWED_FIELDS:
+            raise ValueError(f"The molecule filter can't translate scope key '{key}'.")
+        column = col(field)
+        if op in _SCOPE_OPS:
+            conds.append(_SCOPE_OPS[op](column, value))
+        elif op == "in":
+            conds.append(column.isin(value or ()))
+        elif op == "not_in":
+            if value:
+                conds.append(~column.isin(value))
+        elif op == "is_null":
+            conds.append(column.is_null() if value else column.is_valid())
+        elif op == "is_not_null":
+            conds.append(column.is_valid() if value else column.is_null())
+        else:
+            raise ValueError(f"The molecule filter can't translate scope key '{key}'.")
+    if prefix := str(exclusion_reason_prefix or "").strip():
+        conds.append(col("exclusion_reason").starts_with(prefix))
+    return all_of(conds)
 
 
-def _count(session, conds) -> int:
-    return int(session.exec(select(func.count()).select_from(M).where(*conds)).one() or 0)
+def known_column(field: str) -> str:
+    """The result column saying whether ``field`` is known."""
+    return f"known:{field}"
 
 
-def counts(project_db, scope_conds: list, criteria: SmallMoleculeFilterCriteria) -> dict[str, int]:
-    crit, judged = criteria_conditions(criteria), evaluable(criteria)
-    with project_db.get_session() as session:
-        scanned = _count(session, scope_conds)
-        n_evaluable = _count(session, [*scope_conds, *judged])
-        matched = _count(session, [*scope_conds, *judged, *crit])
-    return {
-        "scanned": scanned,
-        "evaluable": n_evaluable,
-        "matched": matched,
-        "skipped": scanned - n_evaluable,
-        "nonmatched": n_evaluable - matched,
-    }
+def _evaluation(scope, criteria, exclusion_reason_prefix, property_fields, *, defer_pains=False):
+    """``(where, outputs)``: the rows to evaluate, and per row its ``verdict``, whether each of
+    ``property_fields`` is known and, with ``defer_pains``, the verdict without the PAINS rules (``cheap``)."""
+    where = scope_expr(scope, exclusion_reason_prefix=exclusion_reason_prefix)
+    outputs = {"verdict": as_verdict(rule_verdict(criteria)),
+               **{known_column(name): property_available(name) for name in property_fields}}
+    if defer_pains:
+        cheap = SmallMoleculeFilterCriteria(tuple(rule for rule in criteria.rules if rule.field != F.PAINS_MATCHES))
+        outputs["cheap"] = as_verdict(rule_verdict(cheap))
+    return where, outputs
 
 
-def apply_state(
-    project_db,
-    scope_conds: list,
-    criteria: SmallMoleculeFilterCriteria,
-    *,
-    activate_matches: bool,
-    exclude_nonmatches: bool,
-    reason: str,
-) -> tuple[int, int]:
-    """One UPDATE per requested direction. Enrich excludes the evaluable rows that fail; Recover
-    re-includes the evaluable rows that pass. Never both — the caller picks one."""
-    crit, judged = criteria_conditions(criteria), evaluable(criteria)
-    fail = not_(and_(*crit)) if crit else false()  # at least one rule fails; no rules → nothing fails
-    activated = excluded = 0
-    with project_db.get_session() as session:
-        if activate_matches:
-            result = session.exec(
-                sql_update(M).where(*scope_conds, *judged, *crit).values(excluded=False, exclusion_reason="")
-            )
-            activated = int(getattr(result, "rowcount", 0) or 0)
-        if exclude_nonmatches:
-            result = session.exec(
-                sql_update(M).where(*scope_conds, *judged, fail).values(excluded=True, exclusion_reason=str(reason or ""))
-            )
-            excluded = int(getattr(result, "rowcount", 0) or 0)
-        session.commit()
-    return activated, excluded
+def _evaluated_batches(project_db, scope, criteria, *, exclusion_reason_prefix="", property_fields=(), **options):
+    scope = scope or MoleculeScope()
+    where, outputs = _evaluation(scope, criteria, exclusion_reason_prefix, property_fields)
+    yield from query_molecule_batches(project_db, scope, where, outputs, **options)
 
 
-def matched_ids(project_db, scope_conds: list, criteria: SmallMoleculeFilterCriteria) -> list[int]:
-    crit = criteria_conditions(criteria)
-    with project_db.get_session() as session:
-        rows = session.exec(select(M.id).where(*scope_conds, *evaluable(criteria), *crit)).all()
-    return [int(r) for r in rows if r is not None]
+def _scan_projection(exprs, extra_columns=()):
+    names = frozenset().union(*(expr.columns for expr in exprs))
+    read = [name for name in sorted(names) if name not in _DERIVED]
+    read += [source for name in sorted(names) if name in _DERIVED for source in _DERIVED[name]]
+    if "pains_any" in read:
+        read.append("pains_matches_json")  # computing PAINS fills both
+    return tuple(dict.fromkeys((*extra_columns, "id", *read)))
 
 
-__all__ = [
-    "EVALUABLE",
-    "PAINS_KNOWN",
-    "evaluable",
-    "criteria_conditions",
-    "scope_conditions",
-    "counts",
-    "apply_state",
-    "matched_ids",
-]
+def _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missing, *, defer_pains=False):
+    fields = criteria.required_properties() if compute_missing else ()
+    where, outputs = _evaluation(scope, criteria, exclusion_reason_prefix, fields, defer_pains=defer_pains)
+    structures = ("record", "format", "has_stored", "has_current") if fields else ()
+    return fields, where, outputs, structures
+
+
+def _evaluate(batch, where: Expr, outputs: Mapping[str, Expr]):
+    """An Arrow table: ``id`` and each output, for the rows of ``batch`` that ``where`` keeps."""
+    import pyarrow as pa
+
+    kept = batch.filter(where.mask(batch))
+    columns = {"id": kept["id"]}
+    for name, expr in outputs.items():
+        value = expr.evaluate(kept)
+        columns[name] = pa.repeat(value, kept.num_rows) if isinstance(value, pa.Scalar) else value
+    return pa.table(columns)
+
+
+def query_molecule_batches(
+    project_db, scope, where: Expr, outputs: Mapping[str, Expr], *, extra_columns=(), selected=None,
+    check=lambda: None, transform=None, sources=None,
+):
+    """``(batch, result)`` per molecule batch of ``scope``: ``result`` is an Arrow table of ``id``
+    and the named ``outputs`` for the rows ``where`` keeps. ``transform(batch, result)`` may return
+    an updated batch, evaluated again."""
+    import json
+
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    from ms_flow.strata import read_entity_set, read_entity_set_bits
+
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    columns = _scan_projection((where, *outputs.values()), extra_columns)
+    uses_roles = {"role_mask", "is_ligand", "is_receptor", "is_reference"}.intersection(columns)
+    batch_shards = 8 if "record" in columns else 128
+    # _molecule_batches derives Ro5 from these four columns when it is requested.
+    shard_selected = None
+    if selected is not None:
+        index, verdict = selected
+
+        def shard_selected(entry):
+            bounds = json.loads(entry["meta"] or "{}")
+            if "first_id" not in bounds:
+                return True
+            return index.overlaps(bounds["first_id"], bounds["last_id"])
+
+    # The marks, sets and relations of the scope are bitsets: shards they leave out are not read and
+    # their other rows are never evaluated.
+    from amdockvs.molecules.scope_ids import Unsupported, narrowing
+    try:
+        keep, drop, _ = narrowing(project_db, scope.filters, scope.source_set_id)
+    except (Unsupported, ValueError):
+        keep, drop = None, None
+    if keep is not None:
+        by_selection = shard_selected
+
+        def shard_selected(entry):
+            bounds = json.loads(entry["meta"] or "{}")
+            if "first_id" in bounds and not keep.any(bounds["first_id"], bounds["last_id"] + 1):
+                return False
+            return by_selection is None or by_selection(entry)
+
+    members = sparse = None
+    if keep is None and scope.source_set_id is not None:
+        key = f"set:{scope.source_set_id}"
+        try:
+            members = read_entity_set_bits(project_db, key)
+        except ValueError:  # legacy sets can contain widely spaced physical ids
+            sparse = pa.array(read_entity_set(project_db, key), type=pa.int64())
+    scope_fields = {key.partition("__")[0] for key in scope.filters}
+    store = StrataMoleculeStore(project_db)
+    for batch in store._molecule_batches(
+        columns=columns, include_excluded=True, roles=None if uses_roles else {},
+        shard_selected=shard_selected, batch_shards=batch_shards, derive_ro5=False, sources=sources,
+    ):
+        check()
+        if keep is not None or drop:
+            ids = batch["id"].to_numpy()
+            batch = batch.filter(pa.array(keep.contains(ids) if keep is not None else ~drop.contains(ids)))
+            if not batch.num_rows:
+                continue
+        if selected is not None:
+            candidates = index.ids(batch["id"], verdict)
+            batch = batch.filter(pc.is_in(batch["id"], value_set=candidates))
+            if not batch.num_rows:
+                continue
+        if scope.source_set_id is not None:
+            if members is not None:
+                matches = pa.array(members.contains(batch["id"]))
+            elif sparse is not None:
+                matches = pc.is_in(batch["id"], value_set=sparse)
+            else:
+                matches = pa.repeat(True, batch.num_rows)  # the narrowed ids all belong to the set
+            batch = batch.append_column(SET_MEMBER, matches)
+        if "pains_matches" in scope_fields:
+            batch = batch.append_column("pains_matches", pc.fill_null(batch["pains_matches_json"], "null"))
+        if "extra_data" in scope_fields:
+            batch = batch.append_column("extra_data", batch["extra_data_json"])
+        result = _evaluate(batch, where, outputs)
+        if transform is not None:
+            updated = transform(batch, result)
+            if updated is not batch:
+                batch, result = updated, _evaluate(updated, where, outputs)
+        yield batch, result
+
+
+def build_preview_part(
+    project_db, scope, criteria, *, exclusion_reason_prefix, compute_missing,
+    sources, total, check, progress, defer_pains=False,
+):
+    """Evaluate the allotted input shards, returning the Arrow batches of one result shard."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    from amdockvs.molecules.filter_index import OUTCOME_SCHEMA, PREPARED_SCHEMA, outcome_table
+    from amdockvs.molecules.filter_properties import calculate_missing, merge_values
+
+    counts = dict.fromkeys(("scanned", "matched", "nonmatched", "computed"), 0)
+    fields, where, outputs, structures = _preview_projection(scope, criteria, exclusion_reason_prefix, compute_missing,
+                                                         defer_pains=defer_pains)
+    rules = [(rule, SmallMoleculeFilterCriteria((rule,)).required_properties())
+             for rule in sorted(criteria.rules, key=lambda rule: _FIELD_COST.get(rule.field, 1))]
+    visited, computed, tables = 0, {}, []
+    deferred = {} if defer_pains else None
+
+    def calculate(batch, result):
+        nonlocal computed
+        if deferred is not None:
+            deferred.clear()
+        values, computed = calculate_missing(project_db, batch, result, fields, rules, check, deferred_pains=deferred)
+        counts["computed"] += len(computed)
+        return merge_values(batch, values)[0]
+
+    for batch, result in query_molecule_batches(
+        project_db, scope, where, outputs, check=check, transform=calculate if fields else None,
+        extra_columns=structures, sources=sources,
+    ):
+        verdicts = result["verdict"]
+        counts["scanned"] += result.num_rows
+        counts["matched"] += pc.sum(pc.equal(verdicts, 1)).as_py() or 0
+        counts["nonmatched"] += pc.sum(pc.equal(verdicts, 0)).as_py() or 0
+        table = outcome_table(result, computed, deferred)
+        # A descriptor rule in the scope can remove a row after its properties were computed.
+        touched = pa.array(sorted(computed.keys() | (deferred or {}).keys()), pa.int64())
+        extra = touched.filter(pc.invert(pc.is_in(touched, value_set=result["id"])))
+        if len(extra):
+            tables.append(outcome_table(pa.table({"id": extra, "verdict": pa.repeat(pa.scalar(-1, pa.int64()), len(extra))}),
+                                        computed, deferred))
+        if table.num_rows:
+            tables.append(table)
+        visited += batch.num_rows
+        progress(min(100.0, 100.0 * visited / max(1, total)))
+    check()
+    schema = PREPARED_SCHEMA if defer_pains else OUTCOME_SCHEMA
+    return counts, pa.concat_tables(tables) if tables else schema.empty_table()
+
+
+def persist_outcome_properties(project_db, outcomes):
+    """Save the descriptors in ``outcomes`` (preview rows) to the live state, filling only its
+    missing values, in one publication. Returns the ids saved."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    from ms_flow.strata import IdSet
+
+    from amdockvs.molecules.filter_properties import merge_cached_values
+    from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, STATE_GROUP_OF, StrataMoleculeStore
+
+    outcomes = outcomes.filter(pc.is_valid(outcomes["properties"]))
+    saved = []
+    if not outcomes.num_rows:
+        return pa.array(saved, type=pa.int64())
+    store = StrataMoleculeStore(project_db)
+    with store.db.publish():
+        for batch in store._molecule_batches(ids=IdSet.from_ids(outcomes["id"].to_numpy()), include_excluded=True,
+                                             columns=MOLECULE_STATE_SCHEMA.names, derive_ro5=False):
+            batch, changed, names = merge_cached_values(project_db, batch, outcomes)
+            if names:
+                rows = batch.filter(changed)
+                for group in {STATE_GROUP_OF[name] for name in names if name in STATE_GROUP_OF}:
+                    store.state.write(group, rows.select(store.state.schema_of(group).names))
+                saved.extend(rows["id"].chunks)
+    return pa.concat_arrays(saved) if saved else pa.array([], type=pa.int64())
+
+
+def apply_preview(
+    project_db, path, scope, criteria, *, action, reason="", exclusion_reason_prefix="", set_name="",
+    check=lambda: None, progress=lambda done: None,
+):
+    """Use the approved IDs, rechecking those candidates against live state in one publication.
+    ``progress(done)``: approved candidates rechecked so far, after each batch."""
+    import pyarrow.compute as pc
+    from ms_flow.strata import IdSet
+
+    from amdockvs.molecules.filter_index import open_preview_index
+    from amdockvs.molecules.filter_properties import merge_cached_values
+    from amdockvs.project.strata_store import MOLECULE_STATE_SCHEMA, MoleculeSetStore, StrataMoleculeStore
+
+    approved = 0 if action == "enrich" else 1
+    store = StrataMoleculeStore(project_db)
+    with open_preview_index(path, verdict=approved) as index, store.db.publish():
+        def use_cached(batch, _result):
+            return merge_cached_values(project_db, batch, index.lookup(batch["id"]))[0]
+
+        def changes():
+            done = 0
+            for batch, result in _evaluated_batches(
+                store.db, scope, criteria, exclusion_reason_prefix=exclusion_reason_prefix,
+                selected=(index, approved), extra_columns=MOLECULE_STATE_SCHEMA.names, check=check,
+                transform=use_cached,
+            ):
+                ids = result["id"].filter(pc.equal(result["verdict"], approved))
+                done += len(ids)
+                progress(done)
+                if len(ids):
+                    yield batch.filter(pc.is_in(batch["id"], value_set=ids)).select(MOLECULE_STATE_SCHEMA.names)
+
+        if action == "tag":  # a set is a bitset: OR each batch in, 1 bit per id
+            members = IdSet()
+            for table in changes():
+                members = members | IdSet.from_ids(table["id"].to_numpy())
+                check()
+            set_id = MoleculeSetStore(store.db).create_filter_set(set_name, members)
+            check()
+            return len(members), set_id
+
+        ids = [table["id"].to_numpy() for table in changes()]
+        ids = np.concatenate(ids) if ids else np.zeros(0, np.int64)
+        check()
+        if action == "enrich":
+            return 0, molecule_marks.exclude(store.db, ids, reason)
+        return molecule_marks.include(store.db, ids), 0
+
+
+def cut_counts(project_db) -> list[tuple[str, int]]:
+    """Excluded molecules by reason, largest first. Every cut writes its own reason (a filter
+    Apply, a diversity pick, a failed preparation...), so a reason is a cut to undo."""
+    return molecule_marks.cut_counts(project_db)
+
+
+def cut_ids(project_db, reason: str) -> list[int]:
+    """Ids of the molecules excluded with exactly ``reason``: what undoing that cut re-includes,
+    whether or not they pass any rule now (Recover is the rules-based one)."""
+    ids = molecule_marks.by_reason(project_db).get(reason)
+    return ids.ids().tolist() if ids else []

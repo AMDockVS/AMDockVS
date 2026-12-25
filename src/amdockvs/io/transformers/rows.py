@@ -47,16 +47,15 @@ def _build_row(
         else MoleculeUsageClass.REFERENCE
     )
     metadata_map = dict(metadata or {})
-    state = metadata_map.get("state") if isinstance(metadata_map.get("state"), dict) else {}
     built = molecule_row(
         source_file=source_file,
         source_index=int(source_index),
-        name=str(name or f"{source_file.stem}_{int(source_index)}"),
+        name=name,
         molecule_type=str(molecule_kind or "unknown"),
-        n_atoms=max(0, int(n_atoms)),
+        n_atoms=int(n_atoms),
         import_batch_id=import_batch_id,
-        stored_payload_id=stored,
-        current_payload_id=current,
+        stored_structure=stored,
+        current_structure=current,
         extra_data=metadata_map,
         usage_class=resolved_usage,
     )
@@ -75,17 +74,13 @@ def _build_row(
         "complex_spec": None,
         "activity_spec": None,
         "binding_site_specs": [],
-        "has_3d": bool(state.get("has_3d", bool(built.get("has_3d")))),
-        "has_hs": bool(state.get("has_hs", bool(built.get("has_hs")))),
-        "is_minimized": bool(state.get("is_minimized", bool(built.get("is_minimized")))),
-        "conformer_count": max(0, int(state.get("conformer_count", int(built.get("conformer_count") or 0)) or 0)),
     }
 
 def share_current(row: dict[str, Any], current: Payload) -> None:
-    """Set the row's current form; NULL when it is the stored bytes (`molecule_payload_id`)."""
-    stored = row.get("stored_payload_id")
+    """Set the row's current form; NULL when it is the stored bytes (`has_structure`)."""
+    stored = row.get("stored_structure")
     same = stored is not None and stored.kind == current.kind and stored.data == current.data
-    row["current_payload_id"] = None if same else current
+    row["current_structure"] = None if same else current
 
 
 def _finalize_ligand_row_from_mol(
@@ -100,7 +95,7 @@ def _finalize_ligand_row_from_mol(
 
     The decision is pure and lives in `io/rows.py`; only the payload is left here, and it is
     built afterwards, so a late rejection still costs nothing. The input is whatever the row
-    already holds in `stored_payload_id`.
+    already holds in `stored_structure`.
     """
     from rdkit import Chem
 
@@ -114,10 +109,10 @@ def _finalize_ligand_row_from_mol(
     if decision is None:
         return None, reason
 
-    stored, kept = row.get("stored_payload_id"), decision.kept_mol
+    stored, kept = row.get("stored_structure"), decision.kept_mol
     if stored is not None and stored.kind == "smi" and not kept.GetNumConformers():
         # No coordinates to keep: a SMILES says all a block would (D6); the stored one when unchanged.
-        row["current_payload_id"] = None if kept is mol else structure_payload(
+        row["current_structure"] = None if kept is mol else structure_payload(
             Chem.MolToSmiles(kept), "smi", stored.series)
     else:
         share_current(row, structure_payload(Chem.MolToMolBlock(kept), "sdf"))

@@ -15,7 +15,13 @@ def dockable_ligand(path: Path, *, program: str, scoring_function: str | None, o
     `output_dir`."""
     if str(scoring_function or "").lower() in OPEN_RING_SCORING.get(str(program), ()):
         return path
-    return rigid_ring_ligand(path, Path(output_dir) / "_rigid")
+    from amdockvs.core import rdkit_log
+
+    rdkit_log.about(Path(path).name)
+    try:
+        return rigid_ring_ligand(path, Path(output_dir) / "_rigid")
+    finally:
+        rdkit_log.about(None)
 
 
 def _has_open_rings(text: str) -> bool:

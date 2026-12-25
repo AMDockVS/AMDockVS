@@ -852,7 +852,7 @@ def _unsupported_preview(path: Path, options: ReceptorImportOptions) -> dict[str
             "missing_atoms": {"count": 0, "present": False},
             "status": "Sequence" if path.suffix.lower() == ".fasta" else "Review",
             "messages": [
-                "Sequence only: no 3D until predicted (Build › Proteins › 3D generation)"
+                "Sequence only: no 3D until predicted (Compute › Proteins › 3D generation)"
                 if path.suffix.lower() == ".fasta"
                 else f"Structural preview is not implemented for {path.suffix or 'this format'}"
             ],

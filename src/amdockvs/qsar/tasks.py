@@ -4,35 +4,42 @@ No SQL and no job declaration here: a worker loads this module and nothing of `j
 """
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
+
+from ms_flow.table import pack_table
 
 from amdockvs.chemistry.descriptors import calculate_alert_rows, calculate_descriptor_rows
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.core.jobs import task
+from amdockvs.core.payloads import read_placed
+from amdockvs.core.record_fields import BASIC_DESCRIPTOR_FIELDS, PredictionValues
 from amdockvs.io.rows import identity_representations
 
 
-# Descriptor values are the source of truth on MoleculeRecord columns (the separate
-# DescriptorVectorRecord BLOB is unused/incompatible here). Persistence goes through a
-# MolSuite sink (engine-side, upsert), NOT a direct worker DB write — a second SQLite
-# connection from a process/thread worker deadlocks against the engine's connection.
-DESCRIPTOR_COLUMNS = (
-    "mw", "logp", "hbd", "hba", "tpsa", "rotatable_bonds",
-    "fragment_count", "ring_count", "aromatic_ring_count", "hetero_atom_count",
-    "heavy_atom_count", "formal_charge", "fraction_csp3",
-)
+PREDICTION_COLUMNS = tuple(PredictionValues.model_fields)
+
+
+@cache
+def prediction_schema():
+    import pyarrow as pa
+    from ms_flow.collection_schema import arrow_schema, compile_columns
+
+    values = arrow_schema(compile_columns(PredictionValues))
+    # Existing prediction containers store all columns as nullable.
+    return pa.schema([pa.field("key", pa.int64()), *(field.with_nullable(True) for field in values)])
 
 
 @task(
     name="amdock_calculate_descriptor_batch",
-    description="Calculate RDKit descriptors for one ligand batch.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_descriptor_batch(payload: dict):
+    """Calculate RDKit descriptors for one ligand batch."""
     # The worker gets each molecule's bytes in its item and COMPUTES; it returns rows for the
     # engine-side sink to persist. It does not open a DB connection.
-    rows = calculate_descriptor_rows(list(payload.get("items") or []), fingerprint=payload.get("fp"),
+    rows = calculate_descriptor_rows(read_placed(payload.get("items") or (), "structure"), fingerprint=payload.get("fp"),
                                      rdkit2d=bool(payload.get("rdkit2d")))
     return _descriptor_graph_payload(rows)
 
@@ -42,16 +49,32 @@ _ALERT_COLUMNS = ("pains_matches",)
 
 @task(
     name="amdock_calculate_alerts_batch",
-    description="Calculate PAINS alerts and identity keys for one ligand batch.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def calculate_alerts_batch(payload: dict):
-    rows = calculate_alert_rows(list(payload.get("items") or []))
-    return {
-        "molecules": [{"id": row["id"], "pains_matches": row["pains_matches"]} for row in rows],
-        "molecule_representations": [r for row in rows for r in identity_representations(row, molecule_id=row["id"])],
-    }
+    """Calculate PAINS alerts for one ligand batch."""
+    rows = calculate_alert_rows(read_placed(payload.get("items") or (), "structure"))
+    return {"molecules": [{"id": row["id"], "pains_matches": row["pains_matches"]} for row in rows]}
+
+
+@task(
+    name="amdock_calculate_identity_batch",
+    executor="compute",
+    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
+)
+def calculate_identity_batch(payload: dict):
+    """Calculate one identity key (InChIKey or canonical SMILES) for one ligand batch."""
+    from amdockvs.chemistry.structures import mol_from_bytes
+    from amdockvs.io.rows import identity_fields
+
+    key = str(payload["identity"])
+    rows = []
+    for item in read_placed(payload.get("items") or (), "structure"):
+        mol = mol_from_bytes(item.get("structure"), item.get("structure_kind")) if item.get("structure") else None
+        if mol is not None:  # unreadable: left out, so it keeps saying "not computed"
+            rows += identity_representations(identity_fields(mol, (key,)), molecule_id=int(item["molecule_id"]))
+    return {"molecule_representations": rows}
 
 
 def _bits(mol, radius: int, nbits: int):
@@ -88,72 +111,46 @@ def _domain(mols, fitted):
     return [float(v) for v in domain_similarity(train, query)]
 
 
-@task(
-    name="amdock_qsar_predict_shard",
-    description="Score one library shard with a QSAR model.",
-    executor="compute",
-    supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
-)
-def predict_shard_task(payload: dict) -> dict:
-    """One shard's predictions as `<shard id>.parquet` (key, value, confidence), keyed by
-    `io.shards.shard_key`: the library is scored without a row of it in the database. A record
-    that does not parse, or whose features cannot be computed, is left unscored."""
-    from pathlib import Path
-
+def _predict(items, model_path, parse=None):
     import numpy as np
-    import pandas as pd
 
-    from amdockvs.chemistry.shards import read_shard
-    from amdockvs.io.shards import shard_key
     from amdockvs.qsar.modeling import load_model
 
-    fitted = load_model(payload["model_path"])
-    keys, rows, mols = [], [], []
-    for record_id, mol in zip(*read_shard(payload["shard_path"])):
+    fitted = load_model(model_path)
+    ids, rows, mols = [], [], []
+    for identifier, item in items:
         try:
+            mol = item if parse is None else parse(item)
             vector = None if mol is None else _feature_vector(mol, fitted)
-        except Exception:  # noqa: BLE001 - one odd molecule does not fail its shard
-            vector = None
+        except Exception:  # One malformed structure does not fail its batch.
+            continue
         if vector is not None:
-            keys.append(shard_key(payload.get("import_batch_id"), record_id))
+            ids.append(identifier)
             rows.append(vector)
             mols.append(mol)
-    values = confidence = positive_probability = np.zeros(0)
-    if rows:
-        x_matrix = np.asarray(rows, dtype=float)
-        values = fitted.predict(x_matrix)
-        confidence = fitted.predict_confidence(x_matrix)
-        positive_probability = fitted.predict_positive_probability(x_matrix)
-    out = Path(str(payload["output_dir"])) / f"{int(payload['shard_id'])}.parquet"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({
-        "key": np.asarray(keys, dtype=np.int64),
-        "value": np.asarray(values, dtype=float),
-        "confidence": np.full(len(keys), np.nan) if confidence is None else np.asarray(confidence, dtype=float),
-        "positive_probability": (np.full(len(keys), np.nan) if positive_probability is None
-                                 else np.asarray(positive_probability, dtype=float)),
-        "ad_similarity": np.asarray([np.nan if v is None else v for v in _domain(mols, fitted)], dtype=float),
-    }).to_parquet(out, index=False)
-    return {"path": str(out), "count": len(keys)}
+    if not rows:
+        return ids, dict.fromkeys(PREDICTION_COLUMNS, ())
+    matrix = np.asarray(rows, dtype=float)
+    return ids, {
+        "value": fitted.predict(matrix),
+        "confidence": fitted.predict_confidence(matrix),
+        "positive_probability": fitted.predict_positive_probability(matrix),
+        "ad_similarity": _domain(mols, fitted),
+    }
 
 
 @task(
     name="amdock_qsar_train_model",
-    description="Fit, validate and save one QSAR model.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def train_model_task(payload: dict) -> dict:
-    """One model of a train job: the design matrix comes by file, shared by every model of the job;
-    the fitted model is written beside the others, named by its identity."""
-    from pathlib import Path
-
-    import numpy as np
-
-    from amdockvs.qsar.modeling import save_model
+    """Fit one model from the design matrix of the job and return its serialized state."""
+    from amdockvs.qsar.job_data import read_inputs
+    from amdockvs.qsar.modeling import model_bytes
     from amdockvs.qsar.training import train_on_arrays
 
-    data = np.load(str(payload["data_path"]), allow_pickle=False)
+    data = read_inputs(payload["data_path"], sidecar=payload.get("data_index"))
     spec = dict(payload["spec"])
     groups = data["groups"].tolist() if data["groups"].size else None
     names = data["names"].tolist() if data["names"].size else [f"bit_{i}" for i in range(data["x"].shape[1])]
@@ -164,57 +161,32 @@ def train_model_task(payload: dict) -> dict:
     if "ad_fp" in data and data["ad_fp"].size:
         fitted.ad_fingerprints = data["ad_fp"]
         fitted.ad_fp_radius, fitted.ad_fp_nbits = int(data["ad_radius"]), int(data["ad_nbits"])
-    out = Path(str(payload["output_dir"])) / f"model_{spec['identity'][:16]}.joblib"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    save_model(out, fitted)
     ref = f"model::{spec['identity']}"
     return {
-        "qsar_models": [{**record, "model_path": str(out), "$ref": ref}],
+        "qsar_models": [{**record, "artifact_bytes": model_bytes(fitted), "$ref": ref}],
         "qsar_model_members": [{**member, "model_ref": ref} for member in members],
     }
 
 
 @task(
     name="amdock_qsar_predict_rows",
-    description="Score one batch of molecules with a QSAR model.",
     executor="compute",
     supported_executors=AMDOCKVS_OFFLOADABLE_EXECUTORS,
 )
 def predict_rows_task(payload: dict) -> dict:
-    """Features computed from each molecule's structure, the same way the shards are scored; a
+    """Features computed from each molecule's structure; a
     molecule that does not parse, or whose features cannot be computed, is left unscored."""
-    import numpy as np
-
     from amdockvs.chemistry.structures import mol_from_bytes
-    from amdockvs.qsar.modeling import load_model
 
-    fitted = load_model(payload["model_path"])
-    ids, rows, mols = [], [], []
-    for item in payload.get("items") or []:
-        try:
-            mol = mol_from_bytes(item["structure"], item.get("structure_kind"))
-            vector = None if mol is None else _feature_vector(mol, fitted)
-        except Exception:  # noqa: BLE001 - one odd molecule does not fail its batch
-            vector = None
-        if vector is not None:
-            ids.append(int(item["molecule_id"]))
-            rows.append(vector)
-            mols.append(mol)
-    if not rows:
-        return {"qsar_predictions": []}
-    x_matrix = np.asarray(rows, dtype=float)
-    values = fitted.predict(x_matrix)
-    confidence = fitted.predict_confidence(x_matrix)
-    probability = fitted.predict_positive_probability(x_matrix)
-    domain = _domain(mols, fitted)
+    ids, columns = _predict(
+        ((int(item["molecule_id"]), item) for item in read_placed(payload.get("items") or (), "structure")),
+        payload["model_path"], lambda item: mol_from_bytes(item["structure"], item.get("structure_kind")),
+    )
     model_id = int(payload["model_id"])
     return {"qsar_predictions": [
-        {
-            "molecule_id": mid, "model_id": model_id, "value": float(values[i]),
-            "confidence": None if confidence is None else float(confidence[i]),
-            "positive_probability": None if probability is None else float(probability[i]),
-            "ad_similarity": domain[i],
-        }
+        {"molecule_id": mid, "model_id": model_id,
+         **{key: None if values is None or values[i] is None else float(values[i])
+            for key, values in columns.items()}}
         for i, mid in enumerate(ids)
     ]}
 
@@ -229,7 +201,9 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
         if str(row.get("status") or "") != "completed":
             continue
         molecule_id = int(row.get("molecule_id") or 0)
-        molecules.append({"id": molecule_id, **{col: row.get(col) for col in DESCRIPTOR_COLUMNS}})
+        molecules.append({"id": molecule_id, **{
+            col: row[col] for col in ("n_atoms", *BASIC_DESCRIPTOR_FIELDS) if col in row
+        }})
         if row.get("fp_binary"):
             fingerprints.append({
                 "molecule_id": molecule_id,
@@ -239,5 +213,29 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
                 "fp_binary": row["fp_binary"],
             })
         if row.get("rdkit2d"):
-            blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": row["rdkit2d"]})
-    return {"molecules": molecules, "fingerprints": fingerprints, "descriptor_blocks": blocks}
+            blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": row["rdkit2d"],
+                           "payload_id": None})
+    return {"molecules": _packed_descriptors(molecules), "fingerprints": _packed_bits(fingerprints),
+            "descriptor_blocks": blocks}
+
+
+def _packed_descriptors(rows: list[dict]):
+    """Whole descriptor rows as a table: the sink writes it as it comes. Rows with only some of the
+    columns (a filter's missing properties) stay rows, to be merged with what the project holds."""
+    import pyarrow as pa
+
+    from amdockvs.project.molecule_schema import DESCRIPTOR_COLUMNS
+
+    names = {"id", *BASIC_DESCRIPTOR_FIELDS}
+    if not rows or any(row.keys() != names for row in rows):
+        return rows
+    return pack_table(pa.Table.from_pylist(
+        rows, schema=pa.schema([("id", pa.int64()), *DESCRIPTOR_COLUMNS])))
+
+
+def _packed_bits(rows: list[dict]):
+    import pyarrow as pa
+
+    return rows and pack_table(pa.Table.from_pylist(rows, schema=pa.schema([
+        ("molecule_id", pa.int64()), ("fp_type", pa.string()), ("nbits", pa.int32()), ("radius", pa.int32()),
+        ("fp_binary", pa.large_binary())])))

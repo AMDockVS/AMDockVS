@@ -676,6 +676,11 @@ class WorkflowPanel(QWidget):
             self._maybe_open_current()
         else:
             self.runner.refresh_status()
+        if self.isVisible():  # the runner keeps ticking; the drawing waits for showEvent
+            self._refresh_all()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
         self._refresh_all()
 
     # --- guided route --------------------------------------------------------

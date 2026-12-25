@@ -205,13 +205,15 @@ def test_results_appear_without_switching_tabs(tmp_path, monkeypatch, selected_r
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(PocketDetectionWidget, "refresh", lambda self: None)
     app = QApplication.instance() or QApplication([])
+    from amdockvs.ui.catalog.common import StrataSmartTableView
+    from strata_seed import strata_add
+
     store = ProjectStore.open_at(tmp_path / "project.db")
-    with store.get_session() as session:
-        session.add_all([
-            MoleculeRecord(id=4, name="first", is_receptor=True),
-            MoleculeRecord(id=7, name="selected", is_receptor=True),
-        ])
-        session.commit()
+    strata_add(
+        store,
+        MoleculeRecord(id=4, name="first", is_receptor=True),
+        MoleculeRecord(id=7, name="selected", is_receptor=True),
+    )
     runtime = SimpleNamespace(
         workspace=SimpleNamespace(project_db=store),
         _require_active_project=lambda: None,
@@ -226,7 +228,7 @@ def test_results_appear_without_switching_tabs(tmp_path, monkeypatch, selected_r
     ))
     host = QWidget()
     host.monitor_bridge = _Bridge([])
-    table = SmartTableView(db=store, config=TableConfig(
+    table = StrataSmartTableView(db=store, config=TableConfig(
         model_class=MoleculeRecord, columns=[ColumnDef("id"), ColumnDef("name")],
     ), parent=host)
     sites = BindingSitesWidget(runtime=runtime, parent=host)
@@ -243,12 +245,11 @@ def test_results_appear_without_switching_tabs(tmp_path, monkeypatch, selected_r
         table.view.selectRow(selected_row)
 
     def save_results():
-        with store.get_session() as session:
-            session.add_all([
-                BindingSite(id=40, molecule_id=4, name="first pocket", source="p2rank", source_ref="1"),
-                BindingSite(id=70, molecule_id=7, name="selected pocket", source="p2rank", source_ref="1"),
-            ])
-            session.commit()
+        strata_add(
+            store,
+            BindingSite(id=40, molecule_id=4, name="first pocket", source="p2rank", source_ref="1"),
+            BindingSite(id=70, molecule_id=7, name="selected pocket", source="p2rank", source_ref="1"),
+        )
 
     try:
         if reuse:

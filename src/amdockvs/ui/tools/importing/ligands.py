@@ -7,12 +7,10 @@ from pathlib import Path
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -23,11 +21,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
 )
-from ms_components.theme import color
-
 from amdockvs.io.downloads import discard_temporary
-from amdockvs.io.api import shard_suggest_records
-from amdockvs.io.parsers.readers import count_import_records
 from amdockvs.models.molecules import MoleculeType
 from amdockvs.ui.common.drop_area import (
     USER_INPUT_SOURCE,
@@ -39,14 +33,15 @@ from amdockvs.ui.common.drop_area import (
     tool_action,
     write_user_input,
 )
-from amdockvs.io.formats import QT_FILE_FILTER as _LIGAND_FILTER
-from amdockvs.ui.view_ids import LIGANDS_VIEW_ID, SHARDS_VIEW_ID
-from amdockvs.ui.tools.importing.common import land_on_view, nudge_monitor, submit_import
+from amdockvs.io.formats import QT_FILE_FILTER as _LIGAND_FILTER, normalized_suffix
+from amdockvs.ui.view_ids import LIGANDS_VIEW_ID
+from amdockvs.ui.tools.importing.common import land_on_view, library_type, nudge_monitor, submit_import
 from amdockvs.ui.tools.importing.download import download_into, file_label, file_tip
 from amdockvs.ui.tools.importing.ligand_forms import (
     ImportActivityForm,
     ImportFilterCriteriaForm,
     ImportPrepareForm,
+    ProjectLigandSelectionForm,
     finalize_import_prefilter_policy,
 )
 
@@ -63,8 +58,8 @@ _TYPE_CHOICES = (
 
 _TYPE_LABELS = {value: label for label, value in _TYPE_CHOICES}
 _REFERENCE_TIP = (
-    "Curated set (cocrystals, measured actives): imported as rows, never shards, and the "
-    "only files the Activity tab reads measurements from."
+    "Curated set (cocrystals, measured actives): the only files the Activity tab reads "
+    "measurements from."
 )
 
 
@@ -77,6 +72,7 @@ class _FileRowsModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.entries: list[list] = []
+        self.libraries: dict[str, str] = {}  # library catalog path -> its type title
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.entries)
@@ -90,8 +86,16 @@ class _FileRowsModel(QAbstractTableModel):
         return None
 
     def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
         path, kind, reference = self.entries[index.row()]
         column = index.column()
+        if self.is_project(path):
+            if role == Qt.DisplayRole:
+                if path in self.libraries:
+                    return (Path(path).parent.name, "Library", self.libraries[path], path, None)[column]
+                return (Path(path).parent.name, "Project", "Strata", path, None)[column]
+            return path if role == Qt.ToolTipRole else None
         if role == Qt.CheckStateRole and column == self.REFERENCE:
             return Qt.Checked if reference else Qt.Unchecked
         if role == Qt.EditRole and column == self.TYPE:
@@ -105,6 +109,8 @@ class _FileRowsModel(QAbstractTableModel):
 
     def flags(self, index):
         flags = super().flags(index)
+        if not index.isValid() or self.is_project(self.entries[index.row()][0]):
+            return flags
         if index.column() == self.TYPE:
             return flags | Qt.ItemIsEditable
         if index.column() == self.REFERENCE:
@@ -112,6 +118,8 @@ class _FileRowsModel(QAbstractTableModel):
         return flags
 
     def setData(self, index, value, role=Qt.EditRole) -> bool:
+        if not index.isValid() or self.is_project(self.entries[index.row()][0]):
+            return False
         entry = self.entries[index.row()]
         if index.column() == self.TYPE and role == Qt.EditRole and value in _TYPE_LABELS:
             entry[1] = value
@@ -122,10 +130,20 @@ class _FileRowsModel(QAbstractTableModel):
         self.dataChanged.emit(index, index, [role])
         return True
 
+    @staticmethod
+    def is_project(path: str) -> bool:
+        """A Strata catalog: another project, or a library."""
+        return Path(path).name == "project.db"
+
     def append(self, paths: list[str]) -> None:
+        for path in paths:
+            if self.is_project(path) and (kind := library_type(path)) is not None:
+                self.libraries[path] = kind
         start = len(self.entries)
         self.beginInsertRows(QModelIndex(), start, start + len(paths) - 1)
-        self.entries.extend([path, MoleculeType.SMALL_MOLECULE, False] for path in paths)
+        self.entries.extend([
+            path, MoleculeType.PROTEIN if normalized_suffix(path) == ".fasta" else MoleculeType.SMALL_MOLECULE, False,
+        ] for path in paths)
         self.endInsertRows()
 
     def remove(self, rows: set[int]) -> None:
@@ -223,6 +241,13 @@ class FileDropTable(QTableView):
         """Paths ticked 'As Reference'."""
         return {path for path, _kind, reference in self.model().entries if reference}
 
+    def project_paths(self) -> list[str]:
+        return [path for path, _kind in self.rows()
+                if self.model().is_project(path) and path not in self.model().libraries]
+
+    def library_paths(self) -> list[str]:
+        return [path for path, _kind in self.rows() if path in self.model().libraries]
+
     def has_small_molecule(self) -> bool:
         return any(kind == MoleculeType.SMALL_MOLECULE for _, kind in self.rows())
 
@@ -262,8 +287,6 @@ class LigandImportDialog(QDialog):
         self._defer = bool(defer)
         self.deferred_submit = None
         self.deferred_name = ""
-        self._target_sharded = False
-        self._project_sharded = False
         self.setWindowTitle("Import Ligands")
         size_import_dialog(self)
         root = QVBoxLayout(self)
@@ -278,7 +301,7 @@ class LigandImportDialog(QDialog):
 
         self._source_labels: dict[str, str] = {}  # temp carrier path → real origin ("user input")
         self._downloaded: set[str] = set()  # temporary ones not imported are deleted in done()
-        toolbar = side_toolbar(self)
+        toolbar = self.toolbar = side_toolbar(self)
         self.add_action = tool_action(toolbar, "file-plus.svg", "Add files", "Add ligand files", self._on_add)
         self.add_folder_action = tool_action(
             toolbar, "folder-plus.svg", "Add folder", "Add every ligand file in a folder (and its subfolders)", self._on_add_folder
@@ -289,51 +312,25 @@ class LigandImportDialog(QDialog):
         self.download_action = tool_action(
             toolbar, "cloud.svg", "Download", "Download from PubChem, ChEMBL, eMolecules, ZINC22 or a vendor link", self._on_download
         )
+        tool_action(toolbar, "folder-plus.svg", "Add project", "Add the ligand catalog of another AMDockVS project",
+                    self._on_import_project)
+        tool_action(toolbar, "folder-plus.svg", "Add library", "Add a MolSuite library of AMDockVS ligands",
+                    self._on_import_library)
         toolbar.addSeparator()
         self.remove_action = tool_action(toolbar, "shredder.svg", "Remove", "Remove the selected files", self.table.remove_selected)
         self.table.placeholder.clicked.connect(self._on_add)
         top.insertWidget(0, toolbar)
         root.addLayout(top, 1)
 
-        # --- where the library lands ---
-        # This is the whole "campaign mode" decision, and it lives here because it is a property
-        # of the library being imported, not of the project. One screening library per project:
-        # once the project holds one, the box is locked to match it.
-        # Framed and always explained: it is the most consequential choice in the dialog, and
-        # the frame turns to the warning accent while it is ticked.
-        self._record_counts: dict[str, int] = {}
-        self.shard_box = QFrame(self)
-        self.shard_box.setObjectName("shardBox")
-        box_layout = QVBoxLayout(self.shard_box)
-        self.shard_checkbox = QCheckBox("Screening library: keep on disk as shards", self.shard_box)
-        bold = self.shard_checkbox.font()
-        bold.setBold(True)
-        self.shard_checkbox.setFont(bold)
-        self.shard_checkbox.setToolTip(
-            "For libraries too big to materialize. Receptors and reference ligands are unaffected."
-        )
-        description = QLabel(
-            "Molecules stay in files on disk: no rows, no catalog, and only docking hits are ever "
-            "written to the project. This sets how the whole project screens - one screening "
-            "library per project.",
-            self.shard_box,
-        )
-        description.setWordWrap(True)
-        self.shard_hint = QLabel("", self.shard_box)
-        self.shard_hint.setWordWrap(True)
-        self.shard_hint.setVisible(False)
-        for widget in (self.shard_checkbox, description, self.shard_hint):
-            box_layout.addWidget(widget)
-        column.addWidget(self.shard_box)
-        self.shard_checkbox.toggled.connect(self._style_shard_box)
-        self._lock_shard_choice_to_project()
-        self._style_shard_box()
-
         # --- option tabs (separate scopes) ---
         self.tabs = QTabWidget(self)
+        self.project_form = ProjectLigandSelectionForm(self)
+        self.library_form = ProjectLigandSelectionForm(self, library=True)
         self.filters_form = ImportFilterCriteriaForm(self)
         self.prepare_form = ImportPrepareForm(self)
         self.activity_form = ImportActivityForm(self)
+        self.tabs.addTab(self.project_form, "Project selection")
+        self.tabs.addTab(self.library_form, "Library selection")
         self.tabs.addTab(self.filters_form, "Filters")
         self.tabs.addTab(self.prepare_form, "Prepare")
         self.tabs.addTab(
@@ -359,7 +356,7 @@ class LigandImportDialog(QDialog):
         self._activity_sources: list[str] = []
 
         # --- footer ---
-        buttons = QDialogButtonBox(self)
+        buttons = self.buttons = QDialogButtonBox(self)
         self.import_button = buttons.addButton("Import", QDialogButtonBox.AcceptRole)
         buttons.addButton(QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._on_accept)
@@ -367,9 +364,34 @@ class LigandImportDialog(QDialog):
         root.addWidget(buttons)
 
         self.table.rows_changed.connect(self._sync_tabs_enabled)
+        self.table.selectionModel().currentRowChanged.connect(self._project_row_selected)
         self._sync_tabs_enabled()
 
     # ---- helpers ----
+
+    def _on_import_project(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add AMDockVS projects",
+                                                self.file_dialog_directory, "Project catalog (project.db)")
+        if paths:
+            self.table.add_files(paths)
+            self.project_form.select(str(Path(paths[-1]).resolve()))
+            self.tabs.setCurrentWidget(self.project_form)
+
+    def _on_import_library(self) -> None:
+        from amdockvs.ui.catalog.libraries import add_library_source
+
+        if path := add_library_source(self, self.table):
+            self.library_form.select(path)
+            self.tabs.setCurrentWidget(self.library_form)
+
+    def _project_row_selected(self, index, _previous) -> None:
+        if index.isValid():
+            path = self.table.rows()[index.row()][0]
+            if self.table.model().is_project(path):
+                form = self.library_form if path in self.table.model().libraries else self.project_form
+                form.select(path)
+                self.tabs.setCurrentWidget(form)
+
     def _placeholder_tab(self, message: str) -> QLabel:
         label = QLabel(message, self)
         label.setWordWrap(True)
@@ -408,83 +430,11 @@ class LigandImportDialog(QDialog):
         self._source_labels.update(files)
         self.table.add_files([path for path, _label in files])
 
-    def _lock_shard_choice_to_project(self) -> None:
-        """A project that already has a screening library cannot get a second one."""
-        try:
-            sharded = self.runtime.has_shards()
-            rows = self.runtime.general_ligand_count()
-        except Exception:  # noqa: BLE001 — no active project yet (workflow step config)
-            return
-        self._project_sharded = sharded
-        if sharded:
-            # ponytail: checked, but not locked. A sharded project still takes curated ligands
-            # (cocrystals to redock, an activity set to train on); those are rows, not a second
-            # library, so unticking here means "reference", not "shard this too".
-            self.shard_checkbox.setChecked(True)
-            self._set_shard_hint(
-                "This project's library is sharded - ticked, these files join the shards. "
-                "Untick to bring them in as reference ligands (rows: cocrystals, activity sets)."
-            )
-        elif rows:
-            self.shard_checkbox.setChecked(False)
-            self.shard_checkbox.setEnabled(False)
-            self._set_shard_hint(
-                f"This project already holds {rows} ligands as rows - imports go to the database."
-            )
-
-    def _style_shard_box(self, *_args) -> None:
-        # The accent is read at style time, so changeEvent re-runs this on a theme switch.
-        checked = self.shard_checkbox.isChecked()
-        accent = color("yellow").name()
-        border = accent if checked else "palette(mid)"
-        self.shard_box.setStyleSheet(
-            f"QFrame#shardBox {{ border: 1px solid {border}; border-radius: 4px; }}"
-        )
-        self.shard_hint.setStyleSheet(f"color: {accent};" if checked else "color: palette(placeholder-text);")
-
-    def _set_shard_hint(self, text: str) -> None:
-        # Hidden while empty: a blank word-wrapped label still reserves a line inside the frame.
-        self.shard_hint.setText(text)
-        self.shard_hint.setVisible(bool(text))
-
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange) and hasattr(self, "shard_box"):
-            self._style_shard_box()
-
-    def _suggest_shards(self) -> int:
-        """Approximate molecules queued in the small-molecule files; suggests shards past the threshold."""
-        total = 0
-        references = self.table.reference_paths()  # curated sets never shard, so they don't count
-        for path, kind in self.table.rows():
-            if kind != MoleculeType.SMALL_MOLECULE or path in references:
-                continue
-            # ponytail: counted once per path (a sampled estimate above 32 MB, exact below);
-            # a file edited while the dialog is open keeps its first count.
-            if path not in self._record_counts:
-                try:
-                    self._record_counts[path] = count_import_records(path, approx=True)
-                except OSError:
-                    self._record_counts[path] = 0
-            total += self._record_counts[path]
-        if self._project_sharded:  # the checkbox already says where this goes; keep that hint
-            return total
-        if self.shard_checkbox.isEnabled() and total >= shard_suggest_records(runtime=self.runtime):
-            self.shard_checkbox.setChecked(True)
-            self._set_shard_hint(
-                f"⚠ ~{total:,} molecules queued - sharding suggested. Importing them as rows "
-                "would write a row per molecule into the project database."
-            )
-        elif self.shard_checkbox.isEnabled():
-            self._set_shard_hint("")
-        return total
-
     def _sync_activity_tab(self) -> None:
         """Measurements only come with a file marked 'As Reference'.
 
         Nothing is inferred from the file: a numeric column is not an assay. The mark is the
-        declaration, and making it brings the Activity tab forward. A reference file is always
-        rows, so activities can never be dropped by a shard import.
+        declaration, and making it brings the Activity tab forward.
         """
         references = self.table.reference_paths()
         index = self.tabs.indexOf(self.activity_form)
@@ -508,8 +458,15 @@ class LigandImportDialog(QDialog):
     def _sync_tabs_enabled(self) -> None:
         # Item 9: every option tab is off until a small-molecule candidate exists.
         self.tabs.setEnabled(self.table.has_small_molecule())
+        for form, paths in ((self.project_form, self.table.project_paths()),
+                            (self.library_form, self.table.library_paths())):
+            form.set_projects(paths)
+            tab = self.tabs.indexOf(form)
+            was_visible = self.tabs.isTabVisible(tab)
+            self.tabs.setTabVisible(tab, bool(paths))
+            if paths and not was_visible:
+                self.tabs.setCurrentWidget(form)
         self._sync_activity_tab()
-        self._suggest_shards()
 
     def _policy_mapping(self, *, reference: bool = False):
         policy = {"target_molecule_kinds": ["small_molecule"]}
@@ -525,11 +482,12 @@ class LigandImportDialog(QDialog):
         Captures the files + policy so the import runs later, when the workflow runs."""
         rows = self.table.rows()
         if not rows:
-            QMessageBox.information(self, "Import Ligands", "Add at least one ligand file.")
+            QMessageBox.information(self, "Import Ligands", "Add a ligand file or a project.")
             return None
         try:
             policy = self._policy_mapping()
             reference_policy = self._policy_mapping(reference=True)
+            projects = {**self.project_form.options(), **self.library_form.options()}
         except ValueError as exc:  # a contradictory or unknown filter: say so instead of importing
             QMessageBox.warning(self, "Import Ligands", str(exc))
             return None
@@ -537,46 +495,29 @@ class LigandImportDialog(QDialog):
         source_labels = {path: self._source_labels[path] for path, _kind in rows if path in self._source_labels}
         groups: dict[tuple[str, bool], list[str]] = {}
         for path, kind in rows:
-            groups.setdefault((kind, path in references), []).append(path)
+            if path not in projects:
+                groups.setdefault((kind, path in references), []).append(path)
         total = len(rows)
-
-        shard = self.shard_checkbox.isChecked()
-        queued = self._suggest_shards() if not shard and not self._project_sharded else 0
-        if queued and queued >= shard_suggest_records(runtime=self.runtime):
-            answer = QMessageBox.question(
-                self,
-                "Import Ligands",
-                f"Importing these files as rows will write ~{queued:,} rows into the project "
-                "database.\n\nImport as shards instead?",
-                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-            )
-            if answer == QMessageBox.Cancel:
-                return None
-            shard = answer == QMessageBox.Yes
-
-        # Where _do_import should land the user: Shards only if something actually goes there.
-        self._target_sharded = shard and any(
-            kind == MoleculeType.SMALL_MOLECULE and path not in references for path, kind in rows
-        )
 
         def submit(rt):
             job_ids: list = []
             for (kind, reference), paths in groups.items():
                 small = kind == MoleculeType.SMALL_MOLECULE
                 prefilter = (reference_policy if reference else policy) if small else None
-                # Only the screening library shards; reference files and other types are rows.
-                if shard and small and not reference:
-                    res = rt.loader.shard_ligands(paths, molecule_kind=kind, prefilter=prefilter, force=force)
-                else:
-                    res = rt.loader.load_ligands(
-                        paths, molecule_kind=kind, prefilter=prefilter,
-                        primary_context="reference" if reference else "general",
-                        source_labels=source_labels, force=force,
-                    )
+                res = rt.loader.load_ligands(
+                    paths, molecule_kind=kind, prefilter=prefilter,
+                    primary_context="reference" if reference else "general",
+                    source_labels=source_labels, force=force,
+                )
                 job_ids.extend(res if isinstance(res, (list, tuple)) else [res])
+            for path, options in projects.items():
+                settings = dict(options)
+                project_policy = policy if settings.pop("apply_policy", False) else None
+                job_ids.append(rt.loader.submit_project_ligands(path, prefilter=project_policy,
+                                                                depends_on=list(job_ids), **settings))
             return [j for j in job_ids if j]
 
-        return submit, f"Import {total} ligand file(s)"
+        return submit, f"Import {total} ligand source(s)"
 
     def _on_accept(self) -> None:
         if self._defer:  # workflow config: capture the deferred submit, don't import now
@@ -596,14 +537,14 @@ class LigandImportDialog(QDialog):
 
     def _do_import(self) -> None:
         def submitted(job_ids) -> None:
-            # Land where the molecules are actually going: staying on an empty Ligands table
-            # while a shard import runs reads as "nothing happened".
+            if not job_ids:
+                return
             self.jobs_submitted.emit(job_ids)
-            land_on_view(self.parent(), SHARDS_VIEW_ID if self._target_sharded else LIGANDS_VIEW_ID, job_ids)
+            land_on_view(self.parent(), LIGANDS_VIEW_ID, job_ids)
             nudge_monitor(self.parent())
             self.accept()
 
-        files = [path for path, _kind in self.table.rows()]
+        files = [path for path, _kind in self.table.rows() if not self.table.model().is_project(path)]
         submit_import(self, "Import Ligands", self.runtime, files, submitted)
 
 __all__ = ["FileDropTable", "LigandImportDialog"]

@@ -153,7 +153,7 @@ def main() -> int:
     ap.add_argument("--receptor", action="append", default=[], help="PDB@cx,cy,cz (box center)")
     ap.add_argument("--ligands", type=int, default=10)
     ap.add_argument("--library", type=Path, default=LIBRARY)
-    ap.add_argument("--exhaustiveness", type=int, default=8)
+    ap.add_argument("--exhaustiveness", type=int, default=1)
     args = ap.parse_args()
     if args.summarize:
         print(summarize(args.summarize))

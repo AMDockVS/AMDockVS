@@ -7,6 +7,7 @@ from typing import Any
 
 
 from amdockvs.core.configuration import DEFAULT_TEMPERATURE_K
+from amdockvs.core.record_fields import DockingMetrics
 
 R_KCAL_MOL_K = 0.00198720425864083
 
@@ -83,7 +84,7 @@ def pose_file_stem(pair: Mapping[str, Any], protocol: Mapping[str, Any] | None) 
 
 
 # What `docking_metrics` derives from a score: columns of `docking_results`.
-SCORE_METRICS = ("ligand_efficiency", "predicted_pki", "lle", "bei", "sei", "fit_quality")
+SCORE_METRICS = tuple(DockingMetrics.model_fields)
 
 
 def docking_metrics(
@@ -146,6 +147,7 @@ def docking_row(
     row = {
         "receptor_molecule_id": int(pair.get("receptor_id") or 0),
         "ligand_molecule_id": int(pair.get("ligand_id") or 0),
+        "binding_site_id": int(pair.get("binding_site_id") or 0) or None,
         "complex_id": int(pair.get("complex_id") or 0) or None,
         "pose_rank": int(pose_rank),
         "score": None if score is None else float(score),

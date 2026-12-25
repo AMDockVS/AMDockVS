@@ -83,13 +83,13 @@ def _group_titles(page):
 
 
 def test_build_uses_molecule_type_tabs_and_requested_groups(build_widget):
-    assert build_widget.tabs.count() == 2
-    assert [build_widget.tabs.tabText(index) for index in range(2)] == [
+    assert build_widget.tabs.count() == 3
+    assert [build_widget.tabs.tabText(index) for index in range(3)] == [
         "Small molecules",
         "Proteins",
+        "Properties",
     ]
     assert [section.title() for section in build_widget.small_molecules_tab.findChildren(ToolSection)] == [
-        "Ligands from",  # shown in a sharded project only
         "Protonation",
         "3D generation",
         "Minimization",
@@ -144,7 +144,7 @@ def test_build_actions_are_right_aligned_and_tabs_fix_operation_scope(build_widg
 
     build_widget.tabs.setCurrentWidget(build_widget.proteins_tab)
     assert build_widget._selected_molecule_type() == MoleculeType.PROTEIN
-    assert build_widget._cfg_build_ligands()[0]["ligands"].molecule_type == MoleculeType.SMALL_MOLECULE
+    assert build_widget._cfg_build_ligands()["ligands"].molecule_type == MoleculeType.SMALL_MOLECULE
     assert build_widget._cfg_protonate_receptors()["receptors"].molecule_type == MoleculeType.PROTEIN
 
 
@@ -167,7 +167,7 @@ def test_only_fix_structure_can_go_back_to_the_imported_structure(build_widget):
     assert build_widget._cfg_fix_receptors()["structure_source"] == "original"
 
     for cfg in (
-        *build_widget._cfg_build_ligands(),
+        build_widget._cfg_build_ligands(),
         build_widget._cfg_protonate_receptors(),
         build_widget._cfg_minimize_receptors(),
     ):
@@ -196,6 +196,22 @@ def test_build_run_buttons_use_chemistry_api(build_widget, monkeypatch):
     assert protein_call[1]["depends_on"] == ["fix-job"]
 
 
+def test_each_ticked_property_is_its_own_job_on_the_small_molecules(build_widget):
+    calls = []
+    build_widget.runtime.qsar = SimpleNamespace(
+        compute_descriptors=lambda **kw: calls.append(kw) or f"job-{len(calls)}")
+    assert not build_widget.run_properties_button.isEnabled()
+    for key in ("inchikey", "descriptors", "pains"):
+        build_widget.property_boxes[key].setChecked(True)
+    build_widget.run_properties_button.click()
+
+    assert [{k: v for k, v in call.items() if k in ("identity", "alerts")} for call in calls] == [
+        {"identity": "inchikey"}, {}, {"alerts": True}]
+    assert all(call["only_missing"] and call["molecule_set"].molecule_type == MoleculeType.SMALL_MOLECULE
+               for call in calls)
+    assert build_widget.properties_jobs.job_ids == ["job-1", "job-2", "job-3"]
+
+
 def test_protein_run_follows_the_whole_chain(build_widget, monkeypatch):
     monkeypatch.setattr(build_widget, "_require_executable", lambda **_kwargs: True)
     cancelled = []
@@ -218,7 +234,7 @@ def test_protein_run_follows_the_whole_chain(build_widget, monkeypatch):
     assert not bar.is_running and bar.headline.text() == "Protein build cancelled"
 
 
-def test_build_runs_only_ticked_steps_and_targets_shards_in_a_sharded_project(build_widget):
+def test_build_runs_only_ticked_steps_with_an_automatic_chunk_size(build_widget):
     build_widget._protonation_tool_ready["dimorphite"] = True
     build_widget.ligand_3d_section.setChecked(False)
     assert [name for name, _ in build_widget._build_steps()] == ["protonate"]
@@ -226,34 +242,10 @@ def test_build_runs_only_ticked_steps_and_targets_shards_in_a_sharded_project(bu
     build_widget.ligand_min_section.setChecked(False)
     assert not build_widget.run_build_ligands_button.isEnabled()
 
-    # No shards: no store choice, rows with a batch size.
-    assert build_widget.ligand_source_section.isHidden()
-    assert [cfg["ligands"] is None for cfg in build_widget._cfg_build_ligands()] == [False]
-
-    build_widget.runtime.molecules.shape = (True, 0)
-    build_widget._sync_ligand_target()
-    assert not build_widget.ligand_source_section.isHidden()
-    # No rows yet: the table box is there but cannot be ticked.
-    rows_box = build_widget.ligand_sources.boxes["rows"]
-    assert not rows_box.isEnabled() and not rows_box.isChecked()
-    assert [cfg["ligands"] is None for cfg in build_widget._cfg_build_ligands()] == [True]  # -> run_shard_pipeline
-    assert build_widget.batch_size_ligands.isHidden()  # one shard per task, fixed
-    assert not build_widget.ligand_conformers_section.isEnabled()
-    build_widget.ligand_conformers_section.setChecked(True)
-    assert "conformers" not in dict(build_widget._build_steps())  # shards refuse ensembles
-
-    # Rows arrive: the table is ticked again, both stores run, ensembles only for the rows.
-    build_widget.runtime.molecules.shape = (True, 3)
-    build_widget._sync_ligand_target()
-    assert rows_box.isEnabled() and rows_box.isChecked()
-    rows, shards = build_widget._cfg_build_ligands()
-    assert rows["ligands"] is not None and shards["ligands"] is None
-    assert "conformers" in dict(rows["steps"]) and "conformers" not in dict(shards["steps"])
-    assert not build_widget.batch_size_ligands.isHidden()
-    build_widget.ligand_sources.boxes["shards"].setChecked(False)
-    assert [cfg["ligands"] is None for cfg in build_widget._cfg_build_ligands()] == [False]
-    build_widget.ligand_sources.boxes["rows"].setChecked(False)
-    assert not build_widget.run_build_ligands_button.isEnabled()
+    build_widget.ligand_min_section.setChecked(True)
+    cfg = build_widget._cfg_build_ligands()
+    assert cfg["ligands"] is not None and "batch_size" not in cfg  # automatic from the scope
+    assert [name for name, _ in cfg["steps"]] == ["minimize"]
 
 
 def test_conformers_run_before_minimize_with_the_shared_seed(build_widget):

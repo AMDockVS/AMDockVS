@@ -149,12 +149,15 @@ def _structure_rows(
             if suffix == ".pdbqt":
                 # The imported file already is what preparation would have produced: register it
                 # as the ad4 artifact so the molecule is dockable without re-preparing it.
+                prep_role = str(batch.primary_role or batch.kind).strip().lower()
                 row["prep_specs"] = [
                     {
-                        "role_type": str(batch.primary_role or batch.kind).strip().lower(),
+                        "role_type": prep_role,
                         "family": "ad4",
                         # Its own copy: re-preparing releases it without touching the original.
-                        "payload_id": structure_payload(source_bytes, source_kind, SERIES_PREPARED),
+                        # A ligand's goes into the preparation container (`LigandPrepStore`).
+                        **({"payload_id": structure_payload(source_bytes, source_kind, SERIES_PREPARED)}
+                           if prep_role == "receptor" else {"pdbqt": bytes(source_bytes)}),
                     }
                 ]
             row["binding_site_specs"] = [

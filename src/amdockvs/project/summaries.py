@@ -187,7 +187,7 @@ class DockingHitSummary(BaseModel):
     engine: str = ""
     protocol_label: str = ""
     protocol_hash: str = ""
-    score: float = 0.0
+    score: float | None = None
     rmsd_vs_reference: Optional[float] = None
     ligand_efficiency: Optional[float] = None
     predicted_ki_m: Optional[float] = None
@@ -200,7 +200,6 @@ class DockingHitSummary(BaseModel):
     error: str = ""
     pose_rank: int = 1
     pose_payload_id: Optional[int] = None
-    ligand_payload_id: Optional[int] = None
     receptor_payload_id: Optional[int] = None
     reference_ligand_payload_id: Optional[int] = None
     reference_receptor_payload_id: Optional[int] = None

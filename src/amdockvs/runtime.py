@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import inspect
+import os
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 from uuid import UUID, uuid4
 
+from ms_flow.api import resolve_project_store
 from ms_flow.runtime import AppRuntime
+from ms_flow.table_reads import readers
 
 from amdockvs.core.constants import (
     AMDOCKVS_APP_ID,
@@ -15,15 +19,7 @@ from amdockvs.core.constants import (
     AMDOCKVS_SCOPE_ID,
     RESOURCE_DOCKING_RESULTS,
     RESOURCE_QSAR_MODELS,
-    TABLE_DOCKING_RESULTS,
-    TABLE_INTERACTION_RESULTS,
-    TABLE_MOLECULES,
-    TABLE_QSAR_MODEL_MEMBERS,
     TABLE_QSAR_MODELS,
-    TABLE_QSAR_PREDICTIONS,
-    TABLE_RECEPTOR_PREPS,
-    TABLE_SCREENING_SHARD_RUNS,
-    TABLE_SHARD_PREPS,
 )
 from amdockvs.manifest import AMDOCKVS_PROJECT_RESOURCES
 from amdockvs.core.configuration import (
@@ -33,15 +29,13 @@ from amdockvs.core.configuration import (
     create_contact_map_configuration,
 )
 import amdockvs.models  # noqa: F401  # Ensure SQLModel metadata is registered before project DB setup.
-from amdockvs.models.molecules import ensure_molecule_indexes
-from amdockvs.models.codes import ensure_codes
 from amdockvs.core.jobs import STATUS as JOB_STATUS
 from amdockvs.core.jobs import configs as job_configs
 from amdockvs.core.job_titles import job_title
-from amdockvs.core.jobs import jobs_setup
+from amdockvs.core.jobs import jobs_setup, reads_setup
 from amdockvs.core.paths import set_default_project_root
 from amdockvs.project.summaries import JobStatus, ProjectSummary
-from amdockvs.molecules.storage import DbStore, general_ligand_count, has_shards
+from amdockvs.molecules.storage import general_ligand_count
 
 if TYPE_CHECKING:
     from amdockvs.chemistry.api import ChemistryAPI
@@ -52,11 +46,27 @@ if TYPE_CHECKING:
     from amdockvs.qsar.api import QSARAPI
     from amdockvs.binding_sites.api import BindingSiteAPI
     from amdockvs.integrations.api import ToolAPI
-    from amdockvs.shards import ShardAPI
 
 KNOWN_JOB_STATUSES = ("pending", "running", "completed", "failed", "canceled")
 TERMINAL_JOB_STATUSES = {"completed", "failed", "canceled"}
 NON_TERMINAL_JOB_STATUSES = tuple(s for s in KNOWN_JOB_STATUSES if s not in TERMINAL_JOB_STATUSES)
+
+_LEGACY_FILTER_DESCRIPTOR_JOBS = {
+    "amdockvs.qsar.jobs:calculate_molecule_descriptors_job.engine",
+    "amdockvs.qsar.jobs:calculate_molecule_alerts_job.engine",
+}
+
+
+def _is_legacy_filter_job(origin) -> bool:
+    name = origin.get("job")
+    params = origin.get("params") or {}
+    if name == "amdockvs.molecules.filter_jobs:preview_molecule_filter_job.engine":
+        # A partial SQLite preview cannot accept IPC shards.
+        return params.get("containers") is None or not params.get("ipc_results")
+    return (
+        name in _LEGACY_FILTER_DESCRIPTOR_JOBS
+        and bool(params.get("filter_properties"))
+    )
 
 # Pipeline dependency graph by job category. A newly submitted job auto-waits for every
 # active (non-terminal) job of its prerequisite categories, so a whole pipeline can be queued
@@ -68,12 +78,16 @@ _JOB_CATEGORY_RULES = (
     ("prepare_", "prepare"),
     ("descriptor", "descriptors"),
     ("docking", "docking"),       # also matches redocking
-    ("_dock_", "docking"),         # amdock_dock_shards_job / future explicit dock_* jobs
+    ("_dock_", "docking"),         # amdock_dock_rows_campaign / future explicit dock_* jobs
     ("load_", "import"),
+    ("shard_ligands", "import"),
+    ("import_project_ligands", "import"),
+    ("export_ligands", "export"),  # reads the ligands: after what writes them
     ("materialize", "import"),
 )
 _JOB_PREREQS = {
     "import": (),
+    "export": ("import", "chemistry", "descriptors", "prepare"),
     "chemistry": ("import",),
     "descriptors": ("import", "chemistry"),
     "prepare": ("import", "chemistry"),
@@ -82,6 +96,14 @@ _JOB_PREREQS = {
 
 
 _ENDED = ("completed", "completed_with_errors", "failed", "canceled")  # ms_flow's terminal states
+
+def _job_side(name: str) -> Optional[str]:
+    """"ligand" / "receptor" when the job's name says which molecules it works on, None: both
+    (docking, a generic import). Prepare receptors does not wait for a ligand 3D job."""
+    lowered = str(name or "").lower()
+    sides = [side for side in ("ligand", "receptor") if side in lowered]
+    return sides[0] if len(sides) == 1 else None
+
 
 def _job_category(name: str) -> Optional[str]:
     lowered = str(name or "").lower()
@@ -94,18 +116,25 @@ def _job_category(name: str) -> Optional[str]:
 class AMDockVSRuntime(AppRuntime):
     """Public AMDockVS runtime on top of the stable MolSuite API."""
 
-    def __init__(self):
+    def __init__(self, *, read_host: str | None = None):
+        """`read_host`: where the tables' pages and counts are read (see `ms_flow.Workspace`). The
+        window asks for `process`, so a running job does not slow its tables; a script has none."""
         super().__init__(
             app_id=AMDOCKVS_APP_ID,
             logger_name=AMDOCKVS_APP_ID,
             project_resources=AMDOCKVS_PROJECT_RESOURCES,
-            # the engine in this process unless MSFLOW_ENGINE_HOST=process puts it in ms_flow's
-            # child, where it does not share the GUI thread's GIL (tests: `inline_engine`)
+            # The engine runs in ms_flow's child, off the GUI thread's GIL: inline, a fast job keeps
+            # this process's GIL busy (16 threads: -30 % throughput, 60 stalls >= 100 ms a minute and a
+            # half). Inline only where there is no child (Windows) or to diagnose
+            # (MSFLOW_ENGINE_HOST=inline; tests: `inline_engine`).
+            engine_host=os.environ.get("MSFLOW_ENGINE_HOST") or ("process" if os.name == "posix" else "inline"),
+            read_host=read_host,
         )
         # A host kept with no environment named is given the one of this app.
         self.workspace.host_env = self._host_env
         # What the jobs read of the project, said in the process that runs them.
         self.workspace.jobs_setup = jobs_setup
+        self.workspace.reads_setup = reads_setup  # in the process of the reads, if any
         # What the jobs sent to each cluster's queue ask of it instead of what its executor asks
         # (CPUs, time...), for this session: set by the "Queue resources" of any tool.
         self.queue_asks: dict[str, dict] = {}
@@ -121,6 +150,7 @@ class AMDockVSRuntime(AppRuntime):
         self._job_items: dict[str, tuple] = {}
         # job_id -> what the monitor and the notices call it, titled when it is submitted.
         self._job_titles: dict[str, str] = {}
+        self.interactive_docking_jobs: set[str] = set()
         self._molecule_api: MoleculeAPI | None = None
         self._complex_api: ComplexAPI | None = None
         self._chemistry_api: ChemistryAPI | None = None
@@ -128,8 +158,6 @@ class AMDockVSRuntime(AppRuntime):
         self._docking_api: DockingAPI | None = None
         self._binding_sites_api: BindingSiteAPI | None = None
         self._tools_api: ToolAPI | None = None
-        self._shards_api: ShardAPI | None = None
-        self._ligand_store = None
 
     def _host_env(self, address: str, busy=None, on_line=None) -> str:
         from amdockvs.integrations.hosts import prepare_host
@@ -226,15 +254,6 @@ class AMDockVSRuntime(AppRuntime):
         return self._tools_api
 
     @property
-    def shards(self) -> ShardAPI:
-        """Access registered shard containers without wrapping their records."""
-        if self._shards_api is None:
-            from amdockvs.shards import ShardAPI
-
-            self._shards_api = ShardAPI(self)
-        return self._shards_api
-
-    @property
     def diversity(self):
         if getattr(self, "_diversity_api", None) is None:
             from amdockvs.diversity.api import DiversityAPI
@@ -264,7 +283,10 @@ class AMDockVSRuntime(AppRuntime):
         description: str = "",
         tags: list[str] | None = None,
         extra_dirs: list[str] | None = None,
+        storage_mode: str = "strata",
     ) -> ProjectSummary:
+        if storage_mode != "strata":
+            raise ValueError("AMDockVS projects require Strata storage.")
         context = self.workspace.create_project(
             name=name,
             folder=folder,
@@ -273,13 +295,21 @@ class AMDockVSRuntime(AppRuntime):
             scope=AMDOCKVS_SCOPE_ID,
             activate=True,
             extra_dirs=extra_dirs,
+            storage_mode="strata",
         )
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
 
-    def open_project(self, project_id: UUID | str, extra_dirs: list[str] | None = None) -> ProjectSummary:
+    def open_project(
+        self,
+        project_id: UUID | str,
+        extra_dirs: list[str] | None = None,
+        storage_mode: str = "strata",
+    ) -> ProjectSummary:
+        if storage_mode != "strata":
+            raise ValueError("AMDockVS projects require Strata storage.")
         self._validate_project_app_id(project_id)
-        context = self.workspace.open_project(project_id, extra_dirs=extra_dirs)
+        context = self.workspace.open_project(project_id, extra_dirs=extra_dirs, storage_mode="strata")
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
 
@@ -290,7 +320,10 @@ class AMDockVSRuntime(AppRuntime):
         description: str = "",
         tags: list[str] | None = None,
         extra_dirs: list[str] | None = None,
+        storage_mode: str = "strata",
     ) -> ProjectSummary:
+        if storage_mode != "strata":
+            raise ValueError("AMDockVS projects require Strata storage.")
         context = self.workspace.create_or_open_project(
             name=name,
             folder=folder,
@@ -299,21 +332,10 @@ class AMDockVSRuntime(AppRuntime):
             scope=AMDOCKVS_SCOPE_ID,
             activate=True,
             extra_dirs=extra_dirs,
+            storage_mode="strata",
         )
         self.on_project_activated(context)
         return self._project_summary_from_context(context)
-
-    @property
-    def ligands_store(self):
-        """The row tools' view of the library. The shard tools build their own store."""
-        self._require_active_project()
-        return self._ligand_store
-
-    def has_shards(self) -> bool:
-        """Does the screening library live in shards? Read off the data, never declared:
-        a project holds a sharded library by holding shards."""
-        self._require_active_project()
-        return has_shards(self.workspace.project_db)
 
     def general_ligand_count(self) -> int:
         """How many screening ligands are rows here — what the importer asks before offering
@@ -333,116 +355,49 @@ class AMDockVSRuntime(AppRuntime):
         }
 
     def on_project_activated(self, context):
-        # Projects from before payloads keep file paths in their rows; they are refused, not
-        # migrated (D9 of the volumes plan). The path column is the format mark.
-        with self.workspace.project_db.get_session() as session:
-            columns = session.connection().exec_driver_sql(f"PRAGMA table_info({TABLE_MOLECULES});").fetchall()
-        if "stored_path" in {str(row[1]) for row in columns}:
-            name = getattr(context, "name", "") or context.path
+        from amdockvs.project.storage import open_strata_storage
+
+        self._check_qsar_models_schema()
+        try:
+            open_strata_storage(self.workspace.project_db)
+        except ValueError:
             self.close_project()
-            raise ValueError(
-                f"Project '{name}' was made by an older AMDockVS that kept molecules as files. "
-                "This version stores them inside the project and cannot open it: import its "
-                "molecules into a new project."
-            )
-        self._rekey_interactions()
-        self._rebuild_qsar_tables()
-        self._add_columns()
-        # ponytail: a no-op unless an import died before building them; then it blocks the open for
-        # as long as the build takes (~seconds per million rows). Run it off-thread if that bites.
-        ensure_molecule_indexes(self.workspace.project_db)
-        ensure_codes(self.workspace.project_db)
-        # Built once per project: a feed asks the runtime where the ligands are, it does not ask
-        # the mode — there is no mode to ask.
-        self._ligand_store = DbStore(self.workspace.project_db)
+            raise
+        # the tables of this project read off this process (see `read_data`)
+        readers[resolve_project_store(self.workspace.project_db)] = weakref.WeakMethod(self.read_data)
         set_default_project_root(Path(context.path).expanduser().resolve())
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
                 configuration.set_project_root(context.path)
         self._migrate_legacy_app_settings(self.amdock_configuration)
 
-    def _rekey_interactions(self) -> None:
-        """`interaction_results` keyed by docking result (before 2026-10) is dropped and made again
-        keyed by structures: rows computed from poses, computed again when asked for."""
-        from amdockvs.models import InteractionsResult
-
-        db = self.workspace.project_db
-        with db.get_session() as session:
-            conn = session.connection()
-            columns = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_INTERACTION_RESULTS});").fetchall()
-            if "docking_result_id" not in {str(row[1]) for row in columns}:
-                return
-            conn.exec_driver_sql(f"DROP TABLE {TABLE_INTERACTION_RESULTS}")
-            session.commit()
-        InteractionsResult.__table__.create(db.engine)
-
-    def _add_columns(self) -> None:
-        """Columns a project made before them lacks: `shard_preps.sha256` (2026-11, empty: a campaign
-        hashes those files itself) and `docking_results.input_key` (2026-11). The box of an older
-        result is unknown; its key is its receptor payload (`legacy_input_key`), so skip_existing
-        still docks again a receptor prepared since, without docking the whole library again.
-        `screening_shard_runs.selection` (2026-11, empty: every receipt written before it stood
-        for a whole shard)."""
-        added = (
-            (TABLE_SHARD_PREPS, "sha256", "VARCHAR NOT NULL DEFAULT ''", None),
-            (TABLE_DOCKING_RESULTS, "input_key", "VARCHAR NOT NULL DEFAULT ''",
-             "UPDATE {table} SET input_key = 'legacy:' || COALESCE(receptor_payload_id, 0)"),
-            (TABLE_SCREENING_SHARD_RUNS, "selection", "VARCHAR NOT NULL DEFAULT ''", None),
-            # Empty on an older receipt: it never matches, so its pair is docked again.
-            (TABLE_SCREENING_SHARD_RUNS, "input_key", "VARCHAR NOT NULL DEFAULT ''", None),
-            # NULL on an older row: it was prepared before preparation had anything to report.
-            (TABLE_RECEPTOR_PREPS, "warnings", "VARCHAR", None),
-        )
-        with self.workspace.project_db.get_session() as session:
-            conn = session.connection()
-            for table, column, kind, backfill in added:
-                columns = conn.exec_driver_sql(f"PRAGMA table_info({table});").fetchall()
-                if columns and column not in {str(row[1]) for row in columns}:
-                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-                    if backfill:
-                        conn.exec_driver_sql(backfill.format(table=table))
-            session.commit()
-
-    def _rebuild_qsar_tables(self) -> None:
-        """`qsar_models` without the registry columns (before 2026-10-30) is dropped and made again,
-        with its predictions: those models kept their split in a JSON blob the diagnostics no longer
-        read. Their files stay on disk; the models have to be trained again. A newer table that
-        only lacks ``ad_similarity`` gets the column."""
-        from amdockvs.models import QSARModelMemberRecord, QSARModelRecord, QSARPredictionRecord
-
-        db = self.workspace.project_db
-        with db.get_session() as session:
-            conn = session.connection()
-            columns = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_QSAR_MODELS});").fetchall()
-            if "task" in {str(row[1]) for row in columns}:
-                predictions = conn.exec_driver_sql(f"PRAGMA table_info({TABLE_QSAR_PREDICTIONS});").fetchall()
-                if "ad_similarity" not in {str(row[1]) for row in predictions}:  # added 2026-10-31
-                    conn.exec_driver_sql(f"ALTER TABLE {TABLE_QSAR_PREDICTIONS} ADD COLUMN ad_similarity FLOAT")
-                    session.commit()
-                return
-            for table in (TABLE_QSAR_PREDICTIONS, TABLE_QSAR_MODEL_MEMBERS, TABLE_QSAR_MODELS):
-                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
-            session.commit()
-        for record in (QSARModelRecord, QSARPredictionRecord, QSARModelMemberRecord):
-            record.__table__.create(db.engine)
+    def _check_qsar_models_schema(self) -> None:
+        columns = self.workspace.project_db.table_columns(TABLE_QSAR_MODELS)
+        if columns and "task" not in columns:
+            self.close_project()
+            raise ValueError("The project's QSAR registry uses an older format. Open it with its original AMDockVS version.")
 
     def close_project(self):
         super().close_project()
-        self._ligand_store = None
+        set_default_project_root(None)  # a runtime-less app_config() must not read a closed project
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
                 configuration.set_project_root(None)
 
     def check_storage(self) -> tuple[str, str, str]:
-        """(level, title, text) of a fast check of the project's payload volumes."""
-        from amdockvs.project.storage import check_storage
-
+        """(level, title, text) of a fast check of the project's stored bytes."""
         self._require_active_project()
-        return check_storage(self.workspace.project_db)
+        return self.read(_check_storage)
+
+    def library_changes(self) -> list[tuple[str, str, str]]:
+        """(level, title, text) for each library this project took data from that changed or is
+        gone since; each change is told once."""
+        self._require_active_project()
+        return self.read(_library_changes)
 
     def compact_storage_if_due(self) -> dict | None:
-        """Once no job is active, release the structures no row uses and compact the payload volumes
-        that are mostly dead bytes; the stats, or None when nothing was due."""
+        """Once no job is active, release the structures no row uses and fold the containers; the
+        stats, or None when nothing was due."""
         from amdockvs.project.storage import compact_if_idle
 
         self._require_active_project()
@@ -450,14 +405,69 @@ class AMDockVSRuntime(AppRuntime):
             self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
         )
 
+    def release_emptied_files(self) -> int:
+        """Delete the files that finished jobs left empty; nothing while a job is active."""
+        from amdockvs.project.storage import release_emptied_files
+
+        self._require_active_project()
+        return release_emptied_files(
+            self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
+        )
+
     def repair_storage(self):
-        """Clear the payload volumes' leftovers (see `check_storage`); refused while a job is active."""
+        """Clear the stored bytes' leftovers (see `check_storage`); refused while a job is active."""
         from amdockvs.project.storage import repair_if_idle
 
         self._require_active_project()
         return repair_if_idle(
             self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
         )
+
+    def repack_molecules(self) -> int:
+        """The molecule collections rewritten without their deleted molecules
+        (`StrataMoleculeStore.repack`); how many rows went. Refused while a job is active: it
+        changes the molecules' physical ids under whatever reads them."""
+        from amdockvs.project.strata_store import StrataMoleculeStore
+
+        self._require_active_project()
+        if self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
+            raise RuntimeError("Jobs are running; repack the molecules once they end.")
+        return sum(StrataMoleculeStore(self.workspace.project_db).repack().values())
+
+    def merge_containers(self) -> int:
+        """The project's small containers (and those with retired shards) merged into few, role by
+        role, their shards copied as bytes; how many went. Refused while a job is
+        active: a merge changes shard ids under whatever reads them."""
+        from ms_flow.strata import Table
+
+        self._require_active_project()
+        if self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
+            raise RuntimeError("Jobs are running; merge the containers once they end.")
+        return Table.merge_files(self.workspace.project_db)
+
+    def queue_copies(self) -> dict[str, dict[str, int]]:
+        """By executor, the project's containers only on its queue and those here with a copy there."""
+        from ms_flow import locations
+
+        self._require_active_project()
+        return locations.copies(self.workspace.project_db)
+
+    def bring_from(self, executor: str) -> list[int]:
+        """Every container the project has only on the queue `executor`, brought here as far as it is
+        made; the catalog ids brought. The executor must be active."""
+        from ms_flow.query import db_rows
+
+        self._require_active_project()
+        rows = db_rows(self.workspace.project_db, "ms_containers", fields=("id",),
+                       filters={"location": str(executor)})
+        ids = [int(row["id"]) for row in rows]
+        return self.workspace.bring_there(str(executor), ids) if ids else []
+
+    def clean_host(self, executor: str, *, dry: bool = False, confirm: bool = False) -> list[dict]:
+        """The copies on the queue `executor` that have the same copy here removed there; with
+        `confirm` the others too; with `dry` only said. The executor must be active."""
+        self._require_active_project()
+        return self.workspace.clean_host(str(executor), dry=dry, confirm=confirm)
 
     def clear_transport(self) -> int:
         """Delete the files campaigns of rows packed for a queue (see `clear_transport`); the bytes
@@ -489,12 +499,12 @@ class AMDockVSRuntime(AppRuntime):
             **extra,
         )
 
-    def track_job_items(self, job_id: str, count, *, unit: str) -> None:
+    def track_job_items(self, job_id: str, count, *, unit: str, estimate_from_items: bool = False) -> None:
         """Say what a job's chunks hold, for the monitor: `count() -> (done, total)` in `unit`.
 
         Kept for this session only; a job of an earlier one shows its chunks alone.
         """
-        self._job_items[str(job_id)] = (count, str(unit))
+        self._job_items[str(job_id)] = (count, str(unit), estimate_from_items)
 
     def track_chunk_items(self, job_id: str, total: int, per_chunk: int, *, unit: str) -> None:
         """`track_job_items` for a job whose chunks hold `per_chunk` items each, the last one
@@ -524,9 +534,10 @@ class AMDockVSRuntime(AppRuntime):
         tracked = self._job_items.get(str(job_id))
         if tracked is None:
             return None
-        count, unit = tracked
+        count, unit, estimate_from_items = tracked
         done, total = count()
-        return {"done": int(done), "total": int(total or 0), "unit": unit}
+        return {"done": int(done), "total": int(total or 0), "unit": unit,
+                **({"estimate_from_items": True} if estimate_from_items else {})}
 
     @property
     def workflow(self):
@@ -560,6 +571,7 @@ class AMDockVSRuntime(AppRuntime):
         auto_depends: bool = True,
         queue_behind: Optional[str] = None,
         autobatch: int = 0,
+        progress: bool | None = None,
     ) -> str:
         """Submit a job, auto-waiting for active prerequisite jobs by default.
 
@@ -591,6 +603,9 @@ class AMDockVSRuntime(AppRuntime):
         executor = self._run_on(job, executor_name)
         if queue_behind:
             priority += self._behind(queue_behind, executor)
+        task_batch = job.task_batch_options(executor, max_inflight_tasks)
+        if not task_batch and autobatch and job.run_chunks is not None and executor != "thread":
+            task_batch = {"batch": 1, "batched": True, "autobatch": int(autobatch)}
         engine_ids[job_id] = workspace.submit(
             job.engine,
             job_params,
@@ -605,14 +620,16 @@ class AMDockVSRuntime(AppRuntime):
             **({} if grow_window else {"grow_window": False}),  # ms_flow's default window, never grown
             max_cpu=max_job_cpu,
             priority=priority,
+            **({} if progress is None else {"progress": progress}),
             **({"thread": True} if job.on_thread is not None and job.on_thread(job_params) else {}),
-            # ponytail: "thread" is the one executor of a chunk to a task; by name, as the engine may be a proxy.
-            **({"batch": 1, "batched": True, "autobatch": int(autobatch)}
-               if autobatch and job.run_chunks is not None and executor != "thread" else {}),
+            **({} if self._far_ok(job) else {"here": True}),  # on a Ray of other machines too: tasks stay here
+            **task_batch,
         )
         if queue_behind:
             self._lanes()[job_id] = (queue_behind, executor, priority)
         self._job_titles[job_id] = job_title(str(getattr(job, "name", "") or ""), job_params)
+        if job.name == "amdock_docking_job" and job_params.get("result_segment"):
+            self.interactive_docking_jobs.add(job_id)
         # Single funnel for "a job just started" UI feedback (the main window plugs a toast in
         # here). May fire from a worker thread, so the hook must be thread-safe (a Qt signal).
         hook = getattr(self, "on_job_submitted", None)
@@ -655,23 +672,43 @@ class AMDockVSRuntime(AppRuntime):
         return job_configs[self.workspace.project_db]
 
     def _recorded_job(self, job_id: str):
-        """The declaration of a job on record, and the executor it was sent to. Raises for one
+        """The declaration of a job on record and its submission. Raises for one
         that cannot be submitted again (a declaration that is not module-level, or params that are
         not JSON)."""
         from ms_flow.engine.flow import named
 
         origin = self.workspace.origin(str(job_id))
+        if _is_legacy_filter_job(origin):
+            raise ValueError("This job uses the previous filter workflow. Open Filter and request a preview.")
         # a campaign (`ms_flow.campaign`) is a function, not a job declaration: None for it
-        return getattr(named(origin["job"]), "definition", None), origin["options"].get("executor")
+        return getattr(named(origin["job"]), "definition", None), origin
+
+    def interrupted_jobs_to_resume(self):
+        """Jobs to offer at startup. Legacy filter calculations remain in the journal."""
+        workspace = self.workspace
+        resumable = []
+        for snapshot in workspace.jobs():
+            if snapshot.status != "interrupted":
+                continue
+            try:
+                origin = workspace.origin(snapshot.key)
+            except ValueError:
+                continue
+            if not _is_legacy_filter_job(origin):
+                resumable.append(snapshot)
+        return resumable
 
     def job_destinations(self, job_id: str) -> list[tuple[str, str]]:
         """`run_destinations` for a job on record: where it may be continued now. Nowhere for one
         that cannot be submitted again; a campaign, only to an active queue."""
         try:
-            job, was_on = self._recorded_job(job_id)
+            job, origin = self._recorded_job(job_id)
             if job is None:
                 return [(name, label) for name, label in self.run_destinations() if self.is_queue(name)]
-            return self.run_destinations(job)
+            destinations = self.run_destinations(job)
+            if job.name == "amdock_docking_job" and origin["params"].get("result_segment"):
+                return [(name, label) for name, label in destinations if self.docking.supports_interactive_results(name)]
+            return destinations
         except Exception:  # noqa: BLE001 - not on record, or its declaration is gone
             return []
 
@@ -684,7 +721,9 @@ class AMDockVSRuntime(AppRuntime):
         """
         self._require_active_project()
         job_id = str(job_id)
-        job, was_on = self._recorded_job(job_id)
+        job, origin = self._recorded_job(job_id)
+        options = origin["options"]
+        was_on = options.get("executor")
         if job is None:  # a campaign: back to its queue, where what it has there is found again by its key
             executor = executor_name or was_on
             if not self.is_queue(executor):
@@ -693,13 +732,19 @@ class AMDockVSRuntime(AppRuntime):
             self._engine_ids()[job_id] = self.workspace.move(job_id, executor, **self._asks(executor))
             return job_id
         executor = self._run_on(job, executor_name or was_on)
+        interactive = job.name == "amdock_docking_job" and origin["params"].get("result_segment")
+        if interactive and not self.docking.supports_interactive_results(executor):
+            raise ValueError("Interactive docking results require a local executor.")
         if job.name == "amdock_docking_job" and self.is_queue(executor):
             return self.docking.move_to_queue(job_id, executor)  # one job of the queue, not a task per chunk
         self._job_config()
         engine_ids = self._engine_ids()
         waits = [engine_ids[dep] for dep in self.resolve_job_dependencies(job) or ()
                  if dep in engine_ids and dep != job_id]
-        engine_ids[job_id] = self.workspace.move(job_id, executor, after=waits)
+        task_batch = job.task_batch_options(executor, options.get("window"))
+        engine_ids[job_id] = self.workspace.move(job_id, executor, after=waits, **task_batch)
+        if interactive:
+            self.interactive_docking_jobs.add(job_id)
         return job_id
 
     def _lanes(self) -> dict[str, tuple[str, str, int]]:
@@ -725,12 +770,16 @@ class AMDockVSRuntime(AppRuntime):
 
     def resolve_job_dependencies(self, job, explicit: Optional[list[str]] = None) -> Optional[list[str]]:
         """Union of explicit depends_on and the ids of active jobs this one should wait for."""
-        category = _job_category(getattr(job, "name", "") or "")
+        name = getattr(job, "name", "") or ""
+        category, side = _job_category(name), _job_side(name)
         prereqs = _JOB_PREREQS.get(category or "", ())
         deps: list[str] = list(explicit or [])
         if prereqs or category == "chemistry":
             for status in self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES):
                 active_category = _job_category(status.task_type)
+                active_side = _job_side(status.task_type)
+                if side and active_side and side != active_side:
+                    continue  # receptors and ligands are different molecules
                 serial_chemistry = category == "chemistry" and active_category == "chemistry"
                 if (active_category in prereqs or serial_chemistry) and status.job_id not in deps:
                     deps.append(status.job_id)
@@ -801,10 +850,33 @@ class AMDockVSRuntime(AppRuntime):
             raise TimeoutError(f"Jobs did not finish before timeout: {sorted(pending)}")
         return {job_id: self.wait_for_job(job_id, poll_s=0.0) for job_id in ordered_job_ids}
 
-    def cancel_job(self, job_id: str) -> None:
+    def read(self, fn, /, *args, **kwargs):
+        """`fn(workspace, *args, **kwargs)` where ms_flow's engine runs, and its value. In its process
+        the reading holds that process's GIL, not this one's; inline (or in that process) it runs here.
+        Blocks until the value comes: call it off the GUI thread. `fn` has to be importable."""
+        workspace = self.workspace
+        if workspace.engine_host != "process":
+            return fn(workspace, *args, **kwargs)
+        return workspace.request(fn, *args, **kwargs).result()
+
+    def read_data(self, fn, /, *args, **kwargs):
+        """`read` for what only reads the project's data (tables, counts): with
+        `read_host="process"`, as the window has it, in a process that does nothing else, away from the running jobs.
+        `fn` can use `workspace.project_db` and no more of it."""
+        if self.workspace.read_host != "process":
+            return self.read(fn, *args, **kwargs)
+        return self.workspace.read(fn, *args, **kwargs).result()
+
+    def cancel_job(self, job_id: str, *, keep_dependents: bool = False) -> None:
+        """Cancel `job_id`; the jobs waiting for it fail with it, or with `keep_dependents` stop
+        waiting and run on what it did."""
         self._require_active_project()
         engine_id = self._engine_ids().get(str(job_id))
-        if engine_id is not None:  # only a job of this session can still be running
+        if engine_id is None:  # only a job of this session can still be running
+            return
+        if keep_dependents:
+            self.workspace.engine.cancel(engine_id, keep_dependents=True)
+        else:
             self.workspace.engine.cancel(engine_id)
 
     def run_destinations(self, job=None) -> list[tuple[str, str]]:
@@ -815,9 +887,17 @@ class AMDockVSRuntime(AppRuntime):
         rows = [row for row in self.workspace.executors() if row["state"] == "on"]
         # ponytail: `hpc` in the old list of a job is what says its worker needs nothing of
         # this machine but its payload and the files marked in it; one flag when the lists go.
-        if job is not None and "hpc" not in job.supported_executors:
-            rows = [row for row in rows if row["hosts"] == ["local"]]
+        # The others read this disk: a Ray that has this machine keeps their tasks on it.
+        if job is not None and not self._far_ok(job):
+            rows = [row for row in rows if row["hosts"] == ["local"] or (row["kind"] == "ray" and "local" in row["hosts"])]
+        if job is not None and job.name == "amdock_preview_molecule_filter_job":
+            rows = [row for row in rows if row["kind"] in {"loky", "ray"}]
         return [(row["name"], row["name"]) for row in sorted(rows, key=lambda row: not row["default"])]
+
+    @staticmethod
+    def _far_ok(job) -> bool:
+        """Whether the worker of `job` needs nothing of this machine but its payload (see `run_destinations`)."""
+        return "hpc" in job.supported_executors
 
     def _asks(self, executor_name: str) -> dict:
         asks = self.queue_asks.get(executor_name) if self.is_queue(executor_name) else None
@@ -912,3 +992,23 @@ __all__ = [
     "AMDOCKVS_SCOPE_ID",
     "AMDockVSRuntime",
 ]
+
+
+def _check_storage(workspace):
+    """`AMDockVSRuntime.check_storage` where the engine runs: it reads every molecule's payload ids."""
+    from amdockvs.project.storage import check_storage
+
+    return check_storage(workspace.project_db)
+
+
+def _library_changes(workspace):
+    """`AMDockVSRuntime.library_changes` where the engine runs."""
+    from ms_flow.library import library_changes
+
+    return [
+        ("warning", f"Library '{c['name']}' is gone",
+         f"This project took data from {c['path']}, which no longer exists.") if c["now"] is None else
+        ("warning", f"Library '{c['name']}' changed",
+         f"It is at revision {c['now']}; this project took data from revision {c['revision']}.")
+        for c in library_changes(workspace.project_db, acknowledge=True)
+    ]

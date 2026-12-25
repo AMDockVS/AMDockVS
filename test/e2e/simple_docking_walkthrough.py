@@ -27,6 +27,7 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
     from ms_components.theme import apply_theme
     from amdockvs.ui.main_window import AMDockVSMainWindow
     from amdockvs.ui.view_ids import DOCKING_VIEW_ID
+    from amdockvs.ui.tools.docking.prep_check import PrepCheckDialog
 
     if native:
         from ms_components.opengl import prepare_pymol_opengl
@@ -159,10 +160,10 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
     def tick():
         nonlocal inspection_started
         try:
-            if prepare_before_box and isinstance(app.activeModalWidget(), QMessageBox):
-                box = app.activeModalWidget()
-                assert "no defined, active search box" in box.text()
-                next(button for button in box.buttons() if button.text() == "Continue and skip").click()
+            if prepare_before_box and isinstance(app.activeModalWidget(), PrepCheckDialog):
+                dialog = app.activeModalWidget()
+                assert any("no defined, active search box" in s.headline for s in dialog.sections)
+                dialog.accept()  # Run, with the default choice: prepare them anyway
                 return
             if time.monotonic() - started > 240:
                 raise RuntimeError(f"Tutorial timed out: step {tutorial.controller.index}, {errors}")
@@ -213,7 +214,13 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
                         app.quit()
                     return
                 if "receptor" not in tutorial.dialogs:
-                    if "open-receptor" not in clicked:
+                    if "receptor" not in tutorial.catalogs:
+                        return  # the tutorial binds the catalog when it reaches the import step
+                    if not tutorial.catalogs["receptor"].isVisible():
+                        if "catalog-receptor" not in clicked:
+                            binding = tutorial.controller.targets["receptor"]
+                            click(binding.widget(), "catalog-receptor", binding.rect().center())
+                    elif "open-receptor" not in clicked:
                         click(tutorial.import_buttons["receptor"], "open-receptor")
                     return
                 if not tutorial._import_paths("receptor"):
@@ -460,7 +467,14 @@ def main(root, *, cancel_during_preview=False, native=False, slow_submission=Fal
                     click(grid.save_button, "box-saved")
                 elif not tutorial._grid_ready:
                     if "box-active" not in clicked:
-                        click(grid.activate_button, "box-active")
+                        # Multisite: a site is docked into by checking its row, not by a button.
+                        clicked.add("box-active")
+                        window.grab().save(str(root / "guidance-box-active.png"))
+                        rows = [grid.site_tree.topLevelItem(index)
+                                for index in range(grid.site_tree.topLevelItemCount())]
+                        sites = [row for row in rows if (row.data(0, Qt.UserRole) or ("",))[0] == "site"]
+                        if sites:
+                            sites[-1].setCheckState(0, Qt.Checked)
             elif index == 6:
                 assert tutorial.controller.current_step.id == "run-docking"
                 assert "Prepare receptor and run docking" in tutorial.controller.current_step.title

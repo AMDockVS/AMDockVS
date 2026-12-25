@@ -19,6 +19,9 @@ def _exit_with_parent() -> None:
 
     Waits on the parent's sentinel (a pipe on POSIX, the process handle on Windows), so it
     costs nothing while the parent lives and works on every platform."""
+    from amdockvs.core import rdkit_log
+
+    rdkit_log.install()  # RDKit to rdkit.log, not to the console
     parent = multiprocessing.parent_process()
     if parent is None:
         return

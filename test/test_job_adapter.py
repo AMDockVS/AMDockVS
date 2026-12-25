@@ -116,12 +116,6 @@ def test_a_counted_job_says_what_is_left_only_once_it_is_fed():
     assert counted == ["fed"]  # counted once, then followed by what was given
 
 
-def test_the_shard_pipeline_declares_one_chunk_per_shard():
-    from amdockvs.chemistry.jobs import count_shard_chemistry_chunks, shard_chemistry_job
-
-    assert shard_chemistry_job.chunk_counter is count_shard_chemistry_chunks
-
-
 class Handled:
     """A handler that writes where the job runs: a file of the project."""
 
@@ -169,3 +163,86 @@ def test_a_job_with_a_handler_continues_after_the_engines_process_died(tmp_path,
     finally:
         runtime.shutdown()
     assert sorted({int(value) for value in handled.read_text().split()}) == [value * 2 for value in range(600)]
+
+
+def test_a_handler_with_write_gets_the_whole_group():
+    """Group commit (M4b): a handler that can take a group gets it in one call, not one by one."""
+    from amdockvs.core.jobs import _Handled
+
+    class Grouped:
+        def __init__(self):
+            self.calls = []
+
+        def write(self, results):
+            self.calls.append(list(results))
+
+        def handle(self, key, result):
+            raise AssertionError("one by one")
+
+    handler = Grouped()
+    _Handled(handler).write([1, 2, 3])
+    assert handler.calls == [[1, 2, 3]]
+
+
+def _read_where(workspace, scope_spec):
+    from amdockvs.molecules.api import count_spec
+
+    return os.getpid(), count_spec(workspace, scope_spec)
+
+
+def test_reads_go_to_the_engines_process(tmp_path, monkeypatch):
+    """`runtime.read` runs the reading where the engine runs: off the GUI process's GIL."""
+    from amdockvs.molecules.api import _molecule_spec
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MSFLOW_ENGINE_HOST", "process")
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="reads", folder=tmp_path / "reads", description="")
+        scope = runtime.molecules.select()
+        pid, total = runtime.read(_read_where, _molecule_spec(scope))
+        assert pid == runtime.workspace.engine.process.pid != os.getpid()
+        assert total == runtime.molecules.count(scope) == 0
+    finally:
+        runtime.shutdown()
+
+
+def test_table_reads_go_to_the_engines_process(tmp_path, monkeypatch):
+    """A table's SQL runs where the engine runs once its project is active; here when no runtime registered it."""
+    from ms_flow.core.database import resolve_project_store
+
+    from amdockvs.project import table_reads
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MSFLOW_ENGINE_HOST", "process")
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="tables", folder=tmp_path / "tables", description="")
+        store = resolve_project_store(runtime.workspace.project_db)
+        assert table_reads.read(store, _pid) == runtime.workspace.engine.process.pid != os.getpid()
+        assert table_reads.read(type("Unregistered", (), {})(), _pid) == os.getpid()
+    finally:
+        runtime.shutdown()
+
+
+def _pid(workspace):
+    return os.getpid()
+
+
+def test_table_reads_take_the_process_of_the_reads(tmp_path, monkeypatch):
+    """`MSFLOW_READ_HOST=process`: tables and counts leave the engine's process alone, which keeps the rest."""
+    from amdockvs.molecules.api import _molecule_spec
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MSFLOW_ENGINE_HOST", "process")
+    monkeypatch.setenv("MSFLOW_READ_HOST", "process")
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="reads", folder=tmp_path / "reads", description="")
+        spec = _molecule_spec(runtime.molecules.select())
+        reader, total = runtime.read_data(_read_where, spec)
+        engine, _ = runtime.read(_read_where, spec)
+        assert len({reader, engine, os.getpid()}) == 3 and total == 0
+        assert engine == runtime.workspace.engine.process.pid
+    finally:
+        runtime.shutdown()

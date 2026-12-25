@@ -131,6 +131,13 @@ class NotificationLog(QWidget):
                           self.parentWidget())
         if note.details:
             box.setDetailedText(note.details)
+        if note.level == ERROR:
+            from amdockvs.ui.shell.report import open_report
+
+            owner = self.parentWidget() or self
+            box.addButton("Report…", QMessageBox.ButtonRole.ActionRole).clicked.connect(
+                lambda: open_report(owner, note.details))
+        box.setEscapeButton(QMessageBox.StandardButton.Ok)  # with Report… added, Esc/close did nothing
         box.open()  # not exec: a test or a busy event loop must not block on it
         self.entry_dialog = box
 

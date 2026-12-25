@@ -99,15 +99,13 @@ def test_a_pdbqt_becomes_an_sdf_and_a_prepared_ad4_molecule():
         assert len(rows) == 1
         row = rows[0]
         # Current form is SDF; the PDBQT survives untouched as the original and the engine artifact.
-        assert row["current_payload_id"].kind == "sdf"
-        assert row["stored_payload_id"].kind == "pdbqt"
+        assert row["current_structure"].kind == "sdf"
+        assert row["stored_structure"].kind == "pdbqt"
         graph = build_import_graph_payload(rows)
         states = graph["ligand_preps"]
         assert graph["receptor_preps"] == [] and [s["family"] for s in states] == ["ad4"]
-        assert states[0]["payload_id"].data.startswith(b"REMARK")
-        # Its own copy in its own series: re-preparing must not release the original.
-        assert states[0]["payload_id"].series == "prepared"
-        assert states[0]["payload_id"] is not row["stored_payload_id"]
+        # Its own copy, as bytes for the preparation container: no payload of its own.
+        assert states[0]["pdbqt"].startswith(b"REMARK")
 
 
 def test_a_receptor_pdbqt_is_stored_as_mmcif():
@@ -125,9 +123,9 @@ def test_a_receptor_pdbqt_is_stored_as_mmcif():
             molecule_kind=MoleculeType.PROTEIN,
         )
         row = list(_materialize_structure_rows(batch=batch, entries=[]))[0]
-        current_payload = row["current_payload_id"]
+        current_payload = row["current_structure"]
         assert current_payload.kind == "cif" and current_payload.series == "receptors"
-        assert row["stored_payload_id"].series == "receptors"
+        assert row["stored_structure"].series == "receptors"
         current = root / "rec.cif"
         current.write_bytes(current_payload.data)
         # PDB is what the preparation tools read, so the archive must render back to one whose

@@ -2,56 +2,88 @@
 from types import SimpleNamespace
 
 import pytest
-from ms_flow.query import db_pages
+from PySide6.QtCore import Qt
+from amdockvs.project.strata_query import strata_pages as db_pages
 
 from amdockvs.docking.preparation.jobs import scope_spec
 from amdockvs.models import BindingSite, MoleculeRecord, ReceptorPrep
 from amdockvs.ui.tools.binding_sites.box import GridBoxSettingDockWidget
+from strata_seed import seed_structure, strata_add
 from test_receptor_missing_3d import _answer_dialog, _settle, receptor_studio  # noqa: F401 - shared fixture
+
+
+def _box_gaps_only(read_gaps):
+    def gaps(*args, **kwargs):
+        found = read_gaps(*args, **kwargs)
+        return {**found, "no_3d": 0, "no_3d_names": ()}
+
+    return gaps
 
 
 @pytest.fixture
 def box_scene(receptor_studio, monkeypatch):
     scene = receptor_studio
     store = scene.runtime.workspace.project_db
-    payload = scene.runtime.molecules.get(scene.ids[0]).current_payload_id
-    with store.get_session() as session:
-        rows = [MoleculeRecord(name=name, molecule_type="protein", is_receptor=True,
-                               has_3d=True, current_payload_id=payload)
-                for name in ("no box", "inactive box", "undefined box", "outside scope")]
-        session.add_all(rows)
-        session.commit()
-        for row in rows:
-            session.refresh(row)
-        scene.no_box, scene.inactive, scene.undefined, scene.outside = [row.id for row in rows]
-        session.add(BindingSite(molecule_id=scene.inactive, name="Saved box", is_active=False,
-                                center_x=0, center_y=0, center_z=0, size_x=20, size_y=20, size_z=20))
-        session.add(BindingSite(molecule_id=scene.undefined, name="Incomplete box", is_active=True))
-        session.commit()
+    rows = strata_add(
+        store,
+        [
+            MoleculeRecord(
+                name=name,
+                molecule_type="protein",
+                is_receptor=True,
+                has_3d=True,
+            )
+            for name in ("no box", "inactive box", "undefined box", "outside scope")
+        ],
+    )
+    for row in rows:
+        seed_structure(store, row.id, scene.pdb, "pdb")
+    scene.no_box, scene.inactive, scene.undefined, scene.outside = [row.id for row in rows]
+    strata_add(
+        store,
+        BindingSite(
+            molecule_id=scene.inactive,
+            name="Saved box",
+            is_active=False,
+            center_x=0,
+            center_y=0,
+            center_z=0,
+            size_x=20,
+            size_y=20,
+            size_z=20,
+        ),
+        BindingSite(molecule_id=scene.undefined, name="Incomplete box", is_active=True),
+    )
     scene.selected = [scene.ids[0], scene.ids[1], scene.no_box, scene.inactive, scene.undefined]
     scene.window.selection.set("receptor", scene.selected)
-    monkeypatch.setattr(scene.studio, "_ask_missing_receptor_3d", lambda *_args: "continue")
+    # The 3D gap is its own section; these tests are about the box one.
+    monkeypatch.setattr(scene.studio, "_receptor_gaps", _box_gaps_only(scene.studio._receptor_gaps))
     return scene
 
 
 def _mark_prepared(scene):
-    payload = scene.runtime.molecules.get(scene.ids[0]).current_payload_id
-    with scene.runtime.workspace.project_db.get_session() as session:
-        for molecule_id in [scene.ids[0], scene.no_box, scene.inactive, scene.undefined]:
-            session.add(ReceptorPrep(receptor_molecule_id=molecule_id, family="ad4", rigid_payload_id=payload))
-        session.commit()
+    payload = scene.payload
+    strata_add(
+        scene.runtime.workspace.project_db,
+        [
+            ReceptorPrep(receptor_molecule_id=molecule_id, family="ad4", rigid_payload_id=payload)
+            for molecule_id in [scene.ids[0], scene.no_box, scene.inactive, scene.undefined]
+        ],
+    )
 
 
 def test_continue_counts_missing_inactive_and_undefined_boxes_but_prepares_all_3d(box_scene):
     scene = box_scene
-    seen = _answer_dialog(scene, "Continue and skip", screenshot="/tmp/amdockvs-receptor-missing-box.png")
+    seen = _answer_dialog(scene, "Prepare them anyway", screenshot="/tmp/amdockvs-receptor-missing-box.png")
     _settle(scene, scene.studio._prepare_receptors)
     # Counted and named (T1): the receptor being dropped can be the target itself.
-    assert len(seen) == 1 and seen[0][0].startswith("3 receptors have no defined, active search box")
-    assert "no box, inactive box and undefined box" in seen[0][0]
-    assert "skipped during docking" in seen[0][0]
-    # Defining the box is the default; skipping silently is no longer what Enter does (T1).
-    assert seen[0][2] == "Define or activate box…"
+    assert len(seen) == 1 and len(seen[0]) == 1
+    headline, detail, choices = seen[0][0]
+    assert headline.startswith("3 receptors have no defined, active search box")
+    assert "no box, inactive box and undefined box" in headline
+    assert "skipped there" in detail
+    # The decision is a choice now, not a default button: preparing or leaving them out.
+    assert choices == ("Prepare them anyway", "Leave them out of this run")
     assert scene.submitted and scene.studio.stepper.current_index == 3
     for params in scene.submitted:
         assert {row["id"] for row in db_pages(scene.runtime.workspace.project_db,
@@ -59,7 +91,8 @@ def test_continue_counts_missing_inactive_and_undefined_boxes_but_prepares_all_3
             scene.ids[0], scene.no_box, scene.inactive, scene.undefined,
         }
     _mark_prepared(scene)
-    readiness = scene.studio.readiness_service.receptors(scene.studio._selected_receptor_scope(), program="vina")
+    scope = scene.studio._run_receptor_scope(scene.studio._scope_inputs())
+    readiness = scene.studio.readiness_service.receptors(scope, program="vina")
     assert readiness.ready_ids == (scene.ids[0],)
     assert scene.window.selection.get("receptor") == scene.selected
     assert all(not scene.runtime.molecules.get(i).excluded for i in scene.selected)
@@ -77,7 +110,7 @@ def test_fix_opens_box_controls_for_an_affected_receptor_without_activating_it(b
         cmd=None, set_side_panel_visible=lambda visible: (opened.append(visible), grid.setVisible(visible))))
     seen = _answer_dialog(scene, "Define or activate box…")
     _settle(scene, scene.studio._prepare_receptors)
-    assert len(seen) == 1 and seen[0][0].startswith(f"{scene.runtime.molecules.get(target).name} has no")
+    assert len(seen) == 1 and seen[0][0][0].startswith(f"{scene.runtime.molecules.get(target).name} has no")
     assert not scene.submitted and not scene.followed
     assert scene.studio.stepper.current_index == 2
     assert scene.studio._focused_receptor_id == target
@@ -86,39 +119,45 @@ def test_fix_opens_box_controls_for_an_affected_receptor_without_activating_it(b
     assert scene.runtime.binding_sites.active_site_id(target) is None
     if existing:
         assert grid._selected_site().name == "Saved box"
-        assert grid.activate_button.isEnabled()
+        # Defined but not docked into yet: its checkbox is the way in.
+        assert grid.site_tree.currentItem().checkState(0) == Qt.Unchecked
 
 
 def test_a_defined_active_box_does_not_show_an_alert(box_scene, monkeypatch):
     scene = box_scene
     scene.window.selection.set("receptor", [scene.ids[0]])
-    monkeypatch.setattr(scene.studio, "_ask_missing_receptor_box",
+    monkeypatch.setattr(scene.studio, "_box_section",
                         lambda *a, **k: pytest.fail("An active, defined box needs no alert"))
     _settle(scene, scene.studio._prepare_receptors)
     assert scene.submitted
 
 
-def test_escape_keeps_preparation_available_when_no_receptor_has_a_box(box_scene):
+def test_escape_cancels_and_the_choice_prepares_when_no_receptor_has_a_box(box_scene):
     scene = box_scene
     scene.window.selection.set("receptor", [scene.no_box, scene.inactive])
     seen = _answer_dialog(scene, "escape")
     _settle(scene, scene.studio._prepare_receptors)
-    # Escape still continues: preparation itself needs no box, only docking does.
-    assert len(seen) == 1 and "2 receptors" in seen[0][0] and scene.submitted
-    assert "no box and inactive box" in seen[0][0]
+    # Escape is Cancel now that the whole check is one dialog.
+    assert len(seen) == 1 and not scene.submitted
+    headline = seen[0][0][0]
+    assert "2 receptors" in headline and "no box and inactive box" in headline
+    # Preparation itself needs no box, so the choice is there: only docking skips them.
+    _answer_dialog(scene, "Prepare them anyway")
+    _settle(scene, scene.studio._prepare_receptors)
+    assert scene.submitted
     _mark_prepared(scene)
     assert scene.studio.readiness_service.receptors(
-        scene.studio._selected_receptor_scope(), program="vina").ready_ids == ()
+        scene.studio._run_receptor_scope(scene.studio._scope_inputs()), program="vina").ready_ids == ()
 
 
-@pytest.mark.parametrize("action,launches", [("Continue and skip", True), ("Define or activate box…", False)])
+@pytest.mark.parametrize("action,launches", [("Run", True), ("Define or activate box…", False)])
 def test_run_checks_boxes_even_when_preparation_is_already_done(box_scene, monkeypatch, action, launches):
     from amdockvs.ui.tools.docking import run_panel
 
     scene = box_scene
     scene.studio.stepper.set_current_index(3)
-    inp = {"sel_rec": scene.selected}
-    params = {"run_kind": "docking", "protocols": [{"program": "vina"}]}
+    inp = {**scene.studio._scope_inputs(), "sel_rec": scene.selected}
+    params = {"run_kind": "docking", "protocols": [{"program": "vina"}], "wait_for_preparation": False}
     monkeypatch.setattr(scene.studio, "_docking_params", lambda: (inp, params))
     monkeypatch.setattr(scene.studio, "_preparing", lambda: [])
     monkeypatch.setattr(scene.studio, "_docking_signature", lambda *_args: "test")

@@ -1,5 +1,6 @@
 """The pipeline must equal the hand-chained calls, and must not lose anyone's position."""
 
+import pytest
 from rdkit import Chem
 
 from amdockvs.chemistry.pipeline import LIGAND_STEPS, normalize_steps, run_pipeline
@@ -88,9 +89,9 @@ def test_multi_step_rows_return_one_payload_and_report_the_folded_state():
         assert update["state"]["has_3d"] is True
         assert update["state"]["has_hs"] is True
         # One pass, one structure per ligand — not one per step — and the model is that structure.
-        current = update["current_payload_id"]
+        current = update["current_structure"]
         assert isinstance(current, Payload) and (current.kind, current.series) == ("sdf", "molecules")
-        assert update["model_rows"][0]["payload_id"] is current
+        assert update["model_rows"][0]["slot"] == "current"
         assert Chem.MolFromMolBlock(current.data.decode(), removeHs=False).GetNumConformers() == 1
 
 
@@ -147,9 +148,11 @@ def test_minimize_after_conformers_still_writes_the_ensemble():
     update, = result["updates"]
     assert len(update["model_rows"]) == update["state"]["conformer_count"] > 1
     assert update["state"]["is_minimized"] is True
-    # Every conformer is its own payload and the first one is the molecule's current structure.
-    assert len({id(row["payload_id"]) for row in update["model_rows"]}) == len(update["model_rows"])
-    assert update["current_payload_id"] is update["model_rows"][0]["payload_id"]
+    # The first conformer is the molecule's current structure; every other one keeps its own bytes.
+    first, *others = update["model_rows"]
+    assert first["slot"] == "current" and first["structure"] is None
+    assert len({id(row["structure"]) for row in others}) == len(others)
+    assert update["current_structure"] not in [row["structure"] for row in others]
 
 
 def _is_3d(payload) -> bool:
@@ -166,7 +169,7 @@ def test_protonating_a_2d_structure_keeps_it_2d():
 
     update, = result["updates"]
     assert update["state"]["has_3d"] is False
-    assert not _is_3d(update["current_payload_id"])
+    assert not _is_3d(update["current_structure"])
 
 
 def test_minimizing_a_2d_structure_embeds_it_in_3d_first():
@@ -177,7 +180,7 @@ def test_minimizing_a_2d_structure_embeds_it_in_3d_first():
     update, = result["updates"]
     assert update["state"]["has_3d"] is True
     assert update["state"]["is_minimized"] is True
-    assert _is_3d(update["current_payload_id"])
+    assert _is_3d(update["current_structure"])
 
 
 def test_a_broken_row_does_not_take_the_batch_down():
@@ -193,6 +196,12 @@ def test_a_broken_row_does_not_take_the_batch_down():
     assert [update["entity_id"] for update in result["updates"]] == [2]
 
 
+def _ids(parts):
+    from ms_flow.strata import unpack_table
+
+    return [i for part in parts for i in unpack_table(part)["id"].to_pylist()]
+
+
 def test_a_failed_molecule_is_excluded_with_the_step_it_failed_at():
     from amdockvs.chemistry.tasks import ligand_chemistry_task
 
@@ -200,10 +209,44 @@ def test_a_failed_molecule_is_excluded_with_the_step_it_failed_at():
     rows[1]["structure"] = Chem.MolToMolBlock(Chem.Mol()).encode()  # no atoms: 3D cannot embed it
     payload = ligand_chemistry_task({"operation": [["standardize", {}], ["generate_3d", {}]], "rows": rows})
 
-    assert [row["id"] for row in payload["molecules"]] == [1]
+    assert _ids(payload["molecules"]) == [1]
     [failed] = payload["molecule_failures"]
     assert failed["id"] == 2 and failed["excluded"] is True
-    assert failed["exclusion_reason"].split(":")[0] in {"standardize", "generate_3d"}
+    assert failed["exclusion_reason"] in {"Failed: standardize", "Failed: generate_3d"}  # one cut per step
+
+
+@pytest.mark.parametrize("with_success", [True, False])
+def test_3d_time_budget_is_shared_and_timeout_is_excluded(monkeypatch, with_success):
+    from rdkit.Chem import AllChem
+
+    from amdockvs.chemistry import conformers
+    from amdockvs.chemistry.tasks import ligand_chemistry_task
+
+    now = 0.0
+    calls = []
+    real_embed = AllChem.EmbedMultipleConfs
+    monkeypatch.setattr(conformers, "monotonic", lambda: now)
+
+    def embed(mol, *, numConfs, params):
+        nonlocal now
+        calls.append((params.timeout, params.useRandomCoords, params.enforceChirality))
+        if mol.GetNumHeavyAtoms() == 4:
+            now += 1.2
+            return [] if params.enforceChirality else [-1]
+        return real_embed(mol, numConfs=numConfs, params=params)
+
+    monkeypatch.setattr(AllChem, "EmbedMultipleConfs", embed)
+    rows = [_row(1, "CCCC")]
+    if with_success:
+        rows.append(_row(2, "CCO"))
+    outcome = ligand_chemistry_task({"operation": "generate_3d", "params": {"timeout_s": 4}, "rows": rows})
+
+    fallbacks = [(4, False, True), (3, True, True), (2, True, False)]
+    assert calls == fallbacks + ([(4, False, True)] if with_success else [])
+    assert _ids(outcome["molecules"]) == ([2] if with_success else [])
+    assert outcome["molecule_failures"] == [
+        {"id": 1, "excluded": True, "exclusion_reason": "Failed: generate_3d (3D time limit)"},
+    ]
 
 
 def test_3d_builds_fused_rings_etkdg_rejects_and_refuses_impossible_stereo():
@@ -236,9 +279,8 @@ def test_an_unknown_force_field_is_refused_before_submission():
     api = _api_without_a_project()
     with pytest.raises(ValueError, match="mmff_typo"):
         api.minimize_ligands(forcefield="mmff_typo")
-    for submit in (api.run_ligand_pipeline, api.run_shard_pipeline):
-        with pytest.raises(ValueError, match="mmff_typo"):
-            submit([("generate_3d", {}), ("minimize", {"forcefield": "mmff_typo"})])
+    with pytest.raises(ValueError, match="mmff_typo"):
+        api.run_ligand_pipeline([("generate_3d", {}), ("minimize", {"forcefield": "mmff_typo"})])
 
 
 def test_an_unknown_force_field_never_falls_back_to_uff_in_the_worker():
@@ -253,28 +295,49 @@ def test_an_unknown_force_field_never_falls_back_to_uff_in_the_worker():
     for name in ("mmff", "UFF", " Mmff "):
         assert minimize_ligand_molecule(mol, forcefield=name).GetNumConformers() == 1
 
-def test_build_writes_the_built_structures_descriptors_back_to_the_row():
+def test_build_writes_what_it_made_and_leaves_the_rest_of_the_row(tmp_path):
+    from ms_flow.core.database import ProjectStore
+
     from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS, calculate_basic_descriptors
     from amdockvs.chemistry.jobs import CHEMISTRY_GRAPH_OUTPUT
     from amdockvs.chemistry.service import transform_ligand_rows
     from amdockvs.chemistry.tasks import _chemistry_graph_payload
+    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore, StructureStore
 
-    # The sink's column list is this tuple: a key it misses would be silently dropped.
     assert set(BASIC_DESCRIPTOR_FIELDS) == set(calculate_basic_descriptors(Chem.MolFromSmiles("CCO")))
 
-    # Standardize neutralizes the imported acetate: charge -1 -> 0; then explicit Hs.
-    result = transform_ligand_rows(
-        operations=[("standardize", {}), ("protonate", {"method": "explicit_hs"})],
-        rows=[_row(1, "CC(=O)[O-]")],
-    )
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    try:
+        molecules = StrataMoleculeStore(store)
+        kept, gone = molecules.append_records([
+            {"name": name, "record": b"CC(=O)[O-]", "format": "smiles", "formal_charge": -1, "source_index": 3,
+             "extra_data": {"vendor": name}} for name in ("kept", "gone")])
 
-    molecule, = _chemistry_graph_payload(result["updates"], [])["molecules"]
-    assert molecule["formal_charge"] == 0
-    assert molecule["n_atoms"] == 8
-    assert set(BASIC_DESCRIPTOR_FIELDS) | {"n_atoms"} <= set(molecule)
-    nodes = CHEMISTRY_GRAPH_OUTPUT.meta["graph"]["nodes"]
-    columns = next(node for node in nodes if node["name"] == "molecules")["columns"]
-    assert set(molecule) <= set(columns)
+        # Standardize neutralizes the imported acetate: charge -1 -> 0; then explicit Hs.
+        def build(operations, ids, **options):
+            result = transform_ligand_rows(operations=operations, rows=[_row(i, "CC(=O)[O-]") for i in ids])
+            return _chemistry_graph_payload(result["updates"], result["failures"], **options)
+
+        handler = CHEMISTRY_GRAPH_OUTPUT({}, {"project_db": store})
+        first = build([("standardize", {}), ("protonate", {"method": "explicit_hs"})], [kept], extra_data=False)
+        second = build([("conformers", {"num_conformers": 2})], [kept, gone])
+        molecules.delete([gone])  # while the job ran
+        handler.write([first])
+        row = molecules.table(ids={kept}).to_pylist()[0]
+        assert (row["name"], row["formal_charge"], row["n_atoms"]) == ("kept", 0, 8)
+        assert row["has_hs"] and row["has_current"] and "vendor" in row["extra_data_json"]
+
+        handler.write([second])
+        handler.on_job_terminal("completed")
+        assert StructureStore(store).read([kept, gone])[kept][1] == "sdf"
+        assert gone not in StructureStore(store).read([gone]) and molecules.table(ids={gone}).num_rows == 0
+        assert not StructureStore(store).groups.has_segments("current")
+        models = [m for m in MoleculeModelStore(store).list() if m["molecule_id"] == kept]
+        assert models[0]["slot"] == "current" and len({m["build"] for m in models}) == 1
+        own = [MoleculeModelStore(store).structure(m["id"]) for m in models[1:]]
+        assert all(kind == "sdf" and data for data, kind in own)
+    finally:
+        ProjectStore.clear_cached_stores()
 
 
 def test_progress_climbs_through_every_step_and_ends_at_one():

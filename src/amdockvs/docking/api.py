@@ -1,33 +1,37 @@
 from __future__ import annotations
 
 import contextlib
-import json
+from hashlib import blake2b
 from dataclasses import dataclass
-from itertools import islice
+from itertools import batched, islice
 from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
-from sqlalchemy import exists, or_
-from sqlmodel import select
-from ms_flow.payloads import scratch_file
-from ms_flow.query import db_count
+import numpy as np
+
 from ms_flow.selection import Selection
+from ms_flow.strata import IdSet
 
 import amdockvs.docking.results.repository as results_repo
-from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, app_config, batch_size_for
+from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, LIGAND_CHUNK_CAP, app_config, auto_chunk_size, batch_size_for
+from amdockvs.core.rows import BYTES_SPAN
 from amdockvs.core.constants import (
     DEFAULT_LOCAL_CPU_EXECUTOR,
     DEFAULT_VINA_COMMAND,
-    SHARDS_PRIORITY,
 )
 from amdockvs.docking.repository import (
+    unboxed_expr,
+    unprepared_expr,
     count_entity_rows,
+    top_ligands_spec,
     entity_ids,
     get_molecule_rows_by_ids,
+    iter_entity_rows,
     list_complex_rows,
     list_entity_rows,
     list_receptor_ids_in_set,
+    molecule_scope_spec,
 )
 
 
@@ -50,6 +54,7 @@ from amdockvs.docking.engines.programs import (
     get_docking_program,
     list_docking_programs,
 )
+from amdockvs.docking.pairs import site_targets
 from amdockvs.docking.jobs import (
     count_pending_docking_pairs,
     count_pending_redocking_pairs,
@@ -66,39 +71,38 @@ from amdockvs.docking.results.jobs import (
     diagram_job,
     interactions_job,
 )
-from amdockvs.docking.protocols import DockingProtocolMetadata
+from amdockvs.docking.rescore_jobs import RescoreJobParams, rescore_job
 from amdockvs.docking.rerun import (
     check_protocol_conflict, clear_previous_docking, resolved_protocol, stored_protocol_hash)
-from amdockvs.docking.shard_jobs import (
-    DockShardsJobParams,
-    dock_shards_job,
-    recover_ranked_hits,
-    recoverable_ranked_runs,
-    select_hits as select_shard_hits,
-)
-from amdockvs.molecules.storage import has_shards
 from amdockvs.docking.campaign import (
-    DockCampaignParams, dock_rows_campaign, dock_shards_campaign, drop_transport, pack_rows, transport_folder,
+    dock_rows_campaign, pack_rows, transport_folder,
 )
-from amdockvs.screening.materialize import PAYLOAD_LIGHT
-from amdockvs.docking.results.tables import receptor_progress
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
-    PrepareLigandShardsJobParams,
-    prepare_ligand_shards_job,
+    count_by_range,
+    count_receptor_units,
     prepare_ligands_job,
     prepare_receptors_job,
+    unprepared_filters,
 )
 from amdockvs.core.normalize import PathLike
+from amdockvs.molecules import scope_ids
 from amdockvs.molecules.scopes import MoleculeScope, is_molecule_scope, scope_payload
-from amdockvs.binding_sites.repository import active_site as _active_site, site_payload
+from amdockvs.binding_sites.repository import active_sites, site_payload
 from amdockvs.docking.residues import residues_in_box
-from amdockvs.core.payloads import molecule_payload_id, read_structure
+from amdockvs.chemistry.structures import molecule_structure, structure_file
 from amdockvs.io.formats import as_pdb
 from amdockvs.molecules.api import ensure_molecule_set_ref
-from amdockvs.models import BindingSite, MoleculeRecord, ReceptorPrep, prep_table
-from amdockvs.models.docking import box_error, defined_box_clauses
+from amdockvs.models import MoleculeRecord
+from amdockvs.models.docking import box_error
 from amdockvs.project.sets import ComplexSetRef, MoleculeSetRef, prepared_molecules_spec
+from amdockvs.project.strata_query import StrataScope, strata_ids
+from amdockvs.project.strata_store import (
+    BindingSiteStore,
+    DockingResultStore,
+    ReceptorPrepStore,
+    StrataMoleculeStore,
+)
 from amdockvs.workflows.rules import apply_workflow_filters
 
 
@@ -204,66 +208,6 @@ class DockingAPI:
         return stored_protocol_hash(
             self._project_db(), program=self.get_program_spec(program), protocol_hash=str(protocol_hash or ""))
 
-    def live_campaign_progress(
-        self,
-        *,
-        job_ids: list[str] | tuple[str, ...] = (),
-        receptor_ids: list[int] | tuple[int, ...] = (),
-        protocol_hash: str = "",
-    ) -> dict[int, dict[str, Any]]:
-        """Ligands/docked/state of these receptors for one program ("" = summed over all)."""
-        self.runtime._require_active_project()
-        # ponytail: the engine does not list the chunks a job has in flight, so the totals count
-        # what is written; `job_ids` comes back when it does.
-        cells = receptor_progress(self.runtime.workspace.project_db, receptor_ids, protocol_hash)
-        return {receptor_id: {**values, "docked": values.pop("progress")} for receptor_id, values in cells.items()}
-
-    def recoverable_ranked_runs(self) -> list[dict[str, Any]]:
-        """Interrupted top-N campaigns recoverable from completed result shards."""
-        context = self.runtime._require_active_project()
-        return recoverable_ranked_runs(
-            self.runtime.workspace.project_db,
-            project_root=context.path,
-        )
-
-    def select_hits(
-        self,
-        *,
-        run_id: str,
-        protocol_hash: str,
-        filters: dict[str, Any] | None = None,
-        top_n: int,
-    ) -> list[dict[str, Any]]:
-        """Select a recomputable Top-N from the durable HTP result dataset."""
-        context = self.runtime._require_active_project()
-        return select_shard_hits(
-            self.runtime.workspace.project_db,
-            project_root=context.path,
-            run_id=run_id,
-            protocol_hash=protocol_hash,
-            filters=filters,
-            top_n=top_n,
-        )
-
-    def recover_ranked_hits(
-        self,
-        *,
-        run_id: str,
-        protocol_hash: str,
-        top_n: int,
-        threshold: float = 0.0,
-    ) -> dict[str, int]:
-        """Materialize the best available N without submitting docking work."""
-        context = self.runtime._require_active_project()
-        return recover_ranked_hits(
-            self.runtime.workspace.project_db,
-            project_root=context.path,
-            run_id=run_id,
-            protocol_hash=protocol_hash,
-            top_n=top_n,
-            threshold=threshold,
-        )
-
     def preparation_summary(
             self,
             scope: MoleculeScope,
@@ -279,18 +223,16 @@ class DockingAPI:
             raise ValueError("role_type must be 'ligand' or 'receptor'.")
         # Count each side alone first: a family with no state row of that kind anywhere needs
         # no join with the scope (the common case before the first preparation).
+        from amdockvs.molecules.api import _molecule_spec
+
         molecules = self.runtime.molecules
-        project_db = self.runtime.workspace.project_db
         flags = {"is_ligand" if normalized_role == "ligand" else "is_receptor": True, "prepared_engine_key": normalized_engine}
 
-        def in_scope(ready: bool) -> int:
-            states = prepared_molecules_spec(role_type=normalized_role, engine=normalized_engine, is_ready=ready)
-            if not db_count(project_db, states):
-                return 0
-            return molecules.count(molecules.filter(scope, filters={**flags, "prepared": ready}))
+        def side(ready: bool):
+            return (prepared_molecules_spec(role_type=normalized_role, engine=normalized_engine, is_ready=ready),
+                    _molecule_spec(molecules.filter(scope, filters={**flags, "prepared": ready})))
 
-        total = molecules.count(scope)
-        return {"total": total, "ready": in_scope(True) if total else 0, "failed": in_scope(False) if total else 0}
+        return self.runtime.read_data(preparation_counts, _molecule_spec(scope), side(True), side(False))
 
     def unprepared_molecules_clause(self, *, role_type: str, engines: list[str] | tuple[str, ...]):
         """Opaque SmartTable clause selecting molecules not ready for every engine family."""
@@ -300,35 +242,19 @@ class DockingAPI:
             raise ValueError("role_type must be 'ligand' or 'receptor'.")
         normalized_engines = tuple(
             dict.fromkeys(str(value or "").strip().lower() for value in engines if str(value or "").strip()))
-        project_db = self.runtime.workspace.project_db
-        if any(
-            not db_count(project_db, prepared_molecules_spec(role_type=role, engine=engine))
-            for engine in normalized_engines
-        ):
+        prepared = tuple(prepared_molecules_spec(role_type=role, engine=engine) for engine in normalized_engines)
+        if not self.runtime.read(all_select_some, prepared):
             return None  # a family nothing is ready for leaves every row in: no anti-join to run
-        # NOT IN, not a correlated NOT EXISTS: DuckDB (1 thread, 1 GB) hash-joins the whole
-        # table for the latter (4 s and GBs of spill for one page); SQLite is faster with it too.
-        model, molecule_column, payload_column = prep_table(role)
-        missing = [
-            MoleculeRecord.id.not_in(
-                select(molecule_column).where(model.family == engine, payload_column.is_not(None))
-            )
-            for engine in normalized_engines
-        ]
-        if not missing:
+        if not normalized_engines:
             return None
-        return missing[0] if len(missing) == 1 else or_(*missing)
+        return StrataScope(unprepared_expr(role, normalized_engines), not_in_all=prepared)
 
     def receptor_setup_clause(self, *, engines: list[str] | tuple[str, ...]):
         """SmartTable clause for receptors needing preparation or an active search box."""
         unprepared = self.unprepared_molecules_clause(role_type="receptor", engines=engines)
         if unprepared is None:
             return None
-        defined_boxes = select(BindingSite.molecule_id).where(
-            BindingSite.is_active == True,  # noqa: E712
-            *defined_box_clauses(),
-        )
-        return or_(unprepared, MoleculeRecord.id.not_in(defined_boxes))
+        return StrataScope(unprepared.expr | unboxed_expr())
 
     def delete_results(self, result_ids: list[int] | tuple[int, ...], *, with_siblings: bool = False) -> int:
         """Delete results, their interactions and files. `with_siblings`: every pose of the same
@@ -340,17 +266,29 @@ class DockingAPI:
         project_db = self.runtime.workspace.project_db
         if not with_siblings:
             return delete_docking_results(project_db, result_ids)
-        from sqlalchemy.orm import aliased
-
-        from amdockvs.models import DockingResultRecord
-
-        seed = aliased(DockingResultRecord)
-        return delete_results_where(project_db, exists().where(
-            seed.id.in_([int(i) for i in result_ids]),
-            seed.receptor_molecule_id == DockingResultRecord.receptor_molecule_id,
-            seed.ligand_molecule_id == DockingResultRecord.ligand_molecule_id,
-            seed.docking_run_id == DockingResultRecord.docking_run_id,
-        ))
+        seed_ids = {int(i) for i in result_ids if int(i) > 0}
+        if not seed_ids:
+            return 0
+        all_rows = DockingResultStore(project_db).list()
+        groups = {
+            (
+                int(r.get("receptor_molecule_id") or 0),
+                int(r.get("ligand_molecule_id") or 0),
+                int(r.get("docking_run_id") or 0),
+            )
+            for r in all_rows
+            if int(r.get("id") or 0) in seed_ids
+        }
+        if not groups:
+            return 0
+        return delete_results_where(
+            project_db,
+            lambda r: (
+                int(r.get("receptor_molecule_id") or 0),
+                int(r.get("ligand_molecule_id") or 0),
+                int(r.get("docking_run_id") or 0),
+            ) in groups,
+        )
 
     @staticmethod
     def get_program_spec(program: str | None = None) -> DockingProgramSpec:
@@ -402,6 +340,7 @@ class DockingAPI:
             params: PreparationJobParams,
             executor_name: str,
             depends_on: list[str] | None = None,
+            total_chunks: int | None = None,
     ) -> str:
         self.runtime._require_active_project()
         return self.runtime.submit_job(
@@ -409,6 +348,7 @@ class DockingAPI:
             params=params.model_dump(mode="python"),
             executor_name=executor_name,
             depends_on=depends_on,
+            total_chunks=total_chunks,
         )
 
     def check_ligand_preparation_required(
@@ -416,6 +356,7 @@ class DockingAPI:
             *,
             program: str = VINA_PROGRAM.key,
             ligand_set: MoleculeSetRef | MoleculeScope | int | None = None,
+            force: bool = False,
     ) -> dict[str, Any]:
         self.runtime._require_active_project()
         program_spec = self.get_program_spec(program)
@@ -437,12 +378,15 @@ class DockingAPI:
         missing_has_3d: list[int] = []
         missing_total = 0
         if program_spec.requires_ligand_3d:
+            missing_filters = unprepared_filters(
+                {**ligand_filters, "has_3d": False}, entity_kind="ligand", engine=prep_engine, force=force,
+            )
             missing_has_3d = entity_ids(
                 project_db,
                 entity_kind="ligand",
                 engine=prep_engine,
                 set_id=set_id,
-                filters={**ligand_filters, "has_3d": False},
+                filters=missing_filters,
                 limit=MISSING_SAMPLE_SIZE + 1,
             )
             missing_total = (
@@ -453,7 +397,7 @@ class DockingAPI:
                     entity_kind="ligand",
                     engine=prep_engine,
                     set_id=set_id,
-                    filters={**ligand_filters, "has_3d": False},
+                    filters=missing_filters,
                 )
             )
         return {
@@ -478,12 +422,23 @@ class DockingAPI:
             program: str = VINA_PROGRAM.key,
             ligands: MoleculeSetRef | MoleculeScope | Selection[MoleculeRecord] | int | None = None,
             ligand_set: MoleculeSetRef | MoleculeScope | int | None = None,
-            batch_size: int | None = None,  # None -> settings (batch_sizes.ligand)
+            batch_size: int | None = None,  # None -> automatic from the scope size
             force: bool = False,
             executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
             depends_on: list[str] | None = None,
             check_required: bool = True,
-    ) -> str:
+            build_3d: bool = True,
+            add_hs: bool = True,
+            protonation: Mapping[str, Any] | None = None,
+            embedding: Mapping[str, Any] | None = None,
+            skip_empty: bool = False,
+    ) -> str | None:
+        """`build_3d`/`add_hs`: a ligand without 3D gets it, one with no Hs gets them, in the same
+        job before the engine's preparation; one that fails is excluded.
+
+        `protonation`/`embedding` are the Compute settings those steps run with (method, pH,
+        seed, timeout_s). Unset, they are Compute's defaults (explicit Hs, ETKDGv3). Protonation runs
+        before the 3D, since embedding only adds generic Hs."""
         if ligands is not None:
             if ligand_set is not None:
                 raise ValueError("Pass either ligands or ligand_set, not both.")
@@ -491,20 +446,25 @@ class DockingAPI:
         program_spec = self.get_program_spec(program)
         if not program_spec.requires_ligand_preparation:
             raise ValueError(f"Docking program '{program_spec.key}' does not require ligand preparation.")
-        if ligand_set is None:
-            self.runtime._require_active_project()
-            if has_shards(self.runtime.workspace.project_db):
-                return self.prepare_ligand_shards(
-                    program=program_spec.key,
-                    force=force,
-                    executor_name=executor_name,
-                    depends_on=depends_on,
-                )
+        ligand_set_ref = None if ligand_set is None or is_molecule_scope(ligand_set) else ensure_molecule_set_ref(
+            self.runtime, ligand_set, name="prepare_ligands_input")
+        ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
+        ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
+        # The count and the job's feed use the same scope, including the requested preparation family.
+        to_prepare, batch_size, total_chunks = self.runtime.read(
+            ligand_preparation_plan, program_spec.preparation_engine,
+            None if ligand_set_ref is None else int(ligand_set_ref.id),
+            unprepared_filters(ligand_filters, entity_kind="ligand", engine=program_spec.preparation_engine, force=force),
+            batch_size, [flag for flag, wanted in (("has_3d", build_3d), ("has_hs", add_hs)) if wanted],
+        )
+        if skip_empty and not depends_on and not to_prepare:
+            return None
         # In a deferred pipeline (workflow) prepare is submitted up-front to WAIT for the 3D job,
         # so a submit-time has_3d gate would always fail — pass check_required=False to skip it;
         # the prepare job's chunk build runs after its dependencies and sees the 3D ligands.
-        if check_required:
-            requirement_check = self.check_ligand_preparation_required(program=program_spec.key, ligand_set=ligand_set)
+        if check_required and not build_3d:
+            requirement_check = self.check_ligand_preparation_required(
+                program=program_spec.key, ligand_set=ligand_set, force=force)
             if not bool(requirement_check.get("ready")):
                 counts = requirement_check.get("counts") or {}
                 sample = list((requirement_check.get("missing") or {}).get("ligands_has_3d") or [])
@@ -520,192 +480,24 @@ class DockingAPI:
                     "Run runtime.chemistry.generate_3d_ligands(...) first.",
                     count=missing_count,
                 )
-        ligand_set_ref = None if ligand_set is None or is_molecule_scope(ligand_set) else ensure_molecule_set_ref(
-            self.runtime, ligand_set, name="prepare_ligands_input")
-        ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
-        ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
         params = PreparationJobParams(
             batch_size=batch_size,
             ligand_set_id=None if ligand_set_ref is None else int(ligand_set_ref.id),
             ligand_filters=ligand_filters,
             engine=program_spec.preparation_engine,
             force=force,
+            build_3d=build_3d,
+            add_hs=add_hs,
+            # Checked here, where the external tool can still be resolved (the worker only runs it).
+            protonation=self.runtime.chemistry._step_params("protonate", dict(protonation or {})),
+            embedding=self.runtime.chemistry._step_params("generate_3d", dict(embedding or {})),
         )
         return self._submit_preparation_job(
             prepare_ligands_job,
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
-        )
-
-    def prepare_ligand_shards(
-            self,
-            *,
-            program: str = VINA_PROGRAM.key,
-            force: bool = False,
-            shard_ids: list[int] | None = None,
-            executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
-            depends_on: list[str] | None = None,
-    ) -> str:
-        """`prepare_ligands` for a sharded library: the unit of work is a shard, not a row.
-
-        `shard_ids` narrows it to those shards (the Shards table selection); None = every
-        shard. One shard is one task.
-        """
-        self.runtime._require_active_project()
-        program_spec = self.get_program_spec(program)
-        if not program_spec.requires_ligand_preparation:
-            raise ValueError(f"Docking program '{program_spec.key}' does not require ligand preparation.")
-        if not program_spec.supports_shards:
-            raise ValueError(f"Docking program '{program_spec.key}' does not support sharded libraries.")
-        params = PrepareLigandShardsJobParams(
-            engine=program_spec.preparation_engine,
-            force=force,
-            shard_ids=None if shard_ids is None else [int(value) for value in shard_ids],
-        )
-        return self.runtime.submit_job(
-            prepare_ligand_shards_job,
-            params=params.model_dump(mode="python"),
-            executor_name=executor_name,
-            depends_on=depends_on,
-            priority=SHARDS_PRIORITY,
-        )
-
-    def run_shards(
-            self,
-            *,
-            program: str = VINA_PROGRAM.key,
-            receptor_set: MoleculeSetRef | MoleculeScope | int | None = None,
-            hit_threshold: float,
-            hit_cap: int,
-            output_dir: PathLike | None = None,
-            exhaustiveness: int = 8,
-            num_modes: int = 9,
-            box_center: tuple[float, float, float] | None = None,
-            box_size: tuple[float, float, float] | None = None,
-            scoring_function: str = "vina",
-            vina_command: str = DEFAULT_VINA_COMMAND,
-            vina_cpu: int = 1,
-            seed: int = 0,
-            spacing: float = 0.375,
-            energy_range: float = 3.0,
-            min_rmsd: float = 1.0,
-            run_id: str | None = None,
-            protocol_metadata: dict | None = None,
-            engine_config: dict[str, Any] | None = None,
-            executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
-            depends_on: list[str] | None = None,
-            skip_existing: bool = True,
-            payload: str = PAYLOAD_LIGHT,
-            check_required: bool = True,
-            selected_from_receptor_id: int | None = None,
-            selected_top_n: int | None = None,
-            replace_existing: bool = False,
-            off_target_set: MoleculeSetRef | MoleculeScope | int | None = None,
-    ) -> str:
-        """`run` for a sharded library: the campaign, with the gate that makes it end.
-
-        No ligand scope — the library is the inventory of prepared shards. When the run ends, the
-        best `hit_cap` ligands per receptor that pass the `hit_threshold` prefilter become rows;
-        both are required, not defaulted: a campaign without them writes back everything it
-        scored, which is the failure mode `htpvs` exists to prevent. A dependent off-target
-        stage sets `selected_from_receptor_id`; its deferred chunker reads that receptor's
-        durable Top-N and extracts only those records from the source shards.
-
-        On a cluster's queue (`executor_name` of kind `queue`) the whole of it is one job of the
-        queue (`amdockvs.docking.campaign`): with `off_target_set`, the best `hit_cap` of the one
-        receptor of `receptor_set` are docked against those receptors there too, and no
-        dependent stage is submitted here.
-        """
-        self.runtime._require_active_project()
-        queue = self.runtime.is_queue(executor_name)
-        if off_target_set is not None and not queue:
-            raise ValueError("off_target_set is for a cluster's queue; here the off-target stage is its own run "
-                             "(selected_from_receptor_id).")
-        if queue and (depends_on or selected_from_receptor_id is not None):
-            raise ValueError("A campaign on a cluster's queue runs its off-target stage itself: use off_target_set.")
-        if selected_top_n is not None and selected_from_receptor_id is None:
-            raise ValueError("selected_top_n requires selected_from_receptor_id.")
-        if selected_from_receptor_id is not None and not str(run_id or "").strip():
-            raise ValueError("Off-target selection requires the reference run_id.")
-        if (box_center is None) ^ (box_size is None):
-            raise ValueError("docking.run requires both box_center and box_size when either one is provided.")
-        if box_center is not None and (problem := box_error(box_center, box_size)) is not None:
-            raise ValueError(problem)
-        program_spec = self.get_program_spec(program)
-        if not program_spec.supports_shards:
-            raise ValueError(f"Docking program '{program_spec.key}' does not support sharded libraries.")
-        knobs = dict(
-            exhaustiveness=exhaustiveness,
-            num_modes=num_modes,
-            scoring_function=scoring_function,
-            vina_command=vina_command,
-            vina_cpu=vina_cpu,
-            seed=seed,
-            spacing=spacing,
-            energy_range=energy_range,
-            min_rmsd=min_rmsd,
-        )
-        resolved_engine_config = _validated_engine_config(program_spec, engine_config, **knobs)
-        protocol_metadata = self.check_protocol(
-            program=program_spec.key, engine_config=resolved_engine_config,
-            protocol_metadata=protocol_metadata, replace_existing=replace_existing,
-        )
-        reset_results = replace_existing and check_protocol_conflict(
-            self.runtime.workspace.project_db, program=program_spec, protocol=protocol_metadata, replace_existing=True,
-        )
-        if reset_results and selected_from_receptor_id is not None:
-            raise ValueError("Changing docking configuration requires rerunning the reference stage before off-target docking.")
-        receptor_set_ref = self._set_ref(receptor_set, name="docking_receptor_input")
-        receptor_scope = scope_payload(receptor_set) if is_molecule_scope(receptor_set) else {}
-        receptor_filters = self._program_scope_filters(receptor_scope, role="receptor", program=program_spec)
-        params = DockShardsJobParams(
-            output_dir=self._output_dir(output_dir),
-            engine=program_spec.docking_engine,
-            preparation_engine=program_spec.preparation_engine,
-            receptor_set_id=None if receptor_set_ref is None else int(receptor_set_ref.id),
-            receptor_filters=receptor_filters,
-            box_center=box_center,
-            box_size=box_size,
-            **_engine_fields(resolved_engine_config, knobs),
-            run_id=str(run_id or uuid4().hex),
-            protocol_metadata=DockingProtocolMetadata.from_mapping(protocol_metadata or {}),
-            engine_config=resolved_engine_config,
-            hit_threshold=float(hit_threshold),
-            hit_cap=int(hit_cap),
-            payload=str(payload),
-            selected_from_receptor_id=selected_from_receptor_id,
-            selected_top_n=(int(selected_top_n) if selected_top_n is not None else int(hit_cap)),
-            skip_existing=skip_existing,
-            check_required=check_required,
-        )
-        if reset_results:
-            if check_required and not depends_on:
-                dock_shards_job.count_chunks(
-                    params.model_dump(mode="python"), config={"project_db": self.runtime.workspace.project_db},
-                )
-            clear_previous_docking(self.runtime.workspace.project_db, program=program_spec)
-        cpu = program_spec.resource_requirements(resolved_engine_config)["cpu_required"]
-        if queue:
-            off_ref = self._set_ref(off_target_set, name="docking_off_target_input")
-            off_scope = scope_payload(off_target_set) if is_molecule_scope(off_target_set) else {}
-            campaign_params = DockCampaignParams(
-                **params.model_dump(mode="python"),
-                off_receptor_set_id=None if off_ref is None else int(off_ref.id),
-                off_receptor_filters=self._program_scope_filters(off_scope, role="receptor", program=program_spec)
-                if off_target_set is not None else {},
-                cpu_required=cpu,
-            )
-            return self.runtime.submit_campaign(dock_shards_campaign, params=campaign_params.model_dump(mode="python"),
-                                                executor_name=executor_name, priority=SHARDS_PRIORITY)
-        return self.runtime.submit_job(
-            dock_shards_job,
-            queue_behind="docking",
-            params=params.model_dump(mode="python"),
-            executor_name=executor_name,
-            depends_on=depends_on,
-            priority=SHARDS_PRIORITY,
-            cpu_required=cpu,
+            total_chunks=total_chunks,
         )
 
     def prepare_receptors(
@@ -721,7 +513,8 @@ class DockingAPI:
             ion_charges: bool = False,
             executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
             depends_on: list[str] | None = None,
-    ) -> str:
+            skip_empty: bool = False,
+    ) -> str | None:
         if receptors is not None:
             if receptor_set is not None:
                 raise ValueError("Pass either receptors or receptor_set, not both.")
@@ -743,11 +536,18 @@ class DockingAPI:
             keep_cofactors=keep_cofactors,
             ion_charges=ion_charges,
         )
+        # The rigid receptors and flexible sites still pending, read as the feed reads them: the
+        # job's exact total, so the monitor knows it from the start.
+        to_prepare = self.runtime.read(count_pending_receptor_units, params)
+        if skip_empty and not depends_on and not to_prepare:
+            return None
+        batch = int(batch_size or batch_size_for("receptor"))
         return self._submit_preparation_job(
             prepare_receptors_job,
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
+            total_chunks=max(1, -(-to_prepare // batch)),
         )
 
     def set_grid(
@@ -794,14 +594,17 @@ class DockingAPI:
             "spacing": float((site.extra_data or {}).get("spacing") or spacing),
         }
 
-    def get_grid(self, *, receptor_id: int, engine: str = "vina") -> dict[str, Any] | None:
+    def get_grid(self, *, receptor_id: int, engine: str = "vina",
+                 binding_site_id: int | None = None) -> dict[str, Any] | None:
+        """The box of one of the receptor's sites: `binding_site_id` picks it, else the first
+        active one (a receptor may have several)."""
         self.runtime._require_active_project()
         engine_name = str(engine or "vina")
-        with self.runtime.workspace.project_db.get_session() as session:
-            receptor = session.get(MoleculeRecord, int(receptor_id))
-            if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
-                return None
-            site = _active_site(session, receptor)
+        project_db = self.runtime.workspace.project_db
+        receptor = StrataMoleculeStore(project_db).get(int(receptor_id))
+        if receptor is None or not bool(getattr(receptor, "is_receptor", False)):
+            return None
+        site = self._flex_site(project_db, int(receptor_id), binding_site_id)
         if site is None or not bool(site.is_defined):
             return None
         extra_data = dict(site.extra_data or {})
@@ -817,54 +620,64 @@ class DockingAPI:
     def _receptor_as_pdb(self, receptor):
         """The receptor's stored structure as a PDB file for the block, or None when it has none.
         The source structure is read, not the prepared one: preparation keeps its metals."""
-        payload_id = molecule_payload_id(receptor)
-        if payload_id is None:
+        path = structure_file(self.runtime.workspace.project_db, receptor)
+        if path is None:
             yield None
             return
-        text, kind = read_structure(self.runtime.workspace.project_db, payload_id)
-        with scratch_file(text.encode(), f".{kind}") as path, as_pdb(path) as readable:
+        with as_pdb(path) as readable:
             yield readable
 
     def method_misfit_receptor_ids(self, *, method: str) -> list[int]:
         """Receptors whose active box does not fit the docking `method` (methods.py).
         Receptors without a box are not judged: the user still has to define one. The source
         structure is read: preparation keeps its metals."""
-        from amdockvs.docking.methods import atoms_in_box, get_method
+        import numpy as np
+        from ms_flow.strata import Table
+
+        from amdockvs.docking.methods import get_method
 
         zinc_site = get_method(method).zinc_site
         project_db = self._project_db()
-        with project_db.get_session() as session:
-            rows = session.exec(
-                select(MoleculeRecord, BindingSite)
-                .join(BindingSite, (BindingSite.molecule_id == MoleculeRecord.id) & (BindingSite.is_active == True))  # noqa: E712
-                .where(MoleculeRecord.is_receptor == True)  # noqa: E712 - SQL expression
-            ).all()
+        return Table.cached_read(
+            project_db, ("receptor_method_misfits", zinc_site),
+            lambda: np.asarray(self._method_misfits(project_db, zinc_site), dtype=np.int64),
+        ).tolist()
+
+    def _method_misfits(self, project_db, zinc_site: bool) -> list[int]:
+        from amdockvs.docking.methods import atoms_in_box
+
+        active = BindingSiteStore(project_db).list_records(is_active=True)
+        store = StrataMoleculeStore(project_db)
         misfits: list[int] = []
-        for receptor, site in rows:
-            box = site_payload(site)
-            if box is None:
-                continue
-            atoms = self._receptor_zinc_atoms(project_db, receptor)
-            if atoms is not None and atoms_in_box(atoms, box["center"], box["size"]) != zinc_site:
-                misfits.append(int(receptor.id))
+        for group in batched(active, 256):
+            receptors = store.get_many([int(site.molecule_id) for site in group])
+            for site in group:
+                receptor = receptors.get(int(site.molecule_id))
+                if receptor is None or not receptor.is_receptor:
+                    continue
+                box = site_payload(site)
+                if box is None:
+                    continue
+                atoms = self._receptor_zinc_atoms(project_db, receptor)
+                if atoms is not None and atoms_in_box(atoms, box["center"], box["size"]) != zinc_site:
+                    misfits.append(int(receptor.id))
         return misfits
 
     def _receptor_zinc_atoms(self, project_db, receptor):
-        """The Zn atoms of a receptor's source structure, or None when it has none. Read once
-        per payload: payload ids are never reused, so what was read is never stale."""
+        """The Zn atoms of a receptor's source structure, cached by content."""
         from amdockvs.docking.methods import zinc_atoms
+        from ms_flow.payloads import scratch_file
 
-        payload_id = molecule_payload_id(receptor)
-        if payload_id is None:
+        data, kind = molecule_structure(project_db, receptor)
+        if data is None:
             return None
-        key = (str(project_db.db_path), int(payload_id))
+        key = kind, blake2b(data, digest_size=16).digest()
         cache = self.__dict__.setdefault("_zinc_by_payload", {})
         if key not in cache:
-            text, kind = read_structure(project_db, payload_id)
-            if "zn" not in text.lower():
+            if b"zn" not in data.lower():
                 cache[key] = ()  # no Zn anywhere: skip the PDB rendering, the cost of this check
             else:
-                with scratch_file(text.encode(), f".{kind}") as path, as_pdb(path) as readable:
+                with scratch_file(data, f".{kind or 'pdb'}") as path, as_pdb(path) as readable:
                     cache[key] = zinc_atoms(readable)  # mmCIF too: the Zn check reads PDB columns
         return cache[key]
 
@@ -889,11 +702,16 @@ class DockingAPI:
         skip: set[int] = set()
         engines = [str(e).strip().lower() for e in unprepared_for if str(e).strip()]
         if engines:
-            model, molecule_column, payload_column = prep_table("receptor")
-            with project_db.get_session() as session:
-                ready = [set(session.exec(select(molecule_column).where(
-                    model.family == engine, payload_column.is_not(None))).all()) for engine in engines]
-            skip = set.intersection(*ready)
+            prep_store = ReceptorPrepStore(project_db)
+            ready = [
+                {
+                    int(row["receptor_molecule_id"])
+                    for row in prep_store.list(family=engine)
+                    if row.get("rigid_payload_id") is not None
+                }
+                for engine in engines
+            ]
+            skip = set.intersection(*ready) if ready else set()
         found: dict[int, tuple[str, tuple[str, ...]]] = {}
         for receptor in self.runtime.molecules.filter(receptors, filters={"is_receptor": True}, order=("id",)):
             if int(receptor.id) in skip:
@@ -905,19 +723,32 @@ class DockingAPI:
                 found[int(receptor.id)] = (str(receptor.name or f"#{receptor.id}"), codes)
         return found
 
+    def receptor_cofactor_summary(
+            self, scope: MoleculeScope | Selection[MoleculeRecord],
+    ) -> tuple[dict[int, tuple[str, tuple[str, ...]]], int]:
+        """Cofactors and the size of the receptor scope, cached until the project changes."""
+        stamp = self._project_db().change_stamp()
+        signature = stamp, scope_payload(scope)
+        cached = getattr(self, "_cofactor_summary", None)
+        if stamp is not None and cached is not None and cached[0] == signature:
+            return cached[1]
+        found = self.receptor_cofactors(scope)
+        summary = found, self.runtime.molecules.count(scope) if found else 0
+        self._cofactor_summary = signature, summary
+        return summary
+
     def _receptor_cofactor_codes(self, project_db, receptor) -> tuple[str, ...]:
         """`cofactor_codes` of a receptor's stored structure. Read once per payload, as
-        `_receptor_zinc_atoms` is: payload ids are never reused."""
+        `_receptor_zinc_atoms` is."""
         from amdockvs.docking.preparation.entities import cofactor_codes
 
-        payload_id = molecule_payload_id(receptor)
-        if payload_id is None:
+        data, kind = molecule_structure(project_db, receptor)
+        if data is None:
             return ()
-        key = (str(project_db.db_path), int(payload_id))
+        key = kind, blake2b(data, digest_size=16).digest()
         cache = self.__dict__.setdefault("_cofactors_by_payload", {})
         if key not in cache:
-            text, kind = read_structure(project_db, payload_id)
-            cache[key] = cofactor_codes(text, kind)
+            cache[key] = cofactor_codes(data.decode(errors="replace"), kind or "pdb")
         return cache[key]
 
     def check_required(
@@ -1010,21 +841,21 @@ class DockingAPI:
             },
         }
 
-    def list_box_residues(self, *, receptor_id: int, engine: str = "vina") -> list[dict[str, Any]]:
-        """Residues with at least one atom inside the receptor's active binding-site box.
+    def list_box_residues(self, *, receptor_id: int, engine: str = "vina",
+                          binding_site_id: int | None = None) -> list[dict[str, Any]]:
+        """Residues with at least one atom inside one binding-site box of the receptor.
 
         Candidate set for flexible-residue selection — short because the box filters it.
         Returns [] when there's no active grid or the structure file is unavailable.
         """
-        grid = self.get_grid(receptor_id=int(receptor_id), engine=engine)
+        grid = self.get_grid(receptor_id=int(receptor_id), engine=engine, binding_site_id=binding_site_id)
         if grid is None:
             return []
         center = tuple(float(v) for v in grid.get("center") or [])
         size = tuple(float(v) for v in grid.get("size") or [])
         if len(center) != 3 or len(size) != 3:
             return []
-        with self.runtime.workspace.project_db.get_session() as session:
-            receptor = session.get(MoleculeRecord, int(receptor_id))
+        receptor = StrataMoleculeStore(self.runtime.workspace.project_db).get(int(receptor_id))
         if receptor is None:
             return []
         try:
@@ -1041,28 +872,34 @@ class DockingAPI:
             for r in residues
         ]
 
-    def get_flexible_residues(self, *, receptor_id: int) -> list[str]:
-        # Flexible residues belong to the receptor (what gets passed to prep), not to any
-        # binding site — the box is only a candidate filter, not the owner of the selection.
-        with self.runtime.workspace.project_db.get_session() as session:
-            prep = self._ad4_receptor_prep(session, receptor_id)
-            return [str(k) for k in (prep.flex_residues if prep else [])]
+    def get_flexible_residues(self, *, receptor_id: int, binding_site_id: int | None = None) -> list[str]:
+        """The flexible side chains of one site: a residue is flexible because it lines *this*
+        pocket, so the pick belongs to the site, not to the receptor. Defaults to its first
+        active site."""
+        site = self._flex_site(self.runtime.workspace.project_db, receptor_id, binding_site_id)
+        return [str(k) for k in (site.flex_residues if site else [])]
 
     @staticmethod
-    def _ad4_receptor_prep(session, receptor_id: int):
-        # ponytail: flexible side chains are an ad4 (Vina family) concept; key by family if another engine docks flexibly.
-        return session.exec(select(ReceptorPrep).where(
-            ReceptorPrep.receptor_molecule_id == int(receptor_id), ReceptorPrep.family == "ad4")).first()
+    def _flex_site(project_db, receptor_id: int, binding_site_id: int | None):
+        if binding_site_id:
+            site = BindingSiteStore(project_db).get(int(binding_site_id))
+            if site is None or int(site.molecule_id) != int(receptor_id):
+                raise ValueError(f"Binding site {binding_site_id} does not belong to receptor {receptor_id}.")
+            return site
+        sites = active_sites(project_db, int(receptor_id))
+        return sites[0] if sites else None
 
-    def set_flexible_residues(self, *, receptor_id: int, residue_keys: list[str]) -> list[str]:
+    def set_flexible_residues(self, *, receptor_id: int, residue_keys: list[str],
+                              binding_site_id: int | None = None) -> list[str]:
         keys = [str(k) for k in residue_keys]
-        with self.runtime.workspace.project_db.get_session() as session:
-            if session.get(MoleculeRecord, receptor_id) is None:
-                raise ValueError(f"No receptor with id {receptor_id}.")
-            prep = self._ad4_receptor_prep(session, receptor_id) or ReceptorPrep(receptor_molecule_id=receptor_id)
-            prep.flex_residues = keys
-            session.add(prep)
-            session.commit()
+        project_db = self.runtime.workspace.project_db
+        if StrataMoleculeStore(project_db).get(int(receptor_id)) is None:
+            raise ValueError(f"No receptor with id {receptor_id}.")
+        site = self._flex_site(project_db, receptor_id, binding_site_id)
+        if site is None:
+            raise ValueError(f"Receptor {receptor_id} has no binding site to make flexible.")
+        site.flex_residues = keys
+        BindingSiteStore(project_db).upsert([site.model_dump(mode="python")])
         return keys
 
     def check_receptors(
@@ -1071,12 +908,7 @@ class DockingAPI:
             program: str = VINA_PROGRAM.key,
             receptor_set: MoleculeSetRef | MoleculeScope | int | None = None,
     ) -> dict[str, Any]:
-        """Receptor-only half of check_required: preparation + grid status, no ligand scan.
-
-        check_required materializes the full ligand set to report missing ligands; that's
-        the expensive part. The Receptors step only shows receptor prep/grid status, so this
-        skips ligands entirely (receptor sets are small).
-        """
+        """Count receptor preparations and grids as their rows arrive in batches."""
         self.runtime._require_active_project()
         program_spec = self.get_program_spec(program)
         receptor_set_ref = (
@@ -1086,7 +918,7 @@ class DockingAPI:
         )
         receptor_scope = scope_payload(receptor_set) if is_molecule_scope(receptor_set) else {}
         receptor_filters = self._program_scope_filters(receptor_scope, role="receptor", program=program_spec)
-        receptor_rows = list_entity_rows(
+        receptor_rows = iter_entity_rows(
             self.runtime.workspace.project_db,
             entity_kind="receptor",
             engine=program_spec.preparation_engine,
@@ -1095,27 +927,25 @@ class DockingAPI:
             fields=("id", "prepared_engine", "grid_engine"),
             order=("id",),
         )
-        receptor_ids = [int(row.get("id") or 0) for row in receptor_rows if int(row.get("id") or 0) > 0]
-        ready_prepared = {
-            int(row.get("id") or 0)
-            for row in receptor_rows
-            if not program_spec.requires_receptor_preparation or bool(row.get("prepared_engine"))
-        }
-        ready_grid = {
-            int(row.get("id") or 0)
-            for row in receptor_rows
-            if not program_spec.requires_binding_site or bool(row.get("grid_engine"))
-        }
+        receptor_ids, missing_prepared, missing_grid = [], [], []
+        for row in receptor_rows:
+            receptor_id = int(row["id"])
+            receptor_ids.append(receptor_id)
+            if program_spec.requires_receptor_preparation and not row["prepared_engine"]:
+                missing_prepared.append(receptor_id)
+            if program_spec.requires_binding_site and not row["grid_engine"]:
+                missing_grid.append(receptor_id)
+        total = len(receptor_ids)
         return {
             "receptor_ids": receptor_ids,
             "missing": {
-                "receptors_prepared": [rid for rid in receptor_ids if rid not in ready_prepared],
-                "receptor_binding_sites": [rid for rid in receptor_ids if rid not in ready_grid],
+                "receptors_prepared": missing_prepared,
+                "receptor_binding_sites": missing_grid,
             },
             "counts": {
-                "receptors_total": len(receptor_rows),
-                "receptors_ready": len(ready_prepared),
-                "receptor_grids_ready": len(ready_grid),
+                "receptors_total": total,
+                "receptors_ready": total - len(missing_prepared),
+                "receptor_grids_ready": total - len(missing_grid),
             },
         }
 
@@ -1156,6 +986,17 @@ class DockingAPI:
             return None
         return ensure_molecule_set_ref(self.runtime, value, name=name)
 
+    def supports_interactive_results(self, executor_name: str) -> bool:
+        """Whether the destination is a local executor supported by segmented docking."""
+        executors = self.runtime.workspace.settings_manager.settings.executors
+        resolved = executor_name
+        if resolved != "thread" and resolved not in executors:
+            resolved = self.runtime._run_on(docking_job, executor_name)
+        if resolved == "thread":
+            return True
+        destination = executors.get(resolved)
+        return bool(destination and destination.kind == "loky" and destination.hosts == ["local"])
+
     def run(
             self,
             *,
@@ -1187,21 +1028,24 @@ class DockingAPI:
             compute_interactions: bool = False,
             hit_threshold: float | None = None,
             hit_cap: int = 0,
-            payload: str = PAYLOAD_LIGHT,
             selected_from_receptor_id: int | None = None,
             selected_top_n: int | None = None,
             selected_max_score: float | None = None,
             replace_existing: bool = False,
+            queue_top_n: int = 0,
+            interactive_results: bool = False,
     ) -> str:
-        """Run docking over the active library, selecting its row or shard adapter.
+        """Run docking over ligands (None = every ligand) against receptors.
 
-        ``hit_threshold``/``hit_cap`` are optional for materialized rows and mandatory for a
-        sharded library, where returning every scored molecule would defeat the storage model.
+        ``hit_threshold``/``hit_cap`` optionally stop the run once that many hits are found.
         ``compute_interactions`` finds each pose's interactions in the chunk that docked it.
+        ``interactive_results`` gives a local job its own result segments: its small writes
+        wait there until they make whole shards. Each task uses the engine's fixed pairs per task.
         An off-target stage sets ``selected_from_receptor_id``/``selected_top_n``: the other
         receptors dock only that receptor's Top-N ligands, read when the job starts — so it
-        `depends_on` the target's job. Over rows, ``selected_max_score`` keeps only those at
-        or below it (a sharded library uses ``hit_threshold`` for that).
+        `depends_on` the target's job. ``selected_max_score`` keeps only those at or below it.
+        ``queue_top_n`` applies on a cluster's queue only: the poses of that many ligands come
+        back (0 = all of them), the scores of every pair always do.
         """
         if selected_top_n is not None and selected_from_receptor_id is None:
             raise ValueError("selected_top_n requires selected_from_receptor_id.")
@@ -1214,6 +1058,8 @@ class DockingAPI:
                 raise ValueError("Pass either receptors or receptor_set, not both.")
             receptor_set = receptors
         self.runtime._require_active_project()
+        if interactive_results and not self.supports_interactive_results(executor_name):
+            raise ValueError("Interactive docking results require a local executor.")
         knobs = dict(
             exhaustiveness=exhaustiveness,
             num_modes=num_modes,
@@ -1225,37 +1071,6 @@ class DockingAPI:
             energy_range=energy_range,
             min_rmsd=min_rmsd,
         )
-        if ligand_set is None and has_shards(self.runtime.workspace.project_db):
-            if hit_threshold is None or int(hit_cap) <= 0:
-                raise ValueError(
-                    "docking.run over a sharded library requires hit_threshold and hit_cap."
-                )
-            if compute_interactions:
-                raise ValueError(
-                    "compute_interactions is not available during sharded docking; compute "
-                    "interactions after hits have been materialized."
-                )
-            return self.run_shards(
-                program=program,
-                receptor_set=receptor_set,
-                hit_threshold=float(hit_threshold),
-                hit_cap=int(hit_cap),
-                output_dir=output_dir,
-                box_center=box_center,
-                box_size=box_size,
-                **knobs,
-                run_id=run_id,
-                protocol_metadata=protocol_metadata,
-                engine_config=engine_config,
-                executor_name=executor_name,
-                depends_on=depends_on,
-                skip_existing=skip_existing,
-                payload=payload,
-                check_required=check_required,
-                selected_from_receptor_id=selected_from_receptor_id,
-                selected_top_n=selected_top_n,
-                replace_existing=replace_existing,
-            )
         if selected_from_receptor_id is not None and not selected_top_n:
             raise ValueError("An off-target stage over ligand rows requires selected_top_n.")
         if hit_cap and hit_threshold is None:
@@ -1334,12 +1149,15 @@ class DockingAPI:
             box_size=box_size,
             spacing=_engine_fields(resolved_engine_config, knobs)["spacing"],
         )
-        # The Top-N does not exist yet when an off-target stage is submitted: declare nothing
-        # (a floor of 0) rather than a count that could over-declare and never complete.
-        total_chunks = (
-            -(-pending_pairs // resolved_batch_size)
-            if pending_pairs > 0 and selected_from_receptor_id is None else 0
+        # The Top-N does not exist yet when an off-target stage is submitted: declare the most it
+        # can be (its ceiling against each other receptor). A declared total is a floor that the
+        # engine fixes when the feed ends, so an optimistic one only makes the bar jump forward.
+        declared_pairs = (
+            min(int(selected_top_n or 0), int(run_counts.get("ligands_ready") or 0))
+            * max(0, int(run_counts.get("receptor_grids_ready") or 0) - 1)
+            if selected_from_receptor_id is not None else pending_pairs
         )
+        total_chunks = -(-declared_pairs // resolved_batch_size) if declared_pairs > 0 else 0
         params = DockingJobParams(
             output_dir=self._output_dir(output_dir),
             batch_size=resolved_batch_size,
@@ -1357,6 +1175,7 @@ class DockingAPI:
             box_size=box_size,
             **_engine_fields(resolved_engine_config, knobs),
             run_id=str(run_id or uuid4().hex),
+            result_segment=uuid4().hex if interactive_results else "",
             protocol_metadata=dict(protocol_metadata or {}),
             engine_config=resolved_engine_config,
             skip_existing=skip_existing,
@@ -1370,7 +1189,8 @@ class DockingAPI:
         cpu = program_spec.resource_requirements(resolved_engine_config)["cpu_required"]
         if self.runtime.is_queue(executor_name):
             return self._run_rows_on_queue(params, executor_name=executor_name, cpu=cpu, depends_on=depends_on,
-                                           reset_results=reset_results, program_spec=program_spec)
+                                           reset_results=reset_results, program_spec=program_spec,
+                                           top_n=max(0, int(queue_top_n or 0)))
         if reset_results:
             clear_previous_docking(self.runtime.workspace.project_db, program=program_spec)
         job_id = self.runtime.submit_job(
@@ -1385,37 +1205,43 @@ class DockingAPI:
             cpu_required=cpu,
             # Declare the real chunk total so progress = processed/total (not processed/emitted).
             total_chunks=total_chunks,
-            autobatch=self.autobatch(program_spec, batch_size),
+            autobatch=0 if interactive_results else self.autobatch(program_spec, batch_size),
         )
         if total_chunks:
             single = int(run_counts.get("receptors_ready") or 0) == 1
-            self.runtime.track_chunk_items(job_id, pending_pairs, resolved_batch_size,
+            self.runtime.track_chunk_items(job_id, declared_pairs, resolved_batch_size,
                                            unit="ligands" if single else "pairs")
         return job_id
 
     def _run_rows_on_queue(self, params: DockingJobParams, *, executor_name: str, cpu: int, depends_on,
-                           reset_results: bool, program_spec) -> str:
+                           reset_results: bool, program_spec, top_n: int = 0) -> str:
         """`run` over rows on a cluster's queue: the chunks of `docking_job`, made now, as one job of
         the queue (`dock_rows_campaign`). Made now, so it waits for no job: what it docks is what is
-        prepared when it is submitted."""
+        prepared when it is submitted. With `top_n`, only the poses of its best `top_n` ligands
+        travel back (the scores of every pair come either way)."""
         self._check_queue(params, depends_on)
         project_db = self.runtime.workspace.project_db
-        config = self.runtime._job_config()
         if reset_results:
             clear_previous_docking(project_db, program=program_spec)
         values = params.model_dump(mode="python")
-        manifest = pack_rows(DockingJobSpec.build_chunks(values, config), transport_folder(project_db), cpu)
-        if not json.loads(manifest.read_text(encoding="utf-8"))["elements"]:
-            drop_transport(manifest)
-            raise RuntimeError("Nothing to dock: every pair in scope already has a result.")
-        return self.runtime.submit_campaign(dock_rows_campaign, params={**values, "elements": str(manifest)},
-                                            executor_name=executor_name)
+        # Planned here, no bytes read: each ligand is where it is, and its container travels whole.
+        config = {"project_db": project_db, "ligand_refs": True,
+                  "project_resources": self.runtime.workspace.get_project_resource_map()}
+        manifest = pack_rows(DockingJobSpec.build_chunks(values, config), transport_folder(project_db), cpu=cpu)
+        return self.runtime.submit_campaign(
+            dock_rows_campaign, params={**values, "elements": str(manifest), "top_n": int(top_n)},
+            executor_name=executor_name)
 
     def _check_queue(self, params: DockingJobParams, depends_on=None) -> None:
         """What keeps a run over rows from a cluster's queue, raised."""
-        if params.selected_from_receptor_id is not None:
-            raise ValueError("An off-target stage over ligand rows does not run on a cluster's queue yet: "
-                             "dock the reference there, then the off-targets here or as a run of their own.")
+        # An off-target stage reads the reference's Top-N when the run is packed, not while it runs:
+        # on a queue the pairs are made now, so the reference has to be docked already.
+        if params.selected_from_receptor_id is not None and not results_repo.count_docked_pairs(
+                self._project_db(), engine=params.engine,
+                receptor_ids=[int(params.selected_from_receptor_id)],
+                protocol_hash=params.protocol_metadata.hash or None):
+            raise ValueError("An off-target stage ranks the reference's results when it is submitted to a "
+                             "cluster's queue: dock the reference first, then submit the off-targets there.")
         if params.interactions:
             raise ValueError("Interactions are not computed on a cluster's queue: compute them once the "
                              "results are back.")
@@ -1682,6 +1508,35 @@ class DockingAPI:
             exclude_run_kind=exclude_run_kind,
         )
 
+    def select_top_ligands(
+        self,
+        *,
+        receptor_id: int,
+        top_n: int,
+        engine: str = "",
+        protocol_hash: str = "",
+        max_score: float | None = None,
+        name: str = "",
+    ):
+        """The receptor's `top_n` best-scored ligands, saved as a molecule set.
+
+        Ranked over the results already written, so a run that was interrupted — or one whose
+        scores came back from a host before its poses did — is recovered the same way. The set
+        is what an off-target run docks next, and the list of poses worth bringing back instead
+        of every result. An empty `engine` ranks over every program of `protocol_hash`.
+        """
+        ids = strata_ids(self._project_db(), top_ligands_spec(
+            receptor_id=int(receptor_id),
+            engine=str(engine or ""),
+            top_n=int(top_n),
+            protocol_hash=protocol_hash or None,
+            max_score=max_score,
+        ), key="ligand_molecule_id")
+        if not ids:
+            raise ValueError("That receptor has no scored results to rank.")
+        return self.runtime.molecules.create_set(
+            ids, name=name or f"top{len(ids)}_receptor{int(receptor_id)}", kind="snapshot")
+
     def compute_interactions(
             self,
             *,
@@ -1751,6 +1606,43 @@ class DockingAPI:
             depends_on=depends_on,
         )
 
+    def rescore_results(
+            self,
+            *,
+            function: str = "vinardo",
+            result_ids: list[int] | None = None,
+            run_id: str = "",
+            receptor_id: int | None = None,
+            score_lte: float | None = None,
+            pose_rank: int | None = None,
+            chunk_size: int = 32,
+            executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
+            depends_on: list[str] | None = None,
+    ) -> str:
+        """Rescore poses the project already has with another scoring function.
+
+        The rows the job writes are a protocol of their own — the docking program plus
+        `function` — so the docking results stay where they are and both can be compared.
+        Rescoring applied *with* a docking is not this: it is `rescoring` in the protocol of
+        the docking job, and then only the rescored value is recorded.
+        """
+        self.runtime._require_active_project()
+        params = RescoreJobParams(
+            function=str(function or "vinardo"),
+            result_ids=[int(value) for value in (result_ids or []) if int(value) > 0],
+            run_id=str(run_id or ""),
+            receptor_id=receptor_id,
+            score_lte=score_lte,
+            pose_rank=pose_rank,
+            chunk_size=max(1, int(chunk_size)),
+        )
+        return self.runtime.submit_job(
+            rescore_job,
+            params=params.model_dump(mode="python"),
+            executor_name=executor_name,
+            depends_on=depends_on,
+        )
+
     def diagram_path(self, *, pose_path: str, pose_rank: int = 1, fmt: str = "png") -> str:
         """Convention path for a pose's diagram (may not exist yet)."""
         from amdockvs.docking.results.diagram import diagram_path_for
@@ -1764,6 +1656,9 @@ class DockingAPI:
     def interaction_stats(self, *, result_ids: list[int] | None = None):
         return results_repo.interaction_stats(self._project_db(), result_ids=result_ids)
 
+    def count_results(self) -> int:
+        return results_repo.count_docking_results(self._project_db())
+
     def count_docked_pairs(
             self,
             *,
@@ -1772,6 +1667,7 @@ class DockingAPI:
             protocol_hash: str | None = None,
             run_kind: str | None = "screening",
             program: str | None = None,
+            ligand_scope: MoleculeScope | Selection[MoleculeRecord] | None = None,
     ) -> int:
         """`program` counts only the pairs docked against what its run would dock now: each
         receptor's current preparation and stored grid (skip_existing docks the others again).
@@ -1780,12 +1676,28 @@ class DockingAPI:
         site always carries one, so the fallback here is only reached where there is no grid —
         and then there is nothing docked to count, every program requiring a site."""
         input_keys = None
+        spec = self.get_program_spec(program) if program else None
         if program and receptor_ids is not None:
-            spec = self.get_program_spec(program)
             rows = get_molecule_rows_by_ids(self._project_db(), list(receptor_ids), engine=spec.preparation_engine)
-            input_keys = screening_input_keys(rows.values(), box_center=None, box_size=None, spacing=0.375,
-                                              preparation_engine=spec.preparation_engine,
-                                              requires_binding_site=spec.requires_binding_site)
+            # Every site of every receptor, merged back per receptor: this counts distinct
+            # (receptor, ligand) pairs, so a ligand docked into two sites is one docked pair.
+            per_target = screening_input_keys(
+                [target for row in rows.values() for target in site_targets(row)],
+                box_center=None, box_size=None, spacing=0.375,
+                preparation_engine=spec.preparation_engine,
+                requires_binding_site=spec.requires_binding_site)
+            input_keys = {}
+            for (receptor_id, _site_id), keys in per_target.items():
+                input_keys.setdefault(receptor_id, []).extend(keys)
+        ligand_query = None
+        if ligand_scope is not None:
+            scope = scope_payload(ligand_scope)
+            filters = dict(scope["filters"])
+            if spec and spec.requires_ligand_preparation:
+                filters["prepared"] = True
+            ligand_query = molecule_scope_spec(
+                entity_kind="ligand", engine=spec.preparation_engine if spec else "ad4",
+                set_id=scope["source_set_id"], filters=filters, limit=scope["limit"])
         return results_repo.count_docked_pairs(
             self._project_db(),
             engine=engine,
@@ -1793,6 +1705,7 @@ class DockingAPI:
             protocol_hash=protocol_hash,
             run_kind=run_kind,
             input_keys=input_keys,
+            ligand_query=ligand_query,
         )
 
     def receptor_summaries(self):
@@ -1819,3 +1732,60 @@ class DockingAPI:
 
 
 __all__ = ["DockingAPI"]
+
+
+def count_pending_receptor_units(workspace, params) -> int:
+    return count_receptor_units(workspace.project_db, params)
+
+
+def ligand_preparation_plan(workspace, engine, set_id, filters, batch_size, built) -> tuple[int, int, int]:
+    """``(ligands to prepare, ligands per task, tasks)`` of a preparation job. ``built``: the flags
+    (`has_3d`, `has_hs`) of what the job makes for the ligands that lack it. Only when none lacks
+    anything is a task as big as a shard of their stores: building takes many times longer."""
+    project_db = workspace.project_db
+    spec = molecule_scope_spec(entity_kind="ligand", engine=engine, set_id=set_id, filters=filters, order=())
+    try:
+        found = scope_ids.spec_ids(project_db, spec)
+        ids = found.ids()[:spec.limit]
+    except scope_ids.Unsupported:
+        ids = np.array(entity_ids(project_db, entity_kind="ligand", engine=engine, set_id=set_id, filters=filters),
+                       dtype=np.int64)
+        found = IdSet.from_ids(ids)
+    if not batch_size:
+        try:
+            whole = all(not found - scope_ids.flag_ids(project_db, flag, True) for flag in built)
+        except scope_ids.Unsupported:
+            whole = False
+        batch_size = auto_chunk_size(len(ids), cap=BYTES_SPAN if whole else LIGAND_CHUNK_CAP)
+    return len(ids), int(batch_size), max(1, count_by_range(ids, int(batch_size)))
+
+
+def preparation_counts(workspace, total, ready, failed) -> dict[str, int]:
+    """`preparation_summary`'s counts in one `runtime.read`: `ready` and `failed` are (states spec,
+    scope spec) pairs; a side with no state row of its kind anywhere needs no join with the scope
+    (the common case before the first preparation)."""
+    from amdockvs.molecules.api import count_spec
+
+    project = workspace.project_db
+    role_field = "is_receptor" if "receptor_molecule_id" in ready[0].fields else "is_ligand"
+    if total.filters.get(role_field) is True:
+        try:
+            scoped = scope_ids.spec_ids(project, total)
+        except scope_ids.Unsupported:
+            pass
+        else:
+            if not scoped:
+                return {"total": 0, "ready": 0, "failed": 0}
+            return {"total": len(scoped), "ready": len(scoped & scope_ids.relation_ids(project, ready[0])),
+                    "failed": len(scoped & scope_ids.relation_ids(project, failed[0]))}
+
+    def in_scope(states, spec) -> int:
+        return count_spec(workspace, spec) if scope_ids.relation_ids(workspace.project_db, states) else 0
+
+    n = count_spec(workspace, total)
+    return {"total": n, "ready": in_scope(*ready) if n else 0, "failed": in_scope(*failed) if n else 0}
+
+
+def all_select_some(workspace, specs) -> bool:
+    """Whether every relation spec selects at least one molecule (a `runtime.read`)."""
+    return all(scope_ids.relation_ids(workspace.project_db, spec) for spec in specs)

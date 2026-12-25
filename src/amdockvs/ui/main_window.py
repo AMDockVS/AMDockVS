@@ -47,7 +47,6 @@ from amdockvs.ui.view_ids import (
     QSAR_ANALYSIS_VIEW_ID,
     RECEPTOR_VIEW_ID,
     REDOCKING_VIEW_ID,
-    SHARDS_VIEW_ID,
     WORKFLOW_VIEW_ID,
 )
 
@@ -276,26 +275,36 @@ class AMDockVSMainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
 
     def _open_default_views(self) -> None:
-        """Open the tabs that have data; in front goes the first of Docking Results, QSAR
-        Analysis, Receptors, Ligands, Shards that opened. An empty project opens Receptors."""
+        """Open the available catalogs and prefer results, then the library. What the project
+        holds is read off the GUI thread: on a large project those reads are what opening waited on."""
+        run_async(self._project_contents, self._open_views_for, owner=self,
+                  on_error=lambda _exc: self._open_views_for(({RECEPTOR_VIEW_ID: True, LIGANDS_VIEW_ID: True}, False)))
+
+    def _project_contents(self) -> tuple[dict[str, bool], bool]:
         # Activity opens on its own measurements, not on the models: the data a model is trained
         # against is there before any model exists, and is what you go back to between models.
-        # open_view() only returns the tab if it already exists; opening is open_or_focus_view().
-        sharded, ligand_rows = self.views._library_shape()
         has_data = {  # in tab-bar order
             RECEPTOR_VIEW_ID: self.runtime.molecules.has_receptors(),
-            LIGANDS_VIEW_ID: ligand_rows,
-            SHARDS_VIEW_ID: sharded,
+            LIGANDS_VIEW_ID: True,  # the library is the ligand store, present or empty
             LIGAND_ACTIVITY_VIEW_ID: self.runtime.qsar.has_activities(),
             QSAR_ANALYSIS_VIEW_ID: bool(self.runtime.qsar.list_models()),
             COMPLEXES_VIEW_ID: self.runtime.docking.has_results(),
         }
-        # An empty project still opens the two catalogs: their Import button is where it starts.
-        opened = [view_id for view_id, present in has_data.items() if present] or [RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID]
+        return has_data, self.runtime.molecules.has_ligands()
+
+    def _open_views_for(self, contents: tuple[dict[str, bool], bool]) -> None:
+        # open_view() only returns the tab if it already exists; opening is open_or_focus_view().
+        has_data, stocked = contents
+        if not stocked and not any(p for view_id, p in has_data.items() if view_id != LIGANDS_VIEW_ID):
+            # An empty project still opens the receptor catalog: its Import button is where it starts.
+            has_data[RECEPTOR_VIEW_ID] = True
+        opened = [view_id for view_id, present in has_data.items() if present]
         for view_id in opened:
             self.open_or_focus_view(view_id)
+        # A stocked library is what you came back for; an empty one leaves the front to the receptors.
+        catalogs = (LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID) if stocked else (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID)
         front = (COMPLEXES_VIEW_ID, QSAR_ANALYSIS_VIEW_ID, LIGAND_ACTIVITY_VIEW_ID,
-                 RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, SHARDS_VIEW_ID)
+                 *catalogs)
         self.open_or_focus_view(next(v for v in front if v in opened))
 
     def resizeEvent(self, event):
@@ -407,7 +416,7 @@ class AMDockVSMainWindow(QMainWindow):
         now a hidden controller that owns the Projects/Settings dialogs."""
         from PySide6.QtCore import QSize, Qt, QUrl
         from PySide6.QtGui import QActionGroup, QDesktopServices
-        from PySide6.QtWidgets import QHBoxLayout, QMenu, QToolButton
+        from PySide6.QtWidgets import QHBoxLayout, QToolButton
 
         from ms_components.theme import build_theme_menu
 
@@ -429,10 +438,13 @@ class AMDockVSMainWindow(QMainWindow):
             "QMenuBar { font-weight: 600; }"
         )
 
-        from amdockvs.ui.catalog.molecules import import_ligands_from_file, import_receptors_from_file
+        from amdockvs.ui.catalog.ligands import import_ligands_from_file
+        from amdockvs.ui.catalog.receptors import import_receptors_from_file
+        from amdockvs.ui.catalog.libraries import manage_libraries
 
         file_menu = menu_bar.addMenu("&File")
         file_menu.addAction(load_icon("catalog.svg"), "Projects…", self._app_widget.open_projects)
+        file_menu.addAction(load_icon("catalog.svg"), "Libraries…", lambda: manage_libraries(self))
         file_menu.addSeparator()
         self._project_actions = [
             file_menu.addAction(load_icon("ligands.svg"), "Import Ligands…",
@@ -472,7 +484,14 @@ class AMDockVSMainWindow(QMainWindow):
 
             start_interface_tour(self)
 
+        def report_problem():
+            from amdockvs.ui.shell.report import open_report
+
+            latest = next((n.details for n in reversed(self.jobs.notifications) if n.level == "error"), "")
+            open_report(self, latest)
+
         help_menu.addAction("Guided tour…", guided_tour)
+        help_menu.addAction("Report a problem…", report_problem)
         help_menu.addAction(load_icon("web.svg"), "Web Site",
                             lambda: QDesktopServices.openUrl(QUrl(self._WEB_URL)))
         help_menu.addAction(load_icon("doc.svg"), "Documentation",
@@ -518,6 +537,8 @@ class AMDockVSMainWindow(QMainWindow):
         # Refresh what's open; saving settings shouldn't pop tabs the user didn't ask for.
         self.views.refresh_open_views_once()
         self.diagram_dock.apply_settings()
+        if self.jobs_dialog is not None:
+            self.jobs_dialog.apply_settings()
 
     _DOCS_URL = "https://amdockvs.github.io/AMDockVS"  # AMDockVS docs; the old link pointed at AMDock 1.6.x
     _WEB_URL = "https://amdockvs.github.io"  # AMDockVS docs; the old link pointed at AMDock 1.6.x
@@ -661,9 +682,10 @@ class AMDockVSMainWindow(QMainWindow):
     def open_jobs_monitor(self) -> JobsDialog:
         """One non-modal Jobs window: raised if already open, built once, hidden on close."""
         if self.jobs_dialog is None:
-            self.jobs_dialog = JobsDialog(bridge=self.monitor_bridge, parent=self)
+            self.jobs_dialog = JobsDialog(bridge=self.monitor_bridge, runtime=self.runtime, parent=self)
             self.jobs_dialog.finished.connect(lambda _result: self.jobs.update_jobs_statusbar())
         self._status_bar.jobs_indicator.set_attention(False)  # seen it — clear the red cue
+        self.jobs_dialog.apply_settings()  # another project may have its own
         self.jobs_dialog.show()
         self.jobs_dialog.raise_()
         self.jobs_dialog.activateWindow()
@@ -673,8 +695,7 @@ class AMDockVSMainWindow(QMainWindow):
     def _offer_resume(self) -> None:
         """The jobs left unfinished (by the last session, or by an engine's process that ended):
         asked whether to continue them where they were."""
-        workspace = self.runtime.workspace
-        run_async(lambda: [snap for snap in workspace.jobs() if snap.status == "interrupted"], self._ask_resume)
+        run_async(self.runtime.interrupted_jobs_to_resume, self._ask_resume, owner=self)
 
     def _ask_resume(self, left: list) -> None:
         if not left:

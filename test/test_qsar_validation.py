@@ -22,7 +22,8 @@ def qsar_runtime(tmp_path, monkeypatch):
                 for s, template in enumerate(series) for n in range(1, 9)]
         library = tmp_path / "library.smi"
         library.write_text("".join(f"{smiles} {name}\n" for name, smiles, _ in rows))
-        jobs = runtime.loader.load_ligands([library], executor_name="thread")
+        jobs = runtime.loader.load_molecules([library], primary_role="ligand", molecule_kind="small_molecule",
+                                             executor_name="thread")
         jobs = runtime.wait_for_jobs(list(jobs), timeout_s=60)
         assert all(job.status == "completed" for job in jobs.values())
         job = runtime.qsar.compute_descriptors(executor_name="thread")
@@ -80,16 +81,15 @@ def _series(runtime):
 
 
 def test_single_class_subset_keeps_matrix_but_rejects_curves(qsar_runtime):
-    from amdockvs.core.constants import TABLE_QSAR_MODEL_MEMBERS
+    from amdockvs.project.strata_store import QSARModelMemberStore
 
     api = qsar_runtime.qsar
     # A real threshold on a continuous endpoint must never fall back to raw values.
     model = api.train(endpoint="regression", task="classification", class_threshold=4.5,
                       algorithm="logistic_regression", test_size=.25, seed=42)
-    with qsar_runtime.workspace.project_db.get_session() as session:
-        session.connection().exec_driver_sql(
-            f"UPDATE {TABLE_QSAR_MODEL_MEMBERS} SET observed = 1 WHERE model_id = ? AND role = 'test'", (model.id,))
-        session.commit()
+    mstore = QSARModelMemberStore(qsar_runtime.workspace.project_db)
+    test_rows = [dict(r, observed=1.0) for r in mstore.list(model_id=int(model.id)) if r.get("role") == "test"]
+    mstore.upsert(test_rows)
     n_test = model.n_test
     result = api.confusion_matrix_data(model=model.id, subset="test")
     assert sum(result["counts"][0]) == 0
@@ -137,7 +137,7 @@ def test_deleting_a_molecule_removes_its_membership(qsar_runtime):
     assert gone not in {m.molecule_id for m in _members(qsar_runtime, model)}
 
 
-def test_reopening_a_project_with_the_old_qsar_tables_drops_their_models(qsar_runtime):
+def test_reopening_a_project_with_the_old_qsar_tables_rejects_the_project(qsar_runtime):
     from amdockvs.core.constants import TABLE_QSAR_MODELS
 
     runtime = qsar_runtime
@@ -148,9 +148,8 @@ def test_reopening_a_project_with_the_old_qsar_tables_drops_their_models(qsar_ru
         session.connection().exec_driver_sql(f"ALTER TABLE {TABLE_QSAR_MODELS} DROP COLUMN task")
         session.commit()
     runtime.close_project()
-    runtime.open_project(project_id)
-    assert runtime.qsar.list_models() == []
-    assert runtime.qsar.train(endpoint="regression", algorithm="ridge").task == "regression"
+    with pytest.raises(ValueError, match="QSAR registry uses an older format"):
+        runtime.open_project(project_id)
 
 
 @pytest.mark.parametrize("task,algorithm", [("regression", "ridge"), ("classification", "logistic_regression")])
@@ -256,10 +255,9 @@ def test_saved_q2_matches_independent_training_only_oof_predictions(qsar_runtime
     train = {m.molecule_id: m for m in _members(qsar_runtime, model, "train")}
     records = [r for r in qsar_runtime.molecules.stream(qsar_runtime.molecules.select(role="ligand"))
                if r.id in train]
-    with qsar_runtime.workspace.project_db.get_session() as session:
-        _, fitted = api._load_fitted(session, model)
-        ids, x, _names, _missing = api._design_matrix(session, records, feature_kind="rdkit2d",
-                                                     features=fitted.feature_names, fp_radius=2, fp_nbits=2048)
+    _, fitted = api._load_fitted(model)
+    ids, x, _names, _missing = api._design_matrix(records, feature_kind="rdkit2d",
+                                                 features=fitted.feature_names, fp_radius=2, fp_nbits=2048)
     y = np.array([train[i].observed for i in ids])
     folds = np.array([train[i].fold for i in ids])
     predicted = cross_val_predict(clone(fitted.estimator), np.asarray(x, dtype=float), y, cv=PredefinedSplit(folds))
@@ -335,6 +333,9 @@ def test_binary_prediction_ranking_uses_positive_probability(qsar_runtime):
 
 @pytest.mark.parametrize("source,expected", [("rdkit2d", "descriptors_2d"), ("ecfp4", "fingerprints_ecfp4")])
 def test_trained_and_external_models_record_their_feature_type(qsar_runtime, source, expected):
+    from ms_flow.artifacts import ArtifactRegistry
+    from ms_flow.strata import resolve_path
+
     from amdockvs.core.vocab import CODES
 
     runtime = qsar_runtime
@@ -344,17 +345,40 @@ def test_trained_and_external_models_record_their_feature_type(qsar_runtime, sou
     model = runtime.qsar.train(endpoint="regression", algorithm="ridge", feature_source=source)
     assert model.feature_type == expected
     assert model.metrics["feature_kind"] == source
-    path = runtime.get_project_paths()["project_root"] / model.model_path
+    assert model.model_path.startswith("models/") and runtime.qsar._model_file(model).is_file()
+    path = runtime.qsar._model_file(model)
+    registry = ArtifactRegistry(runtime.workspace.project_db)
+    own = registry.current(entity_kind="qsar_model", entity_id=model.id, artifact_kind="model")
+    assert resolve_path(runtime.workspace.project_db, own.path) == str(path.parent)
     external = runtime.qsar.load_external_model(path=path, name=f"external_{source}")
+    assert runtime.qsar._model_file(external) == path
     assert external.feature_type == expected
     assert external.metrics["feature_kind"] == source
     assert (external.task, external.source) == ("regression", "external")
     assert runtime.qsar.predict(model=external)["predicted"] == 48
     with runtime.workspace.project_db.get_session() as session:
         code = session.connection().exec_driver_sql(
-            "SELECT feature_type FROM qsar_models WHERE id = ?", (model.id,)).scalar()
+            "SELECT feature_type FROM amd_qsar_models WHERE id = ?", (model.id,)).scalar()
         assert code == CODES["feature_type"][expected]
     assert CODES["feature_type"]["descriptors_2d"] == 1501  # existing codes must never move
+
+
+def test_model_bundle_import_registers_a_native_file_in_the_new_project(qsar_runtime, tmp_path):
+    from ms_flow.artifacts import ArtifactRegistry
+
+    runtime = qsar_runtime
+    model = runtime.qsar.train(endpoint="regression", algorithm="ridge")
+    bundle = runtime.qsar.export_model(model=model, path=tmp_path / "model.zip")
+    runtime.close_project()
+    runtime.create_project(name="imported", folder=tmp_path / "imported")
+
+    result = runtime.qsar.import_model(path=bundle)
+    record = result["model"]
+    db = runtime.workspace.project_db
+    artifact = ArtifactRegistry(db).current(entity_kind="qsar_model", entity_id=record.id)
+    assert artifact.path.startswith("models/")
+    assert runtime.qsar._model_file(record).is_file()
+    assert runtime.qsar.import_model(path=bundle)["existing"]
 
 
 def test_identical_training_reuses_the_stored_model(qsar_runtime):
@@ -366,3 +390,27 @@ def test_identical_training_reuses_the_stored_model(qsar_runtime):
     assert set(request["identities"]) == {"ridge", "random_forest"} and request["job_id"]
     assert api.train(algorithm="ridge", name="renamed", **params).id == first.id
     assert api.train(algorithm="ridge", **{**params, "seed": 4}).id != first.id
+
+
+def test_a_model_goes_to_a_library_with_its_training_ligands_and_comes_back(qsar_runtime, tmp_path):
+    from amdockvs.project.libraries import create_ligand_library, library_entries
+    from amdockvs.project.strata_store import QSARModelMemberStore
+
+    runtime = qsar_runtime
+    model = runtime.qsar.train(endpoint="regression", algorithm="ridge")
+    members = len(QSARModelMemberStore(runtime.workspace.project_db).list(model_id=model.id))
+    library = create_ligand_library("models", "amdockvs.qsar_models").path
+    assert runtime.qsar.export_models_to_library(models=[model], library=library) == 1
+    assert runtime.qsar.export_models_to_library(models=[model.id], library=library) == 0  # same identity
+    runtime.close_project()
+    runtime.create_project(name="other", folder=tmp_path / "other")
+
+    [(entry, name)] = library_entries(library)
+    assert name == model.name
+    assert runtime.qsar.import_models_from_library(library=library, model_ids=[entry]) == 1
+    [record] = runtime.qsar.list_models()
+    assert record.metrics["identity"] == model.metrics["identity"]
+    assert runtime.qsar._model_file(record).is_file()
+    assert len(runtime.qsar.model_subsets(model=record)) == members  # its training ligands came along
+    assert runtime.qsar.predict(model=record)["predicted"] == members
+    assert runtime.qsar.import_models_from_library(library=library) == 0

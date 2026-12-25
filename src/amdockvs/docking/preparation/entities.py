@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 from ms_flow.payloads import scratch_file
 
+from amdockvs.core import rdkit_log
 from amdockvs.core.constants import SERIES_PREPARED
 from amdockvs.core.payloads import structure_payload
 from amdockvs.docking.preparation.adtools import (
@@ -118,8 +119,9 @@ def _prepared(text: str):
 
 def _prepare_row(row: Mapping[str, Any], *, entity_kind: str, excluded_resnames: frozenset[str],
                  ccd_components: bool = False, ion_charges: bool = False):
-    """(prepared, flex, warnings) of one row: a payload each, or the row's own payload id when
-    it already is a PDBQT (no second copy).
+    """(prepared, flex, warnings) of one row. A ligand's prepared is its PDBQT bytes (they go to
+    `LigandPrepStore`); a receptor's a payload each (a receptor that already is a PDBQT, a copy of it:
+    its structure lives in the `StructureStore`, the prepared input is what a docking result keeps).
 
     The warnings come back rather than being dropped here: they are the only account of a
     residue ms_adtools could not type or charged to a fraction, and a PDBQT carries no trace of it."""
@@ -127,11 +129,11 @@ def _prepare_row(row: Mapping[str, Any], *, entity_kind: str, excluded_resnames:
     if data is None:
         raise ValueError(f"{entity_kind} {row.get('id')} has no structure.")
     if kind == "pdbqt":
-        return int(row["structure_payload_id"]), None, []
+        return (data if entity_kind == "ligand" else _prepared(data)), None, []
     with scratch_file(data, f".{kind}") as source_path, tempfile.TemporaryDirectory() as out:
         output_path = Path(out) / f"{entity_kind}.pdbqt"
         if entity_kind == "ligand":
-            return _prepared(_prepare_ligand(source_path=source_path, output_path=output_path).read_text()), None, []
+            return _prepare_ligand(source_path=source_path, output_path=output_path).read_bytes(), None, []
         result = prepare_receptor_vina_pdbqt(
             source_path=source_path,
             output_path=output_path,
@@ -176,6 +178,7 @@ def prepare_entities_rows(
 
     for index, row in enumerate(rows, start=1):
         entity_id = int(row.get("id") or 0)
+        rdkit_log.about(f"{entity_kind} {entity_id}")
         try:
             if entity_id <= 0:
                 raise ValueError(f"Invalid {entity_kind} row: missing entity id.")
@@ -187,14 +190,17 @@ def prepare_entities_rows(
                 ion_charges=bool(ion_charges) and entity_kind == "receptor",
             )
             updates.append({"entity_id": entity_id, "engine": str(engine), "prepared": prepared, "flex": flex,
+                            "binding_site_id": int(row.get("binding_site_id") or 0),
                             "warnings": [str(message) for message in row_warnings]})
             for message in row_warnings:
                 _LOG.warning("%s %s: %s", entity_kind, entity_id, message)
                 warnings.append({"entity_id": entity_id, "message": str(message)})
         except Exception as exc:
-            failures.append({"entity_id": entity_id, "error": str(exc)})
+            failures.append({"entity_id": entity_id, "error": str(exc),
+                             "binding_site_id": int(row.get("binding_site_id") or 0)})
         if progress_cb is not None:
             progress_cb((index / max(1, len(rows))) * 100.0)
+    rdkit_log.about(None)
     return {
         "entity_kind": str(entity_kind),
         "engine": str(engine),

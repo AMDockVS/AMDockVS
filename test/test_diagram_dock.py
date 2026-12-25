@@ -53,6 +53,7 @@ def test_the_dock_draws_saved_diagrams_and_never_builds_one(tmp_path):
 
 def test_results_build_opens_the_diagram_dock_for_the_current_pose(tmp_path, monkeypatch):
     from ms_adtools import pdbqt_to_rdkit
+    from PySide6.QtCore import QThreadPool
     from PySide6.QtWidgets import QApplication
     from rdkit import Chem
     import time
@@ -60,7 +61,7 @@ def test_results_build_opens_the_diagram_dock_for_the_current_pose(tmp_path, mon
     from amdockvs.runtime import AMDockVSRuntime
     from amdockvs.ui.main_window import AMDockVSMainWindow
     from amdockvs.ui.common.async_query import _ACTIVE_TASKS
-    from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, LIGANDS_VIEW_ID
+    from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID
     from amdockvs.docking.results.diagram import diagram_path_for
 
     monkeypatch.setenv("AMDOCK_HOME", str(tmp_path / "amdock"))
@@ -88,8 +89,13 @@ def test_results_build_opens_the_diagram_dock_for_the_current_pose(tmp_path, mon
         runtime.create_project(name="diagram", folder=tmp_path / "project")
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
+        # The default views open off the GUI thread and take the focus: let them land first.
+        wait(lambda: window.central_widget.open_view(RECEPTOR_VIEW_ID) is not None)
         results = window.open_or_focus_view(COMPLEXES_VIEW_ID)
         wait(lambda: not _ACTIVE_TASKS)
+        # The page's tables query on the global pool; landing empty they clear the selection.
+        QThreadPool.globalInstance().waitForDone()
+        app.processEvents()
         page = results.current_page()
         page._selected_hit = hit
         page._load_interactions(hit)

@@ -38,21 +38,13 @@ def _sdf(path, *items):
 
 def _shard(runtime, path, **prefilter):
     """[(format, raw record)] of everything the import stored."""
-    from ms_flow.core.data.shard import Shard
-    from sqlmodel import select
-
-    from amdockvs.io.shards import FORMAT_FOR_KIND
-    from amdockvs.models import ScreeningShard
-
     jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", prefilter=prefilter or None)
     states = runtime.wait_for_jobs(list(jobs), timeout_s=60)
     assert all(str(state.status).endswith("completed") for state in states.values()), states
-    with runtime.workspace.project_db.get_session() as session:
-        paths = [row.path for row in session.exec(select(ScreeningShard)).all()]
     out = []
-    for shard_path in paths:
-        with Shard.open(shard_path) as shard:
-            out += [(FORMAT_FOR_KIND.get(shard.kind, ""), record.load()) for record in shard]
+    for molecule in runtime.molecules.stream():
+        data, kind = runtime.molecules.structure(molecule)
+        out.append((kind, bytes(data).decode()))
     return out
 
 
@@ -83,7 +75,7 @@ def test_canonical_tautomer_on_smiles_stays_smiles(runtime, tmp_path):
     source.write_text("C=C(O)C enol\n")
     records = _shard(runtime, source, canonical_tautomer=True)
     expected = Chem.MolToSmiles(rdMolStandardize.TautomerEnumerator().Canonicalize(Chem.MolFromSmiles("C=C(O)C")))
-    assert records == [("smiles", f"{expected} enol")]
+    assert records == [("smi", f"{expected} enol")]
 
 
 def test_split_fragments_stores_each_real_component(runtime, tmp_path):
@@ -91,9 +83,52 @@ def test_split_fragments_stores_each_real_component(runtime, tmp_path):
     source = _sdf(tmp_path / "salts.sdf", ("c1ccccc1O.c1ccncc1C", "pair", {}))
     names = sorted(mol.GetProp("_Name") for mol in _mols(_shard(runtime, source, split_fragments=True)))
     assert names == ["pair", "pair [frag02]"]
+    assert list(runtime.molecules.stream_ids()) == [1, 2]
+
+
+@pytest.mark.usefixtures("inline_engine")  # it patches what the job reads
+def test_strata_extends_an_underestimated_import_in_blocks(runtime, tmp_path, monkeypatch):
+    from ms_flow.strata import RecordRanges
+    from amdockvs.io import api, jobs
+
+    monkeypatch.setattr(api, "count_import_records", lambda *_args, **_kw: 1)
+    monkeypatch.setattr(jobs, "STRATA_BLOCK", 4)
+    source = tmp_path / "long.smi"
+    source.write_text("".join(f"CCO item{i}\n" for i in range(9)))
+    extra = tmp_path / "extra.smi"
+    extra.write_text("CCN extra\n")
+
+    for path in (source, extra):
+        submitted = runtime.loader.shard_ligands([path], span_size=2, executor_name="thread")
+        states = runtime.wait_for_jobs(submitted, timeout_s=60)
+        assert all(state.status == "completed" for state in states.values()), states
+
+    ranges = RecordRanges(runtime.workspace.project_db)
+    source_scope, _ = ranges.source(1)
+    assert [(r.start, r.stop) for r in ranges.for_scope(source_scope)] == [(0, 2), (2, 6), (6, 10)]
+    assert runtime.molecules.get(9).name == "item8"
+    assert runtime.molecules.get(10) is None
+    assert runtime.molecules.get(11).name == "extra"
+
+
+@pytest.mark.usefixtures("inline_engine")  # it patches what the job reads
+def test_strata_reserves_unspanned_outputs_before_publishing(runtime, tmp_path, monkeypatch):
+    from amdockvs.io import formats, shards
+
+    source = tmp_path / "one.mol"
+    source.write_text(Chem.MolToMolBlock(Chem.MolFromSmiles("CCO")))
+    monkeypatch.setattr(formats, "read_mols", lambda _: iter([Chem.MolFromSmiles("CCO"), Chem.MolFromSmiles("CCN")]))
+    monkeypatch.setattr(shards, "STRATA_BLOCK", 4)
+    jobs = runtime.loader.shard_ligands([source], executor_name="thread")
+    states = runtime.wait_for_jobs(jobs, timeout_s=60)
+    assert all(state.status == "completed" for state in states.values()), states
+    assert runtime.molecules.count() == 2
+    assert runtime.molecules.get(1) and runtime.molecules.get(2)
 
 
 def test_without_preparation_the_raw_record_is_kept(runtime, tmp_path):
     source = tmp_path / "lib.smi"
     source.write_text("OCC ethanol\n")
-    assert _shard(runtime, source) == [("smiles", "OCC ethanol")]
+    assert _shard(runtime, source) == [("smi", "OCC ethanol")]
+
+

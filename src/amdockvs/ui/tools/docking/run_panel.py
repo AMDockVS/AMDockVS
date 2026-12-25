@@ -13,8 +13,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from amdockvs.core.configuration import app_config
-from amdockvs.docking.planning import protocol_job_key
 from amdockvs.docking.engines.programs import get_docking_program
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.job_follower import JobFollower
@@ -35,7 +33,6 @@ from amdockvs.docking.planning import (
     DockingRunIdentity,
     DockingRunRequest,
     docking_signature,
-    program_run_id,
 )
 from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID
 from amdockvs.ui.tools.docking.preparation_panel import _FLEX_NEEDS_RECEPTOR
@@ -84,9 +81,7 @@ class RunPanel:
         self.check_status_label.setWordWrap(True)
         self.req_box.add_row(self.check_status_label)
 
-        # Sharded library only: a campaign writes back only what passes the gate. Without a
-        # threshold and a cap it would materialize the whole library as molecule rows, which is
-        # the failure mode the sharded mode exists to avoid — so both are required, not optional.
+        # The off-target funnel: what the reference keeps (cap, threshold) goes on to the others.
         self.hits_box = panel.add_section("Screening hits")
         hits_layout = self.hits_box.form
         self.hit_threshold = QDoubleSpinBox(self.hits_box)
@@ -127,6 +122,16 @@ class RunPanel:
         run_layout = run_box.form
         advanced = panel.advanced
         self.run_destination = add_run_on(advanced, self.runtime)
+        # A queue only: every score comes home, the poses of the best N ligands alone (D14).
+        self.queue_top_n = _spinbox(minimum=0, maximum=1_000_000, value=0)
+        self.queue_top_n.setSpecialValueText("Every pose")
+        self.queue_top_n.setToolTip(
+            "On a cluster's queue the poses stay there while the run scores every pair; when it "
+            "ends, only the poses of this many best ligands (each by its best score) travel back. "
+            "Every pose is what a screening of millions cannot bring home."
+        )
+        advanced.add_row("Poses brought back", self.queue_top_n)
+        self._advanced_form = advanced.form
         self.skip_existing_check = QCheckBox("Skip pairs already docked", run_box)
         self.skip_existing_check.setChecked(True)
         self.skip_existing_check.setToolTip(
@@ -141,6 +146,13 @@ class RunPanel:
             "lists them and draws their 2D diagram."
         )
         run_layout.addRow(self.compute_interactions_check)
+        self.interactive_results_check = QCheckBox("Show results during docking", run_box)
+        self.interactive_results_check.setToolTip(
+            "Refresh results as local docking tasks finish and consolidate this run's files when idle."
+        )
+        run_layout.addRow(self.interactive_results_check)
+        self._sync_queue_top_n()
+        self.run_destination.currentIndexChanged.connect(lambda _index: self._sync_queue_top_n())
 
         self.run_bar = bar = panel.action_bar
         # Idle, the headline is the Dockings count and the detail mirrors the preparations the
@@ -149,7 +161,6 @@ class RunPanel:
         self.docking_jobs = JobFollower(self, bar, noun="Docking")
         self.ligand_prep_jobs.finished.connect(self._on_prep_finished)
         self.receptor_prep_jobs.finished.connect(self._on_prep_finished)
-        self._docking_held = False
         self.req_pairs_count = bar.headline  # to run / total pairs
         self.req_pairs_count.setText("Dockings not checked yet")
         self.req_pairs_count.setToolTip(
@@ -167,44 +178,41 @@ class RunPanel:
         return panel
 
     def _refresh_requirement_preview(self) -> None:
-        # Debounced entry point — just (re)dispatches the off-thread aggregate.
+        if not self.isVisible():
+            return
         self._dispatch_refresh()
+        self._check_requirements()
 
     def _dispatch_refresh(self, *, force: bool = False) -> None:
         # Single-flight: coalesce while a worker is running so the threadpool never floods.
-        if self._refresh_inflight:
-            self._refresh_pending = True
-            self._refresh_pending_force = self._refresh_pending_force or force
+        if not self.isVisible():
             return
         # Capture ALL widget state here (GUI thread), then do every DB read in a worker so
         # entering the step / changing selection never blocks the UI on large molecule sets.
         step = self.stepper.current_index
         inputs = {
+            **self._scope_inputs(),
             "step": step,
             "program": self._program(),
-            "run_kind": self._run_kind(),
-            "sharded": self._ligand_scope_is_sharded(),  # reads the source selector: GUI thread
-            "sources": tuple(sorted(self._ligand_sources())),
-            # The Ligands step lists both stores' counts whenever its "Ligands from" row shows.
-            "count_shards": step == 1 and not self.ligand_source_section.isHidden(),
-            "sel_shard": tuple(self._selected_shard_ids() or ()),
-            "receptor_type": self._receptor_type(),
-            "ligand_type": self._ligand_type(),
-            "sel_lig": self._selected_ligand_ids,
-            "sel_rec": self._selected_receptor_ids,
             "focused": self._focused_receptor_id,
             "prep_engines": self._selected_prep_engines(),
             "force_prep": bool(getattr(self, "force_prepare_ligands", None) and self.force_prepare_ligands.isChecked()),
             "programs_chosen": bool(self._selected_protocols()),
+            "prep_clause": self._prep_clause_request({1: "ligand", 2: "receptor"}.get(step, "")),
         }
-        sig = (
-            step, inputs["program"], inputs["run_kind"], inputs["sources"], inputs["receptor_type"], inputs["ligand_type"],
-            tuple(inputs["sel_lig"]), tuple(inputs["sel_rec"]), inputs["count_shards"], inputs["sel_shard"],
-            inputs["focused"], inputs["programs_chosen"], tuple(inputs["prep_engines"]), inputs["force_prep"],
-        )
+        sig = inputs
+        if force:
+            self._last_refresh_sig = None
+        if self._refresh_inflight:
+            # A timer or table refresh can ask for the same scope while a fresh read is running.
+            # Keep that read's result unless the inputs changed or the project was updated.
+            if force or sig != self._refresh_inputs:
+                self._refresh_pending = True
+            return
         if not force and sig == self._last_refresh_sig:
             return
         self._refresh_inflight = True
+        self._refresh_inputs = sig
         self._refresh_token += 1
         token = self._refresh_token
         # The scope value is what visibly lags on huge libraries — a small inline spinner on it
@@ -221,41 +229,29 @@ class RunPanel:
 
     def _on_refresh_done(self, data: dict | None, token: int, sig) -> None:
         self._refresh_inflight = False
-        if data is not None:
+        if data is not None and not self._refresh_pending and self.isVisible():
             self._last_refresh_sig = sig
             self._apply_refresh(data, token)
         if self._refresh_pending:
             self._refresh_pending = False
-            force, self._refresh_pending_force = self._refresh_pending_force, False
-            self._dispatch_refresh(force=force)
+            self._dispatch_refresh()
 
     def _compute_refresh(self, inp: dict) -> dict:
         # Worker thread: only DB reads + pure helpers, never widget access. The Ligands and
-        # Receptors check marks follow the data, not the last visit to their step, so both are
-        # computed whatever step is on screen: SQL COUNTs, and receptor sets are small. The
-        # full requirement check (pairs, docked counts) stays on Preview & Run.
-        data: dict = {"step": inp["step"], "programs_chosen": inp["programs_chosen"], "sources": inp["sources"]}
+        # Update the Ligands and Receptors badges from the current scopes on every step.
+        # Preview & Run also checks the docking pairs and the prior results.
+        data: dict = {"step": inp["step"], "programs_chosen": inp["programs_chosen"]}
         self._fill_ligand_data(inp, data)
-        self._fill_receptor_data(inp, data)
-        data["preview"] = self._compute_receptor_preview(inp, self._resolve_receptor_ids(inp["sel_rec"]))
+        receptor_scope = self._run_receptor_scope(inp)
+        self._fill_receptor_data(inp, data, receptor_scope)
+        data["preview"] = self._compute_receptor_preview(inp, receptor_scope)
+        if request := inp.get("prep_clause"):
+            data["prep_clause"] = request, self._read_prep_clause(request)
         return data
 
     def _fill_ligand_data(self, inp: dict, data: dict) -> None:
-        if inp.get("sharded") or inp.get("count_shards"):
-            # The library on disk: count shards (a small table), not molecule rows.
-            counts = self.runtime.molecules.shard_counts()
-            data["shards_total"] = counts["shards"]
-            data["shard_records"] = counts["records"]
-            data["shards_prepared"] = counts["prepared"]
-            data["shards_selected"] = len(inp["sel_shard"])
-        if inp.get("sharded"):
-            data["sharded"] = True
-            if inp.get("count_shards"):  # the Table box shows its count ticked or not
-                data["ligands_total"] = self.runtime.molecules.count(
-                    self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp.get("run_kind", "docking")))
-            return
         lig_scope = self._resolve_ligand_scope(
-            inp["sel_lig"], run_kind=inp.get("run_kind", "docking")
+            inp["sel_lig"], run_kind=inp.get("run_kind", "docking"), molecule_kind=inp["ligand_type"],
         )
         # One summary per family of the selected programs (K is today 1).
         summaries = {
@@ -274,44 +270,29 @@ class RunPanel:
         # need no preparation take the ligands as they are.
         data["ligands_prepared"] = min(by_engine.values()) if by_engine else data["ligands_total"]
 
-    def _fill_receptor_data(self, inp: dict, data: dict) -> None:
-        # receptors_total is used only as a presence/gate signal + scope label; prep/grid
-        # readiness comes from the check_receptors preview, so no extra prepared-count query here.
-        data["receptors_total"] = self.runtime.molecules.count(self._receptor_scope())
-        rec_label_scope = self._resolve_receptor_scope(inp["sel_rec"])
-        data["rec_scope_total"] = self.runtime.molecules.count(rec_label_scope)
+    def _fill_receptor_data(self, inp: dict, data: dict, scope) -> None:
         program = get_docking_program(inp["program"])
         if program.requires_receptor_preparation:
             prep_engine = str(program.preparation_engine)
-            data["rec_scope_prepared"] = self.runtime.molecules.count(
-                self.runtime.molecules.filter(
-                    rec_label_scope, filters={"prepared": True, "prepared_engine_key": prep_engine}
-                )
-            )
-            data["rec_scope_failed"] = self._count_failed_preparations(
-                rec_label_scope, role_type="receptor", engine=prep_engine
-            )
-            data["rec_prepared_by_engine"] = {prep_engine: data["rec_scope_prepared"]}
+            summary = self.runtime.docking.preparation_summary(scope, role_type="receptor", engine=prep_engine)
+            data.update(rec_scope_total=summary["total"], rec_scope_prepared=summary["ready"],
+                        rec_scope_failed=summary["failed"], rec_prepared_by_engine={prep_engine: summary["ready"]})
         else:
-            data["rec_scope_prepared"] = data["rec_scope_total"]
-            data["rec_scope_failed"] = 0
-            data["rec_prepared_by_engine"] = {}
+            total = self.runtime.molecules.count(scope)
+            data.update(rec_scope_total=total, rec_scope_prepared=total,
+                        rec_scope_failed=0, rec_prepared_by_engine={})
 
-    def _compute_receptor_preview(self, inp: dict, receptor_ids: list[int]) -> dict:
-        if not receptor_ids:
-            focused = int(inp.get("focused") or 0)
-            return {
-                "kind": "no_receptors",
-                "flex_reason": self._flex_block_reason(inp, [focused]) if focused else _FLEX_NEEDS_RECEPTOR,
-            }
+    def _compute_receptor_preview(self, inp: dict, scope) -> dict:
         try:
-            status = self.runtime.docking.check_receptors(
-                program=inp["program"],
-                receptor_set=self._resolve_receptor_scope(receptor_ids),
-            )
+            status = self.runtime.docking.check_receptors(program=inp["program"], receptor_set=scope)
         except Exception as exc:
             return {"kind": "error", "message": str(exc),
                     "flex_reason": f"The receptor status could not be read: {exc}"}
+        receptor_ids = status.get("receptor_ids") or []
+        if not receptor_ids:
+            focused = int(inp.get("focused") or 0)
+            return {"kind": "no_receptors", "flex_reason": (
+                self._flex_block_reason(inp, [focused]) if focused else _FLEX_NEEDS_RECEPTOR)}
         counts = dict(status.get("counts") or {})
         rec_ready = int(counts.get("receptors_ready") or 0)
         rec_total = int(counts.get("receptors_total") or 0)
@@ -331,7 +312,7 @@ class RunPanel:
         size — is displayed by the PyMOL Grid Box panel, so only the verdict is needed here.
         """
         focused_id = inp["focused"] if inp["focused"] in receptor_ids else receptor_ids[0]
-        if not self._rows_for_ids_scoped(self._receptor_scope(), [focused_id]):
+        if not self._rows_for_ids_scoped(self._receptor_scope(inp["receptor_type"]), [focused_id]):
             return _FLEX_NEEDS_RECEPTOR
         program = get_docking_program(inp["program"])
         if not program.requires_binding_site:
@@ -349,26 +330,16 @@ class RunPanel:
         # current step computed are present, so apply defensively.
         if token != self._refresh_token:
             return
+        if clause := data.get("prep_clause"):
+            self._prep_clause = clause
+            if self.stepper.current_index == 1:
+                self._sync_ligand_table_filter()
+            elif self.stepper.current_index == 2 and (widget := self._catalog_receptor_widget()) is not None:
+                self._push_receptor_scope(widget)
         self.step_programs.set_done(bool(data.get("programs_chosen")))
         self._sync_programs_summary()
-        if data.get("step") == 1:
-            self._set_prep_source_counts(data)
-        if data.get("sharded"):
-            total = int(data.get("shards_total") or 0)
-            prepared = int(data.get("shards_prepared") or 0)
-            self._set_scope_summary(
-                self.ligand_bar,
-                f"{total} shard(s) · {data['shard_records']} molecule(s)",
-                f"{prepared} shard(s) prepared · preparation runs over whole shards",
-            )
-            # Per-engine family counts are a molecule-row idea: a shard is prepared for the
-            # engine that rewrote it, and its row carries no engine breakdown.
-            self._set_prep_family_counts({}, 0)
-            self.prepare_ligands_button.setEnabled(bool(self._ligand_sources()))
-            self._mark_step(self.step_ligands, prepared, total)
-        else:
-            self.prepare_ligands_button.setEnabled(True)
-        if "ligands_prepared" in data and not data.get("sharded"):
+        self.prepare_ligands_button.setEnabled(True)
+        if "ligands_prepared" in data:
             ligand_failed = int(data.get("ligands_failed") or 0)
             # Scope = which ligands (one, shared). "N prepared" counts the ligands ready for
             # EVERY selected family (the step's check mark); the family rows give each count.
@@ -376,19 +347,12 @@ class RunPanel:
             detail = f"{data['ligands_prepared']} prepared" + (f" · {ligand_failed} failed" if ligand_failed else "")
             # Checked only when ALL in scope are prepared.
             done = data["ligands_total"] > 0 and data["ligands_prepared"] >= data["ligands_total"]
-            if "shards" in data["sources"] and "shards_total" in data:
-                # Both stores ticked, so the bar counts both: the button prepares both.
-                shards, prepared = int(data["shards_total"]), int(data["shards_prepared"])
-                headline = (f"{data['ligands_total']} ligand(s) in the table · {shards} shard(s) · "
-                            f"{data['shard_records']} molecule(s)")
-                detail = " · ".join(filter(None, (detail, f"{prepared} shard(s) prepared")))
-                done = done and shards > 0 and prepared >= shards
             self._set_scope_summary(self.ligand_bar, headline, detail)
             self._set_prep_family_counts(
                 data.get("ligands_prepared_by_engine") or {}, int(data["ligands_total"])
             )
             self.step_ligands.set_done(done)
-        if "receptors_total" not in data:
+        if "rec_scope_total" not in data:
             return
         receptor_failed = int(data.get("rec_scope_failed") or 0)
         failed_text = f" · {receptor_failed} failed" if receptor_failed else ""
@@ -456,14 +420,8 @@ class RunPanel:
         # Capture the run scope (not the per-step mode) so the check matches the run and never
         # collapses to an empty "selected" scope after preparation cleared the table selection.
         return {
-            "sharded": self._ligand_scope_is_sharded(),
-            "sources": tuple(sorted(self._ligand_sources())),
+            **self._scope_inputs(),
             "program": self._program(),
-            "run_kind": self._run_kind(),
-            "receptor_type": self._receptor_type(),
-            "ligand_type": self._ligand_type(),
-            "sel_lig": self._selected_ligand_ids,
-            "sel_rec": self._selected_receptor_ids,
             # For the pair count: one docking per (ligand, receptor, protocol).
             "protocols": [(str(p.get("program") or ""), str(p.get("hash") or "")) for p in self._selected_protocols()],
             "skip_existing": bool(self.skip_existing_check.isChecked()),
@@ -475,36 +433,24 @@ class RunPanel:
         }
 
     def _compute_redocking_requirement_counts(self, inp: dict) -> dict:
+        ligand_ids = self._redocking_ligand_ids(inp)
+        receptor_ids = ()
+        if not inp["sel_lig"] and inp["sel_rec"]:
+            receptor_ids = list(self.runtime.molecules.stream_ids(self._run_receptor_scope(inp))) or [0]
         return self.readiness_service.evaluate_redocking(
             program=inp["program"],
-            ligand_ids=inp.get("sel_lig") or (),
-            receptor_ids=inp.get("sel_rec") or (),
+            ligand_ids=ligand_ids,
+            receptor_ids=receptor_ids,
             ligand_type=inp.get("ligand_type") or MoleculeType.SMALL_MOLECULE,
             receptor_type=inp.get("receptor_type") or MoleculeType.PROTEIN,
         ).as_mapping()
 
     def _compute_requirement_counts(self, inp: dict) -> dict:
-        if inp.get("sharded"):
-            # No molecule rows to count: the unit is the shard. Receptor readiness is the same
-            # question as always, so it goes through the same service.
-            counts = self.runtime.molecules.shard_counts()
-            receptors = self.readiness_service.receptors(
-                self._resolve_receptor_scope(inp["sel_rec"]), program=inp["program"]
-            )
-            return {
-                "mode": "sharded",
-                "ligands": {"total": counts["shards"], "ready": counts["prepared"], "failed": 0},
-                "receptors": receptors.as_mapping(),
-                "records": counts["prepared_records"],
-                "ready_receptor_ids": list(receptors.ready_ids),
-                "ready_receptors": self._receptor_names(receptors.ready_ids),
-                "offtarget_reference_id": inp.get("offtarget_reference_id"),
-                "ready": bool(counts["prepared"] and receptors.ready_ids),
-            }
         if inp.get("run_kind") == "redocking":
             return self._compute_redocking_requirement_counts(inp)
-        ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp.get("run_kind", "docking"))
-        receptor_scope = self._resolve_receptor_scope(inp["sel_rec"])
+        ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp["run_kind"],
+                                                  molecule_kind=inp["ligand_type"])
+        receptor_scope = self._run_receptor_scope(inp)
         protocols = tuple(
             DockingProtocol(program=str(program), label=str(program), hash=str(hash_value))
             for program, hash_value in (inp.get("protocols") or ())
@@ -518,10 +464,6 @@ class RunPanel:
         ).as_mapping()
         result["ready_receptors"] = self._receptor_names(result.get("ready_receptor_ids") or ())
         result["offtarget_reference_id"] = inp.get("offtarget_reference_id")
-        if "shards" in (inp.get("sources") or ()):
-            # Both stores ticked: the run docks the table, then the shards, so both must be ready.
-            result["shards"] = self.runtime.molecules.shard_counts()
-            result["ready"] = bool(result.get("ready") and result["shards"]["prepared"])
         return result
 
     def _receptor_names(self, receptor_ids) -> list[tuple[int, str]]:
@@ -532,18 +474,21 @@ class RunPanel:
             names.append((int(receptor_id), "" if receptor is None else str(receptor.name)))
         return names
 
-    def _check_requirements(self) -> None:
+    def _check_requirements(self, *, force: bool = False) -> None:
         # Automatic + off-thread. Triggered on entering the step, whenever a run-scope combo
         # changes, and by the live poll. No busy overlay: the status line below says "Checking…",
         # and the counts on screen stay valid while the new ones are computed.
         if self.stepper.current_index != 3:
             return
         self._sync_prep_note()  # the live poll ticks while jobs run: the note climbs with it
-        if self._check_inflight:
-            return  # single-flight: on a big set one count can outlast the poll interval
-        self._check_inflight = True
-        self.check_status_label.setText("Checking…")
         inputs = self._requirement_inputs()
+        if self._check_inflight:
+            if force or inputs != self._checking_inputs:
+                self._check_pending = True
+            return
+        self._check_inflight = True
+        self._checking_inputs = inputs
+        self.check_status_label.setText("Checking…")
         run_async(
             # The selection rides with the counts, so the status line reads only its result.
             lambda: {**self._compute_requirement_counts(inputs), "no_program": not inputs["protocols"]},
@@ -554,6 +499,12 @@ class RunPanel:
 
     def _apply_check(self, result: dict) -> None:
         self._check_inflight = False
+        if getattr(self, "_check_pending", False):
+            self._check_pending = False
+            self._check_requirements()
+            return
+        if getattr(self, "stepper", None) is not None and self.stepper.current_index != 3:
+            return
         if "error" in result:  # only a genuine exception blanks everything
             for counter in (self.req_ligands_count, self.req_receptors_count):
                 counter.setText("—")
@@ -561,7 +512,7 @@ class RunPanel:
             self.check_status_label.setText(result["error"])
             return
         lig, rec = result["ligands"], result["receptors"]
-        # Table pairs only: shards are docked one shard per task, redocking one complex.
+        # Pairs per program; redocking runs one complex each.
         self._pairs_by_program = list(dict(result.get("pairs") or {}).get("by_program") or ())
         self._show_tasks()
         if result.get("mode") != "redocking":
@@ -569,33 +520,7 @@ class RunPanel:
                 (int(receptor_id), str(name))
                 for receptor_id, name in (result.get("ready_receptors") or ())
             ])
-        self._set_sharded_run_mode(result.get("mode") == "sharded" or "shards" in result,
-                                   docking=result.get("mode") != "redocking")
-        if result.get("mode") == "sharded":
-            records = int(result.get("records") or 0)
-            self.req_ligands_count.setText(
-                f"{lig['ready']} / {lig['total']} shard(s) prepared · {records} molecule(s)"
-            )
-            self.req_receptors_count.setText(f"{rec['ready']} / {rec['total']} prepared")
-            receptors = max(0, int(rec.get("ready") or 0))
-            reference_id = result.get("offtarget_reference_id")
-            if reference_id is not None and receptors > 1:
-                second_stage = min(int(self.hit_cap.value()), records) * (receptors - 1)
-                self._pairs_text(
-                    f"{records} reference + up to {second_stage} off-target docking(s)"
-                )
-            else:
-                chunks = max(0, int(lig.get("ready") or 0)) * receptors
-                self._pairs_text(
-                    f"{records * receptors} docking(s) in {chunks} chunk(s)"
-                )
-            self.step_run.set_done(bool(result.get("ready")))
-            self.check_status_label.setText(
-                NO_PROGRAM_SELECTED if result.get("no_program")
-                else "Ready to run the campaign." if result.get("ready")
-                else "Prepare the library and at least one receptor (with a grid) first."
-            )
-            return
+        self._set_run_mode(docking=result.get("mode") != "redocking")
         if result.get("mode") == "redocking":
             self.req_ligands_count.setText(f"{lig['ready']} / {lig['total']}")
             self.req_receptors_count.setText(f"{rec['ready']} / {rec['total']}")
@@ -623,18 +548,13 @@ class RunPanel:
                 else "; ".join(notes) + "."
             )
             return
-        shards = result.get("shards")
-        self.req_ligands_count.setText(f"{lig['ready']} / {lig['total']} prepared" + (
-            f" · {shards['prepared']} / {shards['shards']} shard(s) prepared · "
-            f"{shards['prepared_records']} molecule(s)" if shards else ""))
+        self.req_ligands_count.setText(f"{lig['ready']} / {lig['total']} prepared")
         self.req_receptors_count.setText(f"{rec['ready']} / {rec['total']} prepared")
         pairs = dict(result.get("pairs") or {})
         total_pairs = int(pairs.get("total") or 0)
         receptors = max(0, int(rec.get("ready") or 0))
-        # The shards run after the table: their dockings ride on the same line.
-        shard_text = f" + {int(shards['prepared_records']) * receptors} from shards" if shards else ""
         if not total_pairs:
-            self._pairs_text("No dockings in scope" + shard_text)
+            self._pairs_text("No dockings in scope")
         elif result.get("offtarget_reference_id") is not None and receptors > 1:
             ligands = int(lig.get("ready") or 0)
             self._pairs_text(
@@ -644,7 +564,7 @@ class RunPanel:
         else:
             done = int(pairs.get("already") or 0)
             text = f"{int(pairs.get('to_run') or 0)} of {total_pairs} docking(s) to run"
-            self._pairs_text((f"{text} ({done} already docked)" if done else text) + shard_text)
+            self._pairs_text(f"{text} ({done} already docked)" if done else text)
         self.step_run.set_done(result["ready"])
         notes = ["no program is selected on the Programs step"] if result.get("no_program") else []
         failures = []
@@ -659,37 +579,32 @@ class RunPanel:
             left_out = [name for _id, name in self._receptor_names((rec.get("no_site_ids") or ())[:NAMED])]
             notes.append(about(int(rec["no_site"]), left_out, "receptor",
                                "has no binding site and will be left out", end=""))
-        if shards and not int(shards["prepared"]):
-            notes.append("no shard is prepared yet")
         if notes:
             self.check_status_label.setText("; ".join(notes) + ".")
         else:
+            missing = [side for side, n in (("ligands", lig.get("ready")), ("receptors", rec.get("ready")))
+                       if not int(n or 0)]
             self.check_status_label.setText(
-                "Ready to run." if result["ready"] else "Nothing prepared to dock yet on one side."
+                "Ready to run." if result["ready"]
+                else f"No {' or '.join(missing)} prepared yet." if missing
+                else "Nothing to dock yet."
             )
 
     def _run_docking(self) -> None:
-        # Off the GUI thread: the readiness counts (over the whole ligand set) and docking.run
-        # (materializes pairs + writes complexes) are heavy and were freezing the UI. Capture all
-        # widget state here, then check for a duplicate job, then submit — each step off-thread.
+        # Capture widget state here. Readiness, duplicate checks and submission run off-thread.
         inp, params = self._docking_params()
         if not params["protocols"]:
             self._warn("Run Docking", NO_PROGRAM_SELECTED)
             return
-        if self._preparing():
-            # Readiness is counted at submit (prepared receptors, pairs to dock), so a run sent
-            # mid-preparation would dock only what is ready now: hold it until preparation ends.
-            # ponytail: closing the studio drops the held run; a server-side deferred submit
-            # would survive it.
-            self._docking_held = True
-            self._run_text = self.run_button.text()
-            self.run_button.setText("Queued - waits for preparation")
-            self.run_button.setEnabled(False)
+        if params["wait_for_preparation"]:
+            # Sent now so the monitor shows it: the job waits for the preparations and its feed
+            # resolves prepared receptors (and their boxes) when it starts, so there is nothing
+            # to check here yet.
+            self._run_docking_checked(inp, params, {"no_box": 0})
             return
         try:
             programs = [protocol["program"] for protocol in params["protocols"]]
             needs_box = self._needs_search_box(programs)
-            receptor_scope = self._resolve_receptor_scope(inp["sel_rec"]) if needs_box else None
         except Exception as exc:
             self._error("Run Docking", exc)
             return
@@ -706,7 +621,7 @@ class RunPanel:
             self.run_button.setEnabled(True)
             self._error("Run Docking", exc)
 
-        run_async(lambda: self._receptor_gaps(receptor_scope, needs_3d=False, needs_box=True),
+        run_async(lambda: self._receptor_gaps(self._run_receptor_scope(inp), needs_3d=False, needs_box=True),
                   checked, on_error=failed, owner=self)
 
     def _run_docking_checked(self, inp: dict, params: dict, gaps: dict) -> None:
@@ -726,17 +641,9 @@ class RunPanel:
         )
 
     def _large_run_confirmed(self, inp: dict, params: dict) -> bool:
-        """Warn, never block: a table run past `LARGE_RUN_ROWS` result rows is offered its best pose
-        only; a shard run whose hit cap promotes that many hits asks before it goes."""
+        """Warn, never block: a run past `LARGE_RUN_ROWS` result rows is offered its best pose only."""
         if params["run_kind"] != "docking":
             return True
-        if inp.get("sharded"):
-            hits = int(params["hit_cap"]) * max(1, len(self._ready_receptor_options))
-            return hits <= LARGE_RUN_ROWS or QMessageBox.question(
-                self, "Run Docking",
-                f"Up to {hits:,} hits would be kept as rows (hit cap x receptors). A screening library "
-                "usually keeps its best few: lower the cap to keep fewer.\n\nLaunch anyway?",
-            ) == QMessageBox.StandardButton.Yes
         rows = stored_rows(self._pairs_by_program, params["protocols"])
         if rows <= LARGE_RUN_ROWS or all(int((p.get("config") or {}).get("num_modes") or 9) == 1
                                          for p in params["protocols"]):
@@ -794,31 +701,22 @@ class RunPanel:
     def _sync_prep_note(self) -> None:
         if self.run_bar.is_running:
             return
-        # Read-only mirror of the preparation bars: what the Run is still waiting for.
+        # Read-only mirror of the preparation bars: what a Run sent now would wait for.
         note = " · ".join(bar.headline.text() for bar in self._preparing())
-        self.run_bar.detail.setText(html.escape(f"{note} · Run Docking waits for it") if note else "")
+        self.run_bar.detail.setText(html.escape(f"{note} · a docking sent now waits for it") if note else "")
 
     def _on_prep_finished(self, status: str) -> None:
         self._sync_prep_note()
-        if not self._docking_held or (status == "completed" and self._preparing()):
-            return  # nothing queued, or the other side is still preparing
-        self._docking_held = False
-        self.run_button.setText(self._run_text)
-        self.run_button.setEnabled(True)
-        if status == "completed":
-            self._run_docking()
-        else:
-            self._warn("Run Docking", f"Preparation {status}: the queued docking run was not launched.")
 
     def _docking_params(self) -> tuple[dict, dict]:
         inp = self._requirement_inputs()
         protocols = self._selected_protocols()
         params = {
             "run_kind": inp["run_kind"],
-            "sel_lig": inp["sel_lig"],
             "protocols": protocols,
             "hit_threshold": float(self.hit_threshold.value()),
             "hit_cap": int(self.hit_cap.value()),
+            "queue_top_n": int(self.queue_top_n.value()),
             "offtarget_reference_id": (
                 int(self.offtarget_reference_combo.currentData())
                 if self.offtarget_reference_combo.currentData() is not None
@@ -827,7 +725,11 @@ class RunPanel:
             "executor_name": self.run_destination.executor_name(),
             "skip_existing": bool(self.skip_existing_check.isChecked()),
             "compute_interactions": bool(self.compute_interactions_check.isChecked()),
+            "interactive_results": (inp["run_kind"] == "docking" and self.interactive_results_check.isEnabled()
+                                    and self.interactive_results_check.isChecked()),
             "run_id": uuid4().hex,
+            # Read here, in the GUI thread: the submit itself runs off-thread.
+            "wait_for_preparation": bool(self._preparing()),
         }
         return inp, params
 
@@ -870,6 +772,9 @@ class RunPanel:
         # Runs in the workflow's materialize worker (off-GUI). _submit_docking is DB/runtime-only.
         runtime_params = dict(params)
         runtime_params["run_id"] = uuid4().hex
+        # In a deferred workflow the docking step is materialized while its preparation steps are
+        # still queued, so readiness cannot be required here either (same as prepare_ligands).
+        runtime_params["wait_for_preparation"] = True
         result = self._submit_docking(inp, runtime_params)
         if "warning" in result:
             raise RuntimeError(result["warning"])
@@ -896,13 +801,13 @@ class RunPanel:
             # "selected" vs "all" is now just "is the table scoped?" — docking_signature only
             # keeps the ids in the selected case.
             ligand_mode="selected" if inp.get("sel_lig") else "all",
-            ligand_ids=tuple(sorted(int(value) for value in (inp.get("sel_lig") or ()))),
+            ligand_ids=(),
             receptor_mode="selected" if inp.get("sel_rec") else "all",
-            receptor_ids=tuple(sorted(int(value) for value in (inp.get("sel_rec") or ()))),
+            receptor_ids=(),
         )
         return (
             f"{docking_signature(request, identity)}:offtarget="
-            f"{params.get('offtarget_reference_id') or 'none'}:sources={'+'.join(inp.get('sources') or ())}"
+            f"{params.get('offtarget_reference_id') or 'none'}:{inp.get('sel_lig')!r}:{inp.get('sel_rec')!r}"
         )
 
     def _check_docking_conflict(self, signature: str, programs: list[str]) -> tuple[str, str]:
@@ -922,9 +827,7 @@ class RunPanel:
             if answer != QMessageBox.StandardButton.Yes:
                 self.run_button.setEnabled(True)
                 return
-        # Submit materializes every receptor×ligand pair before the job exists, so on a large set
-        # this takes seconds. Feedback is the status line + the disabled Run button, not an
-        # overlay over counts that stay valid the whole time.
+        # Keep the status visible while readiness checks and submission run off-thread.
         self.check_status_label.setText("Submitting docking job…")
         self.docking_submission_started.emit()
         run_async(
@@ -934,16 +837,30 @@ class RunPanel:
             owner=self,  # a panel destroyed meanwhile (the app closing) is told nothing
         )
 
+    def _sync_queue_top_n(self) -> None:
+        """"Poses brought back" means something on a cluster's queue only."""
+        resources = getattr(self.run_destination, "resources", None)
+        self._advanced_form.setRowVisible(self.queue_top_n, bool(resources is not None and resources.queue()))
+        self._sync_interactive_results()
+
+    def _sync_interactive_results(self) -> None:
+        check = getattr(self, "interactive_results_check", None)
+        if check is None:
+            return
+        support = getattr(self.runtime.docking, "supports_interactive_results", None)
+        try:
+            enabled = bool(support and support(self.run_destination.executor_name()))
+        except (ValueError, RuntimeError):
+            enabled = False
+        check.setEnabled(enabled and self._run_kind() == "docking")
+
     def _sync_hit_cap_label(self) -> None:
-        sharded = getattr(self, "_sharded", False)
         reference_id = self.offtarget_reference_combo.currentData()
-        # Rows keep everything they dock: the selection only filters the off-target funnel.
-        selecting = sharded or reference_id is not None
+        # A run keeps everything it docks: the selection only filters the off-target funnel.
+        selecting = reference_id is not None
         for widget in (self.hit_cap, self.hit_cap_label, self.hit_threshold, self.hit_threshold_label):
             widget.setEnabled(selecting)
-        self.hit_cap_label.setText(
-            "Reference Top-N" if reference_id is not None or not sharded else "Keep best per receptor"
-        )
+        self.hit_cap_label.setText("Reference Top-N")
         self.hit_cap.setToolTip(
             "How many hits the run keeps per receptor; with an off-target reference, this is "
             "the reference Top-N propagated to every secondary receptor."
@@ -969,112 +886,28 @@ class RunPanel:
         self.offtarget_reference_combo.blockSignals(False)
         self._sync_hit_cap_label()
 
-    def _set_sharded_run_mode(self, sharded: bool, *, docking: bool = True) -> None:
-        # Rows keep everything they dock, so the selection only applies to them through the
-        # off-target funnel, and only once there is a second receptor to funnel into.
-        self._sharded = sharded
-        self.hits_box.setVisible(sharded or (docking and len(self._ready_receptor_options) > 1))
+    def _set_run_mode(self, *, docking: bool = True) -> None:
+        # A run keeps everything it docks, so the selection only applies through the off-target
+        # funnel, and only once there is a second receptor to funnel into.
+        self.hits_box.setVisible(docking and len(self._ready_receptor_options) > 1)
         if not docking and self.offtarget_reference_combo.currentIndex() != 0:
             self.offtarget_reference_combo.setCurrentIndex(0)
         self._sync_hit_cap_label()
 
-    def _submit_shard_docking(self, inp: dict, params: dict) -> dict:
-        """The sharded twin of `_submit_docking`: no ligand scope, a hit gate instead.
-
-        ponytail: it calls `runtime.docking.run_shards` directly rather than going through
-        `DockingSubmissionService`, whose request object is built around ligand scopes and
-        already-docked pairs. Move it there when a second caller (a workflow step) needs it.
-        """
-        counts = self._compute_requirement_counts(inp)
-        ready_receptor_ids = tuple(int(v) for v in (counts.get("ready_receptor_ids") or ()) if int(v) > 0)
-        if not int(counts["ligands"]["ready"]):
-            return {"warning": "No prepared shards in the library - run ligand preparation first."}
-        if not ready_receptor_ids:
-            return {"warning": "No prepared receptors with a binding-site grid - nothing to dock."}
-        protocols = tuple(DockingProtocol.from_mapping(value) for value in (params.get("protocols") or ()))
-        if not protocols:
-            return {"warning": NO_PROGRAM_SELECTED}
-        reference_id = params.get("offtarget_reference_id")
-        if reference_id is not None and int(reference_id) not in ready_receptor_ids:
-            return {"warning": "The selected off-target reference receptor is no longer ready."}
-        receptor_scope = self._resolve_receptor_scope(list(ready_receptor_ids))
-        for protocol in protocols:
-            self.runtime.docking.check_protocol(
-                program=protocol.program, engine_config=dict(protocol.config),
-                protocol_metadata=protocol.to_mapping(), replace_existing=bool(params.get("replace_existing")),
-            )
-        job_ids: dict[str, str] = {}
-        for index, protocol in enumerate(protocols):
-            config = dict(protocol.config)
-            protocol_run_id = program_run_id(str(params["run_id"]), protocol.hash, index, len(protocols))
-            common = {
-                "program": protocol.program,
-                "hit_threshold": float(params["hit_threshold"]),
-                "hit_cap": int(params["hit_cap"]),
-                "exhaustiveness": int(config.get("exhaustiveness") or 8),
-                "num_modes": int(config.get("num_modes") or 9),
-                "scoring_function": str(config.get("scoring_function") or "vina"),
-                "vina_cpu": int(config.get("vina_cpu") or 1),
-                "executor_name": str(params["executor_name"]),
-                "skip_existing": bool(params.get("skip_existing", True)),
-                "run_id": protocol_run_id,
-                "protocol_metadata": protocol.to_mapping(),
-                "engine_config": config,
-                "replace_existing": bool(params.get("replace_existing")),
-            }
-            key = protocol_job_key(protocol, index)
-            if reference_id is None or len(ready_receptor_ids) < 2:
-                job_ids[key] = self.runtime.docking.run_shards(
-                    receptor_set=receptor_scope,
-                    **common,
-                )
-                continue
-            reference_id = int(reference_id)
-            off_target_ids = [value for value in ready_receptor_ids if value != reference_id]
-            if self.runtime.is_queue(common["executor_name"]):  # the cluster runs both stages in one job
-                job_ids[key] = self.runtime.docking.run_shards(
-                    receptor_set=self._resolve_receptor_scope([reference_id]),
-                    off_target_set=self._resolve_receptor_scope(off_target_ids),
-                    **common,
-                )
-                continue
-            reference_job = self.runtime.docking.run_shards(
-                receptor_set=self._resolve_receptor_scope([reference_id]),
-                **common,
-            )
-            job_ids[f"{key}:reference"] = reference_job
-            job_ids[f"{key}:off-target"] = self.runtime.docking.run_shards(
-                receptor_set=self._resolve_receptor_scope(off_target_ids),
-                depends_on=[reference_job],
-                selected_from_receptor_id=reference_id,
-                selected_top_n=int(params["hit_cap"]),
-                **{**common, "replace_existing": False},
-            )
-        return {
-            "job_ids": job_ids,
-            "interaction_job_id": "",
-            "receptor_ids": list(ready_receptor_ids),
-            "complex_ids": [],
-            "params": params,
-        }
-
     def _submit_docking(self, inp: dict, params: dict) -> dict:
         # Worker thread: services perform DB/runtime work; no widget access occurs here.
-        if inp.get("sharded"):
-            return self._submit_shard_docking(inp, params)
         counts = self._compute_requirement_counts(inp)
-        if "shards" in counts and not int(counts["shards"]["prepared"]):
-            # Refused before the table's jobs go: half a run is not what both boxes asked for.
-            return {"warning": "No prepared shards in the library - run ligand preparation first."}
         protocols = tuple(
             DockingProtocol.from_mapping(value)
             for value in (params.get("protocols") or ())
         )
         if not protocols:
             return {"warning": NO_PROGRAM_SELECTED}
+        waiting = bool(params.get("wait_for_preparation"))
         ready_receptor_ids = tuple(
             int(value) for value in (counts.get("ready_receptor_ids") or ()) if int(value) > 0
         )
+        receptor_ids = ready_receptor_ids
         complex_ids = tuple(
             int(value) for value in (counts.get("ready_complex_ids") or ()) if int(value) > 0
         )
@@ -1083,19 +916,26 @@ class RunPanel:
             if not complex_ids:
                 return {"warning": "No prepared original receptor-ligand pairs are ready for redocking."}
         else:
+            ligand_scope = self._resolve_ligand_scope(inp["sel_lig"], run_kind=inp["run_kind"],
+                                                      molecule_kind=inp["ligand_type"])
+            # The selection, not what is prepared right now: the feed keeps the prepared ones
+            # (with a grid) when the job starts, which is what lets a run sent during the
+            # preparation dock everything it prepares.
+            receptor_scope = self._resolve_receptor_scope(inp["sel_rec"], molecule_kind=inp["receptor_type"])
+            receptor_ids = tuple(int(value) for value in self.runtime.molecules.stream_ids(receptor_scope))
+            if not receptor_ids:
+                return {"warning": "No receptors in scope - nothing to dock."}
             ligands_ready = int(counts["ligands"]["ready"])
-            if ligands_ready == 0 or not ready_receptor_ids:
+            if not waiting and (ligands_ready == 0 or not ready_receptor_ids):
                 missing = []
                 if ligands_ready == 0:
                     missing.append("prepared ligands")
                 if not ready_receptor_ids:
                     missing.append("prepared receptors (with a grid)")
                 return {"warning": f"No {' or '.join(missing)} in scope - nothing to dock."}
-            ligand_scope = self._resolve_ligand_scope(params["sel_lig"], run_kind=params.get("run_kind", "docking"))
-            receptor_scope = self._resolve_receptor_scope(list(ready_receptor_ids))
         reference_id = params.get("offtarget_reference_id") if params.get("run_kind") != "redocking" else None
-        if reference_id is not None and int(reference_id) not in ready_receptor_ids:
-            return {"warning": "The selected off-target reference receptor is no longer ready."}
+        if reference_id is not None and int(reference_id) not in receptor_ids:
+            return {"warning": "The selected off-target reference receptor is no longer in scope."}
         request = DockingRunRequest(
             run_kind=str(params.get("run_kind") or "docking"),
             ligand_scope=ligand_scope,
@@ -1107,28 +947,23 @@ class RunPanel:
             compute_interactions=bool(params.get("compute_interactions")),
             complex_ids=complex_ids,
             offtarget_reference_id=None if reference_id is None else int(reference_id),
-            # The same selection as a sharded run: ranked sends 0 (bound at all) and N,
-            # by-threshold the cutoff and the ceiling.
+            # Ranked sends 0 (bound at all) and N, by-threshold the cutoff and the ceiling.
             offtarget_top_n=int(params.get("hit_cap") or 0),
             offtarget_max_score=float(params["hit_threshold"]),
             replace_existing=bool(params.get("replace_existing")),
+            queue_top_n=int(params.get("queue_top_n") or 0),
+            interactive_results=bool(params.get("interactive_results")),
+            wait_for_preparation=waiting,
         )
         try:
             submission = self.submission_service.submit(
                 request,
-                ready_receptor_ids=ready_receptor_ids,
+                receptor_ids=receptor_ids,
             )
         except ValueError as exc:
             return {"warning": str(exc)}
-        job_ids, notice = dict(submission.job_ids), ""
-        if "shards" in counts:
-            # Beside the table's: the campaign runs at a lower priority and takes the workers left.
-            shard_run = self._submit_shard_docking({**inp, "sharded": True}, params)
-            job_ids.update({f"shards:{key}": job_id for key, job_id in shard_run.get("job_ids", {}).items()})
-            notice = shard_run.get("warning", "")
         return {
-            "notice": notice,
-            "job_ids": job_ids,
+            "job_ids": dict(submission.job_ids),
             "interaction_job_id": submission.interaction_job_id,
             "receptor_ids": list(submission.receptor_ids),
             "complex_ids": list(submission.complex_ids),
@@ -1140,8 +975,6 @@ class RunPanel:
         if "warning" in result:
             self._warn("Run Docking", result["warning"])
             return
-        if result.get("notice"):  # the table's run went; the shards' did not
-            self._warn("Run Docking", f"The shards were not docked: {result['notice']}")
         self.docking_submitted.emit(list(result["job_ids"].values()))
         # Remember each launched job's signature so a later launch can detect a duplicate.
         params = result["params"]

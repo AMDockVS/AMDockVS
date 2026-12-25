@@ -23,7 +23,7 @@ their pocket points and centers on the receptor. The available display
 presets change with the kind of scene being shown.
 
 PyMOL displays the coordinates stored for the selected molecule. To generate
-a 3D structure or change its preparation, use [Build](build.md) or
+a 3D structure or change its preparation, use [Compute](build.md) or
 [Docking Studio](docking_studio.md).
 
 For an ESMFold prediction, open the bottom **Panel** and choose **Color by
@@ -45,7 +45,7 @@ move into its overflow menu.
 - <span class="tool-list-icon tool-list-icon--pymol-presets" aria-hidden="true"></span> **Presets** — Apply a display preset compatible with the current scene.
 
 The atom or residue selection made inside PyMOL controls viewer actions. The
-global molecule selection used by Build and Docking Studio is made separately
+global molecule selection used by Compute and Docking Studio is made separately
 in the catalog tables.
 
 ## 3. Choose a display preset

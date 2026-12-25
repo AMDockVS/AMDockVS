@@ -1,10 +1,8 @@
 from amdockvs.models.codes import CodeRecord, ensure_codes
-from amdockvs.models.clustering import SimilarityResult, ClusteringResult, ClusteringRun
+from amdockvs.models.clustering import ClusteringResult, ClusteringRun
 from amdockvs.models.complexes import ComplexRecord
 from amdockvs.models.descriptors import (
     DescriptorBlockRecord,
-    DescriptorSchema,
-    DescriptorVectorRecord,
     FingerprintRecord,
 )
 from amdockvs.models.molecules import (
@@ -24,26 +22,65 @@ from amdockvs.models.docking import (
     prep_table,
 )
 from amdockvs.models.screening import (
-    ScreeningShard,
-    ScreeningShardRun,
     ScreeningTarget,
-    ShardPrep,
-    ShardGeneration,
 )
 from amdockvs.models.qsar import QSARModel, QSARModelMember, QSARPrediction, LigandActivity
 from amdockvs.models.sets import MoleculeSet, MoleculeSetMember, SetRecord, SetItemRecord
+
+from ms_flow.api import resolve_project_store
+
+# Small, O(operations) app-level metadata tables (the ONLY amd_* SQL tables in project.db).
+CONTROL_MODELS = (
+    CodeRecord,
+    ImportBatch,
+    DockingRun,
+    QSARModel,
+    ClusteringRun,
+    MoleculeSet,
+)
+
+# High-volume domain content DTOs: stored exclusively in Strata containers / Arrow sidecars under data/.
+CONTENT_MODELS = (
+    MoleculeRecord,
+    MoleculeRepresentation,
+    MoleculeModel,
+    MoleculeSetMember,
+    BindingSite,
+    ComplexRecord,
+    LigandActivity,
+    ScreeningTarget,
+    ReceptorPrep,
+    LigandPrep,
+    DescriptorBlockRecord,
+    FingerprintRecord,
+    DockingResult,
+    InteractionsResult,
+    QSARModelMember,
+    QSARPrediction,
+    ClusteringResult,
+)
+
+
+def ensure_control_tables(project) -> None:
+    """Ensure all 6 AMDockVS control tables exist in ``project``."""
+    store = resolve_project_store(project)
+    store.ensure_tables(*CONTROL_MODELS)
+    ensure_codes(store)
+
 
 # Temporary compatibility aliases while callers migrate to the new schema.
 LigandRecord = MoleculeRecord
 ReceptorRecord = MoleculeRecord
 DockingResultRecord = DockingResult
-MoleculeDescriptorRecord = DescriptorVectorRecord
 ActivityRecord = LigandActivity
 QSARModelRecord = QSARModel
 QSARPredictionRecord = QSARPrediction
 QSARModelMemberRecord = QSARModelMember
 
 __all__ = [
+    "CONTROL_MODELS",
+    "CONTENT_MODELS",
+    "ensure_control_tables",
     "CodeRecord",
     "ensure_codes",
     "ImportBatch",
@@ -57,18 +94,10 @@ __all__ = [
     "LigandPrep",
     "ReceptorPrep",
     "prep_table",
-    "DescriptorSchema",
-    "DescriptorVectorRecord",
     "DescriptorBlockRecord",
-    "MoleculeDescriptorRecord",
     "FingerprintRecord",
-    "SimilarityResult",
     "ClusteringResult",
     "ClusteringRun",
-    "ScreeningShard",
-    "ShardPrep",
-    "ShardGeneration",
-    "ScreeningShardRun",
     "ScreeningTarget",
     "ComplexRecord",
     "MoleculeSet",

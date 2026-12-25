@@ -119,6 +119,8 @@ def test_the_preparation_panel_owns_the_reads_it_starts(monkeypatch):
                         lambda fn, on_result, on_error=None, **kwargs: calls.append(kwargs))
     studio = SimpleNamespace(
         isVisible=lambda: True,  # the scope only syncs while the panel shows
+        stepper=SimpleNamespace(current_index=0),
+        _PREP_STEP=preparation_panel.PreparationPanel._PREP_STEP,
         _catalog_receptor_widget=lambda: object(),
         _push_receptor_scope=lambda _widget: None,
         _method=lambda: "vina",
@@ -126,10 +128,13 @@ def test_the_preparation_panel_owns_the_reads_it_starts(monkeypatch):
                                 molecules=SimpleNamespace(excluded_since=lambda _since: [])),
         _prep_started={"receptor": 3},
         cofactor_notice=object(),  # the note the cofactor read fills
-        _selected_receptor_scope=lambda: None,
+        _scope_inputs=lambda: {},
     )
     panel = preparation_panel.PreparationPanel
     studio._refresh_cofactor_notice = lambda: panel._refresh_cofactor_notice(studio)
+    panel._sync_receptor_table_filter(studio)
+    assert calls == []
+    studio.stepper.current_index = studio._PREP_STEP["receptor"]
     panel._sync_receptor_table_filter(studio)
     panel._report_prep_failures(studio, SimpleNamespace(noun="receptor"))
 

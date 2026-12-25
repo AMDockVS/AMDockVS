@@ -11,19 +11,27 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
 from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.core.normalize import PathLike
 from amdockvs.core.vocab import ReprType
-from amdockvs.models import MoleculeRecord, MoleculeRepresentation, QSARModelMemberRecord, QSARModelRecord
+from amdockvs.models import QSARModelRecord
 from amdockvs.molecules.scopes import MoleculeScope
 from amdockvs.project.sets import MoleculeSetRef, QSARModelRef
+from amdockvs.project.strata_store import (
+    MoleculeRepresentationStore,
+    QSARModelMemberStore,
+    StrataMoleculeStore,
+)
 from amdockvs.qsar.activities import _structural_keys_from_row
-from amdockvs.qsar.features import fingerprint_matrix, rdkit2d_blocks
+from amdockvs.qsar.artifacts import register_model
+from amdockvs.qsar.features import fingerprint_bytes, rdkit2d_blocks
+from amdockvs.qsar.job_data import stage_split
 from amdockvs.qsar.jobs import TrainJobParams, train_models_job
-from amdockvs.qsar.modeling import load_model, require_sklearn, save_model, supported_algorithms
+from amdockvs.qsar.modeling import load_model, model_bytes, require_sklearn, supported_algorithms
 from amdockvs.qsar.splitters import NEEDS_STRUCTURES, SPLITTERS, assign_split, molecule_groups
 from amdockvs.qsar.training import feature_type_of
 
@@ -51,18 +59,18 @@ class BuildMixin:
     def supported_algorithms(task: str = "regression") -> tuple[str, ...]:
         return supported_algorithms(task)
 
-    def _labeled(self, session, molecule_set, endpoint: str):
+    def _labeled(self, molecule_set, endpoint: str):
         """(activity by ligand id, the labeled ligand records) for an endpoint."""
         ligands = self._ligands(molecule_set)
-        activity_by_ligand = self._latest_activity_by_ligand(session, endpoint)
+        activity_by_ligand = self._latest_activity_by_ligand(endpoint)
         return activity_by_ligand, [r for r in ligands if int(r.id or 0) in activity_by_ligand]
 
-    def _split_groups(self, session, split: str, records, used_ids, seed: int):
+    def _split_groups(self, split: str, records, used_ids, seed: int):
         """Group labels for the grouped splitters, aligned to ``used_ids``; None otherwise."""
         if split not in NEEDS_STRUCTURES:
             return None
         by_id = {int(r.id or 0): r for r in records}
-        return molecule_groups(split, [self._ligand_mol(session, by_id[mid]) for mid in used_ids], seed=seed)
+        return molecule_groups(split, [self._ligand_mol(by_id[mid]) for mid in used_ids], seed=seed)
 
     def split_preview(
         self,
@@ -84,12 +92,11 @@ class BuildMixin:
         endpoint_text = str(endpoint or "").strip()
         if not endpoint_text:
             raise ValueError("split_preview requires endpoint.")
-        with self.runtime.workspace.project_db.get_session() as session:
-            activity_by_ligand, labeled = self._labeled(session, molecule_set, endpoint_text)
-            used_ids = [int(r.id or 0) for r in labeled]
-            if len(used_ids) < 2:
-                raise ValueError(f"Only {len(used_ids)} labeled ligand(s) for '{endpoint_text}'.")
-            groups = self._split_groups(session, split, labeled, used_ids, seed)
+        activity_by_ligand, labeled = self._labeled(molecule_set, endpoint_text)
+        used_ids = [int(r.id or 0) for r in labeled]
+        if len(used_ids) < 2:
+            raise ValueError(f"Only {len(used_ids)} labeled ligand(s) for '{endpoint_text}'.")
+        groups = self._split_groups(split, labeled, used_ids, seed)
         y = np.asarray([activity_by_ligand[mid] for mid in used_ids], dtype=float)
         kind = self.endpoint_kinds().get(endpoint_text, "")
         is_class = kind == "categorical" or class_threshold is not None or set(np.unique(y).tolist()) <= {0.0, 1.0}
@@ -159,12 +166,11 @@ class BuildMixin:
             raise ValueError("test_size must be >=0 and <1; use 0 to disable the holdout.")
         algorithms = [algorithm] if isinstance(algorithm, str) else list(algorithm)
         kind = feature_kind_of(feature_source)
-        with self.runtime.workspace.project_db.get_session() as session:
-            activity_by_ligand, labeled = self._labeled(session, molecule_set, endpoint_text)
-            ids = [int(r.id or 0) for r in labeled]
-            if len(ids) < 2:
-                raise ValueError(f"train needs >=2 labeled ligands for '{endpoint_text}'; got {len(ids)}.")
-            groups = self._split_groups(session, split, labeled, ids, seed)
+        activity_by_ligand, labeled = self._labeled(molecule_set, endpoint_text)
+        ids = [int(r.id or 0) for r in labeled]
+        if len(ids) < 2:
+            raise ValueError(f"train needs >=2 labeled ligands for '{endpoint_text}'; got {len(ids)}.")
+        groups = self._split_groups(split, labeled, ids, seed)
         y = _labels(np.asarray([activity_by_ligand[mid] for mid in ids], dtype=float), task, class_threshold)
         if task == "classification" and np.unique(y).size < 2:
             raise ValueError(
@@ -219,10 +225,10 @@ class BuildMixin:
 
         # every model stores its applicability domain in ECFP bits (its own, or ECFP4 for rdkit2d)
         ad_radius, ad_nbits = (fp_radius, fp_nbits) if kind == "ecfp4" else (2, 2048)
-        with self.runtime.workspace.project_db.get_session() as session:
-            have = set(fingerprint_matrix(session, ids, radius=ad_radius, nbits=ad_nbits))
-            if kind == "rdkit2d":
-                have &= set(rdkit2d_blocks(session, ids))
+        project_db = self.runtime.workspace.project_db
+        have = set(fingerprint_bytes(project_db, ids, radius=ad_radius, nbits=ad_nbits))
+        if kind == "rdkit2d":
+            have &= set(rdkit2d_blocks(project_db, ids))
         missing = [mid for mid in ids if mid not in have]
         if missing:
             request["descriptor_job_id"] = self.runtime.qsar.compute_descriptors(
@@ -230,11 +236,8 @@ class BuildMixin:
                 rdkit2d=kind == "rdkit2d", compute_fingerprints=True,
                 fp_radius=ad_radius, fp_nbits=ad_nbits, executor_name=executor_name,
             )
-        # ponytail: the split file stays in tmp/qsar; a few KB per training.
-        data_path = self._project_root() / "tmp" / "qsar" / f"split_{specs[0]['identity'][:16]}.npz"
-        data_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(data_path, ids=np.asarray(ids, dtype=np.int64), y=y, is_test=is_test, folds=folds,
-                 groups=np.asarray([] if groups is None else [str(g) for g in groups], dtype=str))
+        data_path = self._project_root() / "tmp" / "qsar" / f"split-{uuid4().hex}.arrows"
+        stage_split(data_path, ids=ids, y=y, is_test=is_test, folds=folds, groups=groups)
         if kind == "rdkit2d":
             from amdockvs.chemistry.descriptors import rdkit2d_descriptor_names
 
@@ -242,7 +245,7 @@ class BuildMixin:
         else:
             feature_names = []
         params = TrainJobParams(
-            data_path=str(data_path), output_dir=str(self._artifact_path("x").parent), feature_kind=kind,
+            data_path=str(data_path), feature_kind=kind,
             feature_names=feature_names, fp_radius=int(fp_radius), fp_nbits=int(fp_nbits), specs=specs,
         )
         request["job_id"] = self.runtime.submit_job(
@@ -277,15 +280,6 @@ class BuildMixin:
                 return record
         raise ValueError("The training job finished without storing the model.")
 
-    def _store_artifact(self, session, record: QSARModelRecord, fitted) -> QSARModelRecord:
-        artifact = self._artifact_path(f"model_{int(record.id or 0)}.joblib")
-        save_model(artifact, fitted)
-        record.model_path = str(artifact.relative_to(self._project_root()))
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-        return record
-
     def load_external_model(
         self,
         *,
@@ -299,55 +293,71 @@ class BuildMixin:
         self.runtime._require_active_project()
         source_path = Path(path).expanduser().resolve()
         fitted = load_model(source_path)  # validates format
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = QSARModelRecord(
-                name=str(name or source_path.stem),
-                algorithm=fitted.algorithm,
-                target=str(endpoint or ""),
-                feature_type=feature_type_of(fitted.feature_kind),
-                source="external",
-                task=fitted.task,
-                engine="sklearn",
-                metrics={"features": f"{fitted.feature_kind}:{len(fitted.feature_names)}",
-                         "feature_kind": fitted.feature_kind,
-                         "classes": [int(c) for c in fitted.classes],
-                         "positive_class": int(max(fitted.classes)) if len(fitted.classes) == 2 else None},
-            )
-            session.add(record)
-            session.flush()
-            return self._store_artifact(session, record, fitted)
+        record = QSARModelRecord(
+            name=str(name or source_path.stem),
+            algorithm=fitted.algorithm,
+            target=str(endpoint or ""),
+            feature_type=feature_type_of(fitted.feature_kind),
+            source="external",
+            task=fitted.task,
+            engine="sklearn",
+            metrics={"features": f"{fitted.feature_kind}:{len(fitted.feature_names)}",
+                     "feature_kind": fitted.feature_kind,
+                     "classes": [int(c) for c in fitted.classes],
+                     "positive_class": int(max(fitted.classes)) if len(fitted.classes) == 2 else None},
+        )
+        return register_model(self.runtime.workspace.project_db, record, source_path)
 
     def export_model(self, *, model: QSARModelRef | int, path: PathLike) -> Path:
         """One model as a zip bundle: the fitted model, its registry row and its members keyed by
         InChIKey, so ``import_model`` in another project finds the same molecules again."""
         import zipfile
 
-        from sqlmodel import select
-
         self.runtime._require_active_project()
-        model_id = self._model_id(model)
         out = Path(path).expanduser()
-        with self.runtime.workspace.project_db.get_session() as session:
-            record = session.get(QSARModelRecord, model_id)
-            if record is None:
-                raise ValueError(f"Unknown QSAR model id: {model_id}")
-            members = session.exec(select(QSARModelMemberRecord).where(QSARModelMemberRecord.model_id == model_id)).all()
-            keys = dict(session.exec(
-                select(MoleculeRepresentation.molecule_id, MoleculeRepresentation.value)
-                .where(MoleculeRepresentation.repr_type == ReprType.INCHI_KEY)
-                .where(MoleculeRepresentation.molecule_id.in_(
-                    select(QSARModelMemberRecord.molecule_id).where(QSARModelMemberRecord.model_id == model_id)))
-            ).all())
-            for mid in {int(m.molecule_id) for m in members} - set(keys):  # a library row has no identity yet
-                keys[mid] = _structural_keys_from_row(self.runtime.workspace.project_db,
-                                                      session.get(MoleculeRecord, mid))[1]
-            row = record.model_dump(exclude={"id", "model_path", "created_at"})
-            rows = [{**m.model_dump(exclude={"model_id", "molecule_id"}), "inchikey": keys.get(int(m.molecule_id))}
-                    for m in members]
+        db = self.runtime.workspace.project_db
+        record = self._require_model(model)
+        row = record.model_dump(exclude={"id", "model_path", "created_at"})
+        members = QSARModelMemberStore(db).list_records(model_id=int(record.id))
+        member_ids = [int(m.molecule_id) for m in members]
+        keys: dict[int, str | None] = (
+            {
+                int(r["molecule_id"]): str(r["value"])
+                for r in MoleculeRepresentationStore(db).list(
+                    molecule_ids=member_ids, repr_type=ReprType.INCHI_KEY
+                )
+            }
+            if member_ids else {}
+        )
+        missing_ids = sorted(set(member_ids) - set(keys))
+        if missing_ids:
+            mols = StrataMoleculeStore(db).get_many(missing_ids)
+            for mid in missing_ids:
+                keys[mid] = _structural_keys_from_row(db, mols.get(mid))[1]
+        rows = [
+            {**m.model_dump(exclude={"model_id", "molecule_id"}), "inchikey": keys.get(int(m.molecule_id))}
+            for m in members
+        ]
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("bundle.json", json.dumps({"format": BUNDLE_FORMAT, "model": row, "members": rows}))
-            bundle.write(self._project_root() / record.model_path, "model.joblib")
+            bundle.write(self._model_file(record), "model.joblib")
         return out
+
+    def export_models_to_library(self, *, models, library: PathLike) -> int:
+        """Models (with their training ligands) into a QSAR model library; how many are new there."""
+        from amdockvs.project.libraries import export_models
+
+        self.runtime._require_active_project()
+        return self.runtime.read(export_models, str(library), model_ids=[self._model_id(m) for m in models])
+
+    def import_models_from_library(self, *, library: PathLike, with_ligands: bool = True, model_ids=None) -> int:
+        """The models of a QSAR model library (all when None; ids from
+        `amdockvs.project.libraries.library_entries`) this project lacks; how many. They are
+        pickles: only from libraries you trust."""
+        from amdockvs.project.libraries import import_models
+
+        self.runtime._require_active_project()
+        return self.runtime.read(import_models, str(library), with_ligands=with_ligands, model_ids=model_ids)
 
     def import_model(self, *, path: PathLike, name: str = "") -> dict[str, Any]:
         """A bundle written by ``export_model``. Its members are matched to this project's molecules
@@ -370,18 +380,18 @@ class BuildMixin:
         for record in self.list_models() if identity else ():
             if (record.metrics or {}).get("identity") == identity:
                 return {"model": record, "members": 0, "unmatched": 0, "existing": True}
-        with self.runtime.workspace.project_db.get_session() as session:
-            found = self._structural_ligand_index(session)[0]
+        db = self.runtime.workspace.project_db
+        found = self._structural_ligand_index()[0]
+        matched = {found[m["inchikey"]]: m for m in members if m.get("inchikey") in found}
+        with db.publish():
             record = QSARModelRecord(**{**row, "name": str(name or row.get("name") or Path(path).stem)})
-            session.add(record)
-            session.flush()
-            matched = {found[m["inchikey"]]: m for m in members if m.get("inchikey") in found}  # one row a molecule
-            session.add_all(
-                QSARModelMemberRecord(**{k: v for k, v in m.items() if k != "inchikey"},
-                                      model_id=int(record.id), molecule_id=int(mid))
-                for mid, m in matched.items()
-            )
-            record = self._store_artifact(session, record, fitted)
+            record = register_model(db, record, model_bytes(fitted))
+            if matched:
+                QSARModelMemberStore(db).upsert([
+                    {**{k: v for k, v in m.items() if k != "inchikey"},
+                     "model_id": int(record.id), "molecule_id": int(mid)}
+                    for mid, m in matched.items()
+                ])
         return {"model": record, "members": len(matched), "unmatched": len(members) - len(matched), "existing": False}
 
     def correlation_matrix(
@@ -403,11 +413,10 @@ class BuildMixin:
         from amdockvs.qsar.correlation import CorrelationFilter
 
         ligands = self._ligands(molecule_set)
-        with self.runtime.workspace.project_db.get_session() as session:
-            _ids, x_rows, names, _missing = self._design_matrix(
-                session, ligands, feature_kind="rdkit2d", features=tuple(rdkit2d_descriptor_names()),
-                fp_radius=2, fp_nbits=2048,
-            )
+        _ids, x_rows, names, _missing = self._design_matrix(
+            ligands, feature_kind="rdkit2d", features=tuple(rdkit2d_descriptor_names()),
+            fp_radius=2, fp_nbits=2048,
+        )
         if len(x_rows) < 2:
             raise ValueError("Need >=2 ligands with the RDKit 2D block; compute it first with "
                              "compute_descriptors(rdkit2d=True) or by training an rdkit2d model.")

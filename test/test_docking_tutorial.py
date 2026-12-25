@@ -15,9 +15,18 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QThread, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QDockWidget, QFileDialog, QFrame, QLineEdit, QMessageBox, QPushButton, QTableWidgetItem
 from amdockvs.ui.docking_tutorial import copy_example_inputs, example_data, start_simple_docking_tutorial
+
+
+def _dock_into_selected_site(grid) -> None:
+    """Multisite: a site is docked into by checking its box — there is no exclusive "Set Active"."""
+    tree = grid.site_tree
+    rows = [tree.topLevelItem(index) for index in range(tree.topLevelItemCount())]
+    sites = [row for row in rows if (row.data(0, Qt.UserRole) or ("",))[0] == "site"]
+    assert sites, [row.data(0, Qt.UserRole) for row in rows]
+    sites[-1].setCheckState(0, Qt.Checked)
 from amdockvs.ui.main_window import AMDockVSMainWindow
 from amdockvs.ui.shell.tutorials_panel import TutorialsPanel
-from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, DOCKING_VIEW_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID, SHARDS_VIEW_ID
+from amdockvs.ui.view_ids import COMPLEXES_VIEW_ID, DOCKING_VIEW_ID, LIGANDS_VIEW_ID, RECEPTOR_VIEW_ID
 
 
 def create_practice_project(runtime, parent):
@@ -143,8 +152,17 @@ def practice(tmp_path, monkeypatch):
     try:
         yield app, runtime, window, messages
     finally:
+        # Deleted here, on the main thread, once nothing works for it: a window only closed goes to
+        # Python's cycle collector, which may run on a read thread and deadlock destroying it there.
+        from PySide6.QtCore import QCoreApplication, QEvent
+
+        from amdockvs.ui.common.async_query import drain_async_reads
+
         window.close()
         runtime.shutdown()
+        drain_async_reads()
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
 
 
@@ -216,33 +234,33 @@ def test_tutorials_panel_is_hidden_in_project_workspace(practice):
     app.processEvents()
 
 
-def test_existing_project_opens_tabs_for_its_shards_and_results(practice):
-    from amdockvs.models import DockingResultRecord, DockingRun, MoleculeRecord, ScreeningShard
+def test_existing_project_opens_tabs_for_its_results(practice):
+    from amdockvs.models import DockingResultRecord, DockingRun, MoleculeRecord
+    from ms_flow.core.database.project_models import CatalogFile
 
     app, runtime, window, _messages = practice
-    # The practice project starts empty: the two catalogs open for their Import button.
+    # The practice project starts empty: the catalogs open for their Import button, and the
+    # library tabs open whether or not it holds anything yet.
     assert window.central_widget.open_view(RECEPTOR_VIEW_ID) is not None
     assert window.central_widget.open_view(LIGANDS_VIEW_ID) is not None
-    assert window.central_widget.open_view(SHARDS_VIEW_ID) is None
     assert window.central_widget.open_view(COMPLEXES_VIEW_ID) is None
-    with runtime.workspace.project_db.get_session() as session:
-        session.add_all([
-            ScreeningShard(id=1, path="example.mshard", n_records=1),
-            DockingRun(id=1, engine="vina", protocol_hash="test"),
-            MoleculeRecord(id=1, name="Receptor", is_receptor=True),
-            MoleculeRecord(id=2, name="Ligand", is_ligand=True),
-        ])
-        session.flush()
-        session.add(DockingResultRecord(docking_run_id=1, receptor_molecule_id=1, ligand_molecule_id=2, score=-7.0))
-        session.commit()
+    from strata_seed import strata_add
+
+    strata_add(
+        runtime.workspace.project_db,
+        CatalogFile(id=1, path="example.mshard", n_shards=1, n_records=1, n_active=1),
+        DockingRun(id=1, engine="vina", protocol_hash="test"),
+        MoleculeRecord(id=1, name="Receptor", is_receptor=True),
+        MoleculeRecord(id=2, name="Ligand", is_ligand=True),
+        DockingResultRecord(docking_run_id=1, receptor_molecule_id=1, ligand_molecule_id=2, score=-7.0),
+    )
     window.views.sync_catalog_availability()
-    window._open_default_views()
-    assert window.central_widget.open_view(SHARDS_VIEW_ID) is not None
-    assert window.central_widget.open_view(COMPLEXES_VIEW_ID) is not None
+    window._open_default_views()  # reads what the project holds off the GUI thread
+    wait_until(app, lambda: window.central_widget.open_view(COMPLEXES_VIEW_ID) is not None)
     second = AMDockVSMainWindow(runtime=runtime)
     second.show()
-    app.processEvents()
-    for view_id in (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, SHARDS_VIEW_ID, COMPLEXES_VIEW_ID):
+    wait_until(app, lambda: second.central_widget.open_view(COMPLEXES_VIEW_ID) is not None)
+    for view_id in (RECEPTOR_VIEW_ID, LIGANDS_VIEW_ID, COMPLEXES_VIEW_ID):
         assert second.central_widget.open_view(view_id) is not None
     # A project with results opens on them.
     assert second.central_widget.main_content_tabs.currentWidget() is second.central_widget.open_view(COMPLEXES_VIEW_ID)
@@ -250,26 +268,25 @@ def test_existing_project_opens_tabs_for_its_shards_and_results(practice):
     app.processEvents()
 
 
-def test_sharded_project_without_ligand_rows_opens_shards_instead(practice):
-    from amdockvs.models import DockingRun, ScreeningShard, ScreeningShardRun
+def test_a_library_opens_its_tabs_and_results_open_theirs(practice):
+    from ms_flow.core.database.project_models import CatalogFile
 
     app, runtime, _window, _messages = practice
     with runtime.workspace.project_db.get_session() as session:
-        session.add(ScreeningShard(id=1, path="example.mshard", n_records=1))
+        session.add(CatalogFile(id=1, path="example.mshard", n_shards=1, n_records=1, n_active=1))
+        session.flush()  # no relationship() tells the unit of work the shard goes first
         session.commit()
     second = AMDockVSMainWindow(runtime=runtime)
     second.show()
     app.processEvents()
-    assert second.central_widget.open_view(SHARDS_VIEW_ID) is not None
-    assert second.central_widget.open_view(LIGANDS_VIEW_ID) is None
+    # Ligands opens over the library.
+    assert second.central_widget.open_view(LIGANDS_VIEW_ID) is not None
     assert second.central_widget.open_view(COMPLEXES_VIEW_ID) is None
     second.close()
     app.processEvents()
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(DockingRun(id=1, engine="vina", protocol_hash="test"))
-        session.flush()
-        session.add(ScreeningShardRun(docking_run_id=1, shard_id=1, receptor_molecule_id=1,
-                                      engine="vina", state="done", result_path="runs/result.parquet"))
+    with runtime.workspace.project_db.get_session() as session:  # a key's result rows
+        session.add(CatalogFile(path="runs/result.parquet", role="table:dock-0123456789abcdef",
+                                n_shards=0, n_records=1, n_active=1))
         session.commit()
     assert runtime.docking.has_results()
     third = AMDockVSMainWindow(runtime=runtime)
@@ -375,10 +392,13 @@ def test_tutorial_steps_wait_for_successful_jobs_and_prepared_data(practice, mon
     from amdockvs.models import MoleculeRecord
 
     def seed(role):
-        with runtime.workspace.project_db.get_session() as session:
-            session.add(MoleculeRecord(name=role, molecule_type="protein" if role == "receptor" else "small_molecule",
-                                       is_receptor=role == "receptor", is_ligand=role == "ligand", n_atoms=30))
-            session.commit()
+        from strata_seed import strata_add
+
+        strata_add(
+            runtime.workspace.project_db,
+            MoleculeRecord(name=role, molecule_type="protein" if role == "receptor" else "small_molecule",
+                           is_receptor=role == "receptor", is_ligand=role == "ligand", n_atoms=30),
+        )
 
     submit_import(tutorial, "receptor", ["rec-1", "rec-2"], monkeypatch)
     tutorial._job_finished("unrelated", "completed")
@@ -447,7 +467,7 @@ def test_tutorial_steps_wait_for_successful_jobs_and_prepared_data(practice, mon
         spin.setValue(value)
     grid.save_button.click()
     assert not tutorial._grid_ready
-    grid.activate_button.click()
+    _dock_into_selected_site(grid)
     wait_until(app, lambda: tutorial._grid_ready)
     wait_until(app, lambda: tutorial.controller.current_step.id == "run-docking")
     final_step = tutorial.controller.current_step
@@ -483,11 +503,13 @@ def test_tutorial_steps_wait_for_successful_jobs_and_prepared_data(practice, mon
 def test_preparing_before_activating_the_box_can_recover(practice, monkeypatch):
     app, runtime, window, _messages = practice
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     tutorial = start_simple_docking_tutorial(window)
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True))
-        session.commit()
+    strata_add(
+        runtime.workspace.project_db,
+        MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True),
+    )
     tutorial.receptor_loaded.emit()
     wait_until(app, lambda: tutorial.controller.current_step.id == "load-ligand")
     tutorial.ligand_loaded.emit()
@@ -520,7 +542,7 @@ def test_preparing_before_activating_the_box_can_recover(practice, monkeypatch):
     grid.save_button.click()
     wait_until(app, lambda: not tutorial._grid_checking)
     assert tutorial.controller.current_step.id == "define-box"  # saved is not active
-    grid.activate_button.click()
+    _dock_into_selected_site(grid)
     wait_until(app, lambda: tutorial._grid_ready and not tutorial._checking)
     wait_until(app, lambda: tutorial.controller.current_step.id == "run-docking")
     assert tutorial.controller.current_step.id == "run-docking"
@@ -529,15 +551,13 @@ def test_preparing_before_activating_the_box_can_recover(practice, monkeypatch):
 def test_another_molecules_box_does_not_satisfy_the_tutorial(practice):
     app, runtime, window, _messages = practice
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     tutorial = start_simple_docking_tutorial(window)
-    with runtime.workspace.project_db.get_session() as session:
-        receptor = MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True)
-        ligand = MoleculeRecord(name="SAR405", molecule_type="small_molecule", is_ligand=True)
-        session.add_all([receptor, ligand])
-        session.commit()
-        session.refresh(ligand)
-        ligand_id = int(ligand.id)
+    receptor = MoleculeRecord(name="Vps34", molecule_type="protein", is_receptor=True)
+    ligand = MoleculeRecord(name="SAR405", molecule_type="small_molecule", is_ligand=True)
+    strata_add(runtime.workspace.project_db, receptor, ligand)
+    ligand_id = int(ligand.id)
     runtime.binding_sites.save_site(molecule_id=ligand_id, center=tuple(tutorial.example["grid_center"]),
                                     size=tuple(tutorial.example["grid_size"]), set_active=True)
     tutorial._grid_changed()
@@ -691,19 +711,22 @@ def test_import_finishing_while_on_the_previous_step_is_not_lost(practice, monke
     tutorial = start_simple_docking_tutorial(window)
     import amdockvs.ui.docking_tutorial as module
     from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_add
 
     monkeypatch.setattr(module, "run_async", lambda fn, done, on_error=None: done(fn()))
     submit_import(tutorial, "receptor", ["rec"], monkeypatch)
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(MoleculeRecord(name="receptor", molecule_type="protein", is_receptor=True, n_atoms=30))
-        session.commit()
+    strata_add(
+        runtime.workspace.project_db,
+        MoleculeRecord(name="receptor", molecule_type="protein", is_receptor=True, n_atoms=30),
+    )
     tutorial._job_finished("rec", "completed")
     wait_until(app, lambda: tutorial.controller.current_step.id == "load-ligand")
     submit_import(tutorial, "ligand", ["lig"], monkeypatch)
     tutorial.controller.back()
-    with runtime.workspace.project_db.get_session() as session:
-        session.add(MoleculeRecord(name="ligand", molecule_type="small_molecule", is_ligand=True, n_atoms=30))
-        session.commit()
+    strata_add(
+        runtime.workspace.project_db,
+        MoleculeRecord(name="ligand", molecule_type="small_molecule", is_ligand=True, n_atoms=30),
+    )
     tutorial._job_finished("lig", "completed")
     assert tutorial.controller.current_step.id == "load-receptor"
     tutorial.controller.next()

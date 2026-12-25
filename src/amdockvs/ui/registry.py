@@ -27,7 +27,6 @@ from amdockvs.ui.view_ids import (
     QSAR_BUILD_VIEW_ID,
     RECEPTOR_VIEW_ID,
     SELECTION_VIEW_ID,
-    SHARDS_VIEW_ID,
 )
 
 
@@ -51,7 +50,7 @@ class ToolEntry:
 TOOLS: tuple[ToolEntry, ...] = (
     ToolEntry("tool_docking", "Docking Studio", DOCKING_VIEW_ID, "target.svg", 1, section="top"),
     ToolEntry("tool_qsar", "QSAR", QSAR_BUILD_VIEW_ID, "qsar.svg", 2, section="middle"),
-    ToolEntry("tool_build", "Build", BUILD_ID, "build.svg", 3),
+    ToolEntry("tool_build", "Compute", BUILD_ID, "build.svg", 3),
     ToolEntry("tool_pockets", "Pocket Detection", POCKET_DETECTION_VIEW_ID, "binding_site.svg", 4),
     ToolEntry("tool_filter", "Filter", FILTER_ID, "filter.svg", 5),
     ToolEntry("tool_diversity", "Diversity", SELECTION_VIEW_ID, "diversity.svg", 6),
@@ -64,9 +63,6 @@ TOOL_VIEW_IDS = frozenset(entry.view_id for entry in TOOLS)
 CATALOG_TABLES = (
     ("Receptors", RECEPTOR_VIEW_ID, "receptor.svg"),
     ("Ligands", LIGANDS_VIEW_ID, "ligands.svg"),
-    # The library of a sharded project, beside the ligand rows it stands in for. Only shown
-    # once the project holds shards (ViewCoordinator: the button follows the data).
-    ("Shards", SHARDS_VIEW_ID, "cloud.svg"),
     ("Molecules", MOLECULES_VIEW_ID, "catalog.svg"),
 )
 
@@ -112,7 +108,6 @@ REGISTRARS: tuple[str, ...] = (
     "amdockvs.ui.tools.pymol_ribbon:install_pymol_toolbar",
     "amdockvs.ui.catalog:register_receptors_workspace",
     "amdockvs.ui.catalog:register_ligands_workspace",
-    "amdockvs.ui.catalog:register_shards_workspace",
     "amdockvs.ui.catalog:register_complex_pairs_workspace",
     "amdockvs.ui.catalog:register_complexes_workspace",
     "amdockvs.ui.catalog:register_ligand_activity_workspace",

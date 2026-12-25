@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -117,8 +116,8 @@ class CatalogDetailsView(QWidget):
         self._add_section(
             "Structures",
             {
-                "Stored payload": molecule.stored_payload_id,
-                "Current payload": molecule.current_payload_id,
+                "Imported structure kept": bool(molecule.has_stored),
+                "Built or edited": bool(molecule.has_current),
                 "Import batch": molecule.import_batch_id,
             },
         )
@@ -128,14 +127,13 @@ class CatalogDetailsView(QWidget):
             model = details.current_model
             self._add_section(
                 "Model",
-                {"Model": model.id, "Source": model.source, "Payload": model.payload_id,
-                 **dict(details.current_model_data or {})},
+                {"Model": model.id, "Source": model.source, **dict(details.current_model_data or {})},
             )
         if self._plddt_model is not None and self._plddt_model is not self._current_model:
             self._add_section(
                 "ESMFold prediction",
                 {"Model": self._plddt_model.id, "Source": self._plddt_model.source,
-                 "Payload": self._plddt_model.payload_id, **dict(details.plddt_model_data or {})},
+                 **dict(details.plddt_model_data or {})},
             )
         if binding_sites:
             section = QTreeWidgetItem(["Binding Sites", str(len(binding_sites))])
@@ -160,6 +158,8 @@ class CatalogDetailsView(QWidget):
                     "Unit": latest.unit,
                 },
             )
+        if details.properties:
+            self._add_section("Properties", dict(details.properties))
         self.json_text.setPlainText(json.dumps(dict(molecule.extra_data or {}), indent=2, ensure_ascii=False, default=str))
         self._sync_actions()
 
@@ -191,9 +191,9 @@ class CatalogDetailsView(QWidget):
             },
         )
         if receptor is not None:
-            self._add_section("Processed Receptor", {"Name": receptor.name, "Current payload": receptor.current_payload_id})
+            self._add_section("Processed Receptor", {"Name": receptor.name, "Built or edited": bool(receptor.has_current)})
         if ligand is not None:
-            self._add_section("Reference Ligand", {"Name": ligand.name, "Stored payload": ligand.stored_payload_id})
+            self._add_section("Reference Ligand", {"Name": ligand.name, "Imported structure kept": bool(ligand.has_stored)})
         if activity is not None:
             self._add_section("Activity", {"Value": activity.value, "Type": activity.activity_type, "Unit": activity.unit})
         metadata_text = str(pair.metadata_json or "").strip() or "{}"
@@ -202,52 +202,6 @@ class CatalogDetailsView(QWidget):
         except json.JSONDecodeError:
             metadata = {"raw": metadata_text}
         self.json_text.setPlainText(json.dumps(metadata, indent=2, ensure_ascii=False, default=str))
-        self._sync_actions()
-
-    def show_shard(self, shard) -> None:
-        """A shard is inventory, not a molecule: its own row plus what the file's header says.
-
-        Metadata only, by decision — a shard holds thousands of records and listing them here
-        would be the library walk that `htpvs` exists to avoid.
-        """
-        self._current_kind = "shard"
-        self._current_molecule = None
-        self._current_complex = None
-        self._current_binding_sites = []
-        self.summary_tree.clear()
-        path = Path(str(getattr(shard, "path", "") or ""))
-        self._add_section(
-            "Shard",
-            {
-                "ID": getattr(shard, "id", None),
-                "Index": getattr(shard, "shard_index", None),
-                "Records": getattr(shard, "n_records", None),
-                "State": getattr(shard, "state", None),
-                "Import batch": getattr(shard, "import_batch_id", None),
-                "Path": str(path),
-                "Size": f"{path.stat().st_size:,} bytes" if path.is_file() else "missing",
-            },
-        )
-        error = str(getattr(shard, "error", "") or "")
-        if error:
-            self._add_section("Error", {"Message": error})
-        preps = self.runtime.molecules.shard_preps(int(getattr(shard, "id", 0) or 0))
-        self._add_section("Prepared", {
-            family: f"{prepared:,} record(s)" + (f" · {failed:,} failed" if failed else "")
-            for family, (prepared, failed) in sorted(preps.items())
-        } or {"Status": "not prepared"})
-        header = _shard_header(path)
-        # The one per-molecule thing worth surfacing: which ligands the last stage dropped and
-        # why. A sharded library has no per-molecule row to carry an error, so the header holds
-        # the tally and the `.failures.jsonl` beside the shard holds every id.
-        failures = dict((header.get("metadata") or {}).get("prep_failures") or {})
-        reasons = dict(failures.get("reasons") or {})
-        if reasons:
-            section = {reason: str(count) for reason, count in reasons.items()}
-            if failures.get("log"):
-                section["Log"] = str(failures["log"])
-            self._add_section("Preparation failures", section)
-        self.json_text.setPlainText(json.dumps(header, indent=2, ensure_ascii=False, default=str))
         self._sync_actions()
 
     def clear_details(self) -> None:
@@ -321,7 +275,7 @@ class CatalogDetailsView(QWidget):
         self.show_primary_button.setEnabled(primary_enabled)
         self.show_secondary_button.setEnabled(secondary_enabled)
         self.show_binding_site_button.setEnabled(binding_enabled)
-        predicted = self._current_kind == "molecule" and bool(getattr(self._plddt_model, "payload_id", None))
+        predicted = self._current_kind == "molecule" and getattr(self._plddt_model, "id", None) is not None
         historical = predicted and self._plddt_model is not self._current_model
         self.show_plddt_button.setText("Color prediction by pLDDT" if historical else "Color by pLDDT")
         self.show_plddt_button.setToolTip(
@@ -333,7 +287,7 @@ class CatalogDetailsView(QWidget):
 
     def _emit_plddt_action(self) -> None:
         if self._current_kind == "molecule" and self._current_molecule is not None and self._plddt_model is not None:
-            self.show_plddt_requested.emit(self._current_molecule, int(self._plddt_model.payload_id))
+            self.show_plddt_requested.emit(self._current_molecule, int(self._plddt_model.id))
 
     def _emit_primary_action(self) -> None:
         if self._current_kind == "molecule" and self._current_molecule is not None:
@@ -363,23 +317,3 @@ class CatalogDetailsView(QWidget):
 __all__ = ["CatalogDetailsView"]
 
 
-def _shard_header(path: Path) -> dict:
-    """What the shard file itself declares. Opening it is a header read, not a library walk."""
-    if not path.is_file():
-        return {"error": "shard file not found"}
-    try:
-        from ms_flow.core.data.shard import Shard
-
-        with Shard.open(path) as shard_file:
-            return {
-                "dataset_id": str(shard_file.dataset_id),
-                "shard_id": shard_file.shard_id,
-                "base_id": shard_file.base_id,
-                "slot_count": shard_file.slot_count,
-                "record_count": shard_file.record_count,
-                "kind": shard_file.kind,
-                "serializer": shard_file.serializer,
-                "metadata": shard_file.metadata,
-            }
-    except Exception as exc:  # noqa: BLE001 - a broken shard shows why, it does not blank the panel
-        return {"error": f"{type(exc).__name__}: {exc}"}

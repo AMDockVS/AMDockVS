@@ -106,13 +106,11 @@ def test_preparation_profile_keeps_all_preparation_entrypoints_together(monkeypa
     profile = PreparationProfile(
         key="test_prep",
         prepare_entities=lambda **_kwargs: {"updates": [], "failures": []},
-        prepare_shard=lambda *_args, **_kwargs: {"n_records": 0},
     )
     register_preparation_profile(profile, replace=True)
 
     assert get_preparation_profile("test_prep") is profile
     assert profile.prepare_entities() == {"updates": [], "failures": []}
-    assert profile.prepare_shard("in", "out") == {"n_records": 0}
 
 
 def test_program_declares_which_config_fields_change_protocol_identity(monkeypatch):

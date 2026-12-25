@@ -35,14 +35,11 @@ def runtime(tmp_path, monkeypatch):
 
 
 def _rows(runtime, role, paths, **kwargs):
-    from sqlmodel import select
-
-    from amdockvs.models import MoleculeRecord
+    from strata_seed import strata_all_molecules
 
     load = getattr(runtime.loader, f"load_{role}s")
     runtime.wait_for_jobs(list(load([str(p) for p in paths], executor_name="thread", **kwargs)), timeout_s=60)
-    with runtime.workspace.project_db.get_session() as session:
-        return [(row.name, row.n_atoms) for row in session.exec(select(MoleculeRecord)).all()]
+    return [(row.name, row.n_atoms) for row in strata_all_molecules(runtime.workspace.project_db)]
 
 
 @pytest.mark.parametrize("name", sorted(BAD))
@@ -58,9 +55,20 @@ def test_a_file_with_no_atoms_is_not_a_molecule(runtime, tmp_path, name, role, k
 
 
 def test_a_mixed_receptor_batch_keeps_only_the_real_structures(runtime, tmp_path):
+    from strata_seed import strata_all_molecules
+
     good_a, bad, good_b = tmp_path / "a.pdb", tmp_path / "invalid.pdb", tmp_path / "b.pdb"
     good_a.write_text(RICH_PDB)
     bad.write_text(BAD["invalid.pdb"])
     good_b.write_text(RICH_PDB)
     rows = _rows(runtime, "receptor", [good_a, bad, good_b], batch_size=1)
     assert sorted(rows) == [("a", 4), ("b", 4)]
+    db = runtime.workspace.project_db
+    project = runtime.active_context.path
+    # The imported model is the stored structure: nothing goes to the payload store.
+    assert not list((project / "data/molecules/structures/receptors").rglob("*.arrows"))
+    assert not list((project / "volumes").glob("*.vol"))
+    from amdockvs.project.strata_store import StructureStore
+
+    stored = StructureStore(db).read([m.id for m in strata_all_molecules(db) if m.is_receptor], "stored")
+    assert len(stored) == 2 and all(data == RICH_PDB.encode() for data, _ in stored.values())

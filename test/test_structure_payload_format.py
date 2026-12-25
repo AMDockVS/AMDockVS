@@ -66,12 +66,12 @@ def _atoms_as_declared(payload) -> int:
 @pytest.mark.parametrize("molecule_kind", ["polymer", "peptide"])
 def test_the_payload_parses_as_the_format_it_declares(tmp_path, peptide_pdb, suffix, molecule_kind):
     [row] = _stored(_as(peptide_pdb, suffix, tmp_path), molecule_kind)
-    current = row["current_payload_id"] or row["stored_payload_id"]
+    current = row["current_structure"] or row["stored_structure"]
     assert current.kind == "cif"  # mmCIF: the canonical form of anything not a small molecule
     assert _atoms_as_declared(current) == row["n_atoms"] > 0
 
 
 def test_a_cif_source_is_kept_as_it_came(tmp_path, peptide_pdb):
     [row] = _stored(_as(peptide_pdb, ".cif", tmp_path), "polymer")
-    assert row["current_payload_id"] is None  # current is the stored bytes, not a rewrite
+    assert row["current_structure"] is None  # current is the stored bytes, not a rewrite
 

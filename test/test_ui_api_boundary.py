@@ -52,56 +52,34 @@ def test_runtime_ui_queries_cover_details_sets_filters_and_preparation(tmp_path,
     runtime = AMDockVSRuntime()
     try:
         runtime.create_project(name="ui_api", folder=tmp_path / "ui_api", description="phase 3")
-        with runtime.workspace.project_db.get_session() as session:
-            receptor = MoleculeRecord(
-                name="REC",
-                molecule_type=MoleculeType.PROTEIN,
-                is_receptor=True,
-                n_atoms=100,
-            )
-            ligand_ok = MoleculeRecord(
-                name="LIG_OK",
-                molecule_type=MoleculeType.SMALL_MOLECULE,
-                is_ligand=True,
-                n_atoms=10,
-                mw=100.0,
-            )
-            ligand_fail = MoleculeRecord(
-                name="LIG_FAIL",
-                molecule_type=MoleculeType.SMALL_MOLECULE,
-                is_ligand=True,
-                n_atoms=20,
-                mw=700.0,
-            )
-            session.add(receptor)
-            session.add(ligand_ok)
-            session.add(ligand_fail)
-            session.commit()
-            session.refresh(receptor)
-            session.refresh(ligand_ok)
-            session.refresh(ligand_fail)
-            receptor_id = int(receptor.id)
-            ligand_ok_id = int(ligand_ok.id)
-            ligand_fail_id = int(ligand_fail.id)
+        from amdockvs.project.strata_store import (
+            ActivityStore,
+            BindingSiteStore,
+            ComplexStore,
+            LigandPrepStore,
+            StrataMoleculeStore,
+        )
 
-            site = BindingSite(molecule_id=receptor_id, name="active")
-            activity = LigandActivity(molecule_id=ligand_ok_id, value=42.0, unit="nM", activity_type="IC50")
-            session.add(site)
-            session.add(activity)
-            session.commit()
-            session.refresh(activity)
-            pair = ComplexRecord(
-                name="REC-LIG",
-                receptor_molecule_id=receptor_id,
-                ligand_molecule_id=ligand_ok_id,
-                activity_id=int(activity.id),
-            )
-            failed_state = LigandPrep(molecule_id=ligand_fail_id, error="Meeko failed.")
-            session.add(pair)
-            session.add(failed_state)
-            session.commit()
-            session.refresh(pair)
-            pair_id = int(pair.id)
+        db = runtime.workspace.project_db
+        mstore = StrataMoleculeStore(db)
+        (receptor_id, ligand_ok_id, ligand_fail_id) = mstore.append_records([
+            {"name": "REC", "molecule_type": MoleculeType.PROTEIN, "is_receptor": True, "n_atoms": 100},
+            {"name": "LIG_OK", "molecule_type": MoleculeType.SMALL_MOLECULE, "is_ligand": True, "n_atoms": 10, "mw": 100.0},
+            {"name": "LIG_FAIL", "molecule_type": MoleculeType.SMALL_MOLECULE, "is_ligand": True, "n_atoms": 20, "mw": 700.0},
+        ])
+        BindingSiteStore(db).upsert([{"molecule_id": receptor_id, "name": "active"}])
+        (activity_id,) = ActivityStore(db).upsert([
+            {"molecule_id": ligand_ok_id, "value": 42.0, "unit": "nM", "activity_type": "IC50"},
+        ])
+        (pair_id,) = ComplexStore(db).upsert([
+            {
+                "name": "REC-LIG",
+                "receptor_molecule_id": receptor_id,
+                "ligand_molecule_id": ligand_ok_id,
+                "activity_id": int(activity_id),
+            },
+        ])
+        LigandPrepStore(db).upsert([{"molecule_id": ligand_fail_id, "family": "ad4", "error": "Meeko failed."}])
 
         receptor_details = runtime.molecules.details(receptor_id)
         assert receptor_details is not None

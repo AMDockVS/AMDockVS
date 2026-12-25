@@ -7,7 +7,7 @@ import pytest
 import amdockvs.runtime  # noqa: F401 - pydantic before PySide6 (see test_diagram_follows_results)
 from amdockvs.ui.tools.docking.preparation_panel import PreparationPanel
 from amdockvs.ui.tools.docking.run_panel import RunPanel
-from amdockvs.ui.tools.docking.scope_panel import ScopePanel
+from amdockvs.ui.tools.docking.scope_panel import CatalogSelection, ScopePanel
 
 
 class _Step:
@@ -27,9 +27,8 @@ def test_a_step_is_done_or_not_never_failed_or_partial():
         assert step.done is done
 
 
-@pytest.mark.parametrize("mode", ["docking", "sharded"])
 @pytest.mark.parametrize("cap,expected_offtarget", [(2, 4), (20, 10)])
-def test_offtarget_requirement_summary_uses_the_current_hit_cap(mode, cap, expected_offtarget):
+def test_offtarget_requirement_summary_uses_the_current_hit_cap(cap, expected_offtarget):
     panel = RunPanel()
     panel._check_inflight = True
     panel.hit_cap = SimpleNamespace(value=lambda: cap)
@@ -37,14 +36,14 @@ def test_offtarget_requirement_summary_uses_the_current_hit_cap(mode, cap, expec
     panel.req_receptors_count = SimpleNamespace(setText=lambda _text: None)
     panel.req_tasks = SimpleNamespace(setText=lambda _text: None)
     panel._set_offtarget_receptors = lambda _receptors: None
-    panel._set_sharded_run_mode = lambda *_args, **_kwargs: None
+    panel._set_run_mode = lambda *_args, **_kwargs: None
     panel.step_run = _Step()
     summaries, statuses = [], []
     panel._pairs_text = summaries.append
     panel.check_status_label = SimpleNamespace(setText=statuses.append)
 
     panel._apply_check({
-        "mode": mode, "ready": True, "offtarget_reference_id": 1,
+        "mode": "docking", "ready": True, "offtarget_reference_id": 1,
         "ligands": {"ready": 5, "total": 5},
         "receptors": {"ready": 3, "total": 3},
         "records": 5, "pairs": {"total": 15},
@@ -53,7 +52,7 @@ def test_offtarget_requirement_summary_uses_the_current_hit_cap(mode, cap, expec
     assert summaries == [f"5 reference + up to {expected_offtarget} off-target docking(s)"]
     assert panel._check_inflight is False
     assert panel.step_run.done is True
-    assert statuses == ["Ready to run the campaign." if mode == "sharded" else "Ready to run."]
+    assert statuses == ["Ready to run."]
 
 
 def test_the_preview_says_how_many_tasks_each_program_runs(monkeypatch):
@@ -86,6 +85,9 @@ def test_a_prepared_selection_leaves_the_step_table_empty():
     panel._selected_prep_engines = lambda: ["ad4"]
     panel.runtime = SimpleNamespace(docking=SimpleNamespace(
         unprepared_molecules_clause=lambda role_type, engines: ("unprepared", role_type, tuple(engines))))
+    request = panel._prep_clause_request("ligand")
+    assert panel._unprepared_clause("ligand") is None
+    panel._prep_clause = request, panel._read_prep_clause(request)
     assert panel._unprepared_clause("ligand") == ("unprepared", "ligand", ("ad4",))
 
 
@@ -93,17 +95,18 @@ def test_redocking_picked_ligands_bring_exactly_their_receptors():
     pairs = [SimpleNamespace(ligand_molecule_id=lig, receptor_molecule_id=rec)
              for lig, rec in [(1, 20), (2, 20), (3, 21), (4, 22)]]
     panel = ScopePanel()
-    panel.runtime = SimpleNamespace(
-        mode="vs", complexes=SimpleNamespace(list=lambda purpose: list(pairs)))
+    panel.runtime = SimpleNamespace(complexes=SimpleNamespace(stream=lambda purpose: iter(pairs)))
     picked: list[int] = [2, 3]
-    panel._catalog_ligand_widget = lambda: SimpleNamespace(scope_ids=lambda: picked)
-    panel._catalog_receptor_widget = lambda: SimpleNamespace(scope_ids=lambda: [22])
-    panel._run_kind = lambda: "redocking"
-    assert panel._selected_receptor_ids == [20, 21]  # the receptor table's own pick gives way
+    panel._redocking_ligand_ids = lambda _inp: picked
+    panel._resolve_receptor_scope = lambda value, molecule_kind: value
+    receptor = CatalogSelection({"id__in": [22]})
+    inputs = {"run_kind": "redocking", "sel_rec": receptor, "sel_lig": CatalogSelection({"id__in": [2, 3]}),
+              "receptor_type": "protein"}
+    assert panel._run_receptor_scope(inputs) == [20, 21]
     picked = [9]
-    assert panel._selected_receptor_ids == [0]  # no pair: no receptor, not every receptor
-    panel._run_kind = lambda: "docking"
-    assert panel._selected_receptor_ids == [22]
+    assert panel._run_receptor_scope(inputs) == [0]
+    inputs["run_kind"] = "docking"
+    assert panel._run_receptor_scope(inputs) == receptor
 
 
 def test_redocking_results_tick_live_single_flight_and_keep_an_unchanged_table(monkeypatch):

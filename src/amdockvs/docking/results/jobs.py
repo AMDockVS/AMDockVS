@@ -10,19 +10,19 @@ from typing import Any, Iterator
 
 from pydantic import BaseModel, Field
 
-from ms_flow.sinks import table_sink
 from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.results.tasks import diagrams_of_poses, interactions_of_poses
-from sqlmodel import delete
 
-from ms_flow.payloads import with_payloads
 
 from amdockvs.core.worker_io import worker_file, worker_output_dir
 from amdockvs.core.constants import AMDOCKVS_LOCAL_EXECUTORS
-from amdockvs.core.payloads import PAYLOAD_CACHE, molecule_payload_id, payload_file
+from amdockvs.chemistry.structures import structure_file
+from amdockvs.core.payloads import PAYLOAD_CACHE, payload_file, payload_store
 from amdockvs.docking.repository import project_db_path
 from amdockvs.docking.results.repository import list_docking_result_rows
-from amdockvs.models import InteractionsResult, MoleculeRecord
+from amdockvs.models import InteractionsResult
+from amdockvs.project.strata_sinks import strata_table_handler
+from amdockvs.project.strata_store import InteractionStore, StrataMoleculeStore
 
 
 class InteractionJobParams(BaseModel):
@@ -49,17 +49,21 @@ class DiagramJobParams(BaseModel):
 
 def _with_receptor_files(project_db, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Each row with `receptor_path`, the structure its pose was docked into (else the receptor's
-    own), written once to the project's payload cache: every pose of a receptor shares it."""
+    own), written once to the project's cache: every pose of a receptor shares it."""
     missing = {int(row["receptor_molecule_id"]) for row in rows
                if not row.get("receptor_payload_id")}
-    with project_db.get_session() as session:
-        own = {rid: molecule_payload_id(session.get(MoleculeRecord, rid)) for rid in missing}
-    files: dict[int, Any] = {}
+    own: dict[int, Any] = {}
+    if missing:
+        found = StrataMoleculeStore(project_db).get_many(list(missing))
+        own = {rid: structure_file(project_db, found[rid]) for rid in missing if rid in found}
+    files: dict[Any, Any] = {}
     for row in rows:
-        payload_id = row.get("receptor_payload_id") or own.get(int(row["receptor_molecule_id"]))
-        if payload_id and payload_id not in files:
-            files[payload_id] = worker_file(payload_file(project_db, payload_id), cache=True)
-        row["receptor_path"], row["receptor_payload_id"] = files.get(payload_id, ""), payload_id
+        payload_id = row.get("receptor_payload_id")
+        key = payload_id or ("own", int(row["receptor_molecule_id"]))
+        if key not in files:
+            path = payload_file(project_db, payload_id) if payload_id else own.get(key[1])
+            files[key] = worker_file(path, cache=True) if path else ""
+        row["receptor_path"] = files[key]
     return rows
 
 
@@ -74,9 +78,7 @@ def _interaction_result_rows(project_db, params: InteractionJobParams) -> list[d
     )
     poses = [int(row["pose_payload_id"]) for row in rows if row.get("pose_payload_id")]
     if params.replace_existing and poses:
-        with project_db.get_session() as session:
-            session.exec(delete(InteractionsResult).where(InteractionsResult.pose_payload_id.in_(poses)))
-            session.commit()
+        InteractionStore(project_db).delete_by_pose_payloads(poses)
     return _with_receptor_files(project_db, rows)
 
 
@@ -86,9 +88,12 @@ def _iter_interaction_chunks(*, project_db, params: InteractionJobParams) -> Ite
     if not rows:
         yield {"rows": [], "method": params.method}
         return
+    store = payload_store(project_db)
     for start in range(0, len(rows), chunk_size):
+        chunk = rows[start:start + chunk_size]
+        poses = store.get_many({row["pose_payload_id"] for row in chunk if row.get("pose_payload_id") is not None})
         yield {
-            "rows": list(with_payloads(project_db, rows[start:start + chunk_size], {"pose_payload_id": "pose"})),
+            "rows": [{**row, "pose": poses.get(row.get("pose_payload_id"))} for row in chunk],
             "method": params.method,
         }
 
@@ -100,10 +105,7 @@ class InteractionJobSpec(JobSpec):
     params_model = InteractionJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_LOCAL_EXECUTORS
-    output_spec = table_sink(model=InteractionsResult, write_mode="bulk")
-    output_flush_every = 25
-    store_results = False
-    required = ()
+    result_handler_factory = staticmethod(strata_table_handler(model=InteractionsResult))
     produces = ()
 
     run_chunk = staticmethod(interactions_of_poses)
@@ -142,8 +144,6 @@ class DiagramJobSpec(JobSpec):
     executor = "compute"
     supported_executors = AMDOCKVS_LOCAL_EXECUTORS
     output_spec = None  # writes PNG/SVG next to each pose in the payload cache; no DB rows
-    store_results = False
-    required = ()
     produces = ()
 
     run_chunk = staticmethod(diagrams_of_poses)

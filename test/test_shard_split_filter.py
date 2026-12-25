@@ -30,23 +30,15 @@ def runtime(tmp_path, monkeypatch):
 
 
 def _stored_names(runtime, path, prefilter):
-    from ms_flow.core.data.shard import Shard
-    from sqlmodel import select
-
-    from amdockvs.models import ScreeningShard
-
     jobs = runtime.loader.shard_ligands([str(path)], executor_name="thread", prefilter=prefilter)
     states = runtime.wait_for_jobs(list(jobs), timeout_s=60)
     assert all(str(state.status).endswith("completed") for state in states.values()), states
-    with runtime.workspace.project_db.get_session() as session:
-        paths = [row.path for row in session.exec(select(ScreeningShard)).all()]
     names = []
-    for shard_path in paths:
-        with Shard.open(shard_path) as shard:
-            for record in shard:
-                raw = record.load()
-                first = raw.split("\n", 1)[0] if "\n" in raw.strip() else raw.split(None, 1)[-1]
-                names.append(first.strip())
+    for molecule in runtime.molecules.stream():
+        data, _kind = runtime.molecules.structure(molecule)
+        raw = bytes(data).decode()
+        first = raw.split("\n", 1)[0] if "\n" in raw.strip() else raw.split(None, 1)[-1]
+        names.append(first.strip())
     return sorted(names)
 
 

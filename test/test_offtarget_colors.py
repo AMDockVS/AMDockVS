@@ -12,19 +12,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 
+from ms_flow.core.database import ProjectStore
+
 import amdockvs.ui.catalog  # noqa: F401 - imported first, it is what breaks the ui import cycle
 from amdockvs.models import DockingResultRecord, DockingRun, MoleculeRecord
+from amdockvs.project.strata_store import DockingResultStore
 from amdockvs.ui.tools.docking import offtarget
 from amdockvs.ui.tools.docking.offtarget import OffTargetResultsWidget
-
-
-class _Db:
-    def __init__(self):
-        self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-        SQLModel.metadata.create_all(self.engine)
-
-    def get_session(self):
-        return Session(self.engine)
+from strata_seed import strata_add
 
 
 def _result(receptor, ligand, rank, score, run=1):
@@ -32,21 +27,33 @@ def _result(receptor, ligand, rank, score, run=1):
                                docking_run_id=run, pose_rank=rank, score=score)
 
 
+@pytest.fixture(autouse=True)
+def _table_queries_inline(monkeypatch):
+    """The tables read their pages off the GUI thread; here each read runs where it is asked."""
+    import ms_components.ms_table.smart_table_view as stv
+    inline = SimpleNamespace(start=lambda runnable: runnable.run())
+    monkeypatch.setattr(stv, "QThreadPool", SimpleNamespace(globalInstance=lambda: inline))
+
+
 @pytest.fixture
-def db():
-    db = _Db()
-    with db.get_session() as session:
-        session.add_all([
-            DockingRun(id=1, run_id="a", engine="vina", protocol_hash="p", protocol_label="Vina"),
-            DockingRun(id=2, run_id="b", engine="vina", run_kind="redocking", protocol_hash="p"),
-            MoleculeRecord(id=1, name="Target", is_receptor=True),
-            MoleculeRecord(id=2, name="Off-target", is_receptor=True),
-            MoleculeRecord(id=101, name="Ligand", is_ligand=True),
-            _result(1, 101, 1, -10.0), _result(1, 101, 2, -8.0), _result(2, 101, 1, -5.0),
-            _result(2, 101, 1, -20.0, run=2),  # a redocking pose never enters the matrix
-        ])
-        session.commit()
-    return db
+def db(tmp_path):
+    store = ProjectStore.open_at(tmp_path / "project.db")
+    strata_add(
+        store,
+        DockingRun(id=1, run_id="a", engine="vina", protocol_hash="p", protocol_label="Vina"),
+        DockingRun(id=2, run_id="b", engine="vina", run_kind="redocking", protocol_hash="p"),
+        MoleculeRecord(id=1, name="Target", is_receptor=True),
+        MoleculeRecord(id=2, name="Off-target", is_receptor=True),
+        MoleculeRecord(id=101, name="Ligand", is_ligand=True),
+        _result(1, 101, 1, -10.0),
+        _result(1, 101, 2, -8.0),
+        _result(2, 101, 1, -5.0),
+        _result(2, 101, 1, -20.0, run=2),  # a redocking pose never enters the matrix
+    )
+    try:
+        yield store
+    finally:
+        store.disconnect()
 
 
 def _matrix(monkeypatch, db):
@@ -71,12 +78,14 @@ def matrix(monkeypatch, db):
 
 
 def _set_score(db, receptor, rank, score):
-    with db.get_session() as session:
-        for row in session.exec(select(DockingResultRecord).where(
-                DockingResultRecord.receptor_molecule_id == receptor, DockingResultRecord.pose_rank == rank,
-                DockingResultRecord.docking_run_id == 1)):
-            row.score = score
-        session.commit()
+    rstore = DockingResultStore(db)
+    rows = [
+        {**r, "score": score}
+        for r in rstore.list(receptor_molecule_id=receptor, docking_run_ids=[1])
+        if int(r.get("pose_rank") or 0) == int(rank)
+    ]
+    if rows:
+        rstore.upsert(rows)
 
 
 def _cell(matrix, receptor=2, row=0):
@@ -155,12 +164,17 @@ def _wait_for(done, timeout_s: float = 10.0) -> None:
 
 
 def test_every_ligand_is_reachable_but_only_a_window_is_read(monkeypatch, db):
-    with db.get_session() as session:
-        for ligand in range(1000, 2500):
-            session.add(MoleculeRecord(id=ligand, name=f"L{ligand}", is_ligand=True))
-            session.add(_result(1, ligand, 1, -float(ligand) / 100))
-            session.add(_result(2, ligand, 1, -float(ligand) / 100 + 1))
-        session.commit()
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    StrataMoleculeStore(db).append_records([
+        {"id": ligand, "name": f"L{ligand}", "is_ligand": True}
+        for ligand in range(1000, 2500)
+    ])
+    res_rows = []
+    for ligand in range(1000, 2500):
+        res_rows.append(_result(1, ligand, 1, -float(ligand) / 100).model_dump())
+        res_rows.append(_result(2, ligand, 1, -float(ligand) / 100 + 1).model_dump())
+    DockingResultStore(db).upsert(res_rows)
     widget = _matrix(monkeypatch, db)
     try:
         _wait_for(lambda: widget.table.record_total == 1501)
@@ -187,11 +201,14 @@ def test_the_delegate_paints_the_cell_colour(matrix):
 def test_rows_are_the_ligands_an_off_target_docked_and_stay_put_across_poses(monkeypatch, db):
     """Target-only ligands (beyond the funnel's top-N) never show; a target pose change
     swaps values, not rows: a ligand without that pose keeps its row with —."""
-    with db.get_session() as session:
-        session.add_all([MoleculeRecord(id=102, name="Target only", is_ligand=True),
-                         MoleculeRecord(id=103, name="No P2", is_ligand=True),
-                         _result(1, 102, 1, -12.0), _result(1, 103, 1, -11.0), _result(2, 103, 1, -6.0)])
-        session.commit()
+    strata_add(
+        db,
+        MoleculeRecord(id=102, name="Target only", is_ligand=True),
+        MoleculeRecord(id=103, name="No P2", is_ligand=True),
+        _result(1, 102, 1, -12.0),
+        _result(1, 103, 1, -11.0),
+        _result(2, 103, 1, -6.0),
+    )
     widget = _matrix(monkeypatch, db)
     try:
         names = lambda: [widget.table._model.get_row_data(r)["ligand_name"] for r in range(widget.table.record_total)]

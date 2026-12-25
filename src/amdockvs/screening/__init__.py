@@ -3,10 +3,6 @@ from __future__ import annotations
 from importlib import import_module
 
 _LAZY_EXPORTS = {
-    "HitGate": ("amdockvs.screening.materialize", "HitGate"),
-    "PAYLOAD_FULL": ("amdockvs.screening.materialize", "PAYLOAD_FULL"),
-    "PAYLOAD_LIGHT": ("amdockvs.screening.materialize", "PAYLOAD_LIGHT"),
-    "ingest_hits": ("amdockvs.screening.materialize", "ingest_hits"),
     "HTPFilterConfig": ("amdockvs.screening.filters", "HTPFilterConfig"),
     "PROPERTY_KEYS": ("amdockvs.screening.filters", "PROPERTY_KEYS"),
     "evaluate_mol": ("amdockvs.screening.filters", "evaluate_mol"),

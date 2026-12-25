@@ -43,3 +43,16 @@ def test_closing_the_preview_frees_the_slot():
     content.close_view("prev.a")
     assert content._preview_open is None
     assert _titles(content) == []
+
+
+def test_dragging_the_current_tab_is_not_a_view_change():
+    # 044: a drag moved the index, the viewer took it for a new view and reloaded the first row.
+    content = _content()
+    content.open_or_focus_view("perm")
+    content.open_or_focus_view("prev.a")
+    seen = []
+    content.current_view_changed.connect(seen.append)
+    content.main_content_tabs.tabBar().moveTab(1, 0)
+    assert seen == []
+    content.open_or_focus_view("perm")
+    assert seen == ["perm"]

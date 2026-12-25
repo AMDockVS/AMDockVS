@@ -42,6 +42,7 @@ class InteractionDiagramDock(MSDockWidget):
         self._hit: DockingHitSummary | None = None
         self._pose_rank = 1
         self._diagram = None
+        self._stale = False
         self.view: QWidget | None = None  # ms_contactmap widget, created on first diagram
 
         container = QWidget(self)
@@ -88,12 +89,19 @@ class InteractionDiagramDock(MSDockWidget):
         self._draw(*cached, label=label)
 
     def reload(self) -> None:
-        """Re-check the cache for the current selection (a diagram job may have just filled it)."""
-        if self._hit is not None:
+        """Re-check the cache for the current selection (a diagram job may have just filled it).
+        A hidden dock waits for showEvent."""
+        self._stale = not self.isVisible()
+        if self._hit is not None and not self._stale:
             try:
                 self.show_hit(self._hit, self._pose_rank)
             except KeyError:  # its pose is gone: a forced re-dock replaced the results it was of
                 self.show_hit(None)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._stale:
+            self.reload()
 
     # --- drawing ------------------------------------------------------------
     def _draw(self, diagram, layout, *, label: str) -> None:

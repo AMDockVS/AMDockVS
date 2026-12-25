@@ -12,33 +12,12 @@ import pkgutil
 import amdockvs
 from amdockvs.core.jobs import JobDefinition
 
-# Why each one has no sink. If one gains one, this test fails and its line must be deleted.
+# Why each one has no sink or result_handler_factory. If one gains one, this test fails and its line must be deleted.
 WITHOUT_SINK = {
     "amdock_diagram_job": "writes no rows: it leaves PNG/SVG on disk.",
-    "amdock_shard_ligands_job": (
-        "declares a result_handler_factory instead: ShardQueueWriter writes the shard file and "
-        "its screening_shards row together, because only the parent process knows which records "
-        "share a shard. A table sink cannot write the file."
-    ),
-    "amdock_shard_chemistry_job": (
-        "declares a result_handler_factory instead: ShardGenerationWriter writes the rows into "
-        "a generation nothing reads yet and flips the active pointer once, at the end. The "
-        "upsert-on-(source, shard_index) sink it replaced repointed the inventory one chunk at "
-        "a time, so a job that died mid-run left half the library on the new step."
-    ),
-    "amdock_dock_shards_job": (
-        "declares a result_handler_factory instead: ShardHitWriter holds the hit gate, which "
-        "counts across chunks and decides which scored ligands become molecules at all. A sink "
-        "would write every pose back, which is what the sharded mode exists to prevent."
-    ),
-    "amdock_shard_fingerprints_job": (
-        "writes no rows: each shard's fingerprints go to .npy files the clustering job that "
-        "depends on it reads and deletes."
-    ),
-    "amdock_qsar_predict_shards_job": (
-        "writes no rows: the scores stay in a parquet per shard, by reference, until "
-        "promote_shard_predictions turns a cut of them into rows."
-    ),
+    "amdock_apply_molecule_filter_job": "writes no rows: cuts, state and filter sets go to Strata in its own publication.",
+    "amdock_import_project_receptors_job": "the receptors go to Strata in the task's own publication.",
+    "amdock_export_ligands_job": "writes no project rows: the ligands go to the library, in its own edit.",
 }
 
 
@@ -55,4 +34,7 @@ def _job_definitions() -> dict[str, JobDefinition]:
 def test_every_job_declares_a_sink_or_is_whitelisted():
     jobs = _job_definitions()
     assert jobs, "no JobDefinition was found: the module walk is broken."
-    assert {name for name, job in jobs.items() if job.output_spec is None} == set(WITHOUT_SINK)
+    assert {
+        name for name, job in jobs.items()
+        if job.output_spec is None and job.result_handler_factory is None
+    } == set(WITHOUT_SINK)

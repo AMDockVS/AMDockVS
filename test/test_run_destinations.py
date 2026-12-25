@@ -86,6 +86,14 @@ def test_a_job_goes_to_an_active_executor_it_can_run_on(tmp_path, monkeypatch):
         shown.deleteLater()
         app.processEvents()
         ms.deactivate("alone")
+        # A Ray of this machine and others takes the jobs that read this disk: ms_flow keeps
+        # their tasks here (`here=True`), the others spread over every machine.
+        ms.save_executor("mixed", kind="ray", hosts=["local", "laptop"])
+        ms.activate("mixed")
+        assert ("mixed", "mixed") in runtime.run_destinations(here)
+        assert runtime._run_on(here, "mixed") == "mixed"
+        assert not runtime._far_ok(here) and runtime._far_ok(leaves)
+        ms.deactivate("mixed")
         ms.deactivate("local")
         with pytest.raises(RuntimeError, match="no active executor runs `import` now"):
             runtime._run_on(here, None)
@@ -97,14 +105,13 @@ def test_the_jobs_that_can_leave_this_machine_say_so():
     """A worker that opens project.db cannot run on a cluster, so this list is deliberate."""
     import amdockvs.chemistry.jobs as chemistry
     import amdockvs.diversity.jobs as diversity
-    import amdockvs.docking.jobs  # noqa: F401
+    import amdockvs.docking.jobs as docking
     import amdockvs.docking.preparation.jobs as preparation
-    import amdockvs.docking.shard_jobs as shard_jobs
     import amdockvs.qsar.jobs as qsar
 
     assert "hpc" in AMDOCKVS_OFFLOADABLE_EXECUTORS
-    assert "hpc" in shard_jobs.DockShardsJobSpec.supported_executors
-    assert "hpc" in preparation.PrepareLigandShardsJobSpec.supported_executors
+    assert "hpc" in preparation.prepare_ligands_job.supported_executors
+    assert "hpc" in docking.docking_job.supported_executors
     assert "hpc" in chemistry.ligand_chemistry_job.supported_executors
     assert "hpc" in chemistry.receptor_chemistry_job.supported_executors
     assert "hpc" in diversity.cluster_molecules_job.supported_executors
@@ -201,6 +208,44 @@ def test_a_job_on_record_is_continued_and_one_that_runs_is_moved(tmp_path, monke
         assert runtime.wait_for_job(again).status == "canceled"
         runtime.resume_job(again)  # where it was
         assert runtime.wait_for_job(again).status == "completed"
+    finally:
+        runtime.shutdown()
+
+
+def test_startup_offers_regular_descriptor_jobs_and_skips_legacy_filter_jobs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from amdockvs.molecules.filter_jobs import preview_molecule_filter_job
+    from amdockvs.qsar.jobs import calculate_molecule_alerts_job, calculate_molecule_descriptors_job
+
+    def origin(job, **params):
+        engine = job.engine
+        return {"job": f"{engine.__module__}:{engine.__qualname__}", "params": params,
+                "options": {"executor": "local"}}
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="resume", folder=tmp_path / "project")
+        origins = {
+            "legacy-basic": origin(calculate_molecule_descriptors_job, filter_properties=["n_atoms"]),
+            "legacy-alerts": origin(calculate_molecule_alerts_job, filter_properties=["pains_matches"]),
+            "legacy-preview": origin(preview_molecule_filter_job),
+            "sqlite-preview": origin(preview_molecule_filter_job, containers=[], short_circuit=True),
+            "regular": origin(calculate_molecule_descriptors_job, rdkit2d=True),
+            "parallel-preview": origin(preview_molecule_filter_job, containers=[], ipc_results=True),
+        }
+        snapshots = [SimpleNamespace(key=key, status="interrupted") for key in origins]
+        monkeypatch.setattr(runtime.workspace, "jobs", lambda: snapshots)
+        monkeypatch.setattr(runtime.workspace, "origin", origins.__getitem__)
+
+        assert [job.key for job in runtime.interrupted_jobs_to_resume()] == ["regular", "parallel-preview"]
+        assert runtime.job_destinations("regular") == [("local", "local")]
+        for key in ("legacy-basic", "legacy-alerts", "legacy-preview", "sqlite-preview"):
+            assert runtime.job_destinations(key) == []
+            with pytest.raises(ValueError, match="previous filter workflow"):
+                runtime.resume_job(key)
+        assert all(job.status == "interrupted" for job in snapshots)
     finally:
         runtime.shutdown()
 

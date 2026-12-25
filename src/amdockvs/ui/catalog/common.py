@@ -3,14 +3,15 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
+from threading import Lock
 from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
+from PySide6.QtWidgets import QWidget, QVBoxLayout
 
 from amdockvs.core.configuration import MAX_2D_PREVIEW_HEAVY_ATOMS_PATH
-from amdockvs.core.payloads import molecule_payload_id, payload_store
+from amdockvs.core.payloads import has_structure, inline_structure
 from amdockvs.io.batches import batch_field
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.job_follower import JobFollower
@@ -26,7 +27,7 @@ _JOB_BAR_LINGER_MS = 4000
 PREVIEW_2D_COLUMN_FIELD = "__preview_2d__"
 
 
-def batch_columns(model, *, source_width: int = 360, format_width: int = 115) -> list[ColumnDef]:
+def batch_columns(*, source_width: int = 360, format_width: int = 115) -> list[ColumnDef]:
     """Source and Format of the file a row was imported from, read from its import batch.
 
     ponytail: not filterable — an expression filter has no QuerySpec form, so a tool scoped to
@@ -34,9 +35,9 @@ def batch_columns(model, *, source_width: int = 360, format_width: int = 115) ->
     """
     return [
         ColumnDef("source", label="Source", width=source_width, sortable=True, filterable=False,
-                  expr=batch_field(model, "source")),
+                  expr=batch_field("source")),
         ColumnDef("format", label="Format", width=format_width, sortable=True, filterable=False,
-                  expr=batch_field(model, "format")),
+                  expr=batch_field("format")),
         ColumnDef("import_batch_id", label="Import", width=70, sortable=True, visible=False,
                   kind=ColumnKind.INTEGER),
     ]
@@ -73,6 +74,7 @@ class _PreviewReady(QObject):
 PREVIEW_READY = _PreviewReady()
 _PREVIEW_CACHE_SIZE = 1024
 _depiction_pool = None
+_depiction_pool_lock = Lock()
 
 
 def _depict(data: bytes, kind: str, **options) -> str:
@@ -86,56 +88,101 @@ def _depict(data: bytes, kind: str, **options) -> str:
     from amdockvs.chemistry.depiction import molecule_svg_for_payload
     from amdockvs.core.pool import spawn_pool
 
-    if _depiction_pool is None:
-        _depiction_pool = spawn_pool(1)  # exits with the app, even one that is killed
-    pool = _depiction_pool
+    with _depiction_pool_lock:
+        if _depiction_pool is None:
+            _depiction_pool = spawn_pool(1)  # exits with the app, even one that is killed
+        pool = _depiction_pool
     try:
         return pool.submit(molecule_svg_for_payload, data, kind, **options).result()
     except BrokenProcessPool:
-        if _depiction_pool is pool:
-            _depiction_pool = None
+        with _depiction_pool_lock:
+            if _depiction_pool is pool:
+                _depiction_pool = None
         raise
+
+
+def shutdown_depiction_pool() -> None:
+    """Release workers and queue semaphores after the GUI's reads have drained."""
+    global _depiction_pool
+    with _depiction_pool_lock:
+        pool, _depiction_pool = _depiction_pool, None
+    if pool is not None:
+        pool.shutdown()
 
 
 class MoleculePreviews:
     """2D depictions for a table's preview column. Painting must not wait, so a cell with no
     depiction yet paints empty while the bytes are read and drawn off the GUI thread; the cell
-    repaints when `PREVIEW_READY` fires. Payload ids are never reused: a cached depiction is never stale."""
+    repaints when `PREVIEW_READY` fires. The cells of one paint pass (the visible page) share one
+    structure read. After `revalidate` (a table reload) a cell keeps its drawing while a fresh one
+    is made, so a Build's new structure shows without the column blinking."""
 
-    def __init__(self, runtime) -> None:
+    def __init__(self, runtime, *, owner: QObject | None = None) -> None:
         self._runtime = runtime
+        self._owner = owner
         self._svgs: OrderedDict[tuple, str] = OrderedDict()
+        self._fresh: set[tuple] = set()
         self._pending: set[tuple] = set()
+        self._wanted: dict[tuple, Any] = {}  # key -> row, read together on the next event-loop turn
 
     def paint(self, row_data: dict) -> str:
         if not supports_2d_depiction(row_data):
             return ""
-        payload_id = molecule_payload_id(_row_raw_object(row_data) or row_data)
-        if not payload_id:
+        raw = _row_raw_object(row_data) or row_data
+        get = raw.get if isinstance(raw, dict) else lambda key: getattr(raw, key, None)
+        identity = get("id")
+        if not has_structure(raw) and (inline := inline_structure(raw))[0]:
+            return self.paint_structure(("record", identity), inline)
+        if identity is None:
             return ""
+        return self.paint_structure(("structure", identity, bool(get("has_current"))), None, row=raw)
+
+    def paint_structure(self, identity, structure, *, row=None) -> str:
+        """`structure` is `(bytes, kind)`, or None to read `row`'s with the rest of the page."""
         max_heavy_atoms = self._runtime.amdock_configuration.get_value(MAX_2D_PREVIEW_HEAVY_ATOMS_PATH)
-        theme = detect_preview_theme()
-        key = (int(payload_id), theme, int(max_heavy_atoms))
+        key = (identity, detect_preview_theme(), int(max_heavy_atoms))
         if key in self._svgs:
             self._svgs.move_to_end(key)
-            return self._svgs[key]
-        if key not in self._pending:
+        if key not in self._fresh and key not in self._pending:
             self._pending.add(key)
-            store = payload_store(self._runtime)
+            if structure is not None:
+                self._draw(key, structure)
+            else:
+                if not self._wanted:
+                    QTimer.singleShot(0, self._read_wanted)
+                self._wanted[key] = row
+        return self._svgs.get(key, "")
 
-            def draw() -> str:
-                data = store.get(key[0])
-                kind = store.kinds([key[0]]).get(key[0], "")
-                return _depict(data, kind, theme=theme, max_heavy_atoms=key[2])
+    def revalidate(self, *_args) -> None:
+        self._fresh.clear()
 
-            run_async(draw, lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""))
-        return ""
+    def _read_wanted(self) -> None:
+        wanted, self._wanted = self._wanted, {}
+        if not wanted:
+            return
+        from amdockvs.chemistry.structures import molecule_structures
+
+        project = self._runtime.workspace.project_db
+        rows = list(wanted.values())
+
+        def drawn(found: dict) -> None:
+            for key in wanted:
+                self._draw(key, found.get(int(key[0][1]), (None, "")))
+
+        run_async(lambda: molecule_structures(project, rows), drawn,
+                  lambda error: [self._landed(key, "") for key in wanted], owner=self._owner)
+
+    def _draw(self, key: tuple, structure) -> None:
+        run_async(lambda: _depict(*structure, theme=key[1], max_heavy_atoms=key[2]),
+                  lambda svg: self._landed(key, svg), lambda error: self._landed(key, ""), owner=self._owner)
 
     def _landed(self, key: tuple, svg: str) -> None:
         self._pending.discard(key)
+        self._fresh.add(key)
         self._svgs[key] = svg
+        self._svgs.move_to_end(key)
         while len(self._svgs) > _PREVIEW_CACHE_SIZE:
-            self._svgs.popitem(last=False)
+            self._fresh.discard(self._svgs.popitem(last=False)[0])
         PREVIEW_READY.ready.emit()
 
 
@@ -149,6 +196,30 @@ def molecule_2d_preview_tooltip(row_data: dict) -> str:
     return str(name or "").strip()
 
 
+class StrataSmartTableView(SmartTableView):
+    """SmartTableView that routes Strata DTO tables to table plans over Arrow (StrataQueryBuilder)
+    and real SQLite catalog/control tables to ms_components' SQLAlchemy QueryBuilder."""
+
+    def _make_builder(self, db, config: TableConfig):
+        from amdockvs.project.strata_query import is_strata_model
+        from amdockvs.ui.catalog.strata_query_builder import StrataQueryBuilder
+        from ms_components.ms_table.query_builder import QueryBuilder
+
+        if is_strata_model(config.model_class) or getattr(config.model_class, "__tablename__", None) == "amd_qsar_models":
+            return StrataQueryBuilder(db, config)
+        return QueryBuilder(db, config)
+
+    def _setup_ui(self):
+        self._builder = self._make_builder(self._db, self._config)
+        super()._setup_ui()
+
+    def set_db(self, db) -> None:
+        self._db = db
+        self._builder = self._make_builder(db, self._config)
+        self._update_control_summaries()
+        self.refresh()
+
+
 def project_table(runtime, config: TableConfig, parent: QWidget | None = None) -> SmartTableView:
     """A table bound to the active project's database.
 
@@ -156,7 +227,7 @@ def project_table(runtime, config: TableConfig, parent: QWidget | None = None) -
     (see test_ui_api_boundary); widgets that build their own tables outside a
     BoundTableWidget go through here instead of reaching into the runtime.
     """
-    return SmartTableView(db=runtime.workspace.project_db, config=config, parent=parent)
+    return StrataSmartTableView(db=runtime.workspace.project_db, config=config, parent=parent)
 
 
 class SelectionStore(QObject):
@@ -189,6 +260,7 @@ class SelectionStore(QObject):
 
 
 class BoundTableWidget(QWidget):
+    table_class = StrataSmartTableView
     # Subclasses set this to enable row deletion ("molecule" / "complex" / "result").
     delete_kind: str | None = None
     # The SelectionStore role this table's `id IN [...]` filter mirrors. See bind_selection.
@@ -198,7 +270,6 @@ class BoundTableWidget(QWidget):
     selectable: bool = False
     # Subclasses set this to True to offer "Edit…" on small molecules (Ketcher, ui/viewers/ketcher_editor).
     editable: bool = False
-
     # Re-emits the embedded table count in case a host needs it; the visible counter is the
     # one in the ms_table toolbar (show_record_count).
     records_changed = Signal(int)
@@ -233,7 +304,7 @@ class BoundTableWidget(QWidget):
         #     layout.addWidget(label)
         #     return
 
-        self._table = SmartTableView(db=runtime.workspace.project_db, config=config, parent=self)
+        self._table = self.table_class(db=runtime.workspace.project_db, config=config, parent=self)
         self.record_count: int | None = None  # rows of the last load; None before the first
         self._table.data_refreshed.connect(lambda total: setattr(self, "record_count", int(total)))
         self._table.data_refreshed.connect(self.records_changed)
@@ -250,6 +321,10 @@ class BoundTableWidget(QWidget):
         self._table.view_state_changed.connect(self._persist_view_state)
         if any(column.field == PREVIEW_2D_COLUMN_FIELD for column in config.columns):
             PREVIEW_READY.ready.connect(self._table.repaint_rows)  # a depiction landed
+            for column in config.columns:
+                previews = getattr(column.paint_factory, "__self__", None)
+                if isinstance(previews, MoleculePreviews):  # a reload redraws the page it shows
+                    self._table.data_refreshed.connect(previews.revalidate)
         layout.addWidget(self._table)
         # Delete key removes the selected rows on any table that opts in via delete_kind.
         delete_shortcut = QShortcut(QKeySequence.StandardKey.Delete, self._table)
@@ -306,11 +381,9 @@ class BoundTableWidget(QWidget):
         ids = sorted({int(getattr(obj, "id", 0) or 0) for obj in objects or ()} - {0})
         if not ids or self._table is None:
             return
-        role = type(self).selection_role
-        store = self._store() if role and not self.selection_role else None
+        role = self.selection_role or type(self).selection_role
+        store = self._store() if role else None
         if store is not None:
-            # Lent to a tool that set the selection aside (bind_selection(None)): the rows still
-            # become the role's selection; whether it narrows this table is the tool's call.
             store.set(role, ids)
             return
         self._table.set_filter(FilterSpec("id", FilterOperator.IN, ids))
@@ -382,7 +455,11 @@ class BoundTableWidget(QWidget):
         to_query_spec() pushed down as a subquery — do that when a tool has to run on 10^5
         filtered rows, not before.
         """
-        if self._table is None or not self._is_narrowed():
+        if self._table is None:
+            return None
+        if not self._selection_adopted:  # asked before the first page landed (it loads async)
+            self._adopt_selection()
+        if not self._is_narrowed():
             return None
         return [int(value) for value in self._table.all_filtered_ids() if int(value) > 0]
 
@@ -630,6 +707,19 @@ class BoundTableWidget(QWidget):
             self._table.set_config_actions_visible(True)
         self.set_toolbar_actions(key, ())
         self.set_empty_state(None)
+
+    def user_scope_query(self, key: str, picked=None):
+        """A snapshot of this table's query as the user scoped it: the filters the tool pushed under
+        ``key`` (its ID filter excepted) and the view's defaults left out, and ``picked`` ids added
+        unless the table already shows that selection or the user filtered by ID."""
+        reader = self._table._builder.snapshot()
+        pushed = self._scopes.get(key, set()) - {"id"}
+        reader.set_filters([item for item in reader.active_filters
+                            if item.field not in pushed and self._default_filters.get(item.field) != item])
+        reader.set_external_clause(key, None)
+        if picked and not self._selection_adopted and not any(item.field == "id" for item in reader.active_filters):
+            reader.add_filter(FilterSpec("id", FilterOperator.IN, picked))
+        return reader
 
     _REVEAL_SCOPE = "reveal"
 

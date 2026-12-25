@@ -14,7 +14,7 @@ sys.path.insert(0, "//src")
 from amdockvs.runtime import AMDockVSRuntime
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow, QToolButton, QWidget
 
 from amdockvs.ui.main_window import AMDockVSMainWindow
@@ -42,7 +42,6 @@ from amdockvs.ui.view_ids import (
     PREP_STATUS_VIEW_ID,
     RECEPTOR_VIEW_ID,
     REDOCKING_VIEW_ID,
-    SHARDS_VIEW_ID,
 )
 
 
@@ -226,6 +225,13 @@ def test_amdock_ui_jobs_dialog_is_one_window_and_the_indicator_steps_aside(tmp_p
         assert not window._status_bar.jobs_indicator.isVisible()
         assert window.open_jobs_monitor() is dialog  # single instance
 
+        # Settings: the machines' charts change layout in the open window.
+        charts = lambda: len(dialog.monitor_widget._hosts._cards["local"].charts)  # noqa: E731
+        assert charts() == 2
+        runtime.amdock_configuration.set_value("monitor.charts", "separate")
+        window._on_app_settings_saved()
+        assert charts() == 4
+
         dialog.close()
         app.processEvents()
         # Closed -> the status-bar indicator is back, so a monitor indicator is always visible.
@@ -406,7 +412,8 @@ def test_amdock_ui_domain_views_show_docking_summaries(tmp_path, monkeypatch):
             runtime.docking.prepare_receptors(batch_size=1, executor_name="thread"),
         ]
         runtime.wait_for_jobs(prep_jobs, timeout_s=120)
-        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1, executor_name="thread")
+        docking_job = runtime.docking.run(receptor_set=receptor_set, batch_size=4, exhaustiveness=1,
+                                          executor_name="thread", hit_threshold=100.0, hit_cap=4)
         runtime.wait_for_jobs([docking_job], timeout_s=120)
 
         window = AMDockVSMainWindow(runtime=runtime)
@@ -444,28 +451,28 @@ def test_amdock_ui_domain_views_show_docking_summaries(tmp_path, monkeypatch):
         docking_view.stepper.set_current_index(1)
         assert window.aux.page_for(PREP_STATUS_VIEW_ID).role == "ligand"
 
-        # Run Docking while a preparation launched here still runs is held, not submitted.
+        # Run Docking while a preparation launched here still runs is submitted all the same: the
+        # job waits for the preparation and its feed resolves what is prepared when it starts.
         warnings = []
         docking_view._warn = lambda *a: warnings.append(a)
         docking_view.receptor_prep_jobs.follow([("Receptor preparation", "job-x")])
         docking_view.ligand_prep_jobs.follow([("Ligand preparation", "job-y")])
-        docking_view._run_docking()
-        assert not warnings and not docking_view.run_button.isEnabled()
+        assert docking_view._docking_params()[1]["wait_for_preparation"]
         # Preview only mirrors the preparations: their Cancel stays on their own steps.
         assert not docking_view.run_bar.is_running
         docking_view.ligand_prep_jobs.on_finished("job-y", "completed")
-        assert not docking_view.run_button.isEnabled()  # receptors still going
+        assert docking_view._docking_params()[1]["wait_for_preparation"]  # receptors still going
         docking_view.receptor_prep_jobs.on_finished("job-x", "failed")
-        assert docking_view.run_button.isEnabled() and warnings  # failed prep: nothing launched
+        assert not docking_view._docking_params()[1]["wait_for_preparation"] and not warnings
 
         # A finished preparation lists the molecules the engine couldn't prepare (now excluded).
         from amdockvs.ui.tools.docking import preparation_panel
 
         monkeypatch.setattr(preparation_panel, "run_async", lambda fn, on_result, *a, **k: on_result(fn()))
         monkeypatch.setattr(docking_view.runtime.molecules, "excluded_ids", lambda: set())
-        monkeypatch.setattr(docking_view.runtime.molecules, "excluded_since", lambda since: [
+        monkeypatch.setattr(docking_view.runtime.molecules, "excluded_since", lambda since, role=None: [
             (1454, "LIG_1454", "Docking preparation (ad4): Gasteiger charges are NaN")])
-        docking_view._follow_prep(docking_view.ligand_prep_jobs, {"vina": "job-z"})
+        docking_view._follow_prep(docking_view.ligand_prep_jobs, {"vina": "job-z"}, set())
         docking_view.ligand_prep_jobs.on_finished("job-z", "completed")
         assert docking_view.failures_dialog.windowTitle() == "Ligand preparation: 1 molecules failed"
         docking_view.failures_dialog.close()
@@ -604,22 +611,23 @@ def test_amdock_ui_can_create_ligand_set_from_table_selection(tmp_path, monkeypa
         widget.show()
         app.processEvents()
         assert widget.table is not None
+        _pump_until(app, lambda: widget.table._model.get_raw_object(0) is not None)
         widget.table._table.selectAll()
         app.processEvents()
 
         shown_messages: list[str] = []
         monkeypatch.setattr(
-            "amdockvs.ui.catalog.ligands.QInputDialog.getText",
+            "amdockvs.ui.catalog.strata_molecules.QInputDialog.getText",
             lambda *args, **kwargs: ("selected_ligands", True),
         )
         monkeypatch.setattr(
-            "amdockvs.ui.catalog.ligands.QMessageBox.information",
+            "amdockvs.ui.catalog.strata_molecules.QMessageBox.information",
             lambda *args, **kwargs: shown_messages.append(str(args[2] if len(args) > 2 else kwargs.get("text", ""))),
         )
         # The table action passes the selected rows straight in (no view-lookup context).
         _create_ligand_set(runtime, widget.table.get_selected_objects())
 
-        assert shown_messages
+        _pump_until(app, lambda: shown_messages)
         assert "Created set #" in shown_messages[-1]
     finally:
         runtime.shutdown()
@@ -694,7 +702,9 @@ def test_tool_buttons_are_flat_and_keep_result_views_available(tmp_path, monkeyp
              if f.field == "id"), None)
         window.selection.set("ligand", [1])
         build = window.tools.open_tool(BUILD_ID)
-        app.processEvents()
+        for _ in range(3):  # the tables load off the GUI thread; a view adopts the selection then
+            QThreadPool.globalInstance().waitForDone()
+            app.processEvents()
         assert build.isVisible() and not studio.isVisible()
         assert id_filter(MOLECULES_VIEW_ID) == [1] == id_filter(LIGANDS_VIEW_ID)
         for view_id in (MOLECULES_VIEW_ID, LIGANDS_VIEW_ID):  # ...and the ID column says so
@@ -721,14 +731,14 @@ def test_tool_buttons_are_flat_and_keep_result_views_available(tmp_path, monkeyp
         from payload_seed import seed_payload
 
         from amdockvs.models import LigandPrep, MoleculeRecord
+        from strata_seed import strata_add
+
         project_db = runtime.workspace.project_db
         prepared = seed_payload(project_db, "REMARK\n", "pdbqt")
-        with project_db.get_session() as session:
-            ready = MoleculeRecord(name="ready", is_ligand=True)
-            session.add(ready)
-            session.flush()
-            session.add(LigandPrep(molecule_id=ready.id, payload_id=prepared))
-            session.commit()
+        ready = strata_add(project_db, MoleculeRecord(name="ready", is_ligand=True))
+        strata_add(project_db, LigandPrep(molecule_id=ready.id, prepared=True))
+        studio.refresh()
+        _pump_until(app, lambda: studio._unprepared_clause("ligand") is not None)
         assert studio._unprepared_clause("ligand") is not None
         chip.clicked.emit()
         assert window.selection.get("ligand") is None and not chip.isVisible()
@@ -747,44 +757,81 @@ def _pump_until(app, condition, timeout_s: float = 30.0) -> None:
         time.sleep(0.01)
 
 
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_preparing_ligands_without_3d_offers_to_generate_it(tmp_path, monkeypatch):
-    """SMILES ligands have no coordinates. Preparation used to stop there with an API hint; it
-    now asks, and one answer generates the 3D and prepares behind it."""
-    pytest.importorskip("ms_adtools")
-    _patch_fake_home(monkeypatch, tmp_path / "home")
-    monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
+def test_studio_updates_the_open_step_when_scope_changes(tmp_path, monkeypatch):
+    import gc
+    from weakref import ref
+
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    from amdockvs.models import LigandPrep, MoleculeRecord
+    from amdockvs.ui.catalog.strata_molecules import _CatalogQuery
+    from ms_components.ms_table import FilterOperator, FilterSpec
+    from strata_seed import strata_add
+
+    _patch_fake_home(monkeypatch, tmp_path)
     app = QApplication.instance() or QApplication(["amdockvs-ui"])
-    window = None
     runtime = AMDockVSRuntime()
+    window = None
     try:
-        runtime.create_project(name="no3d", folder=tmp_path / "no3d", description="prepare without 3D")
-        smiles = tmp_path / "ligands.smi"
-        smiles.write_text("CCO a\nCCN b\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], batch_size=4, executor_name="thread"), timeout_s=120)
+        runtime.create_project(name="live_scope", folder=tmp_path / "project")
+        db = runtime.workspace.project_db
+        first, second = strata_add(db, MoleculeRecord(name="ready", is_ligand=True),
+                                   MoleculeRecord(name="pending", is_ligand=True))
+        strata_add(db, LigandPrep(molecule_id=first.id, prepared=True))
+        receptor, _other = strata_add(
+            db, MoleculeRecord(name="receptor A", molecule_type="protein", is_receptor=True),
+            MoleculeRecord(name="receptor B", molecule_type="protein", is_receptor=True))
+        monkeypatch.setattr(_CatalogQuery, "all_ids", lambda _self: pytest.fail("ID selection must stay a query"))
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
         studio = window.tools.open_tool(DOCKING_VIEW_ID)
+
+        def expect(read, expected):
+            _pump_until(app, lambda: read() == expected, timeout_s=6)
+            assert read() == expected
+
         studio.stepper.set_current_index(1)
-        app.processEvents()
+        expect(studio.ligand_bar.headline.text, "2 ligand(s) in scope")
+        ligand_view = window.central_widget.open_view(LIGANDS_VIEW_ID)
+        ligand_view._select_rows([second])
+        assert window.selection.get("ligand") == [second.id]
+        expect(studio.ligand_bar.headline.text, "1 ligand(s) in scope")
+        assert studio.ligand_bar.detail.text() == "0 prepared"
+        window.selection.set("ligand", [first.id])
+        expect(studio.ligand_bar.detail.text, "1 prepared")
+        assert studio.stepper.current_index == 1
 
-        asked = []
-        monkeypatch.setattr(studio, "_ask_missing_3d", lambda count: asked.append(count) or "")
-        studio._prepare_ligands()  # cancelled: nothing is submitted, the step stays
-        _pump_until(app, lambda: asked)  # the submit runs off the GUI thread
-        assert asked == [2] and not studio.ligand_prep_jobs.job_ids and studio.stepper.current_index == 1
+        studio.stepper.set_current_index(2)
+        expect(studio.receptor_bar.headline.text, "2 receptor(s) in scope")
+        window.selection.set("receptor", [receptor.id])
+        expect(studio.receptor_bar.headline.text, "1 receptor(s) in scope")
+        assert studio.stepper.current_index == 2
 
-        monkeypatch.setattr(studio, "_ask_missing_3d", lambda count: "generate")
-        studio._prepare_ligands()
-        _pump_until(app, lambda: studio.stepper.current_index == 2)
-        job_ids = list(studio.ligand_prep_jobs.job_ids)
-        assert len(job_ids) == 2  # the 3D job, then the preparation waiting for it
-        runtime.wait_for_jobs(job_ids, timeout_s=180)
-        assert [str(runtime.get_job_status(job_id).status).lower().rsplit(".", 1)[-1] for job_id in job_ids] == [
-            "completed", "completed"]
-        scope = studio._prep_ligand_scope()
-        state = studio.readiness_service.preparation(scope, role_type="ligand", engine="ad4")
-        assert (state.ready, state.failed) == (2, 0)
+        studio.stepper.set_current_index(3)
+        expect(studio.req_ligands_count.text, "1 / 1 prepared")
+        window.selection.set("ligand", [second.id])
+        expect(studio.req_ligands_count.text, "0 / 1 prepared")
+        window.selection.set("ligand", [max(first.id, second.id) + 100])
+        expect(studio.req_ligands_count.text, "0 / 0 prepared")
+        window.selection.set("ligand", [])
+        expect(studio.req_ligands_count.text, "1 / 2 prepared")
+        ligand_table = window.central_widget.open_view(LIGANDS_VIEW_ID).table
+        ligand_table.set_filter(FilterSpec("name", FilterOperator.ILIKE, "%PENDING%"))
+        expect(studio.req_ligands_count.text, "0 / 1 prepared")
+        assert studio.stepper.current_index == 3
+
+        closed_tables = (ref(ligand_table), ref(window.central_widget.open_view(RECEPTOR_VIEW_ID).table))
+        del ligand_table, ligand_view
+        window.central_widget.close_view(LIGANDS_VIEW_ID)
+        window.central_widget.close_view(RECEPTOR_VIEW_ID)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        def tabs_released():
+            gc.collect()
+            return all(table() is None for table in closed_tables)
+
+        _pump_until(app, tabs_released, timeout_s=5)
+        assert tabs_released()
     finally:
         if window is not None:
             window.close()
@@ -807,11 +854,11 @@ def test_prep_status_role_swaps_the_page_in_place(tmp_path, monkeypatch):
         def table() -> str:
             return view.currentWidget().table._config.model_class.__tablename__
 
-        assert table() == "ligand_preps"
+        assert table() == "amd_ligand_preps"
 
         view.set_role("receptor")
         app.processEvents()
-        assert table() == "receptor_preps"
+        assert table() == "amd_receptor_preps"
     finally:
         runtime.shutdown()
 
@@ -848,79 +895,34 @@ def test_ui_is_locked_until_a_project_is_open(tmp_path, monkeypatch):
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_prepare_ligands_from_table_and_shards(tmp_path, monkeypatch):
-    """A project with rows and shards prepares from either store or both, and the Shards
-    selection narrows the shard job. The rows are general: shards don't make them reference."""
-    from amdockvs.models import ImportBatch, ScreeningShard
-
+def test_prepare_ligands_submits_granular_jobs(tmp_path, monkeypatch):
+    """Prepare submits the per-molecule job over the scope, chunk size left automatic."""
     _patch_fake_home(monkeypatch, tmp_path / "home")
     monkeypatch.setenv("AMDOCK_DISABLE_PYMOL", "1")
     app = QApplication.instance() or QApplication(["amdockvs-ui"])
     window = None
     runtime = AMDockVSRuntime()
     try:
-        runtime.create_project(name="two_stores", folder=tmp_path / "two_stores", description="rows and shards")
+        runtime.create_project(name="granular", folder=tmp_path / "granular", description="one mode")
         smiles = tmp_path / "ligands.smi"
         smiles.write_text("CCO a\nCCN b\n", encoding="utf-8")
-        runtime.wait_for_jobs(runtime.loader.load_ligands([smiles], batch_size=4, executor_name="thread"), timeout_s=120)
-        with runtime.workspace.project_db.get_session() as session:
-            batch = ImportBatch(source="library.smi", quick_hash="x", format="smiles", kind="shards")
-            session.add(batch)
-            session.flush()
-            shards = [ScreeningShard(import_batch_id=batch.id, shard_index=index, path=str(tmp_path / f"s{index}.parquet"),
-                                     n_records=10, state="ready") for index in range(2)]
-            session.add_all(shards)
-            session.commit()
-            shard_ids = [int(shard.id) for shard in shards]
+        runtime.wait_for_jobs(runtime.loader.load_molecules([smiles], primary_role="ligand", molecule_kind="small_molecule",
+                                                            batch_size=4, executor_name="thread"), timeout_s=120)
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
-        assert window.central_widget.open_view(SHARDS_VIEW_ID) is not None  # a project with shards opens on them too
         studio = window.tools.open_tool(DOCKING_VIEW_ID)
         studio.stepper.set_current_index(1)
         studio.refresh()
         app.processEvents()
 
-        assert not studio.ligand_source_section.isHidden() and studio.ligand_sources.boxes["rows"].isEnabled()
-        assert studio._ligand_sources() == {"rows", "shards"}  # both stores by default
-        window.selection.set("shard", shard_ids[:1])
-        deadline = time.monotonic() + 10
-        while "1 selected" not in studio.ligand_sources.counts["shards"].text() and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert "2 shard(s)" in studio.ligand_sources.counts["shards"].text()
-        assert "1 selected" in studio.ligand_sources.counts["shards"].text()
-        assert "2 ligand(s)" in studio.ligand_sources.counts["rows"].text()
-        headline = studio.ligand_bar.headline.text()  # the bar counts both stores
-        assert "2 ligand(s) in the table" in headline and "2 shard(s)" in headline and "20 molecule(s)" in headline
-
         calls = []
-        monkeypatch.setattr(runtime.docking, "prepare_ligand_shards",
-                            lambda **kw: calls.append(("shards", kw.get("shard_ids"), kw.get("depends_on"))) or "shard-job")
         monkeypatch.setattr(runtime.docking, "prepare_ligands",
-                            lambda **kw: calls.append(("rows", None)) or "row-job")
+                            lambda **kw: calls.append(("rows", kw.get("batch_size"))) or "row-job")
         monkeypatch.setattr(studio.ligand_prep_jobs, "follow", lambda jobs, **_kw: calls.append(("follow", [j[1] for j in jobs])))
         studio._prepare_ligands()
         _pump_until(app, lambda: calls and calls[-1][0] == "follow")
-        # The table first, then the shards, waiting on it: one job after the other.
-        assert calls == [("rows", None), ("shards", shard_ids[:1], None), ("follow", ["row-job", "shard-job"])]
-
-        # Preview & Run counts both stores too: the boxes are the experiment's choice.
-        studio.stepper.set_current_index(3)
-        deadline = time.monotonic() + 10
-        while "shard(s) prepared" not in studio.req_ligands_count.text() and time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        assert "0 / 2 shard(s) prepared" in studio.req_ligands_count.text()
-        assert "/ 2 prepared" in studio.req_ligands_count.text()  # the table's two ligands
-
-        # A workflow step keeps the same boxes: with only Shards ticked it prepares only shards.
-        import amdockvs.ui.tools.workflow_panel as workflow_panel
-        saved = []
-        monkeypatch.setattr(workflow_panel, "save_to_workflow", lambda *_a, submit, **_kw: saved.append(submit))
-        studio.ligand_sources.boxes["rows"].setChecked(False)
-        studio._save_prepare_ligands_to_workflow()
-        calls.clear()
-        assert saved[-1](runtime)[-1] == "shard-job" and calls == [("shards", shard_ids[:1], None)]
+        assert calls[:-1] and set(calls[:-1]) == {("rows", None)}
+        assert set(calls[-1][1]) == {"row-job"}
     finally:
         if window is not None:
             window.close()

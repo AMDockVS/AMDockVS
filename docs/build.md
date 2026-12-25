@@ -2,15 +2,15 @@
 icon: amdockvs/build
 ---
 
-# <span class="tool-heading-icon tool-heading-icon--build" aria-hidden="true"></span> Build
+# <span class="tool-heading-icon tool-heading-icon--build" aria-hidden="true"></span> Compute
 
-**Build** prepares small molecules and proteins already imported into the
-project. Open it from the left tool rail, choose a molecule type, and enable
+**Compute** prepares small molecules and proteins already imported into the
+project, and computes small-molecule properties on demand. Open it from the left tool rail, choose a molecule type, and enable
 the operations you want to run. The central Molecules table shows the scope
 being prepared; table filters and the global ligand or receptor selection
 narrow that scope.
 
-Use Build to change molecular structures before docking or other analyses.
+Use Compute to change molecular structures before docking or other analyses.
 Program-specific docking preparation is configured separately in
 [Docking Studio](docking_studio.md).
 
@@ -38,12 +38,19 @@ after conformer generation when both are enabled.
 Choose a method and, for methods that predict protonation states, a **pH**:
 
 - **Dimorphite-DL** assigns a single pH-dependent state using protonation rules.
+  It is the fast choice for large libraries. Its rules treat each group on its
+  own, so it often deprotonates phenols and protonates both nitrogens of a
+  piperazine; check the molecules you keep with pKasso.
 - **OpenBabel** performs pH-dependent protonation through its command-line tool.
 - **pKasso** selects the most probable state at the chosen pH. Choose
   **MolGpKa (fast)** or **MolGpKa + Uni-pKa (precise)**, set the thread count,
   and optionally request a GPU for the mixed model.
 - **Explicit Hs (RDKit)** adds hydrogens while preserving the current charge
   states. The pH control is disabled for this method.
+
+A ligand that already has a 3D structure keeps its coordinates and its
+stereochemistry: protonation only adds hydrogens and changes charges. Enable
+3D generation to build new coordinates instead.
 
 These operations retain one state per molecule rather than adding separate
 records for alternative protonation microstates. OpenBabel and pKasso report
@@ -56,6 +63,10 @@ Choose **ETKDGv3** or **srETKDGv3 (small rings)** and set **Attempts**. Missing
 hydrogens are added during embedding. With multiple attempts, each candidate
 is optimized using MMFF, with UFF as a fallback, and the lowest-energy
 candidate is retained.
+
+**Time limit per ligand** defaults to 30 seconds for all embedding strategies
+combined. A ligand that times out is excluded and the batch continues. Choose
+**Unlimited** to disable the embedding limit. Energy minimization runs separately.
 
 ### Conformer ensemble
 
@@ -98,7 +109,7 @@ have 3D** to replace an existing model with a new prediction. Below are the step
 
     ![Create a Biohub API key named AMDockVS](images/AMDockVS_build_protein_APIkey.png)
 
-3. In AMDockVS, open **Build → Proteins → 3D generation → API token...**,
+3. In AMDockVS, open **Compute → Proteins → 3D generation → API token...**,
     paste the token, and select **OK**. Leave **Remember** unchecked to use
     it only for the current session. Enable **Remember** to save it in your
     shell profile (or user environment on Windows) for future sessions.
@@ -117,7 +128,7 @@ residues and atoms, replace nonstandard residues, and remove heterogens.
 **Keep water when removing heterogens** controls whether waters survive that
 removal. Structure repair requires PDBFixer and OpenMM. Use **Open External tools…**
 to install them from **Settings → External tools → Protein preparation**.
-Installing **PDBFixer** also installs **OpenMM**. Build detects the installed
+Installing **PDBFixer** also installs **OpenMM**. Compute detects the installed
 packages without restarting the application.
 
 ### Protonation
@@ -126,7 +137,7 @@ Choose **Reduce** or **PDB2PQR**. The **pH** and **Forcefield** controls apply
 to PDB2PQR, with **AMBER**, **CHARMM**, and **PARSE** available as forcefields.
 Install the selected tool with **Open External tools…**, or from **Settings →
 External tools → Protein preparation**. Reduce and PDB2PQR use separate managed
-environments; Build detects them after installation without an application restart.
+environments; Compute detects them after installation without an application restart.
 AMDockVS requires Reduce **4.15** or PDB2PQR **3.7.1** for the respective method
 and does not automatically use copies found on the system `PATH`.
 PDB2PQR uses PROPKA to apply the selected pH. Reduce optimizes hydrogen placement
@@ -140,7 +151,17 @@ Choose the forcefield files, then set
 **Max iterations** and **Tolerance (kJ/mol/nm)**. This operation is optional
 and is off by default.
 
-## 4. Run and review
+## 4. Compute properties
+
+The **Properties** tab computes, for the small molecules in scope, any of
+**InChIKey**, **Canonical SMILES**, **Descriptors** and **PAINS alerts**. Each
+ticked property runs as its own job: an import computes none of them unless
+asked to (the import form offers InChIKey and canonical SMILES, off by default
+because they slow the import), and the Filter tool computes the ones its rules
+need. Values already stored are skipped unless **Recompute values already
+stored** is ticked under **Advanced**.
+
+## 5. Run and review
 
 Under **Advanced**, set the batch size and, when multiple destinations are
 available, **Run on**. Small-molecule builds also expose a **Random seed**.

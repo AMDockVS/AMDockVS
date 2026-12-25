@@ -88,7 +88,7 @@ class ClustersWidget(QWidget):
         self.select_button = QPushButton("Use as selection", self)
         self.select_button.setToolTip(
             "Make the ligands listed below (the run's representatives, or the picked cluster) the "
-            "ligand selection: the Ligands table, Docking and Build then work on them."
+            "ligand selection: the Ligands table, Docking and Compute then work on them."
         )
         self.select_button.clicked.connect(self._use_as_selection)
         self.exclude_button = QPushButton("Exclude non-representatives", self)
@@ -139,6 +139,7 @@ class ClustersWidget(QWidget):
 
         # Parentless: the window's auxiliary zone hosts it (see aux_panel), this view only owns it.
         self.members = _ClusterLigands(runtime=runtime, config=_members_config(runtime), parent=None)
+        self.destroyed.connect(self.members.deleteLater)
         self.refresh()
 
     def _representatives_bar(self) -> FlowLayout:
@@ -209,7 +210,7 @@ class ClustersWidget(QWidget):
         run_async(
             lambda: self.runtime.diversity.pick_representatives(
                 run_id, mode=mode, per_cluster=amount, fraction=amount / 100.0, rank_by=rank_by),
-            done, on_error=self._on_error, busy=self,
+            done, on_error=self._on_error, busy=self, owner=self,
         )
 
     def aux_panel(self) -> QWidget:
@@ -223,7 +224,7 @@ class ClustersWidget(QWidget):
 
     def refresh(self) -> None:
         run_async(lambda: (self.runtime.diversity.list_clustering_results(), self.runtime.qsar.list_endpoints()),
-                  lambda loaded: self._fill_runs(*loaded), on_error=self._on_error, busy=self)
+                  lambda loaded: self._fill_runs(*loaded), on_error=self._on_error, busy=self, owner=self)
 
     refresh_view = refresh
 
@@ -261,7 +262,7 @@ class ClustersWidget(QWidget):
         run_id = self.run_combo.currentData()
         if run_id:
             run_async(lambda: self.runtime.diversity.load_clustering_result(run_id), self._show_run,
-                      on_error=self._on_error, busy=self)
+                      on_error=self._on_error, busy=self, owner=self)
 
     def _show_run(self, data: dict[str, Any]) -> None:
         self._run_id = data.get("run_id")
@@ -346,7 +347,7 @@ class ClustersWidget(QWidget):
             return [r["molecule_id"] for r in self.runtime.diversity.get_run(run_id)
                     if (r["is_centroid"] if picked is None else r["cluster_id"] == picked)]
 
-        run_async(ids, self._apply_selection, on_error=self._on_error, busy=self)
+        run_async(ids, self._apply_selection, on_error=self._on_error, busy=self, owner=self)
 
     def _apply_selection(self, ids: list[int]) -> None:
         store = getattr(self.window(), "selection", None)
@@ -361,7 +362,7 @@ class ClustersWidget(QWidget):
             return
         store.set("ligand", ids)
         self.status.setText(
-            f"{len(ids)} ligand(s) selected: the Ligands table, Docking and Build now work on them. "
+            f"{len(ids)} ligand(s) selected: the Ligands table, Docking and Compute now work on them. "
             f"Clear the ID filter of the Ligands table to drop the selection."
         )
 
@@ -383,7 +384,7 @@ class ClustersWidget(QWidget):
             self.members.refresh()
 
         run_async(lambda: self.runtime.diversity.exclude_non_representatives(run_id), done,
-                  on_error=self._on_error, busy=self)
+                  on_error=self._on_error, busy=self, owner=self)
 
     def _save_set(self) -> None:
         run_id = self._run_id
@@ -395,7 +396,7 @@ class ClustersWidget(QWidget):
         run_async(
             lambda: self.runtime.diversity.save_centroids_as_set(run_id, name=name.strip()),
             lambda _ref: self.status.setText(f"Representatives saved as set '{name.strip()}'."),
-            on_error=self._on_error, busy=self,
+            on_error=self._on_error, busy=self, owner=self,
         )
 
     def _show_sizes(self) -> None:

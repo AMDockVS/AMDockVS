@@ -28,15 +28,12 @@ def _seeded(tmp_path, original: str, current: str):
     from ms_flow.core.database.project import ProjectStore
 
     from amdockvs.models.molecules import MoleculeRecord
-    from payload_seed import seed_payload
+    from strata_seed import seed_structure, strata_add
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    stored = seed_payload(store, _molblock(original), "sdf")
-    now = seed_payload(store, _molblock(current), "sdf")
-    with store.get_session() as session:
-        session.add(MoleculeRecord(name="lig", is_ligand=True, molecule_type="small_molecule",
-                                   stored_payload_id=stored, current_payload_id=now))
-        session.commit()
+    lig = strata_add(store, MoleculeRecord(name="lig", is_ligand=True, molecule_type="small_molecule"))
+    seed_structure(store, lig.id, _molblock(original), slot="stored")
+    seed_structure(store, lig.id, _molblock(current))
     return store
 
 
@@ -44,7 +41,7 @@ def test_structure_source_selects_original_or_current(tmp_path):
     from amdockvs.chemistry.structures import mol_from_bytes, with_structures
 
     store = _seeded(tmp_path, "CC", "CCC")
-    rows = [{"id": 1, "stored_payload_id": 1, "current_payload_id": 2}]
+    rows = [{"id": 1, "has_stored": True, "has_current": True}]
 
     original, = with_structures(store, rows, original=True)
     current, = with_structures(store, rows)
@@ -71,7 +68,7 @@ def test_protonation_returns_a_new_payload_and_leaves_the_input_alone():
     )
 
     update = result["updates"][0]
-    promoted = update["current_payload_id"]
+    promoted = update["current_structure"]
     assert isinstance(promoted, Payload) and promoted.data != source
     assert source == _molblock("CCO")
     assert update["state"]["has_hs"] is True
@@ -79,15 +76,18 @@ def test_protonation_returns_a_new_payload_and_leaves_the_input_alone():
 
 
 def test_pkasso_gpu_is_requested_once_per_database_batch(tmp_path, monkeypatch):
-    from payload_seed import seed_payload
-
     from ms_flow.core.database.project import ProjectStore
+    from strata_seed import seed_structure, strata_add
+
+    from amdockvs.models.molecules import MoleculeRecord
 
     store = ProjectStore.open_at(tmp_path / "project.db")
-    structure = seed_payload(store, _molblock("CCO"), "sdf")
+    strata_add(store, [MoleculeRecord(name=f"lig{i}", is_ligand=True) for i in range(1, 6)])
+    for index in range(1, 6):
+        seed_structure(store, index, _molblock("CCO"))
 
     def _rows(_project_db, **_kwargs):
-        yield from ({"id": index, "current_payload_id": structure} for index in range(1, 6))
+        yield from ({"id": index, "has_current": True} for index in range(1, 6))
 
     # The feed reads through `iter_ligand_rows` (scope_spec + db_pages); what this test checks is
     # the chunking and the per-chunk GPU flag, so the source is swapped out, not the database.
@@ -482,3 +482,41 @@ def test_external_tools_get_scratch_files_that_are_gone_afterwards(tmp_path):
     assert set(result) == {5} and result[5].GetNumAtoms() == 9  # ethanol with every H
     for name in (tmp_path / "seen").read_text().split():
         assert not Path(name).exists()
+
+@pytest.mark.parametrize("method", ["dimorphite", "explicit_hs"])
+@pytest.mark.parametrize("bad_at", [0, 1, 3])
+def test_a_ligand_the_tool_skips_does_not_shift_the_others(method, bad_at):
+    """Answers were paired by position: a skipped ligand gave each later one its neighbour's
+    molecule, under its own id and with no error."""
+    ligands = ["CCN", "CC(=O)O", "OCCO"]
+    molecules = [Chem.MolFromSmiles(smiles) for smiles in ligands]
+    molecules.insert(bad_at, Chem.Mol())
+    good = [index for index in range(4) if index != bad_at]
+
+    result = protonate_molecule_batch(
+        [(index + 1, molecule) for index, molecule in enumerate(molecules)],
+        method=method, params={"ph": 7.4},
+    )
+
+    charges = {"CCN": 1, "CC(=O)O": -1, "OCCO": 0} if method == "dimorphite" else dict.fromkeys(ligands, 0)
+    for index, smiles in zip(good, ligands):
+        heavy = Chem.RemoveHs(result[index + 1])
+        assert Chem.GetFormalCharge(heavy) == charges[smiles]
+        for atom in heavy.GetAtoms():
+            atom.SetFormalCharge(0)
+            atom.SetNoImplicit(False)
+            atom.SetNumExplicitHs(0)
+        assert Chem.MolToSmiles(heavy) == Chem.CanonSmiles(smiles)
+    if method == "dimorphite":
+        assert bad_at + 1 not in result  # the pipeline fails that ligand, by name
+
+
+def test_the_pipeline_fails_only_the_ligand_dimorphite_skipped():
+    from amdockvs.chemistry.pipeline import run_pipeline
+
+    batch = [Chem.MolFromSmiles("CCN"), Chem.Mol(), Chem.MolFromSmiles("CC(=O)O")]
+    first, skipped, last = run_pipeline(batch, [("protonate", {"method": "dimorphite", "ph": 7.4})])
+
+    assert Chem.MolToSmiles(Chem.RemoveHs(first)) == "CC[NH3+]"
+    assert isinstance(skipped, ValueError)
+    assert Chem.MolToSmiles(Chem.RemoveHs(last)) == "CC(=O)[O-]"

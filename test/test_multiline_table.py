@@ -81,38 +81,29 @@ def _completed(runtime, jobs):
 
 
 def test_a_row_import_keeps_the_name_and_the_activity(runtime, tmp_path):
-    from sqlmodel import select
-
-    from amdockvs.models import LigandActivity, MoleculeRecord
+    from amdockvs.project.strata_store import ActivityStore
+    from strata_seed import strata_all_molecules
 
     path = tmp_path / "multiline.csv"
     path.write_text(MULTILINE, encoding="utf-8")
     _completed(runtime, runtime.loader.load_ligands(
         [str(path)], executor_name="thread", primary_context="reference", prefilter={"activity_property": "IC50"}
     ))
-    with runtime.workspace.project_db.get_session() as session:
-        names = [row.name for row in session.exec(select(MoleculeRecord).order_by(MoleculeRecord.id)).all()]
-        values = sorted(activity.value for activity in session.exec(select(LigandActivity)).all())
+    db = runtime.workspace.project_db
+    names = [row.name for row in strata_all_molecules(db)]
+    values = sorted(activity.value for activity in ActivityStore(db).list_records())
     assert names == ["ethanol,\nquoted", "amine"]
     assert values == [100, 250]
 
 
 def test_a_shard_import_keeps_the_name(runtime, tmp_path):
-    from ms_flow.core.data.shard import Shard
-    from sqlmodel import select
-
     from amdockvs.io.shards import mol_from_record
-    from amdockvs.models import ScreeningShard
 
     path = tmp_path / "multiline.csv"
     path.write_text(MULTILINE, encoding="utf-8")
     _completed(runtime, runtime.loader.shard_ligands([str(path)], executor_name="thread"))
-    with runtime.workspace.project_db.get_session() as session:
-        shard_paths = [row.path for row in session.exec(select(ScreeningShard)).all()]
-    names = []
-    for shard_path in shard_paths:
-        with Shard.open(shard_path) as shard:
-            names += [mol_from_record(record.load(), "smiles").GetProp("_Name") for record in shard]
+    records = [runtime.molecules.structure(molecule)[0] for molecule in runtime.molecules.stream()]
+    names = [mol_from_record(bytes(record).decode(), "smiles").GetProp("_Name") for record in records]
     assert names == ["ethanol,\nquoted", "amine"]
 
 

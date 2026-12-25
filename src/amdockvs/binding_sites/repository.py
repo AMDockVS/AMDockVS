@@ -2,36 +2,48 @@
 
 Docking asks "which box does this receptor dock into?" on every run and every
 readiness check; that lookup lives here so `binding_sites` stays the only
-package that knows the table.
+package that knows the store.
 """
 from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import update
-from sqlmodel import select
+from ms_flow.table import Expr, coalesce, col, concat, if_else, lookup
 
+from amdockvs.core.constants import TABLE_BINDING_SITES
 from amdockvs.models import BindingSite
+from amdockvs.project.strata_store import BindingSiteStore
 
 
-def active_site(session, receptor) -> BindingSite | None:
-    """The receptor's active site: the one flagged `is_active` (at most one, a partial UNIQUE)."""
-    return session.exec(
-        select(BindingSite)
-        .where(BindingSite.molecule_id == int(receptor.id or 0))
-        .where(BindingSite.is_active == True)  # noqa: E712 - SQL expression
-    ).first()
+def active_sites(project_db, molecule_id: int) -> list[BindingSite]:
+    """Every site of the molecule flagged `is_active`, oldest first: the sites it docks into.
+
+    A receptor with three of them is docked three times, once per site."""
+    return BindingSiteStore(project_db).list_records(
+        molecule_id=int(molecule_id),
+        is_active=True,
+    )
 
 
-def set_active(session, molecule_id: int, site_id: int | None) -> None:
-    """Make `site_id` the molecule's active site (None: no active site). The caller commits.
+def active_site(project_db, receptor) -> BindingSite | None:
+    """The receptor's first active site: what a single-box view (the 3D box, a readiness check)
+    shows. Docking reads `active_sites` instead — there may be several."""
+    sites = active_sites(project_db, int(receptor.id or 0))
+    return sites[0] if sites else None
 
-    Two statements: SQLite checks the partial UNIQUE row by row, so flipping both in one UPDATE
-    could meet two active rows half-way."""
-    session.exec(update(BindingSite).where(BindingSite.molecule_id == int(molecule_id))
-                 .where(BindingSite.is_active == True).values(is_active=False))  # noqa: E712
-    if site_id is not None:
-        session.exec(update(BindingSite).where(BindingSite.id == int(site_id)).values(is_active=True))
+
+def set_active(project_db, molecule_id: int, site_id: int | None) -> None:
+    """Make `site_id` the molecule's only active site (None: none active)."""
+    BindingSiteStore(project_db).set_active(
+        int(molecule_id),
+        None if site_id is None else int(site_id),
+    )
+
+
+def set_site_active(project_db, site_id: int, active: bool) -> None:
+    """Turn one site on or off, leaving the molecule's other sites alone: a checkbox, not a
+    radio button."""
+    BindingSiteStore(project_db).set_site_active(int(site_id), bool(active))
 
 
 def site_payload(site: BindingSite | None) -> dict[str, Any] | None:
@@ -46,4 +58,13 @@ def site_payload(site: BindingSite | None) -> dict[str, Any] | None:
     }
 
 
-__all__ = ["active_site", "set_active", "site_payload"]
+def site_name_expr(model=None) -> Expr:
+    """The name of the site a row points at (``binding_site_id``), ``BS <id>`` for an unnamed one."""
+    site = col("binding_site_id")
+    name = lookup(site, TABLE_BINDING_SITES, "id", "name")
+    return if_else(lookup(site, TABLE_BINDING_SITES, "id", "id").is_valid(),
+                   coalesce(if_else(name != "", name), concat("BS ", site)))
+
+
+__all__ = ["active_site", "active_sites", "set_active", "set_site_active", "site_name_expr",
+           "site_payload"]

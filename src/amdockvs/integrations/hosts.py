@@ -7,6 +7,7 @@ from typing import Callable
 
 from ms_env import READY, Host, Recipe, app_recipe, ensure, locate
 
+from amdockvs.chemistry.nvmolkit import compatible as nvmolkit_compatible
 from amdockvs.core.home import amdock_home
 from amdockvs.integrations.envs import tool_spec
 from amdockvs.integrations.registry import MANAGED_TOOLS
@@ -43,6 +44,8 @@ def host_recipes(host: Host, runtime=None, install: list[str] | None = None) -> 
     for tool in MANAGED_TOOLS:
         if tool.tool_id in HOST_PROGRAMS and (tool.tool_id in install if install is not None
                                               else locate(tool.recipe(runtime))[0] == READY):
+            if tool.tool_id == "nvmolkit" and (platform != "linux-64" or not nvmolkit_compatible(host)):
+                continue
             recipes.append(tool_spec(tool.tool_id).recipe(f"{home}/tools", platform=platform))
     return recipes
 

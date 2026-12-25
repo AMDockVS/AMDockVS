@@ -21,7 +21,8 @@ from __future__ import annotations
 import inspect
 from typing import Any, Callable, Iterable, Sequence
 
-from amdockvs.chemistry.conformers import generate_conformer_ensemble
+from amdockvs.core import rdkit_log
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S, generate_conformer_ensemble
 from amdockvs.chemistry.protonation import protonate_molecule_batch
 from amdockvs.chemistry.tools import (
     generate_ligand_3d,
@@ -59,12 +60,14 @@ def _lift(core: Callable[..., Any]) -> Step:
             if isinstance(mol, Exception) or mol is None:
                 out.append(mol)
             else:
+                rdkit_log.about(rdkit_log.label_of(mol))
                 try:
                     out.append(core(mol, **kwargs))
                 except Exception as exc:  # noqa: BLE001 — the slot carries it to the caller
                     out.append(exc)
             if progress is not None:
                 progress(len(out) / len(mols))
+        rdkit_log.about(None)
         return out
 
     return step
@@ -118,6 +121,12 @@ LIGAND_STEPS: dict[str, Step] = {
     "conformers": _lift(_conformers),
     "minimize": _lift(minimize_ligand_molecule),
 }
+
+#: The steps that change the molecule itself — its atoms, bonds or protonation state. The others
+#: only move the atoms it already has (an embedding, a conformer, a minimisation), so a pose
+#: docked before them is still a pose of this molecule. A structural step makes it another
+#: molecule, and whatever was docked belongs to the one that is gone.
+STRUCTURAL_LIGAND_STEPS = frozenset({"standardize", "protonate"})
 
 
 def run_pipeline(mols: Iterable[Slot], steps: Sequence[tuple[str, dict]],
@@ -176,7 +185,9 @@ def describe_step(name: str, params) -> str:
     if name == "generate_3d":
         attempts = int(p.get("attempts") or 1)
         kept = f"best of {attempts} by MMFF energy (UFF if MMFF lacks parameters)" if attempts > 1 else "one embedding, not optimized"
-        return f"generate_3d: generate_ligand_3d (RDKit {str(p.get('method') or 'etkdgv3').upper()}, {kept})"
+        timeout = p.get("timeout_s", DEFAULT_EMBED_TIMEOUT_S)
+        limit = f"{timeout} s embedding limit per ligand" if timeout else "unlimited embedding time"
+        return f"generate_3d: generate_ligand_3d (RDKit {str(p.get('method') or 'etkdgv3').upper()}, {kept}, {limit})"
     if name == "conformers":
         return f"conformers: generate_conformer_ensemble ({p.get('num_conformers', 20)} conformers)"
     if name == "minimize":
@@ -192,5 +203,5 @@ def describe_chemistry(params) -> list[str]:
     return [describe_step(name, {**shared, **step}) for name, step in normalize_steps(given.get("operation"))]
 
 
-__all__ = ["LIGAND_STEPS", "describe_chemistry", "describe_step", "kwargs_for", "normalize_steps",
+__all__ = ["LIGAND_STEPS", "STRUCTURAL_LIGAND_STEPS", "describe_chemistry", "describe_step", "kwargs_for", "normalize_steps",
            "run_pipeline"]

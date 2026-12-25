@@ -178,8 +178,6 @@ class DockingResultsWidget(QWidget):
         self._ligand_refreshing = False
         self._auto_select_ligand = False
         self._auto_select_pose = False
-        self._active_shard_job_ids: tuple[str, ...] = ()
-        self._known_campaign_target_ids: set[int] = set()
         self._receptor_program = ""  # the program the receptor counts are scoped to
         self._together: tuple = (None, set(), 0)  # (table, result ids, scene epoch) shown side by side
         self._together_hits: dict = {}  # result id -> its hit, once loaded into that scene
@@ -214,6 +212,7 @@ class DockingResultsWidget(QWidget):
         receptor_config.context_menu_actions = {
             "Show receptor details": lambda objs: self._show_record(objs, "receptor", "id"),
             "Show in Receptors": lambda objs: self._show_record(objs, "receptor", "id", reveal=True),
+            "Select top ligands…": self._select_top_ligands,
         }
         self.receptor_table = project_table(runtime, receptor_config, receptor_box)
         self.receptor_table.setMinimumHeight(150)
@@ -252,6 +251,7 @@ class DockingResultsWidget(QWidget):
         pose_config = results_pose_config()
         pose_config.context_menu_actions["Export poses (SDF)…"] = lambda objs: export_poses(self, runtime, objs)
         pose_config.context_menu_actions["Export poses (ZIP)…"] = lambda objs: export_pose_files(self, runtime, objs)
+        pose_config.context_menu_actions["Rescore poses…"] = self._rescore
         pose_config.context_menu_actions["Delete…"] = lambda objs: self._delete(objs, "result")
         self.pose_table = project_table(runtime, pose_config, pose_box)
         self.pose_table.setMinimumHeight(150)
@@ -455,12 +455,13 @@ class DockingResultsWidget(QWidget):
         # A failed pair still writes a row (score NULL) so the failure is visible; this hides
         # those rows. It is a state filter, not a metric, hence a checkbox and not a chip.
         self.hide_failed_check = QCheckBox("Hide failed poses", box)
+        self.hide_failed_check.setChecked(True)
         self.hide_failed_check.setToolTip("Hide result rows with no score (the docking failed for that pair).")
         self.hide_failed_check.toggled.connect(lambda _checked: self.filters_changed.emit())
         top.addWidget(self.hide_failed_check)
         top.addStretch(1)
         clear_btn = QPushButton("Clear", box)
-        clear_btn.setToolTip("Remove status and metric filters; keep the selected protocol.")
+        clear_btn.setToolTip("Clear metric filters and restore the default pose visibility.")
         clear_btn.clicked.connect(self._clear_filters)
         top.addWidget(clear_btn)
         layout.addLayout(top)
@@ -470,7 +471,7 @@ class DockingResultsWidget(QWidget):
             _RESULT_FILTER_FIELDS,
             box,
             default_value=-8.5,  # a plausible vina score: the common first filter needs no typing
-            empty_text="No filters - showing every result.",
+            empty_text="No metric filters.",
         )
         self.metric_filters.changed.connect(self.filters_changed.emit)
         layout.addWidget(self.metric_filters)
@@ -481,7 +482,7 @@ class DockingResultsWidget(QWidget):
         # Clear only removes state/metric filters.
         self.hide_failed_check.blockSignals(True)
         self.metric_filters.blockSignals(True)
-        self.hide_failed_check.setChecked(False)
+        self.hide_failed_check.setChecked(True)
         self.metric_filters.clear()
         self.metric_filters.blockSignals(False)
         self.hide_failed_check.blockSignals(False)
@@ -534,6 +535,7 @@ class DockingResultsWidget(QWidget):
         old_signature = getattr(self, "_receptor_signature", None)
         self._receptor_signature = signature
         if self._receptor_refreshing:
+            self._receptor_refreshing = False
             self.data_refreshed.emit(old_signature is not None and signature != old_signature)
         if self._select_id(self.receptor_table, self._selected_receptor_id, notify=False):
             return
@@ -591,11 +593,8 @@ class DockingResultsWidget(QWidget):
             # was picked again, so the pane stayed empty until the tab was revisited.
             auto_select = True
         if preserve_view and not changed:
-            self._ligand_refreshing = True
-            try:
-                self.ligand_table.refresh_preserving_view()
-            finally:
-                self._ligand_refreshing = False
+            self._ligand_refreshing = True  # cleared when the (async) load lands
+            self.ligand_table.refresh_preserving_view()
             return
         self._refresh_ligands(auto_select=auto_select)
 
@@ -644,11 +643,8 @@ class DockingResultsWidget(QWidget):
             if column.field in columns:
                 column.expr = columns[column.field]
         self.ligand_table._model.set_column_visible("protocol_label", not protocol_hash)
-        self._receptor_refreshing = True
-        try:
-            self.receptor_table.refresh_preserving_view()
-        finally:
-            self._receptor_refreshing = False
+        self._receptor_refreshing = True  # cleared when the (async) load lands
+        self.receptor_table.refresh_preserving_view()
 
     def _refresh_ligands(self, *, auto_select: bool = False, preserve_context: bool = False) -> None:
         self._scope_receptors_to_program()
@@ -656,11 +652,8 @@ class DockingResultsWidget(QWidget):
             self._selected_ligand_id = None
             self._show_detail(None)
         self._auto_select_ligand = auto_select
-        self._ligand_refreshing = True
-        try:
-            self.ligand_table.set_filters(self._ligand_filters())
-        finally:
-            self._ligand_refreshing = False
+        self._ligand_refreshing = True  # cleared when the (async) load lands
+        self.ligand_table.set_filters(self._ligand_filters())
 
     def _on_ligands_loaded(self, *_args) -> None:
         rows = self._loaded_objects(self.ligand_table)
@@ -668,6 +661,7 @@ class DockingResultsWidget(QWidget):
         old_signature = getattr(self, "_ligand_signature", None)
         self._ligand_signature = signature
         if self._ligand_refreshing:
+            self._ligand_refreshing = False
             self.data_refreshed.emit(old_signature is not None and signature != old_signature)
         # With no ligand in scope there is no ligand for "No poses for this ligand" to be about.
         self.pose_table.set_empty_state(None if rows else "No poses for this receptor and filter scope")
@@ -734,7 +728,7 @@ class DockingResultsWidget(QWidget):
     @staticmethod
     def _current(table: SmartTableView, objects: list):
         """The row last clicked among the selected ones: detail and poses follow it."""
-        current = table._model.get_raw_object(table._table.currentIndex().row())
+        current = table.current_object()
         return current if any(obj is current for obj in objects) else objects[0]
 
     def _scene_epoch(self) -> int:
@@ -752,9 +746,7 @@ class DockingResultsWidget(QWidget):
         selection itself stays whole: export and the other actions still see every row."""
         if len(objects) <= MAX_SCENE_ROWS:
             return objects
-        rows = sorted(index.row() for index in table._table.selectionModel().selectedRows())
-        shown = [obj for obj in (table._model.get_raw_object(row) for row in rows) if obj is not None]
-        shown = shown[:MAX_SCENE_ROWS]
+        shown = objects[:MAX_SCENE_ROWS]  # get_selected_objects is in table order
         current = self._current(table, objects)
         if not any(obj is current for obj in shown):
             shown[-1] = current
@@ -817,6 +809,8 @@ class DockingResultsWidget(QWidget):
         run = int(getattr(result, "docking_run_id", 0) or 0)
         if run:
             filters.append(FilterSpec("docking_run_id", FilterOperator.EQ, run))
+        if self.hide_failed_check.isChecked():
+            filters.append(FilterSpec("score", FilterOperator.NOT_NULL, None))
         self._auto_select_pose = True
         self._poses_cleared = False
         self.pose_table.set_filters(filters)
@@ -872,11 +866,8 @@ class DockingResultsWidget(QWidget):
             return False
         self._last_fill_refresh = now
         if self.receptor_table._model.loaded_count == 0:
-            self._receptor_refreshing = True
-            try:
-                self.receptor_table.refresh()
-            finally:
-                self._receptor_refreshing = False
+            self._receptor_refreshing = True  # cleared when the (async) load lands
+            self.receptor_table.refresh()
             return bool(force and self.receptor_table._model.loaded_count > 0)
         if self._selected_receptor_id is None:
             self.receptor_table.select_first_row()
@@ -890,66 +881,69 @@ class DockingResultsWidget(QWidget):
     def refresh_counts(self) -> bool:
         if self._selected_receptor_id is not None:
             self._reload_protocols(auto_select=False, protocols_only=True)
-        if not self._active_shard_job_ids:
-            # Row-mode docking has no campaign target counters; keep its existing SQL refresh.
-            self._receptor_refreshing = True
-            try:
-                self.receptor_table.refresh_preserving_view()
-            finally:
-                self._receptor_refreshing = False
-            return bool(self.ligand_table.refresh_counts())
-        # Patch only the aggregate cells. A model reset here used to repaint the table
-        # and reselect its row every three seconds while docking was running.
-        loaded_ids = {
-            int(getattr(row, "id", 0) or 0)
-            for row in self._loaded_objects(self.receptor_table)
-        }
-        progress = self.runtime.docking.live_campaign_progress(
-            job_ids=self._active_shard_job_ids, protocol_hash=self._receptor_program,
-        )
-        patches = {
-            receptor_id: {
-                "ligands": values["ligands"],
-                "progress": values["docked"],
-                **{key: values[key] for key in ("run_state", "per_program") if key in values},
-            }
-            for receptor_id, values in progress.items()
-        }
-        new_ids = set(patches).difference(self._known_campaign_target_ids)
-        self._known_campaign_target_ids.update(patches)
-        if new_ids.difference(loaded_ids):
-            # A dependent off-target job plans its receptors only when its source becomes
-            # ready. Pull those new rows once; subsequent ticks can keep patching in place.
-            self._receptor_refreshing = True
-            try:
-                self.receptor_table.refresh_preserving_view()
-            finally:
-                self._receptor_refreshing = False
-        changed = self.receptor_table.patch_loaded_rows("id", patches)
-        count_changed = bool(self.ligand_table.refresh_counts())
-        self.data_refreshed.emit(bool(changed or count_changed))
-        return True
-
-    def set_active_shard_jobs(self, job_ids) -> None:
-        self._active_shard_job_ids = tuple(str(job_id) for job_id in job_ids if str(job_id))
+        self._receptor_refreshing = True  # cleared when the (async) load lands
+        self.receptor_table.refresh_preserving_view()
+        return bool(self.ligand_table.refresh_counts())
 
     def refresh_view(self) -> None:
-        self._receptor_refreshing = True
-        try:
-            self.receptor_table.refresh_preserving_view()
-        finally:
-            self._receptor_refreshing = False
+        self._receptor_refreshing = True  # cleared when the (async) load lands
+        self.receptor_table.refresh_preserving_view()
         if self._selected_receptor_id is not None:
             # Load completed rows now: a live heartbeat can supersede the protocol
             # lookup, and its count-only response would otherwise leave an empty view.
-            self._ligand_refreshing = True
-            try:
-                self.ligand_table.refresh_preserving_view()
-            finally:
-                self._ligand_refreshing = False
+            self._ligand_refreshing = True  # cleared when the (async) load lands
+            self.ligand_table.refresh_preserving_view()
             self._reload_protocols(auto_select=False, protocols_only=True)
 
     refresh_results_view = refresh_view
+
+    def _rescore(self, objects) -> None:
+        """Rescore the selected poses with another function: a run of its own, so the docking
+        results stay and the two scores can be compared. Rescoring applied *with* a docking is
+        chosen in the Docking Studio instead, and keeps only the rescored value."""
+        from PySide6.QtWidgets import QInputDialog
+
+        from amdockvs.docking.rescoring import RESCORING_FUNCTIONS
+
+        ids = [int(obj.id) for obj in objects or () if getattr(obj, "id", None)]
+        if not ids:
+            QMessageBox.information(self, "Rescore poses", "Select at least one pose to rescore.")
+            return
+        function, chosen = QInputDialog.getItem(
+            self, "Rescore poses", f"Scoring function for {len(ids)} pose(s):",
+            [name.capitalize() for name in RESCORING_FUNCTIONS], 1, False)
+        if not chosen:
+            return
+        try:
+            self.runtime.docking.rescore_results(function=str(function).lower(), result_ids=ids,
+                                                 pose_rank=None)
+        except Exception as exc:
+            QMessageBox.critical(self, "Rescore poses", str(exc))
+
+    def _select_top_ligands(self, objects) -> None:
+        """The receptor's best-scored ligands, saved as a molecule set: the scope an off-target
+        run docks next, and what is worth bringing back from a host instead of every pose. Ranked
+        over the results already stored, so an interrupted run is recovered the same way."""
+        from PySide6.QtWidgets import QInputDialog
+
+        receptor_id = next((int(obj.id) for obj in objects or () if getattr(obj, "id", None)), 0)
+        if not receptor_id:
+            QMessageBox.information(self, "Top ligands", "Select a receptor first.")
+            return
+        top_n, chosen = QInputDialog.getInt(
+            self, "Top ligands", "How many of the best-scored ligands:", 100, 1, 10_000_000, 10)
+        if not chosen:
+            return
+        protocol_hash = str(self.protocol_combo.currentData() or "")
+        run_async(
+            lambda: self.runtime.docking.select_top_ligands(
+                receptor_id=receptor_id, top_n=int(top_n), protocol_hash=protocol_hash),
+            lambda ref: QMessageBox.information(
+                self, "Top ligands",
+                f"The best {top_n} ligand(s) are now molecule set #{ref.id}; it is listed in Ligands."),
+            on_error=lambda exc: QMessageBox.critical(self, "Top ligands", str(exc)),
+            owner=self,
+        )
 
     def _delete(self, objects, kind: str) -> None:
         from amdockvs.ui.catalog.deletion import delete_objects
@@ -1030,7 +1024,6 @@ class DockingResultsWidget(QWidget):
             "run_kind": hit.run_kind,
             "ligand_id": hit.ligand_id,
             "receptor_id": hit.receptor_id,
-            "ligand_payload_id": hit.ligand_payload_id,
             "receptor_payload_id": hit.receptor_payload_id,
             "pose_payload_id": hit.pose_payload_id,
             "created_at": None if hit.created_at is None else str(hit.created_at),

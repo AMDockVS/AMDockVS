@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -249,7 +250,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         qt_app = QApplication(["amdockvs"])
     use_en_us_numbers()
+    from amdockvs.core import rdkit_log
 
+    rdkit_log.install(rotate=True)  # RDKit to rdkit.log, not to the console
     watchdog = install_freeze_watchdog(qt_app)  # noqa: F841 - the timer must outlive this scope
 
     # Ctrl+C / kill in the terminal: the default handlers would raise inside whatever Python slot
@@ -283,8 +286,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("Starting engine WITHOUT IMPORTS...", time.time() - start)
 
     from amdockvs.runtime import AMDockVSRuntime
+    # pyarrow imports pandas at its first array (its pandas checks); without this, a reader thread
+    # pays it (~0.2 s, ~1.4 s contended) while the window paints, holding the GIL.
+    with contextlib.suppress(ImportError):
+        import pandas  # noqa: F401
     print("Starting engine...", time.time() - start)
-    runtime = AMDockVSRuntime()
+    # The tables read in a process of their own; MSFLOW_READ_HOST=engine puts them back with the engine.
+    runtime = AMDockVSRuntime(
+        read_host=os.environ.get("MSFLOW_READ_HOST") or ("process" if os.name == "posix" else "engine"))
     startup_error: Exception | None = None
     try:
         if splash is not None:
@@ -339,9 +348,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             # A panel read already in the project's database has to come out of it before the
             # runtime closes that database under it; waiting is bounded, so a read that never
             # returns delays the exit rather than preventing it.
+            from amdockvs.ui.catalog.common import shutdown_depiction_pool
             from amdockvs.ui.common.async_query import drain_async_reads
 
-            if not drain_async_reads(10_000):
+            if drain_async_reads(10_000):
+                # execv replaces Python before its process-pool finalizers can run.
+                shutdown_depiction_pool()
+            else:
                 print("Closing with a background read still running.", file=sys.stderr)
             runtime.shutdown()
             if owns_app:

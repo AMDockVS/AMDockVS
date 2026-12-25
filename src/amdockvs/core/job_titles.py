@@ -12,15 +12,18 @@ _LABELS = {
     "amdock_dock_shards_job": "Docking (library)",
     "amdock_redocking_job": "Redocking",
     "amdock_interactions_job": "Interactions",
+    "amdock_rescore_job": "Rescoring",
     "amdock_diagram_job": "Interaction diagrams",
     "amdock_prepare_ligands_job": "Prepare ligands",
     "amdock_prepare_receptors_job": "Prepare receptors",
-    "amdock_prepare_ligand_shards_job": "Prepare ligands (library)",
     "amdock_load_molecules_file_job": "Import molecules",
     "amdock_load_ligands_file_job": "Import ligands",
     "amdock_load_ligands_multithreaded_sdf_job": "Import ligands",
     "amdock_load_receptors_file_job": "Import receptors",
     "amdock_shard_ligands_job": "Import ligand library",
+    "amdock_import_project_ligands_job": "Import project ligands",
+    "amdock_import_project_receptors_job": "Import project receptors",
+    "amdock_export_ligands_job": "Export ligands to a library",
     "amdock_pocket_prediction_job": "Pocket prediction",
     "amdock_ligand_chemistry_job": "Ligand chemistry",
     "amdock_receptor_chemistry_job": "Receptor chemistry",
@@ -30,9 +33,12 @@ _LABELS = {
     "amdock_cluster_molecules_job": "Clustering",
     "amdock_calculate_molecule_descriptors_job": "Descriptors",
     "amdock_calculate_molecule_descriptor_alerts_job": "Structural alerts",
+    "amdock_calculate_molecule_identity_job": "Identity keys",
     "amdock_qsar_train_job": "QSAR training",
     "amdock_qsar_predict_rows_job": "QSAR prediction",
-    "amdock_qsar_predict_shards_job": "QSAR prediction (library)",
+    "amdock_preview_molecule_filter_job": "Preview molecule filter",
+    "amdock_apply_molecule_filter_job": "Apply molecule filter",
+    "amdock_undo_molecule_cut_job": "Re-include a cut",
 }
 _DOCKING = {"amdock_docking_job", "amdock_dock_shards_job", "amdock_redocking_job"}
 _CHEMISTRY = {"amdock_ligand_chemistry_job", "amdock_receptor_chemistry_job", "amdock_shard_chemistry_job"}
@@ -79,6 +85,8 @@ def job_title(name: str, params: Any = None) -> str:
         params = params.model_dump()
     if not isinstance(params, Mapping):
         return label
+    if params.get("filter_properties"):
+        return "Calculate filter properties"
     detail: list[str] = []
     if name in _DOCKING and params.get("engine"):
         detail.append(_program(str(params["engine"])))

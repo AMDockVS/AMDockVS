@@ -49,8 +49,8 @@ def test_runtime_bound_2d_preview_reads_the_effective_setting(tmp_path, monkeypa
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
 
-    from amdockvs.ui.catalog.common import PREVIEW_READY, molecule_2d_preview_paint_for_runtime
-    from payload_seed import seed_payload
+    from amdockvs.ui.catalog.common import molecule_2d_preview_paint_for_runtime
+    from strata_seed import seed_structure, strata_add, strata_all_molecules
 
     app = QApplication.instance() or QApplication(["amdockvs-preview-test"])
 
@@ -59,22 +59,21 @@ def test_runtime_bound_2d_preview_reads_the_effective_setting(tmp_path, monkeypa
     try:
         runtime.create_project(name="preview", folder=tmp_path / "preview", description="")
         store = runtime.workspace.project_db
-        payload_id = seed_payload(store, Chem.MolToMolBlock(Chem.MolFromSmiles("C" * 51)), kind="mol")
-        row = {"__raw__": MoleculeRecord(name="alkane", molecule_type="small_molecule", current_payload_id=payload_id)}
+        alkane = strata_add(store, MoleculeRecord(name="alkane", molecule_type="small_molecule"))
+        seed_structure(store, alkane.id, Chem.MolToMolBlock(Chem.MolFromSmiles("C" * 51)), "mol")
+        row = {"__raw__": strata_all_molecules(store)[0]}
         paint = molecule_2d_preview_paint_for_runtime(runtime)
-        landed = []
-        PREVIEW_READY.ready.connect(lambda: landed.append(1))
+        pending = paint.__self__._pending  # not PREVIEW_READY: another test's window fires it too
 
         def painted() -> str:
             """What the cell shows once the depiction of the first paint has landed."""
-            landed.clear()
             first = paint(row)
             assert first == ""  # painting never waits for the read
             deadline = time.monotonic() + 10
-            while not landed and time.monotonic() < deadline:
+            while pending and time.monotonic() < deadline:
                 app.processEvents()
                 time.sleep(0.01)
-            assert landed
+            assert not pending
             return paint(row)
 
         assert painted() == ""  # 51 heavy atoms, limit 50: no depiction
@@ -120,9 +119,8 @@ def test_amdock_configuration_nests_component_and_theme_sections(tmp_path, monke
     # The component owns its defaults (MonitorConfig); AMDock only nests the model.
     assert config.get_value("monitor.poll_ms") == MonitorConfig().poll_ms
     assert config.get_value("theme.name") == "auto"
-    assert config.get_value("shards.records_per_shard") == 1000
     paths = {entry.path for entry in config.entries()}
-    assert "shards.records_per_shard" in paths
+    assert "shards.records_per_shard" not in paths  # fixed at io.shards.SHARD_RECORDS
     assert "batch_sizes.shard" not in paths
 
     # Overrides persist in AMDock's own global file, not in the component.

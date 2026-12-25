@@ -12,7 +12,8 @@ def test_export_action_writes_the_selection_off_the_gui_thread(tmp_path, monkeyp
     from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
     from amdockvs.ui.catalog.export import export_molecules
-    from payload_seed import seed_payload
+    from amdockvs.models.molecules import MoleculeRecord
+    from strata_seed import seed_structure, strata_add, strata_all_molecules
 
     app = QApplication.instance() or QApplication(["amdockvs-export-ui-test"])
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -20,8 +21,10 @@ def test_export_action_writes_the_selection_off_the_gui_thread(tmp_path, monkeyp
     try:
         runtime.create_project(name="export", folder=tmp_path / "export", description="")
         store = runtime.workspace.project_db
-        rows = [SimpleNamespace(name="rec", current_payload_id=None, stored_payload_id=seed_payload(store, "ATOM\n", "pdb")),
-                SimpleNamespace(name="lig", current_payload_id=seed_payload(store, "ROOT\n", "pdbqt"), stored_payload_id=None)]
+        rec, lig = strata_add(store, MoleculeRecord(name="rec"), MoleculeRecord(name="lig"))
+        seed_structure(store, rec.id, "ATOM\n", "pdb", slot="stored")
+        seed_structure(store, lig.id, "ROOT\n", "pdbqt")
+        rows = strata_all_molecules(store)
         target = tmp_path / "out.zip"
         told = []
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(target), ""))

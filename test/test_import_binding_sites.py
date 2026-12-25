@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from sqlmodel import select
-
 from amdockvs.io.jobs import IMPORT_GRAPH_OUTPUT
 from amdockvs.io.transformers import build_import_graph_payload
-from amdockvs.models import BindingSite, ComplexRecord, MoleculeRecord
+from amdockvs.project.storage import configure_strata_storage
+from amdockvs.project.strata_store import BindingSiteStore, ComplexStore
 from ms_flow.core.database import ProjectStore
+from strata_seed import strata_all_molecules
 
 
 def _row(source: str, index: int, role: str, **extra) -> dict:
@@ -57,17 +57,12 @@ def test_import_wires_active_site_and_complex_site_through_the_deferred_relation
     payload = build_import_graph_payload([receptor, ligand])
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
-        store.persist_output_spec(IMPORT_GRAPH_OUTPUT, payload)
+        configure_strata_storage(store)
+        IMPORT_GRAPH_OUTPUT({}, {"project_db": store}).write([payload])
 
-        with store.get_session() as session:
-            sites = {
-                site.name: site
-                for site in session.exec(select(BindingSite)).all()
-            }
-            receptor_record = session.exec(
-                select(MoleculeRecord).where(MoleculeRecord.is_receptor == True)  # noqa: E712
-            ).one()
-            complex_record = session.exec(select(ComplexRecord)).one()
+        sites = {site.name: site for site in BindingSiteStore(store).list_records()}
+        (receptor_record,) = [m for m in strata_all_molecules(store) if m.is_receptor]
+        (complex_record,) = ComplexStore(store).list_records()
 
         assert set(sites) == {"site-a", "site-b", "site-c", "ligand-own-site"}
         assert [name for name, site in sites.items() if site.is_active] == ["site-b"]

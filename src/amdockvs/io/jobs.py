@@ -2,19 +2,25 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Literal, Mapping
 
 from pydantic import BaseModel, Field
 
-from ms_flow.sinks import graph_sink, table_sink
 from ms_flow.specs import InputSource
 from amdockvs.core.jobs import job
-from amdockvs.io.tasks import filter_ligand_span_task, materialize_import_rows, materialize_multithreaded_sdf_rows
+from amdockvs.io.tasks import (
+    export_ligands_task,
+    import_project_ligands_task,
+    import_project_receptors_task,
+    materialize_import_rows,
+    materialize_multithreaded_sdf_rows,
+    write_ligand_span_task,
+)
 
 from amdockvs.core.configuration import (
     DEFAULT_LIGAND_BATCH_SIZE,
-    DEFAULT_OUTPUT_FLUSH_EVERY,
     DEFAULT_SHARD_MAX_BYTES,
 )
 from amdockvs.core.constants import (
@@ -23,7 +29,7 @@ from amdockvs.core.constants import (
     RESOURCE_IMPORT_STATS,
     TABLE_MOLECULES,
 )
-from ms_flow.core.data.shard import MAX_RECORDS as MAX_SHARD_RECORDS
+from ms_flow.strata_layout import MAX_SHARD_RECORDS
 
 from amdockvs.io.loaders import (
     IMPORT_CHUNK_BYTES,
@@ -32,7 +38,7 @@ from amdockvs.io.loaders import (
 )
 from amdockvs.io.parsers import count_import_records
 from amdockvs.io.payloads import ImportPrefilterPolicy, MultithreadedSDFImportPayload
-from amdockvs.io.shards import shard_queue_writer
+from amdockvs.io.shards import _ID_LIMIT, STRATA_BLOCK, fan_out, shard_import_writer
 from amdockvs.core.worker_io import worker_output_dir
 from amdockvs.models import (
     BindingSite,
@@ -44,36 +50,29 @@ from amdockvs.models import (
     MoleculeRepresentation,
     ReceptorPrep,
 )
-from amdockvs.models.molecules import DEFERRED_INDEXES, ensure_molecule_indexes
+from amdockvs.project.strata_sinks import strata_graph_handler
 
 
-IMPORT_GRAPH_OUTPUT = graph_sink(
+IMPORT_GRAPH_HANDLER = strata_graph_handler(
     nodes=(
-        {"name": "molecules", "model": MoleculeRecord, "validate_model": False},
-        {
-            "name": "molecule_models",
-            "model": MoleculeModel,
-            "validate_model": False,
-        },
-        {"name": "complexes", "model": ComplexRecord, "validate_model": False},
-        {"name": "ligand_activities", "model": LigandActivity, "validate_model": False},
-        {"name": "binding_sites", "model": BindingSite, "validate_model": False},
+        {"name": "molecules", "model": MoleculeRecord},
+        {"name": "molecule_models", "model": MoleculeModel},
+        {"name": "complexes", "model": ComplexRecord},
+        {"name": "ligand_activities", "model": LigandActivity},
+        {"name": "binding_sites", "model": BindingSite},
         # A PDBQT import arrives already prepared: the file *is* the ad4 artifact.
-        {"name": "receptor_preps", "model": ReceptorPrep, "validate_model": False},
+        {"name": "receptor_preps", "model": ReceptorPrep},
         {
             "name": "ligand_preps",
             "model": LigandPrep,
-            "columns": ("molecule_id", "family", "payload_id"),
+            "columns": ("molecule_id", "family", "pdbqt"),
             "pk_field": "molecule_id",
-            "validate_model": False,
         },
-        # Explicit columns: model-derived ones drop the pk, and this table's pk is (molecule_id, repr_type).
         {
             "name": "molecule_representations",
             "model": MoleculeRepresentation,
             "columns": ("molecule_id", "repr_type", "value"),
             "pk_field": "molecule_id",
-            "validate_model": False,
         },
     ),
     relations=(
@@ -139,6 +138,7 @@ IMPORT_GRAPH_OUTPUT = graph_sink(
         },
     ),
 )
+IMPORT_GRAPH_OUTPUT = IMPORT_GRAPH_HANDLER  # alias for compatibility
 
 
 class LoadFileParams(BaseModel):
@@ -182,21 +182,12 @@ def finish_import(params: dict, config: dict) -> None:
 
 
 def finish_row_import(params: dict, config: dict) -> None:
-    """Whatever the job ended as: the indexes a bulk import dropped come back here."""
-    try:
-        finish_import(params, config)
-    finally:
-        if config.get("project_db") is not None:
-            ensure_molecule_indexes(config["project_db"])
+    finish_import(params, config)
 
 
 def defer_molecule_indexes(file_paths, config: Mapping[str, Any] | None) -> None:
-    """Drop the deferred indexes when the import at least doubles `molecules`: building them
-    once at the end beats keeping them live. A small import into a big table keeps them."""
-    db = (config or {}).get("project_db")
-    if db is not None:
-        incoming = sum(count_import_records(path, approx=True) for path in file_paths)
-        db.defer_indexes(TABLE_MOLECULES, DEFERRED_INDEXES, incoming)
+    """No-op in Strata-only mode (no SQLite molecule table or secondary indexes)."""
+    return None
 
 
 def import_label(payload: dict) -> str:
@@ -219,7 +210,7 @@ class LoadMultithreadedSDFParams(BaseModel):
     import_batch_ids: dict[str, int] = Field(default_factory=dict)
 
 
-def _resolve_storage_dir(*, kind: str, params: Mapping[str, Any], config: Mapping[str, Any] | None) -> Path:
+def _resolve_storage_dir(*, params: Mapping[str, Any], config: Mapping[str, Any] | None) -> Path:
     if raw_storage_dir := params.get("storage_dir"):
         return Path(raw_storage_dir).expanduser().resolve()
 
@@ -243,6 +234,8 @@ class FileInput(InputSource):
     # Defaults are the row import's: bytes govern, ramp-up on. A shard import flips both.
     chunk_bytes: int = IMPORT_CHUNK_BYTES
     ramp: bool = True
+    manifest_dir: Path | None = None
+    source_versions: Mapping[str, list[int]] | None = None
 
     def iter_items(self, params: dict[str, Any], config: dict[str, Any]) -> Iterator[dict[str, Any]]:
         raise NotImplementedError("FileInput uses iter_chunks() directly.")
@@ -254,7 +247,7 @@ class FileInput(InputSource):
     ) -> Iterator[dict[str, Any]]:
         parsed = LoadFileParams.model_validate(dict(params or {}))
         params_map = parsed.model_dump(mode="python")
-        storage_dir = _resolve_storage_dir(kind=self.kind, params=params_map, config=config)
+        storage_dir = _resolve_storage_dir(params=params_map, config=config)
         file_paths = list(parsed.file_paths or [])
         if parsed.file_path is not None:
             file_paths.append(parsed.file_path)
@@ -285,6 +278,8 @@ class FileInput(InputSource):
                 import_batch_id=parsed.import_batch_ids.get(str(resolved_file)),
                 chunk_bytes=self.chunk_bytes,
                 ramp=self.ramp,
+                manifest_dir=self.manifest_dir,
+                expected_source_version=(self.source_versions or {}).get(str(resolved_file)),
             ):
                 chunk["storage_dir"] = worker_output_dir(storage_dir)
                 yield chunk
@@ -297,103 +292,69 @@ def iter_import_chunks(
     *,
     chunk_bytes: int = IMPORT_CHUNK_BYTES,
     ramp: bool = True,
+    manifest_dir: Path | None = None,
+    source_versions: Mapping[str, list[int]] | None = None,
 ) -> Iterator[dict]:
     yield from FileInput(
-        kind=kind, batch_size=DEFAULT_LIGAND_BATCH_SIZE, chunk_bytes=chunk_bytes, ramp=ramp
+        kind=kind, batch_size=DEFAULT_LIGAND_BATCH_SIZE, chunk_bytes=chunk_bytes, ramp=ramp,
+        manifest_dir=manifest_dir, source_versions=source_versions,
     ).iter_chunks(params=params, config=config or {})
 
 
-# One shard is one batch: the batch that produced it is the only writer it ever has, which is
-# what makes concurrent writes impossible instead of coordinated. So the shard is sized in
-# *records*, not bytes — a batch that had to spill into a second file would break that.
-# The guard, not the knob: it only ever closes a shard *early*, and a shard closed by it says
-# so in its metadata. If it fires in normal operation the records are huge — lower the size.
+# The byte cap of a shard-import chunk: a guard, not the knob. Records govern the chunk
+# (`SHARD_IMPORT_SPAN_RECORDS`); this only closes one early when the records are huge.
 SHARD_MAX_BYTES = int(os.environ.get("AMDOCK_SHARD_MAX_BYTES") or DEFAULT_SHARD_MAX_BYTES)
 
+# Default source records per chunk. It is a multiple of the default shard size, so an unfiltered
+# import without fan-out writes full shards except at a byte limit or the end of a source.
+SHARD_IMPORT_SPAN_RECORDS = 1024
 
-@job(
+
+_molecule_import_job = partial(
+    job,
     task=materialize_import_rows,
-    name="amdock_load_molecules_file_job",
     finalize=finish_row_import,
     params_model=LoadFileParams,
     executor="compute",
     supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
-    # feed_mode="durable_feed",
-    output_spec=IMPORT_GRAPH_OUTPUT,
+    result_handler_factory=IMPORT_GRAPH_HANDLER,
     task_label=import_label,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
 )
+
+
+@_molecule_import_job(name="amdock_load_molecules_file_job")
 def load_molecules_file_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     yield from iter_import_chunks("molecule", params=params, config=config)
 
 
-@job(
-    task=materialize_import_rows,
-    name="amdock_load_ligands_file_job",
-    finalize=finish_row_import,
-    params_model=LoadFileParams,
-    executor="compute",
-    supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
-    # feed_mode="durable_feed",
-    output_spec=IMPORT_GRAPH_OUTPUT,
-    task_label=import_label,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
-)
+def _role_chunks(role, molecule_kind, params, config):
+    values = dict(params or {})
+    for key, default in {"primary_role": role, "primary_context": "general", "molecule_kind": molecule_kind}.items():
+        values[key] = str(values.get(key) or default)
+    return iter_import_chunks(role, params=values, config=config)
+
+
+@_molecule_import_job(name="amdock_load_ligands_file_job")
 def load_ligands_file_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    params_map = {
-        **dict(params or {}),
-        "primary_role": str(dict(params or {}).get("primary_role") or "ligand"),
-        "primary_context": str(dict(params or {}).get("primary_context") or "general"),
-        "molecule_kind": str(dict(params or {}).get("molecule_kind") or "small_molecule"),
-        "storage_resource": str(dict(params or {}).get("storage_resource") or RESOURCE_IMPORT_STATS),
-    }
-    yield from iter_import_chunks("ligand", params=params_map, config=config)
+    yield from _role_chunks("ligand", "small_molecule", params, config)
 
 
-@job(
-    task=materialize_import_rows,
-    name="amdock_load_receptors_file_job",
-    finalize=finish_row_import,
-    params_model=LoadFileParams,
-    executor="compute",
-    supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
-    # feed_mode="durable_feed",
-    output_spec=IMPORT_GRAPH_OUTPUT,
-    task_label=import_label,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
-)
+@_molecule_import_job(name="amdock_load_receptors_file_job", chunks_per_task=4)
 def load_receptors_file_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    params_map = {
-        **dict(params or {}),
-        "primary_role": str(dict(params or {}).get("primary_role") or "receptor"),
-        "primary_context": str(dict(params or {}).get("primary_context") or "general"),
-        "molecule_kind": str(dict(params or {}).get("molecule_kind") or "protein"),
-        "storage_resource": str(dict(params or {}).get("storage_resource") or RESOURCE_IMPORT_STATS),
-    }
-    yield from iter_import_chunks("receptor", params=params_map, config=config)
+    yield from _role_chunks("receptor", "protein", params, config)
 
 
-@job(
+@_molecule_import_job(
     task=materialize_multithreaded_sdf_rows,
     name="amdock_load_ligands_multithreaded_sdf_job",
-    finalize=finish_row_import,
     params_model=LoadMultithreadedSDFParams,
-    executor="compute",
     supported_executors=AMDOCKVS_PROCESS_EXECUTORS,
     cpu_required=4,
-    # feed_mode="durable_feed",
-    output_spec=IMPORT_GRAPH_OUTPUT,
-    task_label=import_label,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
 )
 def load_ligands_multithreaded_sdf_job(params: dict, config: dict | None = None) -> Iterator[dict]:
     parsed = LoadMultithreadedSDFParams.model_validate(dict(params or {}))
     params_map = parsed.model_dump(mode="python")
-    storage_dir = _resolve_storage_dir(kind="ligand", params=params_map, config=config or {})
+    storage_dir = _resolve_storage_dir(params=params_map, config=config or {})
     defer_molecule_indexes(parsed.file_paths, config)
     for file_path in parsed.file_paths:
         resolved_file = Path(file_path).expanduser().resolve()
@@ -415,37 +376,136 @@ def load_ligands_multithreaded_sdf_job(params: dict, config: dict | None = None)
 
 
 class ShardLigandsParams(LoadFileParams):
-    """The import params, with the batch size read as *records per shard*."""
+    """The import params, with the batch size read as *records per container part* (file grouping)."""
 
     batch_size: int = Field(ge=1, le=MAX_SHARD_RECORDS)
-    generation_id: int | None = None  # the generation the shards go into
+    generation_id: int | None = None  # the molecules collection version the parts go into
+    run: str = ""  # fixed at submit: the parts of a resumed job are the ones it committed
+    strata_capacities: dict[int, int] = Field(default_factory=dict)  # estimated local ids per import
+    source_versions: dict[str, list[int]] | None = None
+    span_records: int | None = Field(default=None, ge=1, le=MAX_SHARD_RECORDS)
+    span_bytes: int | None = Field(default=None, ge=1)
+
+
+def shard_ligand_chunks(params: dict, config: dict | None = None) -> Iterator[dict]:
+    """The spans of the import, each with the part its worker writes: where, and under which id
+    (submission + source + span, so a resume skips what committed)."""
+    from uuid import uuid4
+
+    params = dict(params or {})
+    from ms_flow.strata import reserve
+
+    # Every record gets a project-wide id: its import's ranges are reserved ahead of its spans,
+    # and a worker gets them with its span (the ids are written in the part).
+    from ms_flow.strata import RecordRanges
+
+    from amdockvs.project.strata_store import molecule_version
+
+    estimates = {int(scope): int(size) for scope, size in (params.get("strata_capacities") or {}).items()}
+    db = (config or {})["project_db"]
+    policy = params.get("prefilter")
+    width = fan_out(ImportPrefilterPolicy.model_validate(policy) if policy else None)
+    reserved, ranges = {}, {}
+    molecule_kind = str(params.get("molecule_kind") or "small_molecule")
+    role, version, folder, _rows = molecule_version(db, molecule_kind, shard_rows=int(params["batch_size"]))
+    run = str(params.get("run") or uuid4().hex[:12])
+    source_versions = params.get("source_versions") or {}
+    params_map = {
+        **params,
+        "primary_role": "ligand",
+        "molecule_kind": molecule_kind,
+        # Keep a resumed job's chunk boundaries even if the submission defaults change.
+        "batch_size": params.get("span_records") or SHARD_IMPORT_SPAN_RECORDS,
+    }
+    for chunk in iter_import_chunks(
+        "ligand", params=params_map, config=config, chunk_bytes=params.get("span_bytes") or SHARD_MAX_BYTES,
+        ramp=False, manifest_dir=folder / ".range-manifests", source_versions=source_versions,
+    ):
+        scope = int(chunk["import_batch_id"])
+        # Its local ids [low, high). A chunk with no span (one structure file) has no known count:
+        # a block covers it.
+        low = chunk["span_first_index"] * width
+        high = (chunk["span_first_index"] + chunk["span_count"]) * width if chunk["span_count"] else low + STRATA_BLOCK
+        stop = reserved.get(scope, 0)
+        if not stop or high > stop:
+            reserved[scope] = reserve(db, scope, max(high, estimates.get(scope, 0), 1),
+                                     block_size=STRATA_BLOCK if stop else 1, limit=_ID_LIMIT)
+            ranges[scope] = [[r.start, r.stop, r.first_id] for r in RecordRanges(db).for_scope(scope)]
+        mine = [r for r in ranges[scope] if r[0] < high and r[1] > low]
+        chunk["part"] = {"dir": worker_output_dir(folder), "generation_id": version, "role": role,
+                         "shard_records": int(params["batch_size"]), "ranges": mine,
+                         "id": f"{run}:{chunk.get('import_batch_id')}:{chunk.get('span_first_index')}"}
+        if source_version := source_versions.get(str(chunk["file_path"])):
+            chunk["part"]["source_version"] = source_version
+        yield chunk
 
 
 @job(
-    task=filter_ligand_span_task,
+    task=write_ligand_span_task,
     name="amdock_shard_ligands_job",
     finalize=finish_import,
     params_model=ShardLigandsParams,
     executor="compute",
     supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
-    # No output_spec: `ShardQueueWriter` is the sink. It writes the shard *and* its inventory
-    # row, because only the parent can say which records share a shard.
-    result_handler_factory=shard_queue_writer,
-    output_flush_every=DEFAULT_OUTPUT_FLUSH_EVERY,
-    store_results=False,
+    task_label=import_label,
+    # No output_spec: workers write the parts, `ShardImportWriter` commits them.
+    result_handler_factory=shard_import_writer,
 )
 def shard_ligands_job(params: dict, config: dict | None = None) -> Iterator[dict]:
-    """`htpvs` import: the library is split, not materialized. `molecules` is never touched."""
-    params_map = {
-        **dict(params or {}),
-        "primary_role": "ligand",
-        "molecule_kind": str(dict(params or {}).get("molecule_kind") or "small_molecule"),
-    }
-    # The chunk is a parse work-unit now, not a shard: how many records survive it is the
-    # queue's problem, and where they land is `ShardQueueWriter`'s.
-    yield from iter_import_chunks(
-        "ligand", params=params_map, config=config, chunk_bytes=SHARD_MAX_BYTES, ramp=False
-    )
+    """Bulk ligand import: workers write `molecules:<type>` parts with raw records (no payloads)."""
+    yield from shard_ligand_chunks(params, config)
+
+
+class ImportProjectLigandsParams(BaseModel):
+    source_path: str
+    operation: str
+    options: dict[str, Any]
+
+
+def _project_import_writer(params, config):
+    from amdockvs.project.project_import_filters import ProjectImportWriter
+
+    return ProjectImportWriter(params, config, _resolve_storage_dir(params=params, config=config))
+
+
+@job(name="amdock_import_project_ligands_job", task=import_project_ligands_task,
+     params_model=ImportProjectLigandsParams, executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS,
+     result_handler_factory=_project_import_writer)
+def import_project_ligands_job(params: dict, config: dict) -> Iterator[dict]:
+    destination = str(config["project_store"].db_path)
+    if params["options"].get("prefilter"):
+        from amdockvs.project.project_import_filters import filter_chunks
+
+        for chunk in filter_chunks(params["source_path"], destination, params["operation"]):
+            yield {**params, **chunk}
+    else:
+        yield {**params, "destination": destination, "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
+
+
+class ImportProjectReceptorsParams(BaseModel):
+    source_path: str
+    molecule_ids: list[int] | None = None
+
+
+@job(name="amdock_import_project_receptors_job", task=import_project_receptors_task,
+     params_model=ImportProjectReceptorsParams, executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS)
+def import_project_receptors_job(params: dict, config: dict) -> Iterator[dict]:
+    yield {**params, "destination": str(config["project_store"].db_path),
+           "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
+
+
+class ExportLigandsParams(BaseModel):
+    library: str
+    molecule_ids: list[int] | None = None
+    parts: dict[str, bool] = Field(default_factory=dict)
+    marks: Literal["active", "keep", "drop"] = "active"
+
+
+@job(name="amdock_export_ligands_job", task=export_ligands_task, params_model=ExportLigandsParams,
+     executor="compute", supported_executors=AMDOCKVS_LOCAL_EXECUTORS)
+def export_ligands_job(params: dict, config: dict) -> Iterator[dict]:
+    yield {**params, "project_db": str(config["project_store"].db_path),
+           "stats_dir": str(_resolve_storage_dir(params=params, config=config))}
 
 
 def estimate_import_chunks(file_path: str | Path, *, batch_size: int, ramp: bool = True) -> int:

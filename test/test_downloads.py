@@ -82,10 +82,20 @@ def test_a_labelled_temporary_receptor_with_a_ligand_imports_and_its_file_goes(t
         jobs = runtime.loader.load_receptors([receptor], source_labels={str(receptor): "RCSB PDB:1ABC"})
         status = runtime.wait_for_jobs(jobs, timeout_s=120, poll_s=0.05)[jobs[0]]
         assert status.status == "completed", status.error
-        with runtime.workspace.project_db.get_session() as session:
-            sql = session.connection().exec_driver_sql
-            assert {row[0] for row in sql("SELECT b.source FROM molecules m JOIN import_batches b ON b.id = m.import_batch_id").fetchall()} == {"RCSB PDB:1ABC"}
-            assert sql("SELECT COUNT(*) FROM complexes").scalar() >= 1
+        from sqlmodel import select
+        from amdockvs.models import ImportBatch
+        from amdockvs.project.strata_store import ComplexStore
+        from strata_seed import strata_all_molecules
+
+        db = runtime.workspace.project_db
+        batch_ids = {m.import_batch_id for m in strata_all_molecules(db) if m.import_batch_id is not None}
+        with db.get_session() as session:
+            sources = {
+                b.source
+                for b in session.exec(select(ImportBatch).where(ImportBatch.id.in_(batch_ids))).all()
+            }
+        assert sources == {"RCSB PDB:1ABC"}
+        assert len(ComplexStore(db).list()) >= 1
         assert not receptor.exists()
     finally:
         runtime.shutdown()

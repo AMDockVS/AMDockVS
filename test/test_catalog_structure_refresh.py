@@ -17,7 +17,7 @@ from amdockvs.ui.catalog.receptors import ReceptorWidget
 from amdockvs.ui.shell.job_feedback import JobFeedbackController
 from amdockvs.ui.shell.view_coordinator import ViewCoordinator
 from amdockvs.ui.viewers.molecular_viewer import MolecularViewerController
-from payload_seed import seed_payload
+from amdockvs.ui.viewers.molecular_viewer import _molecule_ref
 
 
 PDB = (
@@ -44,12 +44,15 @@ def catalog_scene(request, tmp_path, monkeypatch):
     view = None
     try:
         runtime.create_project(name="refresh", folder=tmp_path / "project", description="")
-        with runtime.workspace.project_db.get_session() as session:
-            session.add_all([
+        from strata_seed import strata_add, strata_update_molecule
+
+        strata_add(
+            runtime.workspace.project_db,
+            [
                 MoleculeRecord(name=name, molecule_type="protein", is_receptor=True)
                 for name in ("other", "sequence")
-            ])
-            session.commit()
+            ],
+        )
         with pymol2.PyMOL() as pymol:
             window.runtime = runtime
             window.pymol_dock = SimpleNamespace(cmd=pymol.cmd, show=lambda: None)
@@ -69,8 +72,11 @@ def catalog_scene(request, tmp_path, monkeypatch):
             feedback.w = window
             feedback._report_import_summary = lambda: None
             feedback._running_jobs = set()
+            feedback._filter_job_ids = set()
+            feedback._views_stale = False
+            feedback.finished_timer = SimpleNamespace(start=lambda: feedback._after_jobs_finished())
             window.show()
-            app.processEvents()
+            _wait(app, lambda: view.table._model.loaded_count >= 2)  # the first page loads off the GUI thread
             view.table.view.selectRow(1)
             selected = view.table.get_selected_object()
             window.viewer.select_table_row(view.table.view)
@@ -79,14 +85,11 @@ def catalog_scene(request, tmp_path, monkeypatch):
             assert pymol.cmd.count_atoms() == 0
 
             def predict():
-                payload = seed_payload(runtime.workspace.project_db, PDB, "pdb")
-                with runtime.workspace.project_db.get_session() as session:
-                    molecule = session.get(MoleculeRecord, selected.id)
-                    molecule.current_payload_id = payload
-                    molecule.has_3d = True
-                    session.commit()
+                strata_update_molecule(runtime.workspace.project_db, selected.id,
+                                       current_structure=(PDB.encode(), "pdb"), has_3d=True)
+                feedback._running_jobs.add("prediction")  # seen running in this session
                 feedback.on_job_finished("prediction", "completed")
-                return payload
+                return _molecule_ref(runtime, runtime.molecules.get(selected.id))  # what the viewer loads
 
             try:
                 yield app, window, view, selected.id, predict
@@ -102,11 +105,11 @@ def catalog_scene(request, tmp_path, monkeypatch):
 
 def test_completed_prediction_shows_selected_sequence_without_switching_tabs(catalog_scene):
     app, window, view, molecule_id, predict = catalog_scene
-    payload = predict()
+    predict()
     _wait(app, lambda: window.pymol_dock.cmd.count_atoms() == 3)
     selected = view.table.get_selected_object()
     assert selected.id == molecule_id
-    assert selected.current_payload_id == payload
+    assert selected.has_current
     prefix = "receptor" if isinstance(view, ReceptorWidget) else "molecule"
     assert window.pymol_dock.cmd.get_names("objects") == [f"{prefix}_{molecule_id}"]
 

@@ -28,13 +28,11 @@ from amdockvs.models import BindingSite, MoleculeRecord
 from amdockvs.binding_sites.jobs import MISSING_STRUCTURE_HINT, missing_structure_message, p2rank_prediction_job
 from amdockvs.binding_sites.p2rank import B_FACTOR_CONSTANT, B_FACTOR_PREDICTED, B_FACTOR_VARIES
 from amdockvs.core.configuration import DEFAULT_P2RANK_PROFILE, app_config
-from amdockvs.core.payloads import molecule_payload_id, payload_store
 from amdockvs.ui.common.async_query import run_async
 from amdockvs.ui.common.widgets import help_button, set_widget_value
 from amdockvs.project.submitted import last_params, project_root, restoring
 from amdockvs.ui.tools.pymol_ribbon import (
     apply_receptor_atom_coloring,
-    fetch_structures,
     load_structure,
     set_pymol_scene_context,
 )
@@ -126,7 +124,7 @@ class BindingSitesWidget(QWidget):
 
         actions = QHBoxLayout()
         actions.setContentsMargins(4, 0, 4, 4)
-        self.activate_button = QPushButton("Use as Active Docking Site", self)
+        self.activate_button = QPushButton("Dock Into This Site", self)
         self.activate_button.clicked.connect(self._activate_selected)
         self.activate_button.setEnabled(False)
         actions.addWidget(self.activate_button)
@@ -291,22 +289,27 @@ class BindingSitesWidget(QWidget):
             self.status_label.setText("PyMOL is not available in this session.")
             return
         focus = self._current_site() or sites[0]
-        store = payload_store(self.runtime)
+        molecules = self.runtime.molecules
         binding_sites = self.runtime.binding_sites
 
         def read() -> dict:
-            receptor_id = molecule_payload_id(binding_sites.get_receptor(int(focus.molecule_id)))
-            if not receptor_id:
+            receptor = binding_sites.get_receptor(int(focus.molecule_id))
+            data, kind = molecules.structure(receptor) if receptor is not None else (None, "")
+            if data is None:
                 raise FileNotFoundError(f"Receptor {focus.molecule_id} has no stored structure.")
-            return fetch_structures(store, {"receptor": receptor_id})
+            ids = {site.extra_data["points_payload_id"] for site in sites
+                   if self._site_extra(site).get("points_payload_id")}
+            points = binding_sites.pocket_points(ids) if ids else {}
+            return {"receptor": (data, kind), "points": points}
 
         run_async(
             read,
-            lambda found: self._draw_sites_in_pymol(sites, focus, found["receptor"]),
+            lambda found: self._draw_sites_in_pymol(sites, focus, found["receptor"], found["points"]),
             lambda exc: self._show_error("Could not display P2Rank pockets", exc),
         )
 
-    def _draw_sites_in_pymol(self, sites: list[BindingSite], focus: BindingSite, receptor: tuple) -> None:
+    def _draw_sites_in_pymol(self, sites: list[BindingSite], focus: BindingSite, receptor: tuple,
+                             points: dict[int, bytes] | None = None) -> None:
         dock, cmd = self._pymol_command()
         if cmd is None:
             return
@@ -326,20 +329,26 @@ class BindingSitesWidget(QWidget):
                 id(site): palette_indices[index]
                 for index, site in enumerate(self._sites)
             }
-            by_points_path: dict[Path, list[BindingSite]] = {}
+            by_points: dict[int | Path, list[BindingSite]] = {}
             for site in sites:
+                if blob := self._site_extra(site).get("points_payload_id"):
+                    by_points.setdefault(int(blob), []).append(site)
+                    continue
                 points_path = Path(
                     str(self._site_extra(site).get("points_path") or "")
                 ).expanduser()
                 if not points_path.is_file():
                     raise FileNotFoundError(f"Points file not found: {points_path}")
-                by_points_path.setdefault(points_path.resolve(), []).append(site)
+                by_points.setdefault(points_path.resolve(), []).append(site)
 
             selections: list[str] = []
             site_number = 0
-            for index, (points_path, path_sites) in enumerate(by_points_path.items(), start=1):
+            for index, (reference, path_sites) in enumerate(by_points.items(), start=1):
                 points_obj = f"amdock_p2rank_points_{index}"
-                cmd.load(str(points_path), points_obj)
+                if isinstance(reference, int):
+                    load_structure(cmd, ((points or {})[reference], "pdb"), points_obj)
+                else:
+                    cmd.load(str(reference), points_obj)
                 # P2Rank encodes pocket markers as H atoms. They are visualization points,
                 # so keep them out of the viewer's session-wide hydrogen hiding policy.
                 cmd.alter(f"{points_obj} and resn STP", "elem='C'")
@@ -422,16 +431,14 @@ class BindingSitesWidget(QWidget):
         if site is None:
             return
         try:
-            self.runtime.binding_sites.set_active_site(
-                molecule_id=int(site.molecule_id),
-                binding_site_id=int(site.id or 0),
-            )
+            # Additive: a receptor may be docked into several of its pockets at once.
+            self.runtime.binding_sites.set_site_active(binding_site_id=int(site.id or 0), active=True)
             receptor = self.runtime.binding_sites.get_receptor(int(site.molecule_id))
             handler = getattr(self.window(), "_show_binding_site_from_details", None)
             if callable(handler):
                 handler(receptor, site)
             self.status_label.setText(
-                f"Binding site #{int(site.id or 0)} is now active for docking."
+                f"Binding site #{int(site.id or 0)} is now docked into."
             )
         except Exception as exc:
             self._show_error("Could not activate binding site", exc)

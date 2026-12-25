@@ -10,8 +10,9 @@ from amdockvs.runtime import AMDockVSRuntime  # pydantic before PySide6
 import pytest
 from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
-from ms_flow.query import db_pages
+from PySide6.QtWidgets import QAbstractButton, QApplication, QRadioButton
+from amdockvs.ui.tools.docking.prep_check import PrepCheckDialog
+from amdockvs.project.strata_query import strata_pages as db_pages
 
 from amdockvs.docking.preparation.jobs import scope_spec
 from amdockvs.models import BindingSite, MoleculeRecord
@@ -30,21 +31,37 @@ def receptor_studio(tmp_path, monkeypatch):
     try:
         runtime.create_project(name="receptor_3d", folder=tmp_path / "project", description="")
         store = runtime.workspace.project_db
-        payload = seed_payload(store, "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n", "pdb")
-        with store.get_session() as session:
-            rows = [
-                MoleculeRecord(name=name, molecule_type="protein", is_receptor=True,
-                               has_3d=has_3d, current_payload_id=payload if has_3d else None)
+        pdb = "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n"
+        payload = seed_payload(store, pdb, "pdb")  # what a preparation holds
+        from strata_seed import seed_structure, strata_add
+
+        rows = strata_add(
+            store,
+            [
+                MoleculeRecord(
+                    name=name,
+                    molecule_type="protein",
+                    is_receptor=True,
+                    has_3d=has_3d,
+                )
                 for name, has_3d in [("structured", True), ("sequence", False), ("outside scope", False)]
-            ]
-            session.add_all(rows)
-            session.commit()
-            for row in rows:
-                session.refresh(row)
-            ids = [row.id for row in rows]
-            session.add(BindingSite(molecule_id=ids[0], is_active=True,
-                                    center_x=0, center_y=0, center_z=0, size_x=20, size_y=20, size_z=20))
-            session.commit()
+            ],
+        )
+        ids = [row.id for row in rows]
+        seed_structure(store, ids[0], pdb, "pdb")
+        strata_add(
+            store,
+            BindingSite(
+                molecule_id=ids[0],
+                is_active=True,
+                center_x=0,
+                center_y=0,
+                center_z=0,
+                size_x=20,
+                size_y=20,
+                size_z=20,
+            ),
+        )
         window = AMDockVSMainWindow(runtime=runtime)
         window.show()
         window.selection.set("receptor", ids[:2])
@@ -61,7 +78,7 @@ def receptor_studio(tmp_path, monkeypatch):
         monkeypatch.setattr(runtime.docking, "_submit_preparation_job", submit)
         monkeypatch.setattr(studio, "_follow_prep", lambda *args, **kwargs: followed.append(args))
         yield SimpleNamespace(app=app, runtime=runtime, window=window, studio=studio,
-                              ids=ids, submitted=submitted, followed=followed)
+                              ids=ids, submitted=submitted, followed=followed, pdb=pdb, payload=payload)
     finally:
         if window is not None:
             window.close()
@@ -72,24 +89,40 @@ def receptor_studio(tmp_path, monkeypatch):
         app.processEvents()
 
 
+def _button(dialog, text):
+    """A button by its text; closing the dialog first, so a wrong text fails instead of leaving
+    the modal loop waiting for an answer that never comes."""
+    found = next((b for b in dialog.findChildren(QAbstractButton) if b.text() == text), None)
+    if found is None:
+        dialog.reject()
+        raise AssertionError(f"no {text!r} button, only "
+                             f"{[b.text() for b in dialog.findChildren(QAbstractButton)]}")
+    return found
+
+
 def _answer_dialog(scene, action, *, screenshot=None):
+    """Answer the one preparation-check dialog. `action` is the text of a button (its fix button,
+    "Run") or of a choice, which is picked and then run; "escape" cancels."""
     seen = []
 
     def answer(tries=500):
-        box = scene.app.activeModalWidget()
-        if not isinstance(box, QMessageBox) and tries:
+        dialog = scene.app.activeModalWidget()
+        if not isinstance(dialog, PrepCheckDialog) and tries:
             # The dialog opens once the scope check comes back from its thread.
             QTimer.singleShot(10, lambda: answer(tries - 1))
             return
-        assert isinstance(box, QMessageBox)
-        default = box.defaultButton()
-        seen.append((box.text(), box.informativeText(), "" if default is None else default.text()))
+        assert isinstance(dialog, PrepCheckDialog)
+        seen.append([(section.headline, section.detail, tuple(choice.label for choice in section.choices))
+                     for section in dialog.sections])
         if screenshot is not None:
-            box.grab().save(str(screenshot))
+            dialog.grab().save(str(screenshot))
         if action == "escape":
-            QTest.keyClick(box, Qt.Key_Escape)
-        else:
-            next(button for button in box.buttons() if button.text() == action).click()
+            QTest.keyClick(dialog, Qt.Key_Escape)
+            return
+        button = _button(dialog, action)
+        button.click()
+        if isinstance(button, QRadioButton):  # a choice is not an answer on its own
+            _button(dialog, "Run").click()
 
     QTimer.singleShot(0, answer)
     return seen
@@ -98,19 +131,24 @@ def _answer_dialog(scene, action, *, screenshot=None):
 def _settle(scene, action):
     """Click through an action whose scope check runs off the GUI thread, until it has answered."""
     action()
-    QThreadPool.globalInstance().waitForDone(10_000)
+    # The scope check, the dialog and the submit are three steps, each handing off to the pool:
+    # wait and pump until neither has anything left.
     for _ in range(5):
-        scene.app.processEvents()
+        QThreadPool.globalInstance().waitForDone(10_000)
+        for _ in range(5):
+            scene.app.processEvents()
 
 
 def test_continue_warns_about_only_the_selected_sequence_and_prepares_3d_receptors(receptor_studio):
     scene = receptor_studio
-    seen = _answer_dialog(scene, "Continue and skip", screenshot="/tmp/amdockvs-receptor-missing-3d.png")
+    seen = _answer_dialog(scene, "Run", screenshot="/tmp/amdockvs-receptor-missing-3d.png")
     _settle(scene, scene.studio._prepare_receptors)
-    # The warning names the receptor it is about (T1), instead of "1 receptor(s)".
-    assert len(seen) == 1 and seen[0][0].startswith("sequence has no 3D structure")
-    assert "will be skipped" in seen[0][0]
-    assert "Build → Proteins" in seen[0][1]
+    # One dialog, one section: the warning names the receptor it is about (T1), instead of
+    # "1 receptor(s)", and offers the fix without a choice to make (it cannot be prepared).
+    assert len(seen) == 1 and len(seen[0]) == 1
+    headline, detail, choices = seen[0][0]
+    assert headline.startswith("sequence has no 3D structure") and "will be skipped" in headline
+    assert "Compute → Proteins" in detail and choices == ()
     assert scene.submitted and scene.followed
     for params in scene.submitted:
         fed = [row["id"] for row in db_pages(scene.runtime.workspace.project_db,
@@ -124,7 +162,7 @@ def test_continue_warns_about_only_the_selected_sequence_and_prepares_3d_recepto
 
 def test_build_choice_opens_proteins_without_submitting_preparation(receptor_studio):
     scene = receptor_studio
-    seen = _answer_dialog(scene, "Open Build → Proteins…")
+    seen = _answer_dialog(scene, "Open Compute → Proteins…")
     _settle(scene, scene.studio._prepare_receptors)
     assert len(seen) == 1 and not scene.submitted and not scene.followed
     assert scene.window.tools.active_tool == BUILD_ID
@@ -137,50 +175,61 @@ def test_build_choice_opens_proteins_without_submitting_preparation(receptor_stu
 def test_a_fully_structured_scope_does_not_show_an_alert(receptor_studio, monkeypatch):
     scene = receptor_studio
     scene.window.selection.set("receptor", [scene.ids[0]])
-    monkeypatch.setattr(scene.studio, "_ask_missing_receptor_3d",
-                        lambda *_args: pytest.fail("A 3D receptor should not produce an alert"))
+    _settle(scene, lambda: None)  # the tables reload off the GUI thread
+    monkeypatch.setattr(scene.studio, "_receptor_sections",
+                        lambda gaps: pytest.fail("A 3D receptor should not produce an alert")
+                        if gaps["no_3d"] else [])
     _settle(scene, scene.studio._prepare_receptors)
     assert scene.submitted and scene.studio.stepper.current_index == 3
 
 
-def test_escape_keeps_the_existing_skip_path_for_an_all_sequence_scope(receptor_studio):
+def test_escape_cancels_the_run_instead_of_skipping_silently(receptor_studio):
     scene = receptor_studio
     scene.window.selection.set("receptor", [scene.ids[1]])
+    _settle(scene, lambda: None)  # the tables reload off the GUI thread
     seen = _answer_dialog(scene, "escape")
     _settle(scene, scene.studio._prepare_receptors)
-    assert len(seen) == 1 and scene.submitted and scene.followed
-    for params in scene.submitted:
-        assert list(db_pages(scene.runtime.workspace.project_db,
-                             scope_spec(params, entity_kind="receptor"))) == []
+    # Escape is Cancel now that the check is one dialog: nothing is prepared behind the warning.
+    assert len(seen) == 1 and not scene.submitted and not scene.followed
     assert scene.window.selection.get("receptor") == [scene.ids[1]]
-    assert scene.studio.stepper.current_index == 3
 
 
 @pytest.mark.parametrize("box_state", ["missing", "inactive", "undefined", "active"])
 def test_prepared_receptors_stay_selectable_until_their_box_is_ready(receptor_studio, box_state):
-    from sqlmodel import select
     from amdockvs.models import ReceptorPrep
+    from amdockvs.project.strata_query import plan_rows
+    from amdockvs.project.strata_store import BindingSiteStore, StrataMoleculeStore
+    from strata_seed import strata_add
 
     scene = receptor_studio
     store = scene.runtime.workspace.project_db
-    with store.get_session() as session:
-        receptor = session.get(MoleculeRecord, scene.ids[0])
-        session.add(ReceptorPrep(receptor_molecule_id=int(receptor.id), family="ad4",
-                                 rigid_payload_id=receptor.current_payload_id))
-        site = session.exec(select(BindingSite).where(BindingSite.molecule_id == receptor.id)).one()
-        if box_state == "missing":
-            session.delete(site)
-        elif box_state == "inactive":
-            site.is_active = False
-            session.add(site)
-        elif box_state == "undefined":
-            site.size_x = None
-            session.add(site)
-        session.commit()
+    receptor = StrataMoleculeStore(store).get(scene.ids[0])
+    strata_add(
+        store,
+        ReceptorPrep(
+            receptor_molecule_id=int(receptor.id),
+            family="ad4",
+            rigid_payload_id=scene.payload,
+        ),
+    )
+    bs_store = BindingSiteStore(store)
+    (site,) = bs_store.list_records(molecule_id=int(receptor.id))
+    if box_state == "missing":
+        bs_store.delete([int(site.id)])
+    elif box_state == "inactive":
+        site.is_active = False
+        bs_store.upsert([site.model_dump(mode="python")])
+    elif box_state == "undefined":
+        site.size_x = None
+        bs_store.upsert([site.model_dump(mode="python")])
+    scene.studio.refresh()
+    deadline = time.monotonic() + 5
+    while scene.studio._unprepared_clause("receptor") is None and time.monotonic() < deadline:
+        scene.app.processEvents()
+        time.sleep(0.01)
     clause = scene.studio._unprepared_clause("receptor")
     assert clause is not None
-    with store.get_session() as session:
-        shown = session.exec(select(MoleculeRecord.id).where(clause)).all()
+    shown = plan_rows(store, "amd_molecules", where=clause.expr, pk="id", ids_only=True)
     assert (scene.ids[0] in shown) == (box_state != "active")
     assert scene.ids[1] in shown  # an unprepared row remains visible
 
@@ -194,13 +243,14 @@ def test_box_activation_updates_the_visible_grid_count_without_changing_selectio
             scene.app.processEvents()
             if f"{count} with grid" in scene.studio.receptor_bar.detail.text():
                 return
-            QTest.qWait(10)
+            time.sleep(0.01)  # qWait keeps the GIL: the refresh worker would starve
         pytest.fail(f"Stale box count: {scene.studio.receptor_bar.detail.text()}")
 
     wait_for_grid_count(1)
     site_id = scene.runtime.binding_sites.active_site_id(scene.ids[0])
     scene.runtime.binding_sites.set_active_site(molecule_id=scene.ids[0], binding_site_id=None)
     scene.studio.on_binding_site_changed(scene.ids[0])
+    scene.studio._dispatch_refresh()  # a second request with unchanged selection
     wait_for_grid_count(0)
     scene.runtime.binding_sites.set_active_site(molecule_id=scene.ids[0], binding_site_id=site_id)
     scene.studio.on_binding_site_changed(scene.ids[0])

@@ -11,15 +11,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from sqlalchemy import func, insert, or_, select, update
-from sqlmodel import col
-
 from amdockvs.core.normalize import resolved_path
 from amdockvs.core.vocab import CODES, FileFormat, ImportKind
 from amdockvs.io.parsers.readers import count_import_records
 from amdockvs.io.formats import normalized_suffix
-from amdockvs.models.molecules import ImportBatch, MoleculeRecord
-from amdockvs.models.screening import ScreeningShard
+from amdockvs.models.molecules import ImportBatch
+from ms_flow.query import db_rows
 
 _EDGE = 64 << 10  # bytes hashed at each end: a whole PDB fits in 1 MB, a proteome is 25k of them
 _SMILES_SUFFIXES = {".smi", ".smiles", ".txt", ".csv", ".tsv"}
@@ -65,26 +62,70 @@ def duplicate_imports(project_db, files: Iterable[str | Path]) -> list[str]:
     History alone must not prevent importing a deleted file again.
     """
     digests = {f: quick_hash(f) for f in map(resolved_path, files)}
-    role = func.coalesce(ImportBatch.extra["role"].as_string(), "")
+    if not digests:
+        return []
+    batches = [batch for part in _chunks(list(set(digests.values())))
+               for batch in project_db.select(ImportBatch, filters={"quick_hash__in": part})]
+    if not batches:
+        return []
+    # A shard can keep an import batch alive even if it has no projected molecule rows.
+    shard_batches = {int(token) for row in db_rows(project_db, "ms_containers", fields=("scopes",))
+                     for raw in str(row["scopes"] or "").split(",") if (token := raw.strip()).isdigit()}
+
+    batch_ids = [int(b.id) for b in batches if b.id is not None]
+    by_batch = {bid: bool(r["is_receptor_any"])
+                for bid, r in _per_batch(project_db, batch_ids, [("is_receptor", "any")]).items()}
+
     read: dict[str, int] = {}
-    with project_db.get_session() as session:
-        for part in _chunks(list(set(digests.values()))):
-            read.update(session.execute(
-                select(ImportBatch.quick_hash, func.max(ImportBatch.n_records))
-                .where(col(ImportBatch.quick_hash).in_(part))
-                .where(or_(
-                    select(MoleculeRecord.id)
-                    .where(MoleculeRecord.import_batch_id == ImportBatch.id)
-                    # A receptor batch also contains cocrystal reference ligands. Those
-                    # alone do not mean the receptor is still present after deletion.
-                    .where(or_(role != "receptor", MoleculeRecord.is_receptor.is_(True)))
-                    .exists(),
-                    select(ScreeningShard.id)
-                    .where(ScreeningShard.import_batch_id == ImportBatch.id).exists(),
-                ))
-                .group_by(ImportBatch.quick_hash)
-            ).all())
+    for b in batches:
+        bid = int(b.id)
+        role = str((b.extra or {}).get("role") or "")
+        alive = False
+        if bid in shard_batches:
+            alive = True
+        elif bid in by_batch:
+            alive = True if role != "receptor" else by_batch[bid]
+        if alive:
+            prev = read.get(b.quick_hash, 0)
+            read[b.quick_hash] = max(prev, int(b.n_records or 0))
     return [f for f, d in digests.items() if d in read and int(read[d]) >= count_import_records(f)]
+
+
+def _per_batch(project_db, batch_ids, aggregates) -> dict[int, dict]:
+    """``aggregates`` (pyarrow ``group_by`` pairs) over the molecules of each of ``batch_ids``."""
+    from ms_flow.table import col as field
+
+    from amdockvs.project.strata_query import plan_frame
+
+    need = {"id", "import_batch_id", *(column for column, _ in aggregates)}
+    frame = plan_frame(project_db, "amd_molecules", field("import_batch_id").isin(batch_ids), need=need)[0]
+    if not frame.num_rows:
+        return {}
+    rows = frame.group_by("import_batch_id").aggregate(aggregates).to_pylist()
+    return {int(r["import_batch_id"]): r for r in rows if r["import_batch_id"] is not None}
+
+
+def set_imported(project_db, batch_ids: Iterable[int], *, role: str, generation_id: int | None = None) -> None:
+    """Each batch's `n_imported` = the rows its committed shards of ``role`` hold: read from the
+    containers' indexes (no data block), so it is the same however often it is set."""
+    import pyarrow.compute as pc
+    from ms_flow.strata import Table
+
+    wanted = {int(b) for b in batch_ids}
+    if not wanted:
+        return
+    library = Table.versioned(project_db, role)
+    files = library.files() if generation_id is None else library.files(version=int(generation_id))
+    counts = dict.fromkeys(wanted, 0)
+    for row in files:
+        index = Table.file(row["path"]).index.slice(0, row["n_rows"])
+        index = index.filter(pc.invert(index["retired"]))
+        for scope, n in zip(index["scope"].to_pylist(), index["n_records"].to_pylist()):
+            if scope in counts:
+                counts[scope] += int(n or 0)
+    with project_db.publish():
+        for batch_id, n in counts.items():
+            project_db.update_where(ImportBatch, filters={"id": batch_id}, values={"n_imported": n})
 
 
 def _chunks(values: list, size: int = 30_000):
@@ -116,61 +157,68 @@ def register_batches(
         for f in files
     ]
     ids: list[int] = []
-    with project_db.get_session() as session:
+    with project_db.publish():
         for part in _chunks(rows, 5_000):
-            ids += session.execute(
-                insert(ImportBatch).returning(ImportBatch.id, sort_by_parameter_order=True), part
-            ).scalars().all()
-        session.commit()
+            ids.extend(project_db.insert_rows(ImportBatch, part, returning="id"))
     return dict(zip(files, map(int, ids)))
 
 
 def library_names(project_db) -> dict[int, str]:
     """batch id → the name its hits are called by (`<name>:<record id>`): the file stem."""
-    with project_db.get_session() as session:
-        rows = session.execute(select(ImportBatch.id, ImportBatch.source)).all()
-    return {int(i): Path(str(source)).stem or "library" for i, source in rows}
+    rows = project_db.select_rows(ImportBatch, fields=("id", "source"))
+    return {int(row["id"]): Path(str(row["source"])).stem or "library" for row in rows}
 
 
 def stamp_job(project_db, batch_ids: Iterable[int], job_id: str) -> None:
-    with project_db.get_session() as session:
+    with project_db.publish():
         for part in _chunks(list(batch_ids)):
-            session.execute(update(ImportBatch).where(col(ImportBatch.id).in_(part)).values(job_id=str(job_id)))
-        session.commit()
+            project_db.update_where(ImportBatch, filters={"id__in": part}, values={"job_id": str(job_id)})
 
 
 def finish_batches(project_db, batch_ids: Mapping[str, int], *, completed: bool) -> None:
     """Count what each batch wrote. A completed job read the whole file; one that stopped read
     up to its last written record — a floor, which is all `duplicate_imports` needs."""
-    with project_db.get_session() as session:
-        for path, batch_id in dict(batch_ids or {}).items():
-            batch = session.get(ImportBatch, int(batch_id))
-            if batch is None:
-                continue
-            if batch.kind == ImportKind.SHARDS:
-                written = session.execute(select(func.coalesce(func.sum(ScreeningShard.n_records), 0)).where(
-                    ScreeningShard.import_batch_id == batch.id)).scalar()
-                last = None
-            else:
-                written, last = session.execute(
-                    select(func.count(), func.max(MoleculeRecord.source_index))
-                    .where(MoleculeRecord.import_batch_id == batch.id)
-                ).one()
-            batch.n_imported = int(written or 0)
-            if completed and Path(path).is_file():
-                batch.n_records = count_import_records(path)
-            elif last is not None:
-                batch.n_records = int(last) + 1
-        session.commit()
+    bmap = dict(batch_ids or {})
+    if not bmap:
+        return
+    ids = [int(bid) for bid in bmap.values() if bid is not None]
+    batches = {row.id: row for part in _chunks(ids)
+               for row in project_db.select(ImportBatch, filters={"id__in": part})}
+    row_batches = [bid for bid, batch in batches.items() if batch.kind != ImportKind.SHARDS]
+    counts_by_batch = {
+        bid: (int(row["id_count"] or 0), row["source_index_max"])
+        for bid, row in _per_batch(project_db, row_batches, [("id", "count"), ("source_index", "max")]).items()
+    } if row_batches else {}
+    updates = {}
+    for path, batch_id in bmap.items():
+        batch = batches.get(batch_id)
+        if batch is None:
+            continue
+        if batch.kind == ImportKind.SHARDS:
+            written, last = batch.n_imported, None
+        else:
+            written, last = counts_by_batch.get(int(batch.id), (0, None))
+        values = {"n_imported": int(written or 0)}
+        if completed and Path(path).is_file():
+            values["n_records"] = count_import_records(path)
+        elif last is not None:
+            values["n_records"] = int(last) + 1
+        updates[batch.id] = values
+    with project_db.publish():
+        for batch_id, values in updates.items():
+            project_db.update_where(ImportBatch, filters={"id": batch_id}, values=values)
 
 
-def batch_field(model, name: str):
-    """A column of the row's import batch, as a correlated scalar subquery (catalog columns)."""
-    return select(getattr(ImportBatch, name)).where(ImportBatch.id == model.import_batch_id).scalar_subquery()
+def batch_field(name: str):
+    """Look up a molecule's import metadata in the project catalog."""
+    from ms_flow.table import col, lookup
+
+    return lookup(col("import_batch_id"), "amd_import_batches", "id", name)
 
 
 __all__ = [
     "DuplicateImportError",
+    "set_imported",
     "batch_field",
     "duplicate_imports",
     "file_format_of",

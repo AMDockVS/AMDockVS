@@ -46,7 +46,7 @@ def test_an_imported_prediction_is_stored_as_one(tmp_path):
     from amdockvs.io.payloads import ImportBatchPayload
     from amdockvs.io.transformers.materializers import build_import_graph_payload
     from amdockvs.io.transformers.structures import _materialize_structure_rows
-    from amdockvs.models import MoleculeModel
+    from amdockvs.project.strata_store import MoleculeModelStore
     from ms_flow.core.database import ProjectStore
 
     source = tmp_path / "AF-P69905-F1-model_v6.pdb"
@@ -56,8 +56,8 @@ def test_an_imported_prediction_is_stored_as_one(tmp_path):
     rows = list(_materialize_structure_rows(batch=batch, entries=[]))
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
-        store.persist_output_spec(IMPORT_GRAPH_OUTPUT, build_import_graph_payload(rows))
-        with store.get_session() as session:
-            assert [model.source for model in session.exec(select(MoleculeModel))] == [ModelSource.ALPHAFOLD_DB]
+        handler = IMPORT_GRAPH_OUTPUT({}, {"project_db": store})
+        handler.write([build_import_graph_payload(rows)])
+        assert [model["source"] for model in MoleculeModelStore(store).list()] == [ModelSource.ALPHAFOLD_DB]
     finally:
         ProjectStore.clear_cached_stores()

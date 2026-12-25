@@ -6,25 +6,24 @@ from typing import Any, Sequence
 import math
 from uuid import uuid4
 
+from amdockvs.chemistry.conformers import DEFAULT_EMBED_TIMEOUT_S, normalize_embed_timeout
 from amdockvs.chemistry.pipeline import LIGAND_STEPS, normalize_steps
 from amdockvs.chemistry.protonation import GpuSupport, known_pkasso_gpu_support, pkasso_gpu_support
-from ms_flow.query import db_count
+from amdockvs.project.strata_query import strata_count as db_count
 
 from amdockvs.chemistry.jobs import (
     LigandChemistryJobParams,
     ReceptorChemistryJobParams,
     ReceptorPredictionJobParams,
-    ShardChemistryJobParams,
     ligand_chemistry_job,
     prediction_scope_spec,
     receptor_chemistry_job,
     receptor_prediction_job,
-    shard_chemistry_job,
 )
 from amdockvs.chemistry.tools.esmfold import ESM_TOKEN_ENV, FAST_MODEL, api_token
-from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR, RESOURCE_SHARDS, SHARDS_PRIORITY
+from amdockvs.core.configuration import auto_chunk_size
+from amdockvs.core.constants import DEFAULT_LOCAL_CPU_EXECUTOR
 from amdockvs.molecules.api import ensure_molecule_set_ref
-from amdockvs.molecules.storage import create_generation, has_shards, shard_generation_progress
 from amdockvs.project.sets import MoleculeSetRef
 from amdockvs.project.summaries import JobStatus
 from amdockvs.molecules.scopes import MoleculeScope, is_molecule_scope, scope_payload
@@ -84,7 +83,7 @@ class ChemistryAPI:
         ligands: MoleculeSetRef | MoleculeScope | int | None = None,
         params: dict[str, Any] | None = None,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
@@ -101,6 +100,7 @@ class ChemistryAPI:
         if ligand_scope.get("limit") is not None:
             ligand_filters["_limit"] = ligand_scope.get("limit")
         total_items = self._estimate_scope_count(role="ligand", source=ligands)
+        batch_size = int(batch_size or auto_chunk_size(total_items))
         total_chunks = None if total_items is None else max(1, math.ceil(total_items / max(1, int(batch_size))))
         operation_params = dict(params or {})
         operation_params["structure_source"] = str(structure_source or "current")
@@ -174,18 +174,15 @@ class ChemistryAPI:
         *,
         ligands: MoleculeSetRef | MoleculeScope | int | None = None,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
     ) -> str | JobStatus:
-        """Run several chemistry steps in one pass over the active screening library.
+        """Run several chemistry steps in one pass over ligands (None = every ligand).
 
         `run_ligand_pipeline(["standardize", "protonate", "generate_3d"])` reads and writes every
         ligand once; the three single-step jobs read and rewrite the whole library three times.
-
-        With no explicit row scope, a sharded library dispatches whole shards automatically.
-        Passing ``ligands`` always selects the row adapter for curated/reference molecules.
 
         Protonate and minimize steps are checked as their single-step methods check them (pH
         range, method and force-field names, tool installs). ponytail: the other steps' params go
@@ -198,15 +195,6 @@ class ChemistryAPI:
             if name not in LIGAND_STEPS:
                 raise ValueError(f"Unsupported ligand chemistry operation: {name}")
         normalized = [(name, self._step_params(name, params)) for name, params in normalized]
-        if ligands is None:
-            self.runtime._require_active_project()
-            if has_shards(self.runtime.workspace.project_db):
-                return self.run_shard_pipeline(
-                    normalized,
-                    executor_name=executor_name,
-                    depends_on=depends_on,
-                    wait=wait,
-                )
         return self._submit_ligand_operation(
             [[name, params] for name, params in normalized],
             ligands=ligands,
@@ -218,58 +206,6 @@ class ChemistryAPI:
             wait=wait,
         )
 
-    def run_shard_pipeline(
-        self,
-        steps: Sequence[str | tuple[str, dict[str, Any]]],
-        *,
-        params: dict[str, Any] | None = None,
-        executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
-        depends_on: list[str] | None = None,
-        wait: bool = False,
-    ) -> str | JobStatus:
-        """The same steps as `run_ligand_pipeline`, over the shards of an `htpvs` project.
-
-        One shard per chunk, one file in and one file out. The run writes into a new
-        generation and only switches to it if it finishes, so a crashed run changes nothing
-        and the retry simply starts over from the generation that is still the library.
-        """
-        normalized = normalize_steps(steps)
-        if not normalized:
-            raise ValueError("run_shard_pipeline needs at least one step.")
-        for name, _params in normalized:
-            if name not in LIGAND_STEPS:
-                raise ValueError(f"Unsupported ligand chemistry operation: {name}")
-        normalized = [(name, self._step_params(name, params)) for name, params in normalized]
-        if any(name == "conformers" for name, _params in normalized):
-            raise ValueError(
-                "Sharded conformer ensembles are not supported: one shard record currently "
-                "stores one molecular structure. Generate conformers after materialization."
-            )
-        self.runtime._require_active_project()
-        project_db = self.runtime.workspace.project_db
-        # Opened here, before anything runs: the feed needs its output directory and the
-        # result handler needs its id, and neither can invent one of its own without the two
-        # disagreeing about where the generation lives.
-        label = "+".join(name for name, _ in normalized)
-        shards_root = Path(self.runtime.get_project_resource_path(RESOURCE_SHARDS))
-        generation_id = create_generation(project_db, step=label, shard_dir=shards_root)
-        job_id = self.runtime.submit_job(
-            shard_chemistry_job,
-            params=ShardChemistryJobParams(
-                operation=[[name, step_params] for name, step_params in normalized],
-                params=dict(params or {}),
-                generation_id=generation_id,
-                output_dir=str(shards_root / f"gen_{generation_id:04d}_{label}"),
-            ).model_dump(mode="python"),
-            executor_name=executor_name,
-            depends_on=depends_on,
-            priority=SHARDS_PRIORITY,
-        )
-        self.runtime.track_job_items(
-            job_id, lambda: shard_generation_progress(project_db, generation_id), unit="ligands"
-        )
-        return self.runtime.wait_for_job(job_id) if wait else job_id
-
     def standardize_ligands(
         self,
         *,
@@ -279,7 +215,7 @@ class ChemistryAPI:
         neutralize: bool = True,
         canonicalize_tautomer: bool = False,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
@@ -310,7 +246,7 @@ class ChemistryAPI:
         threads: int = 1,
         gpu: bool = False,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
@@ -360,7 +296,7 @@ class ChemistryAPI:
         if normalized_method in {"openbabel", "pkasso"}:
             status = protonation_tool_status(self.runtime, normalized_method)
             if not status.installed or status.command is None:
-                raise RuntimeError(f"{status.message} Install its runtime from Build first.")
+                raise RuntimeError(f"{status.message} Install its runtime from Compute first.")
             params["tool_command"] = str(status.command)
             # A GPU pKasso's PyTorch cannot run on would only be held idle: the bridge puts
             # Uni-pKa on the CPU then. So a known "no" frees it. Only a known answer, never the
@@ -384,6 +320,8 @@ class ChemistryAPI:
             return self._protonate_params(**params)
         if name == "minimize":
             return self._minimize_params(**params)
+        if name in {"generate_3d", "conformers"} and "timeout_s" in params:
+            return {**params, "timeout_s": normalize_embed_timeout(params["timeout_s"])}
         return params
 
     def generate_3d_ligands(
@@ -393,15 +331,17 @@ class ChemistryAPI:
         random_seed: int = 0xF00D,
         method: str = "etkdgv3",
         attempts: int = 1,
+        timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
         fragment_mode: str = "keep",
         filter_metals: bool = False,
         filter_simple_ions: bool = False,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
     ) -> str | JobStatus:
+        """Generate 3D models with a per-ligand embedding limit in seconds (0 disables it)."""
         return self._submit_ligand_operation(
             "generate_3d",
             ligands=ligands,
@@ -409,6 +349,7 @@ class ChemistryAPI:
                 "random_seed": random_seed,
                 "method": str(method),
                 "attempts": int(attempts),
+                "timeout_s": normalize_embed_timeout(timeout_s),
                 "fragment_mode": str(fragment_mode or "largest_organic"),
                 "filter_metals": filter_metals,
                 "filter_simple_ions": filter_simple_ions,
@@ -427,7 +368,7 @@ class ChemistryAPI:
         forcefield: str = "mmff",
         max_iters: int = 200,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
@@ -451,8 +392,9 @@ class ChemistryAPI:
         random_seed: int = 0xF00D,
         prune_rms_thresh: float = 0.5,
         optimize: bool = True,
+        timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
         structure_source: str = "current",
-        batch_size: int = 128,
+        batch_size: int | None = None,  # None -> automatic from the scope size
         executor_name: str = DEFAULT_LOCAL_CPU_EXECUTOR,
         depends_on: list[str] | None = None,
         wait: bool = False,
@@ -465,6 +407,7 @@ class ChemistryAPI:
                 "random_seed": int(random_seed),
                 "prune_rms_thresh": float(prune_rms_thresh),
                 "optimize": bool(optimize),
+                "timeout_s": normalize_embed_timeout(timeout_s),
             },
             structure_source=structure_source,
             batch_size=batch_size,

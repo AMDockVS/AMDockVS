@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import tomllib
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ms_components.ms_monitor.config import MonitorConfig
 from ms_components.palettes import THEMES
@@ -27,6 +28,7 @@ from ms_flow.core.configuration import PydanticConfiguration
 
 from amdockvs.core.constants import MIN_BOX_EDGE
 from amdockvs.core.home import amdock_home
+from amdockvs.core.paths import get_default_project_root
 
 
 MAX_2D_PREVIEW_HEAVY_ATOMS = "max_2d_preview_heavy_atoms"
@@ -130,7 +132,7 @@ class UniDockSettings(BaseModel):
     path: str = Field(
         "",
         title="Executable",
-        description="Path to the Uni-Dock binary; empty uses $AMDOCK_UNIDOCK, the managed install, then PATH.",
+        description="Path to the Uni-Dock binary; empty uses $AMDOCK_UNIDOCK, then the managed install.",
     )
     batch_size: int = Field(
         32,
@@ -149,7 +151,8 @@ class UniDockSettings(BaseModel):
         title="Starting pairs per task",
         description=(
             "Tasks start at this many pairs and grow, in whole multiples of Pairs per task, while "
-            "bigger ones dock more pairs a second. 0 keeps every task at Pairs per task."
+            "bigger ones dock more pairs a second. 0 turns sizing off: every task is exactly Pairs "
+            "per task, so raise that to fix the size."
         ),
     )
 
@@ -190,14 +193,6 @@ class PreparationConfiguration(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # ponytail: 128 measured on one 16-thread Ryzen (Enamine 3k/10k, 1000 left cores idle); calibrate across CPUs.
-    ligands_per_task: int = Field(
-        128,
-        ge=1,
-        le=100_000,
-        title="Ligands per task",
-        description="Ligand rows carried in one preparation (or other row-processing) task.",
-    )
     receptors_per_task: int = Field(
         32,
         ge=1,
@@ -207,19 +202,23 @@ class PreparationConfiguration(BaseModel):
     )
 
     def for_kind(self, kind: str) -> int:
-        return self.receptors_per_task if str(kind).strip().lower() == "receptor" else self.ligands_per_task
+        return self.receptors_per_task
 
 
 class ImportConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    ligand_shard_rows: Optional[int] = Field(
+        None, ge=1, le=65_536, title="Ligands per shard",
+        description="Target shard size for small-molecule imports. Empty uses the collection policy or the default.",
+    )
     max_inflight: Optional[int] = Field(
         None,
         ge=1,
         le=100_000,
         title="Import tasks in flight",
         description="Upper bound on import tasks dispatched before results are consumed. "
-                    "Empty: ms_flow's default, 2 per worker on a small executor, toward 1 on a big one.",
+                    "Empty: automatic for receptor imports, ms_flow's default for other imports.",
     )
     grid_box_metals: list[str] = Field(
         ["ZN", "FE", "MG", "MN", "CU", "CO", "NI"],
@@ -269,16 +268,12 @@ class ShardStorageConfiguration(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    records_per_shard: int = Field(
-        1000,
-        ge=1,
-        le=100_000,
-        title="Records per shard (HTP)",
-        description=(
-            "Physical records per HTP shard for inputs/outputs and any serializable info. This is independent "
-            "from batch_sizes.ligand, which controls row-processing job chunks."
-        ),
-    )
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_old_import_options(cls, values):
+        if isinstance(values, dict):
+            return {key: value for key, value in values.items() if key not in {"strata_ids", "suggest_records"}}
+        return values
 
     max_bytes: int = Field(
         256 * 1024 * 1024,
@@ -286,14 +281,6 @@ class ShardStorageConfiguration(BaseModel):
         le=2 * 1024 * 1024 * 1024 - 1,
         title="Max shard size (bytes)",
         description="Hard ceiling for one shard file; a source larger than this is split.",
-    )
-
-    suggest_records: int = Field(
-        500_000,
-        ge=1,
-        le=1_000_000_000,
-        title="Suggest shards above (molecules)",
-        description="Queued molecules above which the importer proposes sharding instead of a materialized import.",
     )
 
     hit_cap: int = Field(
@@ -486,11 +473,13 @@ _LEGACY_KEYS = {
     "docking.cpu_per_task": "docking.vina.cpu_per_task",
     "batch_sizes.docking": None,
     "docking.batch_size": None,  # now per program: docking.<engine>.batch_size
-    "batch_sizes.ligand": "preparation.ligands_per_task",
+    "batch_sizes.ligand": None,  # automatic: `auto_chunk_size`
+    "preparation.ligands_per_task": None,
     "batch_sizes.receptor": "preparation.receptors_per_task",
     "batch_sizes.import_max_inflight": "imports.max_inflight",
     "batch_sizes.output_flush_every": None,
     "batch_sizes.shard": None,
+    "shards.records_per_shard": "imports.ligand_shard_rows",
     "binding_sites.cavity_max_burial": "binding_sites.residues.max_burial",
     "external_tools.tools_home": "tools_home",
     "external_tools.vina_path": "docking.vina.path",
@@ -536,22 +525,32 @@ DEFAULT_BINDING_SITE_BOX_SIZE = _PACKAGED_DEFAULT.docking.box_size
 DEFAULT_P2RANK_PROFILE = _PACKAGED_DEFAULT.binding_sites.p2rank.profile
 DEFAULT_P2RANK_BATCH_SIZE = _PACKAGED_DEFAULT.binding_sites.p2rank.batch_size
 DEFAULT_TEMPERATURE_K = _PACKAGED_DEFAULT.docking.temperature
-DEFAULT_LIGAND_BATCH_SIZE = _PACKAGED_DEFAULT.preparation.ligands_per_task
+# Ligands per task: automatic from the scope size, never a setting. 256 caps it; 128 is the
+# page size where the count is not known (import parsing, QSAR, diversity).
+LIGAND_CHUNK_CAP = 256
+DEFAULT_LIGAND_BATCH_SIZE = 128
 DEFAULT_DOCKING_BATCH_SIZE = _PACKAGED_DEFAULT.docking.vina.batch_size
-# Chunks batched into one sink write. Flushing every chunk made the writer the bottleneck
-# and starved the worker pool; job specs are built at import time, so this is a constant.
-DEFAULT_OUTPUT_FLUSH_EVERY = 16
 DEFAULT_SHARD_MAX_BYTES = _PACKAGED_DEFAULT.shards.max_bytes
-DEFAULT_SHARD_SUGGEST_RECORDS = _PACKAGED_DEFAULT.shards.suggest_records
 DEFAULT_HIT_SAFETY_CAP = _PACKAGED_DEFAULT.shards.hit_cap
 DEFAULT_INLINE_RUN_LIMIT = _PACKAGED_DEFAULT.diversity.inline_run_limit
 DEFAULT_MOLECULES_PER_CPU = _PACKAGED_DEFAULT.diversity.molecules_per_cpu
 DEFAULT_DIVERSITY_SAMPLE_LIMIT = _PACKAGED_DEFAULT.diversity.sample_limit
 
 
-def batch_size_for(kind: str, runtime=None) -> int:
-    """Chunk size for this molecule kind, settings first, packaged default otherwise."""
-    return app_config(runtime).preparation.for_kind(kind)
+def auto_chunk_size(count: int | None, cpus: int | None = None, cap: int = LIGAND_CHUNK_CAP) -> int:
+    """Ligands per task: ~4 tasks per CPU over the scope, up to `cap`; ms_flow's autobatch groups them."""
+    # ponytail: this host's CPUs; use the executor's size when remote prep runs need it.
+    cpus = max(1, int(cpus or os.cpu_count() or 1))
+    if not count:
+        return cap
+    return max(1, min(cap, -(-int(count) // (cpus * 4))))
+
+
+def batch_size_for(kind: str, runtime=None, count: int | None = None) -> int:
+    """Chunk size for this molecule kind: receptors from settings, ligands automatic."""
+    if str(kind).strip().lower() == "receptor":
+        return app_config(runtime).preparation.for_kind(kind)
+    return auto_chunk_size(count)
 
 
 def create_amdock_configuration() -> PydanticConfiguration:
@@ -580,13 +579,18 @@ def create_contact_map_configuration() -> PydanticConfiguration:
 def app_config(runtime=None) -> AMDockConfiguration:
     """Effective settings as the validated model, for example `app_config(rt).docking.vina.num_modes`.
 
-    Pass the runtime whenever you have one. Only *its* configuration object has the active
-    project's root set, and PydanticConfiguration.set_value writes to the project layer while a
-    project is open — so a standalone read (runtime=None) sees defaults + global overrides only.
+    Pass the runtime whenever you have one: its configuration object is the one the Settings
+    dialog writes to. Without one the project layer comes from the process's default project
+    root: set by the runtime while a project is open, and in a docking worker by
+    `run_docking_chunk`. A process where nothing set it sees defaults + global overrides only.
     """
     configuration = getattr(runtime, "amdock_configuration", None)
     try:
-        return (configuration or create_amdock_configuration()).get_value("")
+        if configuration is None:
+            configuration = create_amdock_configuration()
+            if (root := get_default_project_root()) is not None:
+                configuration.set_project_root(root)
+        return configuration.get_value("")
     except Exception:  # noqa: BLE001 — a hand-edited config file must not take the UI down
         return _PACKAGED_DEFAULT
 
@@ -603,11 +607,9 @@ __all__ = [
     "DEFAULT_LIGAND_BATCH_SIZE",
     "DEFAULT_MOLECULES_PER_CPU",
     "DEFAULT_MAX_2D_PREVIEW_HEAVY_ATOMS",
-    "DEFAULT_OUTPUT_FLUSH_EVERY",
     "DEFAULT_P2RANK_BATCH_SIZE",
     "DEFAULT_P2RANK_PROFILE",
     "DEFAULT_SHARD_MAX_BYTES",
-    "DEFAULT_SHARD_SUGGEST_RECORDS",
     "DEFAULT_TEMPERATURE_K",
     "DiversityConfiguration",
     "DockingConfiguration",
@@ -631,6 +633,7 @@ __all__ = [
     "ThemeConfiguration",
     "VinaSettings",
     "app_config",
+    "auto_chunk_size",
     "batch_size_for",
     "create_amdock_configuration",
     "create_contact_map_configuration",

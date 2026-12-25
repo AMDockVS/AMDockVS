@@ -11,13 +11,12 @@ from typing import Any, Callable, Iterator, Mapping
 
 from pydantic import BaseModel, Field
 
-from ms_flow.sinks import graph_sink, table_sink
 from ms_flow.specs import InputSource
 from amdockvs.core.jobs import JobSpec
 from amdockvs.docking.tasks import dock_pairs, dock_together, dock_with_interactions
 
 from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, DEFAULT_LIGAND_BATCH_SIZE
-from amdockvs.core.payloads import payload_store
+from amdockvs.core.payloads import far_from_disk, payload_store
 from amdockvs.core.worker_io import worker_output_dir
 from amdockvs.core.constants import (
     AMDOCKVS_OFFLOADABLE_EXECUTORS,
@@ -30,6 +29,7 @@ from amdockvs.docking.pairs import (
     iter_docking_batches_from_rows,
     matching_input_keys,
     receptor_box,
+    site_targets,
 )
 from amdockvs.docking.preparation.state import grid_from_row
 from amdockvs.docking.methods import excludes
@@ -47,6 +47,7 @@ from amdockvs.docking.repository import (
     list_entity_rows,
     resolve_docking_output_dir,
     with_input_bytes,
+    with_input_references,
     with_input_files,
 )
 from amdockvs.docking.results.repository import (
@@ -58,8 +59,9 @@ from amdockvs.docking.results.repository import (
     existing_result_pairs,
 )
 from amdockvs.docking.protocols import DockingProtocolMetadata
-from ms_flow.query import db_count
 from amdockvs.models import DockingResultRecord, InteractionsResult
+from amdockvs.project.strata_query import strata_count
+from amdockvs.project.strata_sinks import strata_graph_handler, strata_table_handler
 
 
 def _with_docking_run(chunks: Iterator[dict], project_db, run_kind: str) -> Iterator[dict]:
@@ -79,21 +81,29 @@ def _transport_docking_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     return chunk
 
 
-_RECEPTOR_FIELDS = ("id", "stored_payload_id", "current_payload_id", "metadata_json",
-                    "prepared_payload_id", "flex_payload_id", "grid_engine_payload")
+_RECEPTOR_FIELDS = ("id", "has_stored", "has_current", "metadata_json",
+                    "prepared_payload_id", "flex_payload_id", "grid_engine_payload", "binding_sites")
+MAX_CONSECUTIVE_DOCKING_FAILURES = 3
 
 
 def screening_input_keys(receptor_rows, *, box_center, box_size, spacing, preparation_engine,
                          requires_binding_site) -> dict[int, list[str]]:
-    """Per receptor, the stored `input_key`s that mean "docked against what it would dock now"."""
-    keys: dict[int, list[str]] = {}
+    """Per target (receptor, site), the stored `input_key`s that mean "docked against what it
+    would dock now"."""
+    keys: dict[tuple[int, int], list[str]] = {}
     for row in receptor_rows:
         center, size, grid_spacing = receptor_box(
             row, box_center=box_center, box_size=box_size, spacing=spacing,
             preparation_engine=preparation_engine, requires_binding_site=requires_binding_site,
         )
-        keys[int(row.get("id") or 0)] = matching_input_keys(row, docking_input_key(row, center, size, grid_spacing))
+        keys[target_key(row)] = matching_input_keys(row, docking_input_key(row, center, size, grid_spacing))
     return keys
+
+
+def target_key(row: Mapping[str, Any]) -> tuple[int, int]:
+    """A target is a receptor *and* one of its sites: a receptor with three active sites is
+    three of them, each docked and counted on its own."""
+    return int(row.get("id") or 0), int(row.get("binding_site_id") or 0)
 
 
 def _complex_box(receptor_row, *, box_center, box_size, spacing, preparation_engine):
@@ -143,6 +153,8 @@ def count_pending_docking_pairs(
         ligand_scope["prepared_engine"] = True
     if requires_receptor_preparation:
         receptor_scope["prepared_engine"] = True
+    if requires_binding_site and box_center is None and box_size is None:
+        receptor_scope["grid_engine"] = True
     receptor_rows = list_entity_rows(
         project_db,
         entity_kind="receptor",
@@ -153,9 +165,14 @@ def count_pending_docking_pairs(
     )
     if not receptor_rows:
         return 0
+    # One target per active site, exactly as the feed expands them (an explicit box overrides
+    # the sites): a receptor with three of them is three counted targets.
+    explicit_box = box_center is not None and box_size is not None
+    targets = [target for row in receptor_rows
+               for target in ([{**row, "binding_site_id": 0}] if explicit_box else site_targets(row))]
 
     def _count(extra_filters: Mapping[str, Any] | None = None) -> int:
-        return db_count(
+        return strata_count(
             project_db,
             molecule_scope_spec(
                 entity_kind="ligand",
@@ -168,12 +185,12 @@ def count_pending_docking_pairs(
         )
 
     if not skip_existing:
-        return _count() * len(receptor_rows)
+        return _count() * len(targets)
 
     protocol_hash = str(
         DockingProtocolMetadata.from_mapping(protocol_metadata).as_metrics_payload().get("hash") or ""
     ).strip()
-    keys = screening_input_keys(receptor_rows, box_center=box_center, box_size=box_size, spacing=spacing,
+    keys = screening_input_keys(targets, box_center=box_center, box_size=box_size, spacing=spacing,
                                 preparation_engine=preparation_engine,
                                 requires_binding_site=requires_binding_site)
     return sum(
@@ -183,10 +200,10 @@ def count_pending_docking_pairs(
                 engine=engine,
                 run_kind="screening",
                 protocol_hash=protocol_hash or None,
-                input_keys=receptor_keys,
+                input_keys=target_keys,
             )
         })
-        for receptor_id, receptor_keys in keys.items()
+        for (receptor_id, _site_id), target_keys in keys.items()
     )
 
 
@@ -270,6 +287,7 @@ class DockingJobParams(BaseModel):
     energy_range: float = Field(default=3.0, ge=0.0)
     min_rmsd: float = Field(default=1.0, ge=0.0)
     run_id: str = ""
+    result_segment: str = ""
     protocol_metadata: DockingProtocolMetadata = Field(default_factory=DockingProtocolMetadata)
     engine_config: dict[str, Any] = Field(default_factory=dict)
     skip_existing: bool = True
@@ -347,7 +365,10 @@ def iter_docking_batches(
     selected_top_n: int | None = None,
     selected_max_score: float | None = None,
     keep: Callable[[Mapping[str, Any]], bool] | None = None,
+    ligand_refs: bool = False,
 ) -> Iterator[dict]:
+    """`ligand_refs`: each pair's `ligand` is where its bytes are, not the bytes (an executor that
+    does not see this disk: `core.payloads.far_from_disk`)."""
     prep_engine = str(preparation_engine or get_docking_program(engine).preparation_engine)
     normalized_ligand_filters = dict(ligand_filters or {})
     normalized_receptor_filters = dict(receptor_filters or {})
@@ -355,6 +376,11 @@ def iter_docking_batches(
         normalized_ligand_filters["prepared_engine"] = True
     if requires_receptor_preparation:
         normalized_receptor_filters["prepared_engine"] = True
+    if requires_binding_site and box_center is None and box_size is None:
+        # Resolved here, when the feed starts, instead of by the caller when it submits: a
+        # receptor still being prepared has no grid yet, and a run sent meanwhile has to pick
+        # it up once its preparation ends (it waits for that job).
+        normalized_receptor_filters["grid_engine"] = True
     receptor_rows = list_entity_rows(
         project_db,
         entity_kind="receptor",
@@ -365,7 +391,15 @@ def iter_docking_batches(
     )
     if selected_from_receptor_id:
         receptor_rows = [row for row in receptor_rows if int(row.get("id") or 0) != int(selected_from_receptor_id)]
-    receptors = [with_input_files(project_db, row, inputs_dir(project_db)) for row in receptor_rows]
+    # One target per active binding site, expanded before the files are written: a site that
+    # carved out flexible side chains docks against its own rigid receptor. An explicit box
+    # overrides the sites — it is one box for every receptor of the run, so one target each.
+    explicit_box = box_center is not None and box_size is not None
+    receptors = [with_input_files(project_db, target, inputs_dir(project_db))
+                 for row in receptor_rows
+                 # binding_site_id 0, not absent: that is what makes the expansion downstream a
+                 # no-op, so the explicit box stays one target per receptor.
+                 for target in ([{**row, "binding_site_id": 0}] if explicit_box else site_targets(row))]
     if not receptors:
         return
     # What each receptor would dock against now: a result counts as already docked only if it
@@ -409,19 +443,20 @@ def iter_docking_batches(
             )
         # Docked counts inside the selection: each receptor starts from the ligands of this run
         # that other runs of the program had already docked — none, after a forced re-dock.
-        def already_docked(receptor_id: int) -> int:
+        def already_docked(target: Mapping[str, Any]) -> int:
+            receptor_id, site_id = target_key(target)
             return count_entity_rows(
                 project_db, entity_kind="ligand", engine=prep_engine, set_id=ligand_set_id,
                 filters=normalized_ligand_filters, extra_filters={**selection, "id__in_subquery":
-                    docked_ligands_spec(receptor_id=int(receptor_id), engine=engine, run_kind="screening",
+                    docked_ligands_spec(receptor_id=receptor_id, engine=engine, run_kind="screening",
                                         protocol_hash=protocol_hash or None, except_run=run,
-                                        input_keys=input_keys.get(int(receptor_id), []))},
+                                        input_keys=input_keys.get((receptor_id, site_id), []))},
             ) if protocol_hash else 0
 
         plan_targets(
             project_db,
             docking_run_id=run,
-            receptors=[{"receptor_id": row.get("id"), "ligands_done": already_docked(row.get("id"))}
+            receptors=[{"receptor_id": row.get("id"), "ligands_done": already_docked(row)}
                        for row in receptors],
             ligands_total=count_entity_rows(
                 project_db, entity_kind="ligand", engine=prep_engine,
@@ -430,22 +465,24 @@ def iter_docking_batches(
             engine=engine,
         )
 
-    def ligands_for(receptor_id: int):
-        """A fresh ligand stream per receptor, with the already-docked guard in the query.
+    def ligands_for(target: Mapping[str, Any]):
+        """A fresh ligand stream per target (receptor and site), with the already-docked guard
+        in the query.
 
         The skip used to be a set of every (receptor, ligand) pair already computed, held in
         memory for the whole job. Now the database answers it: `id NOT IN (docked for R)`.
         """
+        receptor_id, site_id = target_key(target)
         extra_filters = dict(selection)
         if skip_existing:
             extra_filters["id__not_in_subquery"] = docked_ligands_spec(
-                receptor_id=int(receptor_id),
+                receptor_id=receptor_id,
                 engine=engine,
                 run_kind="screening",
                 protocol_hash=protocol_hash or None,
-                input_keys=input_keys.get(int(receptor_id), []),
+                input_keys=input_keys.get((receptor_id, site_id), []),
             )
-        return with_input_bytes(project_db, iter_entity_rows(
+        return (with_input_references if ligand_refs else with_input_bytes)(project_db, family=prep_engine, rows=iter_entity_rows(
             project_db,
             entity_kind="ligand",
             engine=prep_engine,
@@ -453,7 +490,7 @@ def iter_docking_batches(
             filters=normalized_ligand_filters,
             extra_filters=extra_filters,
             # Descriptors travel with the row: they are what feeds LLE/BEI/SEI in the worker.
-            fields=("id", "stored_payload_id", "current_payload_id", "prepared_payload_id",
+            fields=("id", "has_stored", "has_current",
                     "heavy_atom_count", "mw", "logp", "tpsa", "hbd", "hba"),
             order=("id",),
             batch_size=int(row_batch_size),
@@ -553,7 +590,7 @@ def iter_redocking_batches(
     directory = inputs_dir(project_db)
     molecule_rows = get_molecule_rows_by_ids(project_db, molecule_ids, engine=prep_engine)
     ligand_ids = {int(row.get("ligand_molecule_id") or 0) for row in complex_rows}
-    for row in with_input_bytes(project_db, [molecule_rows[i] for i in ligand_ids if i in molecule_rows]):
+    for row in with_input_bytes(project_db, [molecule_rows[i] for i in ligand_ids if i in molecule_rows], prep_engine):
         molecule_rows[int(row["id"])] = row
     store = payload_store(project_db)
     normalized_batch_size = max(1, int(batch_size))
@@ -564,6 +601,8 @@ def iter_redocking_batches(
         ligand_row = molecule_rows.get(int(complex_row.get("ligand_molecule_id") or 0))
         if complex_id <= 0 or receptor_row is None or ligand_row is None:
             continue
+        # A complex is one pose in one pocket: its first active site, not every one of them.
+        receptor_row = site_targets(receptor_row)[0]
         effective_center, effective_size, effective_spacing = _complex_box(
             receptor_row, box_center=box_center, box_size=box_size, spacing=spacing, preparation_engine=prep_engine)
         input_key = docking_input_key(receptor_row, effective_center, effective_size, effective_spacing)
@@ -732,6 +771,7 @@ class DockingPairsInput(InputSource):
             selected_top_n=params_map.get("selected_top_n"),
             selected_max_score=params_map.get("selected_max_score"),
             keep=(lambda pair: all(test(pair) for test in self.predicates)) if self.predicates else None,
+            ligand_refs=bool(config_map.get("ligand_refs")) or far_from_disk(config_map),
         )
 
 
@@ -775,6 +815,7 @@ def _supersede(params: dict, config: dict) -> None:
 
 class DockingJobSpec(JobSpec):
     name = "amdock_docking_job"
+    max_consecutive_failures = MAX_CONSECUTIVE_DOCKING_FAILURES
     task_label = pairs_label
     on_thread = staticmethod(_waits_for_program)
     task_name = "amdock_run_vina_docking_batch"
@@ -782,15 +823,18 @@ class DockingJobSpec(JobSpec):
     params_model = DockingJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
-    # One node per step of `dock_with_interactions`; a pose in both is stored once.
-    output_spec = graph_sink(nodes=({"name": "docking_results", "model": DockingResultRecord},
-                                    {"name": "interaction_results", "model": InteractionsResult}))
-    # Batch result rows per flush: flush_every=1 with the sink's >=1 MiB payload budget triggers
-    # the framework's "small costly flushes" guardrail. Result rows are tiny and docking is slow
-    # per pair, so 25 stays timely while avoiding the tiny-flush amplification.
-    output_flush_every = 25
-    store_results = False
-    required = ()
+    # One node per step of `dock_with_interactions`; a pose in both is stored once. `docking_poses`
+    # is a campaign's second stage (`docking.tasks.fetch_poses`): a pose for a row already stored.
+    result_handler_factory = staticmethod(
+        strata_graph_handler(
+            segment=lambda params: str(params.get("result_segment") or ""),
+            nodes=(
+                {"name": "docking_results", "model": DockingResultRecord},
+                {"name": "interaction_results", "model": InteractionsResult},
+                {"name": "docking_poses", "table": "amd_docking_results", "write_mode": "poses"},
+            )
+        )
+    )
     produces = ()
 
     run_chunk = dock_with_interactions
@@ -830,6 +874,7 @@ docking_job = DockingJobSpec.to_job_definition()
 
 class RedockingJobSpec(JobSpec):
     name = "amdock_redocking_job"
+    max_consecutive_failures = MAX_CONSECUTIVE_DOCKING_FAILURES
     task_label = pairs_label
     on_thread = staticmethod(_waits_for_program)
     task_name = "amdock_run_vina_redocking_batch"
@@ -837,13 +882,7 @@ class RedockingJobSpec(JobSpec):
     params_model = RedockingJobParams
     executor = "compute"
     supported_executors = AMDOCKVS_OFFLOADABLE_EXECUTORS
-    output_spec = table_sink(model=DockingResultRecord, write_mode="bulk")
-    # Batch result rows per flush: flush_every=1 with the sink's >=1 MiB payload budget triggers
-    # the framework's "small costly flushes" guardrail. Result rows are tiny and docking is slow
-    # per pair, so 25 stays timely while avoiding the tiny-flush amplification.
-    output_flush_every = 25
-    store_results = False
-    required = ()
+    result_handler_factory = staticmethod(strata_table_handler(model=DockingResultRecord))
     produces = ()
 
     run_chunk = staticmethod(dock_pairs)
