@@ -3,7 +3,7 @@
 ## Strata v2 en desarrollo
 
 Los proyectos nuevos usan el esquema 3 de `ms_flow` y las colecciones de datos bajo
-`data/`. AMDockVS v2 requiere un build de `ms_flow` a partir de `0.13.1.dev0`
+`data/`. AMDockVS v2 requiere un build de `ms_flow` a partir de `0.14.0`
 y declara DuckDB como dependencia. Strata v2 empieza con proyectos nuevos.
 La apertura de un proyecto del esquema 2 se rechaza antes de escribir en él.
 
