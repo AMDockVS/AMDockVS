@@ -148,6 +148,14 @@ def repair_if_idle(project_db, *, busy: bool) -> int:
     return payload_store(project_db).collect()
 
 
+def release_emptied_files(project_db, *, busy: bool) -> int:
+    """Delete the files whose rows jobs moved to the tables' own; how many. A read that started
+    before the move may still hold their paths: call it a while after the last job ends."""
+    from ms_flow.strata import release_retained_segments
+
+    return 0 if busy else release_retained_segments(project_db)
+
+
 def compact_if_idle(project_db, *, busy: bool) -> dict | None:
     """Once no job runs: release the blobs no row holds any more (an engine input a new preparation
     replaced) and fold the row and grouped tables with many writes kept apart.
@@ -177,6 +185,7 @@ __all__ = [
     "compact_storage",
     "configure_strata_storage",
     "open_strata_storage",
+    "release_emptied_files",
     "repair_if_idle",
     "storage_stats",
 ]

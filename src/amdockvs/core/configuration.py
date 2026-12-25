@@ -537,13 +537,13 @@ DEFAULT_MOLECULES_PER_CPU = _PACKAGED_DEFAULT.diversity.molecules_per_cpu
 DEFAULT_DIVERSITY_SAMPLE_LIMIT = _PACKAGED_DEFAULT.diversity.sample_limit
 
 
-def auto_chunk_size(count: int | None, cpus: int | None = None) -> int:
-    """Ligands per task: ~4 tasks per CPU over the scope, capped; ms_flow's autobatch groups them."""
+def auto_chunk_size(count: int | None, cpus: int | None = None, cap: int = LIGAND_CHUNK_CAP) -> int:
+    """Ligands per task: ~4 tasks per CPU over the scope, up to `cap`; ms_flow's autobatch groups them."""
     # ponytail: this host's CPUs; use the executor's size when remote prep runs need it.
     cpus = max(1, int(cpus or os.cpu_count() or 1))
     if not count:
-        return LIGAND_CHUNK_CAP
-    return max(1, min(LIGAND_CHUNK_CAP, -(-int(count) // (cpus * 4))))
+        return cap
+    return max(1, min(cap, -(-int(count) // (cpus * 4))))
 
 
 def batch_size_for(kind: str, runtime=None, count: int | None = None) -> int:

@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
-from ms_flow.payloads import Payload
+from ms_flow.payloads import Payload, PayloadPart
 
 from amdockvs.core.constants import SERIES_MOLECULES, SERIES_RECEPTORS
 
@@ -32,6 +32,18 @@ def structure_payload(data: bytes | str, kind: str, series: str = SERIES_MOLECUL
     """Bytes (or text) of one structure in format `kind` ("sdf", ".PDB"...), as a sink stores them."""
     return Payload(data.encode() if isinstance(data, str) else bytes(data), kind=kind.lstrip(".").lower(),
                    series=series, codec=CODEC)
+
+
+def structure_pair(value: Any) -> tuple[bytes | None, str | None]:
+    """(bytes, format) of a structure as a row brings it: a Payload, a part of a group, a pair or None."""
+    if value is None:
+        return None, None
+    if isinstance(value, Payload):  # its raw bytes: the container compresses them
+        return value.raw(), str(value.kind or "")
+    if isinstance(value, PayloadPart):
+        return bytes(value.data), str(value.group.kind or "")
+    data, kind = value
+    return (data.encode() if isinstance(data, str) else bytes(data)), str(kind or "").lstrip(".").lower()
 
 
 def series_for(role: str | None) -> str:
@@ -113,6 +125,10 @@ def with_places(project: Any, rows, id_key: str, key: str, *, kinds: bool = Fals
 def read_placed(items, key: str) -> list:
     """`items` (dicts) with each `key` that is a place (`placed`) read into its bytes, from the
     container files alone: a worker's side of `with_places`."""
+    if isinstance(items, bytes):
+        from ms_flow.table import unpack_table
+
+        items = unpack_table(items).to_pylist()
     items = list(items)
     places = {at: tuple(item[key]) for at, item in enumerate(items) if isinstance(item.get(key), (list, tuple))}
     if not places:
@@ -150,4 +166,4 @@ def read_structure(project: Any, payload_id: int) -> tuple[str, str]:
 
 
 __all__ = ["CODEC", "PAYLOAD_CACHE", "far_from_disk", "inline_structure", "has_structure", "payload_file", "payload_store",
-           "placed", "read_placed", "read_structure", "series_for", "structure_payload", "with_places"]
+           "placed", "read_placed", "read_structure", "series_for", "structure_pair", "structure_payload", "with_places"]

@@ -8,10 +8,14 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
+import numpy as np
+
 from ms_flow.selection import Selection
+from ms_flow.strata import IdSet
 
 import amdockvs.docking.results.repository as results_repo
-from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, app_config, auto_chunk_size, batch_size_for
+from amdockvs.core.configuration import DEFAULT_DOCKING_BATCH_SIZE, LIGAND_CHUNK_CAP, app_config, auto_chunk_size, batch_size_for
+from amdockvs.core.rows import BYTES_SPAN
 from amdockvs.core.constants import (
     DEFAULT_LOCAL_CPU_EXECUTOR,
     DEFAULT_VINA_COMMAND,
@@ -75,6 +79,7 @@ from amdockvs.docking.campaign import (
 )
 from amdockvs.docking.preparation.jobs import (
     PreparationJobParams,
+    count_by_range,
     count_receptor_units,
     prepare_ligands_job,
     prepare_receptors_job,
@@ -227,7 +232,7 @@ class DockingAPI:
             return (prepared_molecules_spec(role_type=normalized_role, engine=normalized_engine, is_ready=ready),
                     _molecule_spec(molecules.filter(scope, filters={**flags, "prepared": ready})))
 
-        return self.runtime.read(preparation_counts, _molecule_spec(scope), side(True), side(False))
+        return self.runtime.read_data(preparation_counts, _molecule_spec(scope), side(True), side(False))
 
     def unprepared_molecules_clause(self, *, role_type: str, engines: list[str] | tuple[str, ...]):
         """Opaque SmartTable clause selecting molecules not ready for every engine family."""
@@ -446,10 +451,11 @@ class DockingAPI:
         ligand_scope = scope_payload(ligand_set) if is_molecule_scope(ligand_set) else {}
         ligand_filters = self._program_scope_filters(ligand_scope, role="ligand", program=program_spec)
         # The count and the job's feed use the same scope, including the requested preparation family.
-        to_prepare = self.runtime.read(
-            count_preparation_candidates, "ligand", program_spec.preparation_engine,
+        to_prepare, batch_size, total_chunks = self.runtime.read(
+            ligand_preparation_plan, program_spec.preparation_engine,
             None if ligand_set_ref is None else int(ligand_set_ref.id),
             unprepared_filters(ligand_filters, entity_kind="ligand", engine=program_spec.preparation_engine, force=force),
+            batch_size, [flag for flag, wanted in (("has_3d", build_3d), ("has_hs", add_hs)) if wanted],
         )
         if skip_empty and not depends_on and not to_prepare:
             return None
@@ -474,7 +480,6 @@ class DockingAPI:
                     "Run runtime.chemistry.generate_3d_ligands(...) first.",
                     count=missing_count,
                 )
-        batch_size = batch_size or auto_chunk_size(to_prepare)
         params = PreparationJobParams(
             batch_size=batch_size,
             ligand_set_id=None if ligand_set_ref is None else int(ligand_set_ref.id),
@@ -492,7 +497,7 @@ class DockingAPI:
             params=params,
             executor_name=executor_name,
             depends_on=depends_on,
-            total_chunks=max(1, -(-to_prepare // batch_size)),
+            total_chunks=total_chunks,
         )
 
     def prepare_receptors(
@@ -1034,8 +1039,8 @@ class DockingAPI:
 
         ``hit_threshold``/``hit_cap`` optionally stop the run once that many hits are found.
         ``compute_interactions`` finds each pose's interactions in the chunk that docked it.
-        ``interactive_results`` gives a local job its own result segments. Idle project
-        maintenance compacts the sealed segments. Each task uses the engine's fixed pairs per task.
+        ``interactive_results`` gives a local job its own result segments: its small writes
+        wait there until they make whole shards. Each task uses the engine's fixed pairs per task.
         An off-target stage sets ``selected_from_receptor_id``/``selected_top_n``: the other
         receptors dock only that receptor's Top-N ligands, read when the job starts — so it
         `depends_on` the target's job. ``selected_max_score`` keeps only those at or below it.
@@ -1733,8 +1738,26 @@ def count_pending_receptor_units(workspace, params) -> int:
     return count_receptor_units(workspace.project_db, params)
 
 
-def count_preparation_candidates(workspace, role, engine, set_id, filters):
-    return count_entity_rows(workspace.project_db, entity_kind=role, engine=engine, set_id=set_id, filters=filters)
+def ligand_preparation_plan(workspace, engine, set_id, filters, batch_size, built) -> tuple[int, int, int]:
+    """``(ligands to prepare, ligands per task, tasks)`` of a preparation job. ``built``: the flags
+    (`has_3d`, `has_hs`) of what the job makes for the ligands that lack it. Only when none lacks
+    anything is a task as big as a shard of their stores: building takes many times longer."""
+    project_db = workspace.project_db
+    spec = molecule_scope_spec(entity_kind="ligand", engine=engine, set_id=set_id, filters=filters, order=())
+    try:
+        found = scope_ids.spec_ids(project_db, spec)
+        ids = found.ids()[:spec.limit]
+    except scope_ids.Unsupported:
+        ids = np.array(entity_ids(project_db, entity_kind="ligand", engine=engine, set_id=set_id, filters=filters),
+                       dtype=np.int64)
+        found = IdSet.from_ids(ids)
+    if not batch_size:
+        try:
+            whole = all(not found - scope_ids.flag_ids(project_db, flag, True) for flag in built)
+        except scope_ids.Unsupported:
+            whole = False
+        batch_size = auto_chunk_size(len(ids), cap=BYTES_SPAN if whole else LIGAND_CHUNK_CAP)
+    return len(ids), int(batch_size), max(1, count_by_range(ids, int(batch_size)))
 
 
 def preparation_counts(workspace, total, ready, failed) -> dict[str, int]:

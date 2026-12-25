@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
+from ms_flow.payloads import Payload
+
+from amdockvs.core.payloads import structure_pair
 from amdockvs.core.record_fields import EMPTY_DESCRIPTORS
 from amdockvs.core.vocab import (
     BindingSiteSource, ClusteringMethod, ModelSource, MoleculeType, MoleculeUsageClass,
@@ -30,6 +33,92 @@ def prep_row(*, role_type: str, molecule_id: int, family: str, prepared: Any = N
                 "flex_payload_id": flex_payload_id, "binding_site_id": int(binding_site_id or 0),
                 "error": error, "warnings": warnings}
     return {"molecule_id": molecule_id, "family": family, "pdbqt": prepared, "error": error}
+
+
+# What a worker sends as its container holds it (`ms_flow.table.encode_table`): the same fields and
+# ids per shard here and in the stores (`StructureStore`, `LigandPrepStore`).
+BYTES_SPAN = 1024  # of tables with one molecule's bytes per row: a shard stays a few MB
+
+
+def structure_fields(slot: str) -> list:
+    import pyarrow as pa
+
+    return [pa.field(slot, pa.large_binary()), pa.field(f"{slot}_kind", pa.string())]
+
+
+def ligand_prep_fields(family: str) -> dict[str, list]:
+    """The groups of one family: its status, and apart the bytes, so a status read never touches them."""
+    import pyarrow as pa
+
+    return {family: [pa.field(f"{family}_ok", pa.bool_()), pa.field(f"{family}_error", pa.string())],
+            f"{family}_pdbqt": [pa.field(f"{family}_pdbqt", pa.large_binary())]}
+
+
+def _encoded(group: str, fields: Sequence, ids: Sequence[int], *columns: Sequence):
+    import pyarrow as pa
+    from ms_flow.table import encode_table
+
+    schema = pa.schema([pa.field("id", pa.int64()), *fields])
+    return encode_table(pa.Table.from_arrays([pa.array(values, field.type) for values, field in
+                                              zip((ids, *columns), schema)], schema=schema),
+                        group=group, span=BYTES_SPAN)
+
+
+def encoded_structures(structures: Mapping[int, Any], slot: str = "current"):
+    """``{molecule id: structure (`structure_pair`)}`` as the `StructureStore` holds it."""
+    pairs = [structure_pair(value) for value in structures.values()]
+    return _encoded(slot, structure_fields(slot), [int(i) for i in structures],
+                    [data for data, _ in pairs], [kind for _, kind in pairs])
+
+
+def encoded_ligand_preps(rows: Sequence[Mapping[str, Any]]) -> list:
+    """`ligand_preps` rows (`prep_row`) as the `LigandPrepStore` holds them. No bytes: it failed."""
+    by_family: dict[str, list] = {}
+    for row in rows:
+        by_family.setdefault(str(row.get("family") or "ad4"), []).append(row)
+    out = []
+    for family, these in by_family.items():
+        ids = [int(row["molecule_id"]) for row in these]
+        pdbqt = [p.encode() if isinstance(p := row.get("pdbqt"), str) else p for row in these]
+        status, data = ligand_prep_fields(family).items()
+        out.append(_encoded(*status, ids, [p is not None for p in pdbqt],
+                            [None if row.get("error") is None else str(row["error"]) for row in these]))
+        out.append(_encoded(*data, ids, pdbqt))
+    return out
+
+
+def molecule_tables(rows: Sequence[Mapping[str, Any]]) -> list:
+    """Updates of a molecule's state (columns of `StrataMoleculeStore`) as Arrow tables, one per set
+    of columns the rows name: a column a row does not name keeps its value."""
+    import pyarrow as pa
+
+    types = {**dict.fromkeys(("has_3d", "has_hs", "is_minimized", "has_current", "has_stored"), pa.bool_()),
+             "extra_data_json": pa.string()}
+    by_columns: dict[tuple, list] = {}
+    for row in rows:
+        by_columns.setdefault(tuple(row), []).append(row)
+    return [pa.table({name: pa.array([row[name] for row in these], types.get(name)) for name in names})
+            for names, these in by_columns.items()]
+
+
+def molecule_model_table(rows: Sequence[Mapping[str, Any]]):
+    """`molecule_model_row` rows as the table `MoleculeModelStore.write_table` takes."""
+    import pyarrow as pa
+
+    pairs = [structure_pair(row.get("structure")) for row in rows]
+    extra = [row.get("data") for row in rows]
+    return pa.table({
+        "id": pa.array([None if row.get("id") is None else int(row["id"]) for row in rows], pa.int64()),
+        "molecule_id": pa.array([int(row["molecule_id"]) for row in rows], pa.int64()),
+        "source": pa.array([str(row.get("source") or ModelSource.IMPORTED) for row in rows], pa.string()),
+        "build": pa.array([row.get("build") for row in rows], pa.int64()),
+        "slot": pa.array([None if data is not None else row.get("slot") or None
+                          for row, (data, _) in zip(rows, pairs)], pa.string()),
+        "kind": pa.array([kind for _, kind in pairs], pa.string()),
+        "structure": pa.array([data for data, _ in pairs], pa.large_binary()),
+        "data": pa.array([d.raw() if isinstance(d, Payload) else d.encode() if isinstance(d, str) else d
+                          for d in extra], pa.large_binary()),
+    })
 
 
 def interaction_rows(receptor_payload_id: Any, pose_payload_id: Any, interactions: list[dict]) -> list[dict[str, Any]]:

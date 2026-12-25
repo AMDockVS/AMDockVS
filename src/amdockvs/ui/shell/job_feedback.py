@@ -85,6 +85,11 @@ class JobFeedbackController:
         self.finished_timer.setSingleShot(True)
         self.finished_timer.setInterval(0)
         self.finished_timer.timeout.connect(self._after_jobs_finished)
+        # The files jobs emptied go once nothing can still be reading them: a minute after the last job.
+        self.release_timer = QTimer(window)
+        self.release_timer.setSingleShot(True)
+        self.release_timer.setInterval(60_000)
+        self.release_timer.timeout.connect(self._release_emptied_files)
 
     def stop_timers(self) -> None:
         self.view_refresh_timer.stop()
@@ -194,6 +199,12 @@ class JobFeedbackController:
                                                                 open=self.w._show_project_summary),
                   owner=self.notification_log)
 
+    def _release_emptied_files(self) -> None:
+        if self.w.runtime.active_context is not None:
+            run_async(self.w.runtime.release_emptied_files, lambda _n: None,
+                      on_error=lambda exc: logging.getLogger(__name__).warning("Emptied files not released: %s", exc),
+                      owner=self.notification_log)
+
     def open_notifications(self) -> None:
         self.notification_log.popup_at(self.notification_bell)
         self._unread_notifications = 0
@@ -233,7 +244,11 @@ class JobFeedbackController:
             self.update_jobs_statusbar(snapshot)
             return
         was_active = self._catalog_jobs_active
-        self.jobs_active = bool(int(getattr(snapshot, "jobs_active", 0) or 0) > 0)
+        was_running, self.jobs_active = self.jobs_active, bool(int(getattr(snapshot, "jobs_active", 0) or 0) > 0)
+        if self.jobs_active:
+            self.release_timer.stop()
+        elif was_running:
+            self.release_timer.start()
         active_jobs = [job for job in getattr(snapshot, "jobs", []) if not job.is_terminal]
         self._catalog_jobs_active = self.jobs_active and (
             not active_jobs or any(self._inserts_rows(job) for job in active_jobs)

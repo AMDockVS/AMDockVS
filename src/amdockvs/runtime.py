@@ -32,7 +32,7 @@ import amdockvs.models  # noqa: F401  # Ensure SQLModel metadata is registered b
 from amdockvs.core.jobs import STATUS as JOB_STATUS
 from amdockvs.core.jobs import configs as job_configs
 from amdockvs.core.job_titles import job_title
-from amdockvs.core.jobs import jobs_setup
+from amdockvs.core.jobs import jobs_setup, reads_setup
 from amdockvs.core.paths import set_default_project_root
 from amdockvs.project.summaries import JobStatus, ProjectSummary
 from amdockvs.molecules.storage import general_ligand_count
@@ -116,7 +116,9 @@ def _job_category(name: str) -> Optional[str]:
 class AMDockVSRuntime(AppRuntime):
     """Public AMDockVS runtime on top of the stable MolSuite API."""
 
-    def __init__(self):
+    def __init__(self, *, read_host: str | None = None):
+        """`read_host`: where the tables' pages and counts are read (see `ms_flow.Workspace`). The
+        window asks for `process`, so a running job does not slow its tables; a script has none."""
         super().__init__(
             app_id=AMDOCKVS_APP_ID,
             logger_name=AMDOCKVS_APP_ID,
@@ -126,11 +128,13 @@ class AMDockVSRuntime(AppRuntime):
             # half). Inline only where there is no child (Windows) or to diagnose
             # (MSFLOW_ENGINE_HOST=inline; tests: `inline_engine`).
             engine_host=os.environ.get("MSFLOW_ENGINE_HOST") or ("process" if os.name == "posix" else "inline"),
+            read_host=read_host,
         )
         # A host kept with no environment named is given the one of this app.
         self.workspace.host_env = self._host_env
         # What the jobs read of the project, said in the process that runs them.
         self.workspace.jobs_setup = jobs_setup
+        self.workspace.reads_setup = reads_setup  # in the process of the reads, if any
         # What the jobs sent to each cluster's queue ask of it instead of what its executor asks
         # (CPUs, time...), for this session: set by the "Queue resources" of any tool.
         self.queue_asks: dict[str, dict] = {}
@@ -359,8 +363,8 @@ class AMDockVSRuntime(AppRuntime):
         except ValueError:
             self.close_project()
             raise
-        # the tables of this project read where the engine runs
-        readers[resolve_project_store(self.workspace.project_db)] = weakref.WeakMethod(self.read)
+        # the tables of this project read off this process (see `read_data`)
+        readers[resolve_project_store(self.workspace.project_db)] = weakref.WeakMethod(self.read_data)
         set_default_project_root(Path(context.path).expanduser().resolve())
         for configuration in self._configuration_sources:
             if hasattr(configuration, "set_project_root"):
@@ -398,6 +402,15 @@ class AMDockVSRuntime(AppRuntime):
 
         self._require_active_project()
         return compact_if_idle(
+            self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
+        )
+
+    def release_emptied_files(self) -> int:
+        """Delete the files that finished jobs left empty; nothing while a job is active."""
+        from amdockvs.project.storage import release_emptied_files
+
+        self._require_active_project()
+        return release_emptied_files(
             self.workspace.project_db, busy=bool(self.list_jobs(statuses=NON_TERMINAL_JOB_STATUSES))
         )
 
@@ -845,6 +858,14 @@ class AMDockVSRuntime(AppRuntime):
         if workspace.engine_host != "process":
             return fn(workspace, *args, **kwargs)
         return workspace.request(fn, *args, **kwargs).result()
+
+    def read_data(self, fn, /, *args, **kwargs):
+        """`read` for what only reads the project's data (tables, counts): with
+        `read_host="process"`, as the window has it, in a process that does nothing else, away from the running jobs.
+        `fn` can use `workspace.project_db` and no more of it."""
+        if self.workspace.read_host != "process":
+            return self.read(fn, *args, **kwargs)
+        return self.workspace.read(fn, *args, **kwargs).result()
 
     def cancel_job(self, job_id: str, *, keep_dependents: bool = False) -> None:
         """Cancel `job_id`; the jobs waiting for it fail with it, or with `keep_dependents` stop

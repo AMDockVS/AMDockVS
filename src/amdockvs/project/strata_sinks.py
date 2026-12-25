@@ -17,8 +17,10 @@ import logging
 from collections import deque
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+import pyarrow as pa
 from ms_flow.api import resolve_project_store
 from ms_flow.payloads import Payload, PayloadPart
+from ms_flow.strata import EncodedTable, encode_table, unpack_table
 
 from amdockvs.project import molecule_marks
 from amdockvs.project.strata_store import (
@@ -37,6 +39,7 @@ from amdockvs.project.strata_store import (
     ReceptorPrepStore,
     ScreeningTargetStore,
     StrataMoleculeStore,
+    StructureStore,
 )
 
 
@@ -104,6 +107,25 @@ def _topo_order(node_names: Sequence[str], relations: Sequence[Mapping[str, Any]
     return out
 
 
+_TABLE_STORES = {"amd_molecules": StrataMoleculeStore, "amd_fingerprint_records": FingerprintStore,
+                 "amd_molecule_models": MoleculeModelStore}
+_ENCODED_STORES = {"amd_ligand_preps": LigandPrepStore, "amd_molecule_structures": StructureStore}
+
+
+def _tables(result: Any) -> list[bytes | EncodedTable]:
+    """The tables a task returned for one node, packed (`pack_table`) or encoded as their container
+    holds them (`EncodedTable`): one, or a list of them. [] when it returned rows."""
+    if isinstance(result, (bytes, EncodedTable)):
+        return [result]
+    return result if isinstance(result, list) and result and isinstance(result[0], (bytes, EncodedTable)) else []
+
+
+def _without(part: EncodedTable, gone) -> EncodedTable:
+    """``part`` with no row of the ids in ``gone``: itself when it has none."""
+    dead = gone.contains(part.keys)
+    return encode_table(part.table().filter(pa.array(~dead)), group=part.group, span=part.span) if dead.any() else part
+
+
 def _filter_columns(rows: list[dict[str, Any]], columns: Sequence[str] | None) -> list[dict[str, Any]]:
     if not columns:
         return rows
@@ -134,7 +156,7 @@ def _write_node(
     write_mode: str = "insert",
     columns: Sequence[str] | None = None,
     pk_field: str = "id",
-    docking_segment: str = "",
+    segment: str = "",
     molecule_writers: dict | None = None,
 ) -> list[Any]:
     """Persist ``rows`` for one target table into its Strata store (or SQLite control table).
@@ -216,7 +238,7 @@ def _write_node(
     if canonical == "amd_docking_results":
         store = DockingResultStore(project_db)
         # `poses`: the rows are already there and only their pose is new (`attach_poses`).
-        return store.attach_poses(rows) if mode == "poses" else store.upsert(rows, segment=docking_segment)
+        return store.attach_poses(rows) if mode == "poses" else store.upsert(rows, segment=segment)
 
     if canonical == "amd_interaction_results":
         return InteractionStore(project_db).upsert(rows)
@@ -259,8 +281,10 @@ class StrataGraphHandler:
         *,
         nodes: Sequence[Mapping[str, Any]],
         relations: Sequence[Mapping[str, Any]] = (),
-        docking_segment: str = "",
+        segment: str = "",
     ):
+        """``segment``: a name of the job's own. Its many small writes (docking results and their
+        poses, ligand preparations) wait there until they make whole shards (`_segmented`)."""
         self.db = resolve_project_store(project_db)
         self.nodes: dict[str, dict[str, Any]] = {
             str(n["name"]): dict(n) for n in nodes
@@ -273,7 +297,8 @@ class StrataGraphHandler:
                 self.relations_by_source[src].append(rel)
         self.order = _topo_order(list(self.nodes.keys()), self.relations)
         self._batch_counter = 0
-        self._segment = docking_segment
+        self._segment = segment
+        self._targets = {_normalize_target(node) for node in self.nodes.values()}
         self._molecule_writers: dict = {}  # the job's own folder names, by molecule type (`append_records`)
 
     def _merge_results(self, results: Sequence[Any]) -> dict[str, list[dict[str, Any]]]:
@@ -286,7 +311,7 @@ class StrataGraphHandler:
             self._batch_counter += 1
             for node_name, node_cfg in self.nodes.items():
                 raw_rows = item.get(node_name)
-                if not raw_rows:
+                if not raw_rows or _tables(raw_rows):  # `_write_tables`
                     continue
                 row_list = [raw_rows] if isinstance(raw_rows, Mapping) else list(raw_rows)
                 ref_field = str(node_cfg.get("ref_field") or "$ref")
@@ -311,18 +336,51 @@ class StrataGraphHandler:
             self.db.publish_results(job_key, pairs, self._write)
         self._fold()
 
-    def _fold(self) -> None:
-        """A long job's small writes folded into whole shards as it goes (`fold_segment`)."""
-        if self._segment and self.db.publication is None:
-            from amdockvs.project.strata_store import BlobStore
+    def _segmented(self) -> list[tuple[Any, str]]:
+        """The ``(table, group)`` pairs this job writes through its segment."""
+        from amdockvs.project.strata_store import BlobStore
 
+        out = []
+        if "amd_docking_results" in self._targets:
+            out += [(DockingResultStore(self.db).rows.store, "rows"), (BlobStore(self.db).tables["poses"], "data")]
+        if "amd_ligand_preps" in self._targets:
+            preps = LigandPrepStore(self.db).groups
+            out += [(preps, group) for group in preps.groups]
+        if "amd_molecule_structures" in self._targets:
+            out.append((StructureStore(self.db).groups, "current"))
+        return out
+
+    def _fold(self) -> None:
+        """The job's small writes go to their containers as they make whole shards."""
+        if self._segment and self.db.publication is None:
             try:  # upkeep: the results are committed already, a failure here must not fail them
-                DockingResultStore(self.db).rows.store.fold_segment("rows", self._segment)
-                BlobStore(self.db).tables["poses"].fold_segment("data", self._segment)
+                for table, group in self._segmented():
+                    table.fold_segments(group)
             except Exception:
-                logging.getLogger(__name__).exception("folding the docking results of %s failed", self._segment)
+                logging.getLogger(__name__).exception("folding the results of job segment %s failed", self._segment)
+
+    def _write_tables(self, results: Sequence[Any]) -> None:
+        """What the workers sent as tables, written without looking at a row. One keyed by molecule
+        leaves out the molecules deleted while the job ran."""
+        for name, cfg in self.nodes.items():
+            parts = [part for item in results if isinstance(item, Mapping) for part in _tables(item.get(name))]
+            if not parts:
+                continue
+            target = _normalize_target(cfg)
+            if target in _ENCODED_STORES:
+                gone = StrataMoleculeStore(self.db).state.deleted()
+                if gone:
+                    parts = [_without(part, gone) for part in parts]
+                _ENCODED_STORES[target](self.db).groups.write_encoded(parts, segment=self._segment)
+                continue
+            store, alike = _TABLE_STORES[target](self.db), {}
+            for table in map(unpack_table, parts):
+                alike.setdefault(tuple(table.column_names), []).append(table)
+            for tables in alike.values():
+                store.write_table(pa.concat_tables(tables, promote_options="permissive"))
 
     def _write(self, results: list[Any]) -> None:
+        self._write_tables(results)
         merged = self._merge_results(results)
         all_rows = [row for rows in merged.values() for row in rows]
         if not all_rows:
@@ -366,7 +424,7 @@ class StrataGraphHandler:
                 write_mode=str(cfg.get("write_mode") or "insert"),
                 columns=cfg.get("columns"),
                 pk_field=str(cfg.get("pk_field") or "id"),
-                docking_segment=self._segment,
+                segment=self._segment,
                 molecule_writers=self._molecule_writers,
             )
             for rref, pk in zip(row_refs, pks):
@@ -383,12 +441,18 @@ class StrataGraphHandler:
         self._seal_segment()
 
     def _seal_segment(self) -> None:
+        """The job ended, however it did: what its segment still holds goes too, whole or not. A
+        process that dies first leaves it to the next opening of the project."""
         if self._segment:
-            from amdockvs.project.strata_store import BlobStore
-
+            segmented = self._segmented()
             with self.db.publish():
-                DockingResultStore(self.db).rows.store.seal_segment("rows", self._segment)
-                BlobStore(self.db).tables["poses"].seal_segment("data", self._segment)
+                for table, group in segmented:
+                    table.seal_segment(group, self._segment)
+            try:  # as in `_fold`: sealed, idle upkeep takes what is left here
+                for table, group in segmented:
+                    table.compact_segments(group)
+            except Exception:
+                logging.getLogger(__name__).exception("emptying job segment %s failed", self._segment)
             self._segment = ""
 
     def close(self) -> None:
@@ -464,9 +528,10 @@ def strata_graph_handler(
     *,
     nodes: Sequence[Mapping[str, Any]],
     relations: Sequence[Mapping[str, Any]] = (),
-    interactive_docking: bool = False,
+    segment: Callable[[dict], str] | None = None,
 ) -> Callable[[dict, dict], StrataGraphHandler]:
-    """Build a ``result_handler_factory`` for a multi-node Strata graph job."""
+    """Build a ``result_handler_factory`` for a multi-node Strata graph job. ``segment(params)``:
+    the name of the job's own segment ("": none), see `StrataGraphHandler`."""
     node_list = tuple(dict(n) for n in nodes)
     rel_list = tuple(dict(r) for r in relations)
 
@@ -475,7 +540,7 @@ def strata_graph_handler(
         if project_db is None:
             raise ValueError("strata_graph_handler requires project_db in config.")
         return StrataGraphHandler(project_db, nodes=node_list, relations=rel_list,
-                                  docking_segment=str(params.get("result_segment") or "") if interactive_docking else "")
+                                  segment=segment(params) if segment is not None else "")
 
     return _factory
 

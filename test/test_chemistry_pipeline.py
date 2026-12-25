@@ -196,6 +196,12 @@ def test_a_broken_row_does_not_take_the_batch_down():
     assert [update["entity_id"] for update in result["updates"]] == [2]
 
 
+def _ids(parts):
+    from ms_flow.strata import unpack_table
+
+    return [i for part in parts for i in unpack_table(part)["id"].to_pylist()]
+
+
 def test_a_failed_molecule_is_excluded_with_the_step_it_failed_at():
     from amdockvs.chemistry.tasks import ligand_chemistry_task
 
@@ -203,7 +209,7 @@ def test_a_failed_molecule_is_excluded_with_the_step_it_failed_at():
     rows[1]["structure"] = Chem.MolToMolBlock(Chem.Mol()).encode()  # no atoms: 3D cannot embed it
     payload = ligand_chemistry_task({"operation": [["standardize", {}], ["generate_3d", {}]], "rows": rows})
 
-    assert [row["id"] for row in payload["molecules"]] == [1]
+    assert _ids(payload["molecules"]) == [1]
     [failed] = payload["molecule_failures"]
     assert failed["id"] == 2 and failed["excluded"] is True
     assert failed["exclusion_reason"] in {"Failed: standardize", "Failed: generate_3d"}  # one cut per step
@@ -237,7 +243,7 @@ def test_3d_time_budget_is_shared_and_timeout_is_excluded(monkeypatch, with_succ
 
     fallbacks = [(4, False, True), (3, True, True), (2, True, False)]
     assert calls == fallbacks + ([(4, False, True)] if with_success else [])
-    assert [row["id"] for row in outcome["molecules"]] == ([2] if with_success else [])
+    assert _ids(outcome["molecules"]) == ([2] if with_success else [])
     assert outcome["molecule_failures"] == [
         {"id": 1, "excluded": True, "exclusion_reason": "Failed: generate_3d (3D time limit)"},
     ]
@@ -289,32 +295,47 @@ def test_an_unknown_force_field_never_falls_back_to_uff_in_the_worker():
     for name in ("mmff", "UFF", " Mmff "):
         assert minimize_ligand_molecule(mol, forcefield=name).GetNumConformers() == 1
 
-def test_build_writes_the_built_structures_descriptors_back_to_the_row(tmp_path):
+def test_build_writes_what_it_made_and_leaves_the_rest_of_the_row(tmp_path):
     from ms_flow.core.database import ProjectStore
 
     from amdockvs.chemistry.descriptors import BASIC_DESCRIPTOR_FIELDS, calculate_basic_descriptors
     from amdockvs.chemistry.jobs import CHEMISTRY_GRAPH_OUTPUT
     from amdockvs.chemistry.service import transform_ligand_rows
     from amdockvs.chemistry.tasks import _chemistry_graph_payload
+    from amdockvs.project.strata_store import MoleculeModelStore, StrataMoleculeStore, StructureStore
 
-    # The sink's column list is this tuple: a key it misses would be silently dropped.
     assert set(BASIC_DESCRIPTOR_FIELDS) == set(calculate_basic_descriptors(Chem.MolFromSmiles("CCO")))
 
-    # Standardize neutralizes the imported acetate: charge -1 -> 0; then explicit Hs.
-    result = transform_ligand_rows(
-        operations=[("standardize", {}), ("protonate", {"method": "explicit_hs"})],
-        rows=[_row(1, "CC(=O)[O-]")],
-    )
-
-    molecule, = _chemistry_graph_payload(result["updates"], [])["molecules"]
-    assert molecule["formal_charge"] == 0
-    assert molecule["n_atoms"] == 8
-    assert set(BASIC_DESCRIPTOR_FIELDS) | {"n_atoms"} <= set(molecule)
     store = ProjectStore.open_at(tmp_path / "project.db")
     try:
+        molecules = StrataMoleculeStore(store)
+        kept, gone = molecules.append_records([
+            {"name": name, "record": b"CC(=O)[O-]", "format": "smiles", "formal_charge": -1, "source_index": 3,
+             "extra_data": {"vendor": name}} for name in ("kept", "gone")])
+
+        # Standardize neutralizes the imported acetate: charge -1 -> 0; then explicit Hs.
+        def build(operations, ids, **options):
+            result = transform_ligand_rows(operations=operations, rows=[_row(i, "CC(=O)[O-]") for i in ids])
+            return _chemistry_graph_payload(result["updates"], result["failures"], **options)
+
         handler = CHEMISTRY_GRAPH_OUTPUT({}, {"project_db": store})
-        columns = handler.nodes["molecules"]["columns"]
-        assert set(molecule) <= set(columns)
+        first = build([("standardize", {}), ("protonate", {"method": "explicit_hs"})], [kept], extra_data=False)
+        second = build([("conformers", {"num_conformers": 2})], [kept, gone])
+        molecules.delete([gone])  # while the job ran
+        handler.write([first])
+        row = molecules.table(ids={kept}).to_pylist()[0]
+        assert (row["name"], row["formal_charge"], row["n_atoms"]) == ("kept", 0, 8)
+        assert row["has_hs"] and row["has_current"] and "vendor" in row["extra_data_json"]
+
+        handler.write([second])
+        handler.on_job_terminal("completed")
+        assert StructureStore(store).read([kept, gone])[kept][1] == "sdf"
+        assert gone not in StructureStore(store).read([gone]) and molecules.table(ids={gone}).num_rows == 0
+        assert not StructureStore(store).groups.has_segments("current")
+        models = [m for m in MoleculeModelStore(store).list() if m["molecule_id"] == kept]
+        assert models[0]["slot"] == "current" and len({m["build"] for m in models}) == 1
+        own = [MoleculeModelStore(store).structure(m["id"]) for m in models[1:]]
+        assert all(kind == "sdf" and data for data, kind in own)
     finally:
         ProjectStore.clear_cached_stores()
 

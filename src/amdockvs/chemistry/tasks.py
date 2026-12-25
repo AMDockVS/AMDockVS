@@ -8,44 +8,47 @@ import json
 from typing import Any
 
 from ms_flow.payloads import scratch_file
+from ms_flow.table import pack_table
 
 from amdockvs.chemistry.service import transform_ligand_rows, transform_receptor_rows
 from amdockvs.chemistry.tools.esmfold import predict_structure, sequence_from_structure
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS, SERIES_RECEPTORS
 from amdockvs.core.jobs import task
 from amdockvs.core.payloads import read_placed, structure_payload
-from amdockvs.core.rows import molecule_model_row
+from amdockvs.core.rows import encoded_structures, molecule_model_row, molecule_model_table, molecule_tables
 from amdockvs.core.vocab import ModelSource
 
 
 def _chemistry_graph_payload(
-    updates: list[dict[str, Any]], failures: list[dict[str, Any]] = ()
-) -> dict[str, list[dict[str, Any]]]:
-    """Map chemistry updates into the molecules-upsert / molecule_models-insert graph payload.
+    updates: list[dict[str, Any]], failures: list[dict[str, Any]] = (), *, extra_data: bool = True
+) -> dict[str, list]:
+    """Map chemistry updates into what the sink writes: the molecules' state and their models as
+    packed tables, their structures as their container holds them (`encoded_structures`).
+    ``extra_data`` False leaves the molecules' own as it is.
 
     A molecule that failed is marked excluded with the step and error as the reason: later
     steps skip it, and Filter's "Excluded" scope lists it and brings it back.
     """
     molecules: list[dict[str, Any]] = []
     molecule_models: list[dict[str, Any]] = []
+    structures: dict[int, Any] = {}
     for update in updates:
         entity_id = int(update.get("entity_id") or 0)
         if entity_id <= 0:
             continue
-        mol_row: dict[str, Any] = {
-            "id": entity_id,
-            "extra_data": dict(update.get("extra_data") or {}),
-        }
+        mol_row: dict[str, Any] = {"id": entity_id}
+        if extra_data:
+            mol_row["extra_data_json"] = json.dumps(dict(update.get("extra_data") or {}), ensure_ascii=False)
         state = dict(update.get("state") or {})
         for key in ("has_3d", "has_hs", "is_minimized", "conformer_count"):
             if key in state:
                 mol_row[key] = state[key]
         mol_row.update(update.get("descriptors") or {})
         if "current_structure" in update:
-            mol_row["current_structure"] = update["current_structure"]
+            structures[entity_id] = update["current_structure"]
+            mol_row["has_current"] = update["current_structure"] is not None
         molecules.append(mol_row)
-        for model_row in list(update.get("model_rows") or []):
-            molecule_models.append(dict(model_row))
+        molecule_models.extend(update.get("model_rows") or ())
     failed = [
         # One cut per failing step, not per message: the messages are in the job's failure samples.
         {"id": int(f["entity_id"]), "excluded": True,
@@ -53,7 +56,12 @@ def _chemistry_graph_payload(
         for f in failures
         if int(f.get("entity_id") or 0) > 0
     ]
-    return {"molecules": molecules, "molecule_models": molecule_models, "molecule_failures": failed}
+    return {
+        "molecules": [pack_table(table) for table in molecule_tables(molecules)],
+        "molecule_structures": [encoded_structures(structures)] if structures else [],
+        "molecule_models": [pack_table(molecule_model_table(molecule_models))] if molecule_models else [],
+        "molecule_failures": failed,
+    }
 
 
 @task(

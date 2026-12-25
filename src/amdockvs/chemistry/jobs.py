@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from itertools import batched
 from typing import Any, Iterable, Iterator, Mapping
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -37,13 +38,13 @@ CHEMISTRY_GRAPH_HANDLER = strata_graph_handler(
                 "has_hs",
                 "is_minimized",
                 "conformer_count",
-                "current_structure",
                 *BASIC_DESCRIPTOR_FIELDS,
                 "n_atoms",
             ],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
         },
+        {"name": "molecule_structures", "table": "amd_molecule_structures"},  # `encoded_structures`
         {"name": "molecule_models", "model": MoleculeModel},
         {
             "name": "molecule_failures",
@@ -53,6 +54,7 @@ CHEMISTRY_GRAPH_HANDLER = strata_graph_handler(
             "conflict_keys": ["id"],
         },
     ),
+    segment=lambda _params: uuid4().hex,
 )
 CHEMISTRY_GRAPH_OUTPUT = CHEMISTRY_GRAPH_HANDLER
 

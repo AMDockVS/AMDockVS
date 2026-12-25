@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from itertools import batched, chain
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
+from uuid import uuid4
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
@@ -13,6 +15,7 @@ from amdockvs.docking.preparation.tasks import build_operations, prepare_entitie
 from amdockvs.core.configuration import batch_size_for
 from amdockvs.chemistry.structures import with_structures
 from amdockvs.core.payloads import far_from_disk
+from amdockvs.core.rows import BYTES_SPAN
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.core.constants import TABLE_BINDING_SITES, TABLE_RECEPTOR_PREPS
 from amdockvs.docking.repository import count_entity_rows, iter_entity_rows, molecule_scope_spec
@@ -55,13 +58,15 @@ PREP_UPSERT = strata_graph_handler(
         {
             "name": "molecules",
             "model": MoleculeRecord,
-            "columns": ["id", "has_3d", "has_hs", "is_minimized", "conformer_count", "current_structure",
+            "columns": ["id", "has_3d", "has_hs", "is_minimized", "conformer_count",
                         *BASIC_DESCRIPTOR_FIELDS, "n_atoms"],
             "write_mode": "upsert",
             "conflict_keys": ["id"],
         },
+        {"name": "molecule_structures", "table": "amd_molecule_structures"},  # `encoded_structures`
         {"name": "molecule_models", "model": MoleculeModel},
     ),
+    segment=lambda _params: uuid4().hex,
 )
 
 
@@ -195,10 +200,34 @@ def _pending_flex_rows(project_db, params: PreparationJobParams, batch_size: int
                        "flexible_residues": [str(k) for k in json.loads(site["flex_residues_json"] or "[]")]}
 
 
-def _with_structures(project_db, rows: list[dict[str, Any]], places: bool = False) -> list[dict[str, Any]]:
-    """Each row with the bytes it is prepared from (`structure`, `structure_kind`); with `places`,
-    where they are instead (`core.payloads.far_from_disk`)."""
-    return list(with_structures(project_db, rows, places=places))
+def by_range(rows: Iterable[Mapping[str, Any]], size: int) -> Iterator[list]:
+    """``rows`` in id order, up to ``size`` at a time. A piece of half that or more ends where a
+    range of BYTES_SPAN ids does, so that what a task returns is a whole shard whenever it can be."""
+    piece: list = []
+    for row in rows:
+        if piece and (len(piece) >= size or (
+                2 * len(piece) >= size and int(row["id"]) // BYTES_SPAN != int(piece[-1]["id"]) // BYTES_SPAN)):
+            yield piece
+            piece = []
+        piece.append(row)
+    if piece:
+        yield piece
+
+
+def count_by_range(ids: np.ndarray, size: int) -> int:
+    """How many pieces `by_range` makes of rows with these sorted ids."""
+    n = at = 0
+    while at < len(ids):
+        end = min(at + size, len(ids))
+        # the first end of a range the piece meets once it holds half of its rows
+        half = at + max(1, -(-size // 2))
+        if half < end:
+            ranges = ids[half - 1:end] // BYTES_SPAN
+            crossed = np.flatnonzero(ranges[1:] != ranges[:-1])
+            if len(crossed):
+                end = half + int(crossed[0])
+        at, n = end, n + 1
+    return n
 
 
 def _iter_preparation_batches(
@@ -218,17 +247,21 @@ def _iter_preparation_batches(
         set_id=set_id,
         filters=filters,
         force=bool(params.force),
-        batch_size=batch_size,
+        # A page is a few queries whatever its size: ligands are read by the page, not by the chunk.
+        batch_size=batch_size if entity_kind == "receptor" else max(batch_size, 1024),
     )
     if entity_kind == "receptor":
         # Only what is pending, so the chunks are exactly the count the job declared.
         rows_iter = chain(rows_iter, _pending_flex_rows(project_db, params, batch_size))
+    # Each row with the bytes it is prepared from (`structure`, `structure_kind`); with `places`,
+    # where they are instead (`core.payloads.far_from_disk`).
+    rows_iter = with_structures(project_db, rows_iter, places=places)
 
     def chunk(rows: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "entity_kind": entity_kind,
             "engine": params.engine,
-            "rows": _with_structures(project_db, rows, places),
+            "rows": rows,
             "keep_waters": bool(params.keep_waters),
             "keep_cofactors": bool(params.keep_cofactors),
             "ion_charges": bool(params.ion_charges),
@@ -237,7 +270,8 @@ def _iter_preparation_batches(
         }
 
     emitted = False
-    for batch in batched(rows_iter, batch_size):
+    pieces = by_range(rows_iter, batch_size) if entity_kind == "ligand" else batched(rows_iter, batch_size)
+    for batch in pieces:
         emitted = True
         yield chunk(list(batch))
     if not emitted:

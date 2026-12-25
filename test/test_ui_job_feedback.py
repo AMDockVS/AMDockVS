@@ -58,6 +58,7 @@ def test_dialog_on_submit_and_single_row_load_per_job_run(tmp_path, monkeypatch)
         monkeypatch.setattr(view, "refresh_counts", lambda: (calls.__setitem__("counts", calls["counts"] + 1), True)[1])
 
         window.jobs.on_project_snapshot_updated(SimpleNamespace(has_project=True, jobs_active=1, jobs=[]))
+        assert not window.jobs.release_timer.isActive()
         assert window.jobs.view_refresh_timer.isActive()
         window.pymol_dock = SimpleNamespace(scene_memory=SimpleNamespace(interacting=True))
         window.jobs.refresh_current_view_in_background()
@@ -70,6 +71,7 @@ def test_dialog_on_submit_and_single_row_load_per_job_run(tmp_path, monkeypatch)
 
         # Job run ends: one final count, timer stopped, and the next run may load rows again.
         window.jobs.on_project_snapshot_updated(SimpleNamespace(has_project=True, jobs_active=0, jobs=[]))
+        assert window.jobs.release_timer.isActive()  # the emptied files go in a minute
         assert not window.jobs.view_refresh_timer.isActive()
         assert calls["counts"] == 4
 

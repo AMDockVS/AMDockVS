@@ -57,6 +57,13 @@ def jobs_setup(workspace) -> None:
     }
 
 
+def reads_setup(project_db) -> None:
+    """`Workspace.reads_setup`: where this project's data is, said in the process that reads it."""
+    from amdockvs.project.storage import configure_strata_storage
+
+    configure_strata_storage(project_db)
+
+
 def _takes(fn: Callable[..., Any]) -> int:
     try:
         return len(inspect.signature(fn).parameters)

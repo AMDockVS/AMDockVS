@@ -45,12 +45,17 @@ from ms_flow.strata import (
     pack_entity_id,
     read_entity_set,
     remove_from_entity_set,
+    shards_with_ids,
     set_role_overrides,
     split_shard_id,
     unpack_entity_id,
     write_entity_set,
 )
 
+from amdockvs.core.payloads import structure_pair
+from amdockvs.core.rows import (
+    BYTES_SPAN, encoded_ligand_preps, encoded_structures, ligand_prep_fields, molecule_model_table, structure_fields,
+)
 from amdockvs.core.vocab import (
     CODES,
     BindingSiteSource,
@@ -517,7 +522,9 @@ def pains_any_column(pains_json):
 
 
 def _pains_any(pains_json: str | None) -> bool | None:
-    return pains_any_column(pa.array([pains_json], pa.string()))[0].as_py()
+    """`pains_any_column` for one molecule: no Arrow call, a write makes one per row."""
+    text = (pains_json or "").strip()
+    return text != "[]" if text.startswith("[") else None
 
 
 def _pains_from_json(value: Any) -> list[str] | None:
@@ -599,7 +606,8 @@ class StrataMoleculeStore:
 
     def __init__(self, project_db):
         self.db = resolve_project_store(project_db)
-        self.state = Table.grouped(self.db, "molecule_state", STATE_GROUPS, folder="molecules/state")
+        self.state = Table.grouped(self.db, "molecule_state", STATE_GROUPS, folder="molecules/state",
+                                   join_after=32)
 
     @staticmethod
     def collection_info(molecule_type: str) -> tuple[str, str, int]:
@@ -888,6 +896,26 @@ class StrataMoleculeStore:
         with self.db.publish():
             return self._update(patches)
 
+    def write_table(self, table: pa.Table) -> int:
+        """State columns (`MOLECULE_STATE_SCHEMA`) of molecules that exist, as a table: what `update`
+        does row by row for patches of any columns. A column the table does not have keeps its value."""
+        groups = {STATE_GROUP_OF[name] for name in table.column_names if name != "id"}
+        missing = [f.name for g in groups for f in STATE_GROUPS[g] if f.name not in table.column_names]
+        if "pains_any" in missing or "pains_matches_json" in missing:
+            raise ValueError("the PAINS matches and their flag are written together")
+        held = pa.concat_tables([batch.select(["id", *missing]) for batch in self._molecule_batches(
+            ids=IdSet.from_ids(table["id"].to_numpy()), include_excluded=True, columns=("id", *missing), derive_ro5=False)]
+            or [pa.table({"id": pa.array([], pa.int64()), **{name: pa.nulls(0) for name in missing}})]).combine_chunks()
+        at = pc.index_in(table["id"], value_set=held["id"]).combine_chunks()
+        if at.null_count:  # deleted while the job ran
+            table, at = table.filter(at.is_valid()), at.drop_null()
+        for name in missing:  # a group replaces the molecule's own columns together
+            table = table.append_column(name, pc.take(held[name], at))
+        with self.db.publish():
+            for group in groups:
+                self.state.write(group, table.select(["id", *(f.name for f in STATE_GROUPS[group])]))
+        return table.num_rows
+
     def _update(self, patches: Sequence[Mapping[str, Any]]) -> int:
         patches = self._route_structures(self._route_marks(patches))
         target_ids = {int(p["id"]) for p in patches if p.get("id") is not None}
@@ -1128,7 +1156,9 @@ class StrataMoleculeStore:
                                 if at == len(logical) or logical[at] > int(bounds["last_id"]):
                                     continue
                         file = Table.file(crow["path"])
-                        yield cid, file, file.index.slice(0, crow["n_rows"]).to_pylist()
+                        index = file.index.slice(0, crow["n_rows"])
+                        near = shards_with_ids(crow, logical) if ids and not physical else None
+                        yield cid, file, (index if near is None else index.take(near)).to_pylist()
             sources = all_sources()
 
         for cid, file, entries in sources:
@@ -1401,33 +1431,19 @@ class MoleculeModelStore(RowStore):
             "data": [pa.field("data", pa.large_binary())],
         }, folder="molecules/models", span=1024)
 
-    @staticmethod
-    def _row(r: Mapping[str, Any]) -> dict[str, Any]:
-        data, kind = _structure_pair(r.get("structure"))
-        return {
-            "id": _opt_int(r.get("id")),
-            "molecule_id": int(r["molecule_id"]),
-            "source": str(r.get("source") or ModelSource.IMPORTED),
-            "build": _opt_int(r.get("build")),
-            "slot": None if data is not None else (r.get("slot") or None),
-            "kind": kind if data is not None else None,
-        }
-
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
         """Rows: ``molecule_id``, ``source``, ``build``, and either ``slot`` or ``structure``
         (Payload | PayloadPart | (bytes, kind)), plus an optional ``data`` (Payload | bytes | str)."""
+        return self.write_table(molecule_model_table(rows)).tolist() if rows else []
+
+    def write_table(self, table: pa.Table) -> np.ndarray:
+        """`upsert` of a `molecule_model_table`; the rows' ids, in order."""
         with self.db.publish():
-            ids = super().upsert(rows)
-            held: dict[str, dict[int, bytes]] = {"structure": {}, "data": {}}
-            for rid, r in zip(ids, rows):
-                aux = r.get("data")
-                aux = aux.raw() if isinstance(aux, Payload) else aux.encode() if isinstance(aux, str) else aux
-                for group, value in (("structure", _structure_pair(r.get("structure"))[0]), ("data", aux)):
-                    if value is not None:
-                        held[group][rid] = bytes(value)
-            for group, values in held.items():
-                if values:
-                    self.bytes.write(group, {"id": list(values), group: list(values.values())})
+            ids = self.rows.upsert(table.select(self.SCHEMA.names))
+            for group in self.bytes.groups:
+                if table[group].null_count < table.num_rows:
+                    has = pc.is_valid(table[group])
+                    self.bytes.write(group, {"id": pa.array(ids).filter(has.combine_chunks()), group: table[group].filter(has)})
         return ids
 
     def prune_superseded(self) -> int:
@@ -1829,6 +1845,17 @@ class FingerprintStore:
             self._table(*kind).write("bits", {"id": ids, "fp_binary": [bits[i] for i in ids]})
         return len(rows)
 
+    def write_table(self, table: pa.Table) -> int:
+        """`upsert` of rows that come as a table, their bits packed."""
+        kinds = table.group_by(["fp_type", "nbits", "radius"]).aggregate([]).to_pylist()
+        for kind in kinds:
+            rows = table if len(kinds) == 1 else table.filter(pc.and_(pc.and_(
+                pc.equal(table["fp_type"], kind["fp_type"]), pc.equal(table["nbits"], kind["nbits"])),
+                pc.equal(table["radius"], kind["radius"])))
+            self._table(kind["fp_type"], kind["nbits"], kind["radius"]).write(
+                "bits", pa.table({"id": rows["molecule_id"], "fp_binary": rows["fp_binary"]}))
+        return table.num_rows
+
     def _each_held(self, molecule_ids: Iterable[int]):
         ids = np.array(sorted({int(m) for m in molecule_ids}), dtype=np.int64)
         for kind in self.kinds() if len(ids) else ():
@@ -2096,16 +2123,13 @@ class StructureStore:
         self.db = resolve_project_store(project_db)
         self.groups = Table.grouped(
             self.db, "molecule_structures",
-            {slot: [pa.field(slot, pa.large_binary()), pa.field(f"{slot}_kind", pa.string())] for slot in STRUCTURE_SLOTS},
-            folder="molecules/structures", span=1024)
+            {slot: structure_fields(slot) for slot in STRUCTURE_SLOTS},
+            folder="molecules/structures", span=BYTES_SPAN)
 
     def write(self, slot: str, structures: Mapping[int, Any]) -> None:
         """``{molecule id: Payload | (bytes, kind) | None}`` as the ``slot`` structure; None clears it."""
-        if not structures:
-            return
-        ids = sorted(int(i) for i in structures)
-        pairs = [_structure_pair(structures[i]) for i in ids]
-        self.groups.write(slot, {"id": ids, slot: [p[0] for p in pairs], f"{slot}_kind": [p[1] for p in pairs]})
+        if structures:
+            self.groups.write_encoded(encoded_structures(structures, slot))
 
     def read(self, molecule_ids: Iterable[int], slot: str | None = None) -> dict[int, tuple[bytes, str]]:
         """``{id: (bytes, kind)}``: the ``slot`` structure, or (no slot) the current one, else the stored one."""
@@ -2161,17 +2185,6 @@ class StructureStore:
                 links.delete(linked.ids())
 
 
-def _structure_pair(value: Any) -> tuple[bytes | None, str | None]:
-    if value is None:
-        return None, None
-    if isinstance(value, Payload):  # its raw bytes: the container compresses them
-        return value.raw(), str(value.kind or "")
-    if isinstance(value, PayloadPart):
-        return bytes(value.data), str(value.group.kind or "")
-    data, kind = value
-    return (data.encode() if isinstance(data, str) else bytes(data)), str(kind or "").lstrip(".").lower()
-
-
 class LigandPrepStore:
     """Ligand preparations keyed by molecule id: per family, a status group (`<family>_ok`,
     `<family>_error`) and the prepared PDBQT in a group of its own (`<family>_pdbqt`), so a
@@ -2181,10 +2194,8 @@ class LigandPrepStore:
         self.db = resolve_project_store(project_db)
         groups: dict[str, list] = {}
         for family in LIGAND_FAMILIES:
-            groups[family] = [pa.field(f"{family}_ok", pa.bool_()), pa.field(f"{family}_error", pa.string())]
-            groups[f"{family}_pdbqt"] = [pa.field(f"{family}_pdbqt", pa.large_binary())]
-        # ponytail: span 1024 keeps a repacked PDBQT entry a few MB, as one ligand's read decodes it all
-        self.groups = Table.grouped(self.db, "ligand_preps", groups, folder="preparation/ligands", span=1024)
+            groups.update(ligand_prep_fields(family))
+        self.groups = Table.grouped(self.db, "ligand_preps", groups, folder="preparation/ligands", span=BYTES_SPAN)
 
     @staticmethod
     def _family(family: Any) -> str:
@@ -2196,17 +2207,7 @@ class LigandPrepStore:
     def upsert(self, rows: Sequence[Mapping[str, Any]]) -> int:
         """Rows ``{molecule_id, family, pdbqt (bytes/str, None when it failed), error}``; a
         failure also clears the family's bytes."""
-        by_family: dict[str, list] = defaultdict(list)
-        for r in rows:
-            by_family[self._family(r.get("family"))].append(r)
-        for family, items in by_family.items():
-            ids = [int(r["molecule_id"]) for r in items]
-            pdbqt = [r.get("pdbqt") for r in items]
-            pdbqt = [p.encode() if isinstance(p, str) else p for p in pdbqt]
-            self.groups.write(family, {"id": ids, f"{family}_ok": [p is not None for p in pdbqt],
-                                       f"{family}_error": [None if r.get("error") is None else str(r["error"])
-                                                           for r in items]})
-            self.groups.write(f"{family}_pdbqt", {"id": ids, f"{family}_pdbqt": pdbqt})
+        self.groups.write_encoded(encoded_ligand_preps(rows))
         return len(rows)
 
     def _held(self, molecule_ids: Iterable[int], family: str) -> list[int]:

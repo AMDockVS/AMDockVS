@@ -227,3 +227,22 @@ def test_table_reads_go_to_the_engines_process(tmp_path, monkeypatch):
 
 def _pid(workspace):
     return os.getpid()
+
+
+def test_table_reads_take_the_process_of_the_reads(tmp_path, monkeypatch):
+    """`MSFLOW_READ_HOST=process`: tables and counts leave the engine's process alone, which keeps the rest."""
+    from amdockvs.molecules.api import _molecule_spec
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MSFLOW_ENGINE_HOST", "process")
+    monkeypatch.setenv("MSFLOW_READ_HOST", "process")
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="reads", folder=tmp_path / "reads", description="")
+        spec = _molecule_spec(runtime.molecules.select())
+        reader, total = runtime.read_data(_read_where, spec)
+        engine, _ = runtime.read(_read_where, spec)
+        assert len({reader, engine, os.getpid()}) == 3 and total == 0
+        assert engine == runtime.workspace.engine.process.pid
+    finally:
+        runtime.shutdown()

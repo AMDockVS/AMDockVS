@@ -98,6 +98,28 @@ def with_structures(project: Any, rows: Iterable[dict], *, original: bool = Fals
     return _Inline(project, rows, original=original, places=places)
 
 
+def structure_tables(project: Any, tables):
+    """`with_structures` over tables with ``id has_stored has_current record format``: tables of
+    ``molecule_id structure structure_kind``. An imported record passes from column to column; only
+    a molecule with a structure of its own is looked up."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    for table in tables:
+        own = pc.or_(pc.or_(pc.fill_null(table["has_stored"], False), pc.fill_null(table["has_current"], False)),
+                     pc.is_null(table["record"]))
+        rest = table.filter(own)
+        table = table.filter(pc.invert(own))
+        kind = pc.fill_null(table["format"], "")
+        out = pa.table({"molecule_id": table["id"], "structure": table["record"].cast(pa.binary()),
+                        "structure_kind": pc.if_else(pc.equal(kind, "smiles"), "smi", kind)})
+        if rest.num_rows:
+            found = [{"molecule_id": row["id"], "structure": row.get("structure"), "structure_kind": row.get("structure_kind")}
+                     for row in with_structures(project, rest.to_pylist())]
+            out = pa.concat_tables([out, pa.Table.from_pylist(found, schema=out.schema)]).sort_by("molecule_id")
+        yield out
+
+
 def inline_records(project: Any, ids) -> dict[int, tuple[bytes | None, str]]:
     """`(record, kind)` of molecules whose structure is their imported record, by id (a pruned read)."""
     from amdockvs.project.strata_store import StrataMoleculeStore

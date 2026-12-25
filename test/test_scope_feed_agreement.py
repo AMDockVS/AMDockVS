@@ -18,6 +18,7 @@ from amdockvs.docking.preparation.jobs import PreparationJobParams
 from amdockvs.docking.preparation.jobs import scope_spec as preparation_scope_spec
 from amdockvs.models.molecules import MoleculeRecord
 from amdockvs.project.strata_query import strata_count
+from amdockvs.core.payloads import read_placed
 from amdockvs.qsar.jobs import DescriptorJobParams, _iter_descriptor_batches
 from amdockvs.qsar.jobs import scope_spec as qsar_scope_spec
 
@@ -64,7 +65,7 @@ def test_chemistry_count_matches_its_feed(tmp_path):
 def test_qsar_count_matches_its_feed(tmp_path):
     store = _project(tmp_path)
     params = DescriptorJobParams(batch_size=2, only_missing=False, compute_fingerprints=False)
-    fed = sum(len(chunk["items"]) for chunk in _iter_descriptor_batches(store, params))
+    fed = sum(len(read_placed(chunk["items"], "structure")) for chunk in _iter_descriptor_batches(store, params))
     assert strata_count(store, qsar_scope_spec(params)) == fed == 4
     store.dispose()
 

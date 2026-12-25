@@ -10,7 +10,7 @@ from typing import Any, Mapping
 from ms_flow.engine import chain, report, task
 
 from amdockvs.core.payloads import read_placed
-from amdockvs.core.rows import prep_row
+from amdockvs.core.rows import encoded_ligand_preps, prep_row
 from amdockvs.docking.preparation.profiles import get_preparation_profile
 
 
@@ -79,6 +79,8 @@ def prepare_entities(payload: dict, progress_cb=None):
         for row in preps
         if row["error"] is not None
     ]
+    if entity_kind == "ligand":  # many, and small: the process that stores them reads no row
+        preps = encoded_ligand_preps(preps)
     return {f"{entity_kind}_preps": preps, "molecule_failures": failures}
 
 
@@ -129,7 +131,7 @@ def built_ligands(payload: dict):
         key = json.dumps(steps, sort_keys=True, default=str)
         steps_by_key[key] = steps
         groups.setdefault(key, []).append(row)
-    out: dict[str, list] = {"molecules": [], "molecule_models": [], "molecule_failures": []}
+    out: dict[str, list] = {"molecules": [], "molecule_structures": [], "molecule_models": [], "molecule_failures": []}
     if not groups:
         return out
     from amdockvs.chemistry.service import transform_ligand_rows
@@ -138,7 +140,7 @@ def built_ligands(payload: dict):
     for key, rows in groups.items():
         result = transform_ligand_rows(operations=steps_by_key[key], rows=read_placed(rows, "structure"),
                                        progress_cb=lambda percent: report(float(percent) / 100.0))
-        for node, values in _chemistry_graph_payload(result["updates"], result["failures"]).items():
+        for node, values in _chemistry_graph_payload(result["updates"], result["failures"], extra_data=False).items():
             out[node].extend(values)
     return out
 
@@ -147,12 +149,12 @@ def built_ligands(payload: dict):
 def prepared_entities(payload: dict, previous: dict):
     """`prepare_entities` on what `built_ligands` left: a built ligand from its new structure,
     one it could not build left out (it is excluded already)."""
-    built = {int(row["id"]): row["current_structure"] for row in previous.get("molecules") or ()
-             if row.get("current_structure") is not None}
+    built = {row["id"]: row for part in previous.get("molecule_structures") or () for row in part.table().to_pylist()}
     failed = {int(row["id"]) for row in previous.get("molecule_failures") or ()}
     if built or failed:
         payload = {**payload, "rows": [
-            {**row, "structure": built[int(row["id"])].data, "structure_kind": "sdf"}
+            {**row, "structure": built[int(row["id"])]["current"],
+             "structure_kind": built[int(row["id"])]["current_kind"]}
             if int(row["id"]) in built else row
             for row in payload.get("rows") or () if int(row["id"]) not in failed]}
     return prepare_entities(payload, lambda percent: report(float(percent) / 100.0))

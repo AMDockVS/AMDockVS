@@ -393,13 +393,13 @@ def test_flag_bitsets_follow_a_running_job_by_patching_what_it_wrote(tmp_path, m
         db.disconnect()
 
 
-def test_a_column_scan_gives_the_rows_it_found_before_it_ends(tmp_path):
+def test_a_column_scan_gives_the_rows_it_found_before_it_ends(tmp_path, monkeypatch):
     """While a column filter scans the shards, the table can show the first page of what it found
     so far (the 'Filtering…' poll); the page that lands at the end is the same rows, complete."""
     from ms_components.ms_table import FilterOperator, FilterSpec
     from ms_flow.core.database import ProjectStore
 
-    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.molecules import scope_ids
     from amdockvs.project.storage import configure_strata_storage
     from amdockvs.ui.catalog.common import batch_columns
     from amdockvs.ui.catalog.strata_molecules import _CatalogQuery, molecule_table_config
@@ -416,19 +416,16 @@ def test_a_column_scan_gives_the_rows_it_found_before_it_ends(tmp_path):
         builder = _CatalogQuery(db, config)
         builder.reset_native_snapshot()
         seen = []
-        scan = MoleculePageIndex.ids
+        read = scope_ids.held_ids
 
-        def watched(self, *args, progress=None, **options):
+        def watched(*args):
             def told(done, total, found):
-                progress(done, total, found)
+                args[-1](done, total, found)
                 seen.append(builder.scan_progress(builder._native_snapshot))
-            return scan(self, *args, progress=told, **options)
+            return read(*args[:-1], told)
 
-        MoleculePageIndex.ids = watched
-        try:
-            assert builder.count() == 1
-        finally:
-            MoleculePageIndex.ids = scan
+        monkeypatch.setattr(scope_ids, "held_ids", watched)
+        assert builder.count() == 1
         names = [[row["name"] for row in rows] for _done, _total, rows in seen]
         assert names[0] == [] and names[-1] == ["mol-3000"]  # empty until its shard was read
         assert [row["name"] for row in builder.fetch_window_at(0)[0]] == ["mol-3000"]

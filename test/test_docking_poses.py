@@ -217,12 +217,10 @@ def test_interactive_docking_segments_publish_resume_and_compact_when_idle(tmp_p
     ids = [row["pose_payload_id"] for row in records]
     old = poses.places("data", IdSet.from_ids(ids))
     assert len(records) == len(set(ids)) == 4
-    assert [f[2] for f in poses._containers("data")[1]] == [2, 2]
-    result = compact_if_idle(project, busy=False)
-    assert set(result["deltas"]) >= {"blobs.poses:data", "docking_results"}
-    # both files become one shard: the second is folded into the file the first became
-    assert [f[2] for f in poses._containers("data")[1]] == [1]
-    assert [f[2] for f in scores.rows.store._containers("rows")[1]] == [1]
+    # each job's end moved its rows to the table's own container, as one shard: nothing waits
+    for table, group in ((poses, "data"), (scores.rows.store, "rows")):
+        assert [f[2] for f in table._containers(group)[1]] == [2] and not table.has_segments(group)
+    compact_if_idle(project, busy=False)
     assert scores.list() == records
     assert blobs.get_many(ids) == {pose_id: f"pose{i}".encode() for i, pose_id in enumerate(ids)}
     assert all(Path(location[0]).is_file() for location in old.values())

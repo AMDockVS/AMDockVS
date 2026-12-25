@@ -1,7 +1,8 @@
-"""What the UI's tables read of the project, read where ms_flow's engine runs.
+"""What the UI's tables read of the project, read in ms_flow's process of the reads, or where its
+engine runs when there is none (`AMDockVSRuntime(read_host=...)`).
 
 A table builds its plan here (P1) and hydrates the rows it gets back; the reading itself (table
-expressions over Arrow, the molecule page index, payload locations) is a `runtime.read`: in the engine's
+expressions over Arrow, the molecule page index, payload locations) is a `runtime.read_data`: in that
 process it holds that process's GIL, not the GUI thread's. The page indexes stay there.
 Only pages and counts cross the pipe.
 """
@@ -89,7 +90,9 @@ def _index(project, filters, drops, token):
 
         try:
             with _pages.scan(token, index_for) as progress:
-                found = index.ids(keep=keep, columns=columns, predicate=predicate, progress=progress)
+                found = scope_ids.held_ids(project, page, keep, columns, predicate, progress)
+                if found is None:
+                    found = index.ids(keep=keep, columns=columns, predicate=predicate, progress=progress)
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError, TypeError):
             return None  # a value the column's type does not compare with: SQL casts it
         return index_for(found)

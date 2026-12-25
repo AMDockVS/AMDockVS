@@ -8,7 +8,8 @@ A scope's spec (``molecules.api._molecule_spec``) splits in three:
   from the page index, which knows them per shard (type: per collection) without reading rows;
 - the state flags (``has_3d``, ``has_hs``, ``is_minimized``) are cached bitsets, one per value,
   rebuilt when the molecule state or the containers change (`flag_ids`);
-- any other column filter streams that column, only from the shards the id sets leave.
+- any other column filter streams that column, only from the shards the id sets leave; the tables'
+  own filters keep theirs in RAM (`held_ids`).
 """
 from __future__ import annotations
 
@@ -21,11 +22,11 @@ import pyarrow.compute as pc
 
 from ms_flow.query import db_arrow
 from ms_flow.strata import IdSet, Table, read_entity_set_bits
-from ms_flow.table_reads import PageCache
+from ms_flow.table_reads import HeldColumns, PageCache
 
 from amdockvs.core.constants import TABLE_LIGAND_PREPS, TABLE_MOLECULE_SET_MEMBERS
 from amdockvs.project import molecule_marks
-from amdockvs.project.strata_store import MOLECULE_TABLE_SCHEMA
+from amdockvs.project.strata_store import MARK_FIELDS, MOLECULE_TABLE_SCHEMA, STATE_GROUP_OF
 
 PAGE_FIELDS = frozenset(("is_ligand", "is_receptor", "usage_class", "molecule_type"))
 FLAG_FIELDS = ("has_3d", "has_hs", "is_minimized")
@@ -271,6 +272,75 @@ def flag_ids(project_db, name: str, value: bool) -> IdSet:
                                  for k, v in hits.items()}
             _flags[key] = cached
         return cached[1][name, bool(value)]
+
+
+_columns = HeldColumns()
+# Not values of the molecule rows: `written_since` would not tell when they change.
+_NOT_HELD = MARK_FIELDS | {"entity_id", "role_mask", "is_ligand", "is_receptor", "is_reference"}
+_DERIVED = {"ro5_violations": ("mw", "logp", "hbd", "hba"), "pains_any": ("pains_any", "pains_matches_json")}
+
+
+def held_ids(project_db, page: dict, keep: IdSet | None, columns, predicate, progress) -> IdSet | None:
+    """The molecules of ``keep`` that pass ``page`` (`PAGE_FILTER_FIELDS`) and ``predicate`` over
+    ``columns``, from columns held in RAM: the first filter over a column reads it whole, the next
+    ones only the rows written since. None when the scan of the page index is the way: a column
+    that is no value of the rows, a publication, or few rows wanted of columns not held yet."""
+    from amdockvs.project.molecule_pages import MoleculePageIndex
+    from amdockvs.project.strata_store import StrataMoleculeStore
+
+    store = StrataMoleculeStore(project_db)
+    if _NOT_HELD & set(columns) or store.db.publication is not None:
+        return None
+    signature = _flags_signature(store)  # before the containers are opened: a later write is read again
+    of_page = {name: value for name, value in page.items() if name != "excluded"}
+    wanted = MoleculePageIndex.open(project_db, of_page)
+    whole = MoleculePageIndex.open(project_db, {}) if of_page else wanted
+    if wanted is None or whole is None:
+        return None
+    key = str(store.db.db_path)
+    rows = wanted.total if keep is None else min(wanted.total, len(keep))
+    if not _columns.holds(key, columns) and 10 * rows < whole.total:
+        return None
+    cut = molecule_marks.excluded(project_db) if page.get("excluded") is not None else None
+
+    def narrowed(found: IdSet) -> IdSet:
+        found = found if keep is None else found & keep
+        if cut is not None:
+            found = found & cut if page["excluded"] else found - cut
+        return wanted.ids(keep=found) if of_page else found
+
+    def load(names, ids):
+        if ids is None:
+            return whole.batches(names)
+        return [store.table(include_excluded=True, columns=names, ids=ids)]
+
+    return narrowed(_columns.ids(
+        key, signature, columns, predicate, load=load,
+        changed=lambda old, names: _changed(store, whole, old, signature, names),
+        progress=lambda done, found: progress(done, whole.total, lambda: narrowed(found()))))
+
+
+def _changed(store, whole, old, new, names) -> IdSet | None:
+    """The molecules added, deleted or written in ``names`` between two `_flags_signature`; None
+    when a container was replaced or lost rows, or the state was repacked."""
+    (old_state, old_files), (new_state, new_files) = old, new
+    before, now = ({row[0]: row for row in files} for files in (old_files, new_files))
+    if any(name not in now or now[name][-1] != row[-1] for name, row in before.items()):
+        return None
+    read = [name for held in names for name in _DERIVED.get(held, (held,)) if name in STATE_GROUP_OF]
+    out = store.state.written_since(old_state, read, deletes=True)
+    if out is None:
+        return None
+    if old_state[-1] != new_state[-1]:
+        out = out | store.state.deleted()
+    if old_files != new_files:
+        shards = getattr(whole, "source", whole)._shards
+        seen = {name: row[1] for name, row in before.items() if len(row) == 3}
+        added = shards["row"] >= np.array([seen.get(int(cid), 0) for cid in shards["cid"]], dtype=np.int64)
+        spans = [np.arange(a, b + 1) for a, b in zip(shards["first"][added], shards["last"][added])]
+        if spans:
+            out = out | IdSet.from_ids(np.concatenate(spans))
+    return out
 
 
 def spec_ids(project_db, spec) -> IdSet:

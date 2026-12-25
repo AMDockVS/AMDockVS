@@ -592,7 +592,7 @@ class MoleculeAPI:
             yield int(row.get("id") or 0)
 
     def _count_scope(self, scope: MoleculeScope) -> int:
-        return self.runtime.read(count_spec, _molecule_spec(scope))
+        return self.runtime.read_data(count_spec, _molecule_spec(scope))
 
     def count(self, source: MoleculeSetRef | MoleculeScope | Selection[MoleculeRecord] | int | None = None) -> int:
         self.runtime._require_active_project()
@@ -601,7 +601,7 @@ class MoleculeAPI:
             assert resolved is not None
             return self._count_scope(resolved)
         set_id = int(source.id if isinstance(source, MoleculeSetRef) else source)
-        return self.runtime.read(set_size, set_id)
+        return self.runtime.read_data(set_size, set_id)
 
     def has_receptors(self) -> bool:
         from amdockvs.molecules.storage import has_receptor_rows

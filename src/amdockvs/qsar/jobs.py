@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from itertools import batched
 from typing import Any, Iterator, Literal
@@ -7,8 +8,9 @@ from typing import Any, Iterator, Literal
 from pydantic import BaseModel, Field
 
 from ms_flow.query import QuerySpec
+from ms_flow.table import pack_table
 from amdockvs.core.jobs import job
-from amdockvs.project.strata_query import strata_pages
+from amdockvs.project.strata_query import molecule_tables, strata_pages
 from amdockvs.project.strata_sinks import strata_graph_handler
 from amdockvs.qsar.tasks import (
     _ALERT_COLUMNS,
@@ -20,7 +22,7 @@ from amdockvs.qsar.tasks import (
     train_model_task,
 )
 
-from amdockvs.chemistry.structures import with_structures
+from amdockvs.chemistry.structures import structure_tables, with_structures
 from amdockvs.core.payloads import far_from_disk
 from amdockvs.core.configuration import DEFAULT_LIGAND_BATCH_SIZE
 from amdockvs.core.constants import (
@@ -181,9 +183,32 @@ def scope_spec(params: DescriptorJobParams) -> QuerySpec:
     )
 
 
+def rebatched(tables, size: int):
+    """`tables` cut in tables of `size` rows (the last has what is left)."""
+    import pyarrow as pa
+
+    left = None
+    for table in tables:
+        if left is not None and left.num_rows:
+            table = pa.concat_tables([left, table])
+        whole = table.num_rows - table.num_rows % size
+        for at in range(0, whole, size):
+            yield table.slice(at, size)
+        left = table.slice(whole)
+    if left is not None and left.num_rows:
+        yield left
+
+
 def _iter_descriptor_batches(project_db, params: DescriptorJobParams, places: bool = False) -> Iterator[dict[str, Any]]:
     batch_size = max(1, int(params.batch_size))
     fp_spec = {"radius": int(params.fp_radius), "nbits": int(params.fp_nbits)} if params.compute_fingerprints else None
+    if not params.filter_properties and not places:
+        spec = replace(scope_spec(params), fields=("id", "has_stored", "has_current", "record", "format"))
+        if (tables := molecule_tables(project_db, spec)) is not None:
+            for table in rebatched(structure_tables(project_db, tables), batch_size):
+                yield {"items": pack_table(table), "fp": fp_spec, "rdkit2d": bool(params.rdkit2d),
+                       "identity": params.identity}
+            return
     if params.filter_properties:
         scope, where, outputs = _filter_scope(params)
         batches = query_molecule_batches(project_db, scope, where, outputs, extra_columns=("record",))

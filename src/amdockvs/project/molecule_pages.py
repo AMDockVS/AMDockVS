@@ -178,7 +178,17 @@ class MoleculePageIndex(ShardPages):
             if want:
                 count[n_cut == 0] = 0
         # Only shards some change reaches are judged one by one; the rest keep their facet count.
-        for k in np.flatnonzero((hi > lo) | (gone_hi > gone_lo) | has_role | (n_cut > 0)):
+        changed = (hi > lo) | (gone_hi > gone_lo) | has_role
+        # A dense shard of one facet that only the cuts reach: a subtraction, for all of them at once.
+        single = np.array([len(listed) == 1 for listed in facets], dtype=bool)
+        passes = np.array([len(listed) == 1 and self._matches(listed[0][0], listed[0][1], want) for listed in facets],
+                          dtype=bool)
+        records = shards["n_records"]
+        only_cut = (n_cut > 0) & ~changed & single[shards["facet"]] \
+            & (shards["n_dropped"] == 0) & (last - first + 1 == records)
+        left = n_cut if want else records - n_cut
+        count[only_cut] = np.where(passes[shards["facet"]], left, 0)[only_cut]
+        for k in np.flatnonzero(changed | ((n_cut > 0) & ~only_cut)):
             if want and not n_cut[k]:
                 continue
             local = state.slice(int(lo[k]), int(hi[k] - lo[k])) if lo[k] < hi[k] else None

@@ -447,6 +447,12 @@ plan_columns = _planner.columns
 
 
 def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]] | None:
+    """`molecule_tables` as dicts."""
+    tables = molecule_tables(project_db, spec)
+    return None if tables is None else (row for table in tables for row in table.to_pylist())
+
+
+def molecule_tables(project_db, spec: QuerySpec) -> Iterable[pa.Table] | None:
     """Read a molecule scope answered by bitsets in bounded ID windows.
 
     Each window loads only its shards and looks up state for its matching IDs.
@@ -455,7 +461,7 @@ def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]
 
     fields = tuple(spec.fields or ())
     if (spec.query or spec.offset or tuple(spec.order) not in ((), ("id",))
-            or not set(fields) <= {*MOLECULE_TABLE_SCHEMA.names, *_MOLECULE_ALIASES}):
+            or not set(fields) <= {*MOLECULE_TABLE_SCHEMA.names, *_MOLECULE_ALIASES, "record"}):
         return None
     try:
         ids = scope_ids.spec_ids(project_db, spec)
@@ -471,7 +477,7 @@ def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]
                 break
             wanted = ids_batch[:remaining]
             if fields == ("id",):
-                yield from ({"id": int(identifier)} for identifier in wanted)
+                yield pa.table({"id": pa.array(wanted, pa.int64())})
             else:
                 table = store.table(include_excluded=True, columns=columns, ids=IdSet.from_ids(wanted))
                 for alias, (src, _expr) in _MOLECULE_ALIASES.items():
@@ -481,7 +487,7 @@ def _molecule_rows_by_id(project_db, spec: QuerySpec) -> Iterable[dict[str, Any]
                 table = table.sort_by("id")
                 if fields:
                     table = table.select(list(dict.fromkeys(fields)))
-                yield from table.to_pylist()
+                yield table
             if remaining is not None:
                 remaining -= len(wanted)
 

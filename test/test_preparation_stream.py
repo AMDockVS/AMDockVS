@@ -3,6 +3,7 @@
 Replaces test_molecule_stream.py: MoleculeStream was deleted and its chunking/filtering are now
 `itertools.batched` and the built-in `filter`, so what is left to protect is the consumer.
 """
+import numpy as np
 import pytest
 from ms_flow.core.database.project import ProjectStore
 
@@ -40,7 +41,7 @@ def test_first_chunk_arrives_without_draining_the_library(monkeypatch, store):
     chunks, pulled = _batches(monkeypatch, store, total=1000, batch_size=3)
     first = next(chunks)
     assert [row["id"] for row in first["rows"]] == [1, 2, 3]
-    assert pulled == [1, 2, 3]  # nothing beyond the first batch was read
+    assert len(pulled) <= 256  # read by the window, not by the chunk, and nothing beyond it
     assert {(row["structure"], row["structure_kind"]) for row in first["rows"]} == {(b"CCO\n", "smi")}
 
 
@@ -83,11 +84,11 @@ def test_a_ligand_is_prepared_from_its_bytes_and_a_pdbqt_is_not_copied():
         {"id": 3, "structure": None, "structure_kind": ""},
     ]
     out = prepare_entities({"entity_kind": "ligand", "rows": rows})
-    states = {row["molecule_id"]: row for row in out["ligand_preps"]}
+    states, data = ({row["id"]: row for row in part.table().to_pylist()} for part in out["ligand_preps"])
 
-    assert states[1]["error"] is None and b"ROOT" in states[1]["pdbqt"]
-    assert states[2]["pdbqt"] == b"REMARK\n"  # already the engine's format: its own bytes
-    assert states[3]["pdbqt"] is None and "no structure" in states[3]["error"]
+    assert states[1]["ad4_error"] is None and b"ROOT" in data[1]["ad4_pdbqt"]
+    assert data[2]["ad4_pdbqt"] == b"REMARK\n"  # already the engine's format: its own bytes
+    assert data[3]["ad4_pdbqt"] is None and "no structure" in states[3]["ad4_error"]
     # the one that failed is excluded, one cut per engine (its error stays on its prep row)
     [failed] = out["molecule_failures"]
     assert failed["id"] == 3 and failed["excluded"]
@@ -104,3 +105,16 @@ def test_a_blocked_docking_says_how_many_of_what_and_which():
     })
     assert message.startswith("Docking with qvina can't start: 3 of 4083 ligands are not prepared (ids 1454, 1518, 3320)")
     assert "receptor" not in message.split(".")[0]
+
+
+@pytest.mark.parametrize("ids", [range(1, 5000), range(700, 3000, 3), [*range(1, 900), *range(2000, 2100), 9000, 70000], [5], []])
+@pytest.mark.parametrize("size", [1, 3, 220, 256, 1024])
+def test_tasks_end_where_a_stored_shard_does_and_are_counted_exactly(ids, size):
+    pieces = list(preparation_jobs.by_range(({"id": i} for i in ids), size))
+    assert [row["id"] for piece in pieces for row in piece] == list(ids)
+    assert all(len(piece) <= size for piece in pieces)
+    # small pieces only before a gap's end or last: scattered ids do not make a task per ligand
+    assert len(pieces) <= max(1, 2 * len(list(ids)) / size + 1)
+    assert preparation_jobs.count_by_range(np.array(list(ids), dtype=np.int64), size) == len(pieces)
+    if size == 1024 and ids == range(1, 5000):
+        assert [piece[0]["id"] for piece in pieces] == [1, 1024, 2048, 3072, 4096]

@@ -7,6 +7,8 @@ from __future__ import annotations
 from functools import cache
 from typing import Any
 
+from ms_flow.table import pack_table
+
 from amdockvs.chemistry.descriptors import calculate_alert_rows, calculate_descriptor_rows
 from amdockvs.core.constants import AMDOCKVS_OFFLOADABLE_EXECUTORS
 from amdockvs.core.jobs import task
@@ -213,4 +215,27 @@ def _descriptor_graph_payload(rows: list[dict[str, Any]]) -> dict[str, list[dict
         if row.get("rdkit2d"):
             blocks.append({"molecule_id": molecule_id, "block": "rdkit2d", "values_json": row["rdkit2d"],
                            "payload_id": None})
-    return {"molecules": molecules, "fingerprints": fingerprints, "descriptor_blocks": blocks}
+    return {"molecules": _packed_descriptors(molecules), "fingerprints": _packed_bits(fingerprints),
+            "descriptor_blocks": blocks}
+
+
+def _packed_descriptors(rows: list[dict]):
+    """Whole descriptor rows as a table: the sink writes it as it comes. Rows with only some of the
+    columns (a filter's missing properties) stay rows, to be merged with what the project holds."""
+    import pyarrow as pa
+
+    from amdockvs.project.molecule_schema import DESCRIPTOR_COLUMNS
+
+    names = {"id", *BASIC_DESCRIPTOR_FIELDS}
+    if not rows or any(row.keys() != names for row in rows):
+        return rows
+    return pack_table(pa.Table.from_pylist(
+        rows, schema=pa.schema([("id", pa.int64()), *DESCRIPTOR_COLUMNS])))
+
+
+def _packed_bits(rows: list[dict]):
+    import pyarrow as pa
+
+    return rows and pack_table(pa.Table.from_pylist(rows, schema=pa.schema([
+        ("molecule_id", pa.int64()), ("fp_type", pa.string()), ("nbits", pa.int32()), ("radius", pa.int32()),
+        ("fp_binary", pa.large_binary())])))

@@ -13,6 +13,7 @@ from test_amdock_runtime import _make_smiles_file, _patch_fake_home, _wait_compl
 
 def test_the_chain_excludes_what_it_cannot_build_and_prepares_the_rest():
     pytest.importorskip("ms_adtools")
+    from ms_flow.strata import unpack_table
     from amdockvs.docking.preparation.tasks import prepare_ligands_chain
 
     payload = {"entity_kind": "ligand", "engine": "ad4", "build": {"3d": True, "hs": True}, "rows": [
@@ -20,11 +21,14 @@ def test_the_chain_excludes_what_it_cannot_build_and_prepares_the_rest():
         {"id": 2, "has_3d": False, "has_hs": False, "structure": b"not a molecule", "structure_kind": "smi"},
     ]}
     out = prepare_ligands_chain(payload)
-    built = {row["id"]: row for row in out["molecules"]}
+    built = {row["id"]: row for part in out["molecules"] for row in unpack_table(part).to_pylist()}
     assert built[1]["has_3d"] and built[1]["has_hs"]
     assert [row["id"] for row in out["molecule_failures"]] == [2]  # excluded, never prepared
-    preps = {row["molecule_id"]: row for row in out["ligand_preps"]}
-    assert set(preps) == {1} and preps[1]["error"] is None
+    [structures] = out["molecule_structures"]  # one container each: the 3D structure, the engine's input
+    assert (structures.group, structures.keys.tolist()) == ("current", [1])
+    preps = {part.group: part.table().to_pylist() for part in out["ligand_preps"]}
+    assert preps["ad4"] == [{"id": 1, "ad4_ok": True, "ad4_error": None}]
+    assert [row["id"] for row in preps["ad4_pdbqt"]] == [1] and b"ROOT" in preps["ad4_pdbqt"][0]["ad4_pdbqt"]
 
 
 def test_the_steps_a_row_needs_follow_the_chosen_methods():

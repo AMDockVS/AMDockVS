@@ -827,7 +827,7 @@ class DockingJobSpec(JobSpec):
     # is a campaign's second stage (`docking.tasks.fetch_poses`): a pose for a row already stored.
     result_handler_factory = staticmethod(
         strata_graph_handler(
-            interactive_docking=True,
+            segment=lambda params: str(params.get("result_segment") or ""),
             nodes=(
                 {"name": "docking_results", "model": DockingResultRecord},
                 {"name": "interaction_results", "model": InteractionsResult},

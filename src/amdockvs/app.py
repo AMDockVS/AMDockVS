@@ -291,7 +291,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     with contextlib.suppress(ImportError):
         import pandas  # noqa: F401
     print("Starting engine...", time.time() - start)
-    runtime = AMDockVSRuntime()
+    # The tables read in a process of their own; MSFLOW_READ_HOST=engine puts them back with the engine.
+    runtime = AMDockVSRuntime(
+        read_host=os.environ.get("MSFLOW_READ_HOST") or ("process" if os.name == "posix" else "engine"))
     startup_error: Exception | None = None
     try:
         if splash is not None:
