@@ -1,0 +1,2580 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Virtual screening, molecular preparation, QSAR, and docking with MolSuite.">
+      
+      
+        <meta name="author" content="AMDockVS authors">
+      
+      
+        <link rel="canonical" href="https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/08-plan-volumenes/">
+      
+      
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../../images/favicon.svg">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>08 — Plan: volúmenes para los payloads por entidad - AMDockVS</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="AMDockVS" class="md-header__button md-logo" aria-label="AMDockVS" data-md-component="logo">
+      
+  <img src="../../../images/favicon.svg" alt="AMDockVS">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AMDockVS
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              08 — Plan: volúmenes para los payloads por entidad
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/AMDockVS/AMDockVS" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    AMDockVS/AMDockVS
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="AMDockVS" class="md-nav__button md-logo" aria-label="AMDockVS" data-md-component="logo">
+      
+  <img src="../../../images/favicon.svg" alt="AMDockVS">
+
+    </a>
+    AMDockVS
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/AMDockVS/AMDockVS" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    AMDockVS/AMDockVS
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_1">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Home
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  AMDockVS
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  AMDockVS
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../overview/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-layout-dashboard" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Overview
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_2" id="__nav_2_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Top catalog
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Top catalog
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../receptors/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <path fill="currentColor" d="M 19.410305,0.64670845 18.593764,1.0136192 c 1.717698,1.3058355 1.14372,1.9516215 0.176765,3.9399658 l -1.527881,-0.046601 -0.06251,9.32814 -1.437357,0.132797 c -0.346571,0.29489 -0.157014,0.498035 -0.159514,0.902948 l 2.903125,4.445353 c 0.0017,1.97115 -1.937701,2.642705 -3.128592,2.689081 -1.190891,0.04638 -2.660444,-0.612315 -2.824721,-2.480913 l 0.957518,-0.107075 0.03233,-8.954111 1.900817,-0.107075 0.319032,-0.277779 -3.667749,-5.2093001 C 11.78372,1.8093189 9.7873701,0.74467458 6.9428282,0.78592855 4.0982864,0.82718252 2.2708791,0.82397699 1.106624,3.1803379 V 5.3334037 C 1.9401524,6.015406 3.264137,6.1971412 4.3200894,6.5141313 3.0790083,6.8527094 2.0985453,7.0229897 1.106624,7.6948589 V 9.6399762 C 1.9931747,10.799776 3.304353,10.84956 4.7984133,11.306872 3.1043961,11.888425 2.1230344,11.639503 1.106624,12.904379 v 1.875287 C 2.02373,15.479291 3.3477145,15.701338 4.4793809,16.030004 3.0511491,16.472335 1.866011,16.330913 1.106624,17.48851 v 1.944896 c 0.8688018,0.700286 2.1864955,0.835983 3.2929988,1.111339 1.3123891,0.07879 1.5414421,-0.46275 1.6679882,-0.228572 0.5855692,1.083625 -3.3593226,0.764875 -4.2969322,1.621032 -0.551859,0.503917 -0.6956393,1.450793 -0.3694718,1.4475 0.3261676,-0.0033 0.4342375,-0.313495 0.9517342,-0.809928 0.9274154,-0.889665 2.2521944,-0.109911 4.3301232,-1.554575 0,0 0.3393207,-0.836403 0.027141,-1.292723 C 6.3980252,19.271159 4.7570739,18.610642 3.6820245,18.32251 4.9812953,17.931284 5.8309999,17.840967 6.8395468,17.072172 V 15.127496 C 6.5526423,14.428311 5.7301228,14.116167 4.0805904,13.877158 L 3.7617826,13.599378 C 4.8458188,13.083911 6.2900022,13.16784 6.8397714,12.210261 V 10.334975 C 6.0399437,9.263729 4.9846653,9.2659321 3.6022664,8.8762474 4.61643,8.3526302 6.24372,8.2827995 6.8397714,7.4177402 V 5.6118439 C 5.6409285,4.4071052 3.6595574,4.2203035 1.9280201,3.7363373 1.853637,1.8942368 4.717256,1.5535844 6.9382817,1.5572153 c 2.2210258,0.00363 4.0136533,1.0607255 4.3046713,3.7120546 l -3.473961,5.1396901 0.079758,0.277999 2.1077574,0.06183 -0.194012,9.037041 1.5430106,0.100357 c 0.322133,2.433388 2.090756,3.307992 3.769035,3.267052 2.97381,-0.103797 4.008111,-0.727968 4.335764,-3.367409 l 3.428475,-4.79252 -0.23905,-0.625168 -1.437357,-0.08524 -0.06247,-9.2491001 -1.351157,-0.099735 C 20.888389,3.0661598 21.321333,2.2713574 19.410305,0.64670845 Z"/>
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Receptors
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ligands/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" id="amdockvs-nav-ligands-svg1" width="24" height="24" viewBox="0 0 6.3499694 6.3501312" version="1.1" fill="currentColor" aria-hidden="true" focusable="false"><defs id="amdockvs-nav-ligands-defs1" /><g id="amdockvs-nav-ligands-g80473" transform="matrix(0.13643042,0,0,0.13643042,-1.1239392,-2.2243619)"><g id="amdockvs-nav-ligands-g1" transform="matrix(0.97869159,0,0,0.97869159,0.59568186,0.6896466)"><circle id="amdockvs-nav-ligands-path80471" cx="43.412998" cy="23.153999" r="4.7620001" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-9" cx="47.646" cy="55.304001" r="4.7620001" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-9-9" cx="31.507" cy="38.844002" r="6.085" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-0" cx="17.313" cy="27.615999" r="4.0630002" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-0-9" cx="13.901" cy="48.870998" r="3.4119999" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472" d="M 16.717515,47.589178 22.207666,44.33192" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-4" d="m 20.401951,30.135129 3.264,2.795" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-5" d="m 38.51897,30.300031 2.586092,-3.381466" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-5-9" d="m 28.771534,39.24992 c 0.17,-1.313 0.875,-2.645 2.148,-3.175" style="fill:none;stroke:currentColor;stroke-width:1.93937;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-7" d="m 39.237534,46.895412 5.341644,5.340766" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /></g></g></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Ligands
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_3" id="__nav_2_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Main analysis tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Main analysis tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../docking_studio/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-target-icon lucide-target" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="2" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Docking Studio
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../qsar/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-brain-circuit-icon lucide-brain-circuit" version="1.1" id="amdockvs-nav-qsar-svg12" aria-hidden="true" focusable="false">
+  <defs id="amdockvs-nav-qsar-defs12" />
+  <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" id="amdockvs-nav-qsar-path1" />
+  <path d="M9 13a4.5 4.5 0 0 0 3-4" id="amdockvs-nav-qsar-path2" />
+  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" id="amdockvs-nav-qsar-path3" />
+  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" id="amdockvs-nav-qsar-path4" />
+  <path d="M6 18a4 4 0 0 1-1.967-.516" id="amdockvs-nav-qsar-path5" />
+  <path style="fill:none;stroke-width:1.99606" d="m 12.223603,7.515859 4.530687,-2.7431881 5.307891,3.4968118 0.03222,6.5715943 -5.391076,3.496811 -4.415275,-2.803479" id="amdockvs-nav-qsar-path12" />
+  <ellipse style="fill:none;fill-rule:evenodd;stroke-width:1.4;stroke-linecap:round;stroke-dasharray:none" id="amdockvs-nav-qsar-path6" cx="16.919256" cy="11.567701" rx="2.8472052" ry="3.3689442" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  QSAR
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_4" id="__nav_2_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Secondary analysis tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Secondary analysis tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../build/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-blocks-icon lucide-blocks" aria-hidden="true" focusable="false"><path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2" /><rect x="14" y="2" width="8" height="8" rx="1" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Build
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pocket_detection/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cloud-snow-icon lucide-cloud-snow" version="1.1" id="amdockvs-nav-binding_site-svg7" aria-hidden="true" focusable="false"><defs id="amdockvs-nav-binding_site-defs7" /><path d="m 3.4607209,11.11783 a 7,7 0 1 0 12.9516931,4.119938 l 1.74511,-0.398363 a 4.5,4.5 0 0 0 0.603059,-8.5916731" id="amdockvs-nav-binding_site-path1" /><g id="amdockvs-nav-binding_site-g8" transform="matrix(0.94570765,0,0,0.94570765,4.4410253,0.65192374)"><g style="fill:none;stroke:currentColor;stroke-width:2.62218817;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none" id="amdockvs-nav-binding_site-g1" transform="matrix(0.60488178,0,0,0.60488178,-1.0201706,-0.52161657)"><path d="m 20,10 c 0,4.993 -5.539,10.193 -7.399,11.799 a 1,1 0 0 1 -1.202,0 C 9.539,20.193 4,14.993 4,10 a 8,8 0 0 1 16,0" id="amdockvs-nav-binding_site-path1-3" style="stroke-width:2.62218817;stroke-dasharray:none" /><circle cx="12" cy="10" r="3" id="amdockvs-nav-binding_site-circle1" style="stroke-width:2.62218817;stroke-dasharray:none" /></g></g></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Pocket Detection
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../filter/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-funnel-icon lucide-funnel" aria-hidden="true" focusable="false"><path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Filter
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../diversity/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-funnel-x-icon lucide-funnel-x" version="1.1" id="amdockvs-nav-diversity-svg3" aria-hidden="true" focusable="false">
+  <defs id="amdockvs-nav-diversity-defs3" />
+  <path d="M12.531 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14v6a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341l.427-.473" id="amdockvs-nav-diversity-path1" />
+  <path d="M 15.613538,3.7986596 22.6846,3.7889196" id="amdockvs-nav-diversity-path2" />
+  <path d="M 17.097378,9.2946304 21.372441,1.6178628" id="amdockvs-nav-diversity-path2-7" style="stroke-width:2;stroke-dasharray:none" />
+  <path d="m 22.595115,7.4724945 -7.070974,0.036378" id="amdockvs-nav-diversity-path3" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Diversity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_5" id="__nav_2_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Visualization tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Visualization tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pymol/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <!-- Isolate gradient IDs: the active navigation item embeds this icon twice. -->
+  <image width="24" height="24" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9Ii04Ni41NzQgLTIwLjA0IDExMTAuNTg0IDExMTYuODciIGFyaWEtaGlkZGVuPSJ0cnVlIiBmb2N1c2FibGU9ImZhbHNlIj48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1jIj48c3RvcCBvZmZzZXQ9IjAiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLW9wYWNpdHk9IjAiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1iIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM1NjU2NTYiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjYTRhNGE0IiAvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtYSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjN2U3IiAvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzI3MiIgLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWEiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtdiIgeDE9Ijc4OC42OCIgeDI9IjkwNi4zNCIgeTE9IjcxMS40NyIgeTI9IjkwNC41IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgLz48bGluZWFyR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1hIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWoiIHgxPSI3NDguMjQiIHgyPSI4MzYuNDgiIHkxPSIzMTguMDUiIHkyPSI0NjguOCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYSIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC11IiB4MT0iMzAzLjM0IiB4Mj0iNDA4LjEzIiB5MT0iMjkuNDE1IiB5Mj0iMjA1LjkiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWEiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtZyIgeDE9IjE1Mi41OSIgeDI9IjI1MC4wMyIgeTE9IjcxMS40NyIgeTI9Ijg2Ny43MyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtcCIgeDE9IjQ2Mi43OSIgeDI9IjYxNi4xOCIgeTE9IjQwNy44MiIgeTI9IjYzNi42MSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ZmZiIgLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM3Mzg0OTQiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1iIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLXEiIHgxPSI0NDIiIHgyPSI0ODUuMTMiIHkxPSIzNDMuNzYiIHkyPSIzMjMuMDciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWIiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtciIgeDE9IjcwMy44MyIgeDI9IjczNy41OCIgeTE9IjcwNi43MyIgeTI9IjY3My41MSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYiIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1sIiB4MT0iNzQzLjgzIiB4Mj0iNzIyLjQiIHkxPSI0NjcuOCIgeTI9IjQzMi45OSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYiIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1rIiB4MT0iMzc5LjYiIHgyPSIzNTAuMTEiIHkxPSI3MjAuNDUiIHkyPSI2ODIuNjciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWgiIHgxPSI1MjYuOSIgeDI9IjU0MS4wMSIgeTE9Ii01LjQ4OSIgeTI9IjEwMTAuNyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ExYTFhMSIgLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMyZTJlNDQiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1pIiB4MT0iNTA1LjcxIiB4Mj0iNTE3LjQ5IiB5MT0iNi44NTciIHkyPSI5MTQuMjMiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM5ZDlkOWUiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjM2E1NjZmIiAvPjwvbGluZWFyR3JhZGllbnQ+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1tIiBjeD0iNTY1LjQ0MSIgY3k9IjU2My4xNTEiIHI9IjIzMy42NjQiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtbiIgeDE9IjI3Mi43NzkiIHgyPSIzNDUuMzc5IiB5MT0iNDkwLjg3OCIgeTI9IjQ5MC4zNjgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzcHJlYWRNZXRob2Q9InJlZmxlY3QiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1lIiB4MT0iNzg4LjQ4IiB4Mj0iODYxLjA4IiB5MT0iMTQ3LjE2IiB5Mj0iMTQ2LjY1IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgc3ByZWFkTWV0aG9kPSJyZWZsZWN0IiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtbyIgeDE9Ii0xNi4xNCIgeDI9IjU0LjI1IiB5MT0iMTAwNy4xOSIgeTI9IjEwMDYuNjEiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzcHJlYWRNZXRob2Q9InJlZmxlY3QiIC8+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1zIiBjeD0iNTYxLjQ2IiBjeT0iNTUxLjE3IiByPSIyMjIuNDEiIGdyYWRpZW50VHJhbnNmb3JtPSJtYXRyaXgoLjc2MDE0IDAgMCAuODEwNzUgNDI4LjE0IDM4OC43NCkiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxyYWRpYWxHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtdCIgY3g9IjM3My4zNDQiIGN5PSIxNTUuMzY2IiByPSIxNzUuNDA2IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgLz48cmFkaWFsR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1jIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWQiIGN4PSI4MDEuOTY5IiBjeT0iNDIzLjE3MSIgcj0iMTc1LjYxNSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1mIiBjeD0iMjI0LjI4MSIgY3k9IjgyNS45NTUiIHI9IjE4OC4xNjEiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxyZWN0IHdpZHRoPSI5MzguMiIgaGVpZ2h0PSI4NzUuOCIgeD0iNDYuNzk5IiB5PSI1MS45OTgiIGZpbGw9IiM1MTUxNTEiIHJ5PSIxODkuMzYiIC8+PHJlY3Qgd2lkdGg9Ijc5NC42NiIgaGVpZ2h0PSI2NjEuMjYiIHg9IjExNS4wNyIgeT0iMTg3LjUiIGZpbGw9IiMyYzJjMmMiIHJ5PSI3Ny4xMDgiIC8+PGNpcmNsZSBjeD0iODAxLjk3IiBjeT0iNDIzLjE3IiByPSIxNzUuNjIiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWQpIiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWUpIiBkPSJNNzE2LjM5IDI3LjI3N2gxNDQuOHYyMjguMjhoLTE0NC44eiIgdHJhbnNmb3JtPSJyb3RhdGUoNTIuMDk0KSIgLz48Y2lyY2xlIGN4PSIyMjQuMjgiIGN5PSI4MjUuOTYiIHI9IjE4OC4xNiIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtZikiIC8+PGNpcmNsZSBjeD0iMjIxLjQzIiBjeT0iODE0IiByPSIxMzAiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWcpIiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWgpIiBkPSJNMTg5LjM2IDBDODQuNDYgMCAwIDg0LjQ1MyAwIDE4OS4zNnY2NDUuMjljMCAxMDQuOSA4NC40NTMgMTg5LjM2IDE4OS4zNiAxODkuMzZoNjQ1LjI5YzEwNC45IDAgMTg5LjM2LTg0LjQ1MyAxODkuMzYtMTg5LjM2VjE4OS4zNkMxMDI0LjAxIDg0LjQ2IDkzOS41NTcgMCA4MzQuNjUgMHptMjMuODk4IDkxLjkyMmg1OTUuNjVjNjUuMTgzIDAgMTE3LjY2IDUyLjQ3NSAxMTcuNjYgMTE3LjY2djUwNy40YzAgNjUuMTgzLTUyLjQ3NyAxMTcuNjYtMTE3LjY2IDExNy42NmgtNTk1LjY1Yy02NS4xODMgMC0xMTcuNjYtNTIuNDc1LTExNy42Ni0xMTcuNjZ2LTUwNy40YzAtNjUuMTgzIDUyLjQ3NS0xMTcuNjYgMTE3LjY2LTExNy42NiIgLz48cGF0aCBmaWxsPSJ1cmwoI2FtZG9ja3ZzLW5hdi1weW1vbC1pKSIgZD0iTTE4OS4zNiAwQzg0LjQ2IDAgMCA4NC40NTQgMCAxODkuMzZ2NTQ3Ljg2YzAgMTA0LjkgODQuNDU0IDE4OS4zNiAxODkuMzYgMTg5LjM2aDY0NS4yOWMxMDQuOSAwIDE4OS4zNi04NC40NTMgMTg5LjM2LTE4OS4zNlYxODkuMzZDMTAyNC4wMSA4NC40NiA5MzkuNTU3IDAgODM0LjY1IDB6bTIzLjg5OCA5MS45MjJoNTk1LjY1YzY1LjE4MyAwIDExNy42NiA1Mi40NzUgMTE3LjY2IDExNy42NnY1MDcuNGMwIDY1LjE4My01Mi40NzcgMTE3LjY2LTExNy42NiAxMTcuNjZoLTU5NS42NWMtNjUuMTgzIDAtMTE3LjY2LTUyLjQ3NS0xMTcuNjYtMTE3LjY2di01MDcuNGMwLTY1LjE4MyA1Mi40NzUtMTE3LjY2IDExNy42Ni0xMTcuNjYiIC8+PGNpcmNsZSBjeD0iNzk5LjkiIGN5PSI0MTIuNjciIHI9IjExMS41MyIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtaikiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtaykiIGQ9Ik00MTEuODEgNjIwLjQ3IDI3OC45OCA3MjUuMjZjLTguMTU0IDIwLjI1IDIyLjgwNyA2NC40NjIgNDUuOTYgNTYuNTMxbDEzNi41LTEwOC45M3oiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbCkiIGQ9Im02NzguMzggNDUwLjQxIDU2Ljk5MS0zOC42MDdjMjcuMTE1IDEuMjA2IDQ2LjYzIDIyLjUyMiAzNi43NjggNTUuMTUzbC01OS43NDkgNDAuOTA1eiIgLz48Y2lyY2xlIGN4PSI1NjUuNDYiIGN5PSI1NjMuMTciIHI9IjIzMy42NyIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbSkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbikiIGQ9Ik0yMDAuNyAzNzFoMTQ0Ljh2MjI4LjI4SDIwMC43eiIgdHJhbnNmb3JtPSJyb3RhdGUoLTI0LjQzMSkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbykiIGQ9Ik0tODYuNTc0IDkyNy44NGgxMzkuMTR2MTY4Ljk5aC0xMzkuMTR6IiB0cmFuc2Zvcm09InJvdGF0ZSgtNDYuNTk2KSIgLz48Y2lyY2xlIGN4PSI1NjEuNDYiIGN5PSI1NTEuMTciIHI9IjE3NS43NSIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtcCkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtcSkiIGQ9Im0zODQuMjMgMjUzLjI0IDgxLjgxIDE3NC42NWMxOS42NTIgNi43MzcgNjEtMTEuMTIzIDU5LjI4OS0zMS4yNTNsLTkxLjQ2MS0yMDEuNzd6IiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXIpIiBkPSJNODAxLjU1IDcyMS41OCA2ODYuMTkgNjE0Ljk1Yy0yMi4zNjEtNi40NDMtNTguOTMxIDE3LjQ3OS01MC41NTcgNDcuNzk5bDExMy4wNiAxMDYuMTd6IiAvPjxlbGxpcHNlIGN4PSI4NTQuOTMiIGN5PSI4MzUuNjEiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXMpIiByeD0iMTY5LjA3IiByeT0iMTgwLjMyIiAvPjxjaXJjbGUgY3g9IjM3My4zNCIgY3k9IjE1NS4zNyIgcj0iMTc1LjQxIiBmaWxsPSJ1cmwoI2FtZG9ja3ZzLW5hdi1weW1vbC10KSIgLz48Y2lyY2xlIGN4PSIzNzEuNDMiIGN5PSIxNDEuMTQiIHI9IjEzNC4yOSIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtdSkiIC8+PGNpcmNsZSBjeD0iODYzLjQ3IiBjeT0iODI1LjQzIiByPSIxMzcuNzUiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXYpIiAvPjwvc3ZnPg==" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  PyMOL
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../interactions_2d/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-squares-unite-icon lucide-squares-unite" aria-hidden="true" focusable="false"><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3a1 1 0 0 0 1 1h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2v-3a1 1 0 0 0-1-1z" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  2D Interactions
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../jobs_monitor/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cpu-icon lucide-cpu" aria-hidden="true" focusable="false"><path d="M12 20v2" /><path d="M12 2v2" /><path d="M17 20v2" /><path d="M17 2v2" /><path d="M2 12h2" /><path d="M2 17h2" /><path d="M2 7h2" /><path d="M20 12h2" /><path d="M20 17h2" /><path d="M20 7h2" /><path d="M7 20v2" /><path d="M7 2v2" /><rect x="4" y="4" width="16" height="16" rx="2" /><rect x="8" y="8" width="8" height="8" rx="1" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Jobs monitor
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../data_and_export/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Data and export
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../examples/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-flask-conical" viewBox="0 0 24 24"><path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2M6.453 15h11.094M8.5 2h7"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Examples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../runtime_api/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  API guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../api_reference/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  API reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#lo-que-dijo-mario" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lo que dijo Mario
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#lo-que-se-midio-2026-10-15" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lo que se midió (2026-10-15)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#lo-que-ya-hay" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lo que ya hay
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#la-idea" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        La idea
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="La idea">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#por-ejecutor" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Por ejecutor
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#formato" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Formato
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#invariantes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Invariantes
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#api-ms_flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        API (<code>ms_flow</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#fallos-y-recuperacion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Fallos y recuperación
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#hitos-en-ms_flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Hitos en <code>ms_flow</code>
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Hitos en ms_flow">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#v0-banco-de-pruebas-y-linea-base" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V0 — Banco de pruebas y línea base
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v1-formato-y-almacen-en-un-solo-proceso" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V1 — Formato y almacén, en un solo proceso
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v2-escribir-desde-jobs-bytes-en-el-resultado" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V2 — Escribir desde jobs (bytes en el resultado)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v3-leer-en-jobs-y-en-la-ui" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V3 — Leer en jobs y en la UI
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v4-mantenimiento-comprobar-reparar-liberar-y-compactar" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V4 — Mantenimiento: comprobar, reparar, liberar y compactar
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v5-compresion-varios-codecs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V5 — Compresión (varios codecs)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v6-segmentos-que-escribe-la-task-condicional" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V6 — Segmentos que escribe la task (condicional)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#v7-escala-y-documentacion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        V7 — Escala y documentación
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#hitos-en-amdockvs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Hitos en AMDockVS
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Hitos en AMDockVS">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a0-esquema" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A0 — Esquema
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a1-importar" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A1 — Importar
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a2-build-protonar-3d-minimizar-y-modelos" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A2 — Build (protonar, 3D, minimizar) y modelos
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a3-preparacion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A3 — Preparación
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a4-docking-interacciones-y-diagramas" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A4 — Docking, interacciones y diagramas
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a5-htpvs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A5 — HTPVS
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a6-ui-y-exportar" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A6 — UI y exportar
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a7-borrar-y-compactar" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A7 — Borrar y compactar
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a8-limpieza-y-extremo-a-extremo" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A8 — Limpieza y extremo a extremo
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#orden" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Orden
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#seguimiento" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Seguimiento
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decisiones" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Decisiones
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#fuera-de-alcance" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Fuera de alcance
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="08-plan-volumenes-para-los-payloads-por-entidad">08 — Plan: volúmenes para los payloads por entidad<a class="headerlink" href="#08-plan-volumenes-para-los-payloads-por-entidad" title="Permanent link">&para;</a></h1>
+<p>Estado: <strong>aprobado por Mario, 2026-10-16. V0 hecho salvo V0-4 (rama <code>feat/payload-volumes</code>).</strong> La dirección se acordó el 2026-10-15, después de los bancos de pruebas. Va primero en <code>ms_flow</code> (hitos V0-V7) y, cuando esté, en AMDockVS (hitos A0-A8). Cada tarea sigue la regla del README: una rama, un PR y su medida.</p>
+<h2 id="lo-que-dijo-mario">Lo que dijo Mario<a class="headerlink" href="#lo-que-dijo-mario" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Los ficheros sueltos por molécula y la bifurcación VS/HTPVS hacen que el almacenamiento sea confuso y gaste inodos. Se comparó lo de Ringtail (todo en SQLite) con un índice SQLite más contenedores.</li>
+<li><strong>Hasta unos 100M de moléculas: una fila por molécula y sus payloads en volúmenes.</strong> Si se llega ahí, «más que feliz». Mario espera que muy pocos usuarios lleguen, porque el disco pesa.</li>
+<li><strong>Más allá: los <code>.mshard</code> tal como están hoy</strong>, para el volumen alto, y se materializa en filas y volúmenes solo lo que de verdad se usa.</li>
+<li>Los volúmenes son infraestructura de <code>ms_flow</code>, junto a <code>core/data/shard.py</code>. AMDockVS (y en el futuro péptidos, proteínas, ácidos nucleicos, anticuerpos, DrugCLIP, SPRINT, generación de compuestos) los usa a través de la API.</li>
+<li><strong>No hay migración</strong>: se empieza de cero. <strong>Una API de exportación es obligatoria</strong>, porque las rutas de hoy no sirven al usuario.</li>
+<li>Preocupaciones que hay que cubrir: escribir con tantos escritores como se usen, un worker que lee mientras otro escribe, el código de compactación, no cargar volúmenes enteros en RAM, y cómo encaja «cada worker con su volumen» con loky, Ray en la red local y el HPC (con su doble modo: Ray interno sobre los nodos asignados, o un solo programa que gestiona los recursos).</li>
+<li>Reorganizar los volúmenes (por puntuación o por cluster) más adelante, para probar.</li>
+<li>Mario los llama «vshards». Ver D1.</li>
+</ul>
+<h2 id="lo-que-se-midio-2026-10-15">Lo que se midió (2026-10-15)<a class="headerlink" href="#lo-que-se-midio-2026-10-15" title="Permanent link">&para;</a></h2>
+<p>Payloads sintéticos con tamaños de AMDockVS: original 2 KB, preparado 3 KB, PDBQT 2,5 KB y pose de 20 KB en el 20 % de las moléculas, lo que da unos 13 KB por molécula. Disco XPG S40G al 95 % de ocupación: escribe a 43 MB/s directo (<code>dd</code>) y lee a 781 MB/s. Los tiempos absolutos están limitados por ese disco; las proporciones entre variantes son lo que vale. Informe: <code>AMDockVS/docs/storage_benchmark_2026-10-15.html</code>. Scripts: <code>/tmp/bench_store_script/bench2.py</code> y <code>bench3.py</code>; los resultados están en <code>results_700k.jsonl</code> y <code>results_par.jsonl</code> (V0-1 los trae al repo).</p>
+<p><strong>Un escritor, 700k moléculas:</strong></p>
+<table>
+<thead>
+<tr>
+<th>Variante</th>
+<th>Importar</th>
+<th>Tamaño</th>
+<th>Traer molécula X (p50)</th>
+<th>Leer todo</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Volúmenes, sin fsync</td>
+<td>143,9 s</td>
+<td>9,1 GB</td>
+<td>26 µs</td>
+<td>36,5 s</td>
+</tr>
+<tr>
+<td>Volúmenes, fsync por shard</td>
+<td>274,8 s</td>
+<td>9,1 GB</td>
+<td>25 µs</td>
+<td>32,5 s</td>
+</tr>
+<tr>
+<td>SQLite blobs, <code>synchronous=OFF</code></td>
+<td>203,8 s</td>
+<td>11,5 GB</td>
+<td>45 µs</td>
+<td>48,7 s</td>
+</tr>
+<tr>
+<td>SQLite blobs, por defecto (Ringtail)</td>
+<td>427,4 s</td>
+<td>11,5 GB</td>
+<td>45 µs</td>
+<td>38,3 s</td>
+</tr>
+</tbody>
+</table>
+<p><strong>14 escritores (loky, <code>cpus=-2</code>), 700k moléculas:</strong></p>
+<table>
+<thead>
+<tr>
+<th>Variante</th>
+<th>Importar</th>
+<th>Ficheros</th>
+<th>Tamaño</th>
+<th>RSS máx.</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Volúmenes, escribe el padre</td>
+<td>134 s</td>
+<td>35</td>
+<td>9,0 GB</td>
+<td>0,5 GB</td>
+</tr>
+<tr>
+<td>Volúmenes, uno por worker</td>
+<td>136 s</td>
+<td>43</td>
+<td>9,0 GB</td>
+<td>0,1 GB</td>
+</tr>
+<tr>
+<td>Volúmenes, un segmento por chunk</td>
+<td>142 s</td>
+<td>701</td>
+<td>9,0 GB</td>
+<td>0,1 GB</td>
+</tr>
+<tr>
+<td>RocksDB BlobDB (rocksdict)</td>
+<td>240 s</td>
+<td>137</td>
+<td>9,1 GB</td>
+<td>0,8 GB</td>
+</tr>
+<tr>
+<td>LMDB</td>
+<td>314 s</td>
+<td>3</td>
+<td>11,8 GB</td>
+<td>10,9 GB</td>
+</tr>
+<tr>
+<td>SQLite blobs</td>
+<td>423 s</td>
+<td>1</td>
+<td>11,5 GB</td>
+<td>0,7 GB</td>
+</tr>
+</tbody>
+</table>
+<p>Conclusiones que fijan el diseño:</p>
+<ol>
+<li><strong>Las tres formas de escribir en volúmenes empatan.</strong> En este disco el límite es el disco, no el escritor, así que el padre escribiendo solo alcanza. Hacer que el worker escriba (V6) queda pendiente de medir en el disco nuevo de 7000 MB/s.</li>
+<li><strong>LMDB y RocksDB quedan descartados.</strong> Son más lentos, solo admiten un escritor, el fichero de LMDB nunca se encoge y su mmap aparece como RSS. Lo mismo Parquet+DuckDB, que no hace falta si los <code>.mshard</code> cubren lo que pasa de 100M.</li>
+<li><strong>Las lecturas en paralelo de esa corrida no valen.</strong> SQLite quedó entero en la caché de páginas y los volúmenes se leyeron del disco. V0-2 las repite con la caché vaciada.</li>
+</ol>
+<p><strong>Tamaño real</strong> (librería de 33M de Mario): SDF 93,9 GB (unos 2,8 KB por molécula, con propiedades que sobran), <code>.gz</code> 7,0 GB, SMILES 2,3 GB. Los 13 KB del banco son 3-4 copias por molécula. Con zstd y diccionario por tipo de payload (V5), y sin guardar copias que se pueden derivar, 100M preparadas deberían caber en unos 30-60 GB más las poses.</p>
+<h2 id="lo-que-ya-hay">Lo que ya hay<a class="headerlink" href="#lo-que-ya-hay" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Qué</th>
+<th>Dónde</th>
+<th>Qué se hace con ello</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Contenedor <code>.mshard</code>: rango de ids, fsync + <code>os.replace</code>, BLAKE2b, <code>kind</code>/<code>serializer</code>/<code>codec</code> u16</td>
+<td><code>core/data/shard.py</code></td>
+<td>Se queda igual. Los volúmenes van al lado y reutilizan la idea de <code>codec</code></td>
+</tr>
+<tr>
+<td><code>File</code> y <code>Dir</code>: marcas de ruta en un elemento</td>
+<td><code>engine/files.py</code></td>
+<td><code>File</code> lleva al nodo el receptor materializado una vez por job. <code>Dir</code> es el mecanismo de V6</td>
+</tr>
+<tr>
+<td>Lo que un resultado nombra bajo un <code>Dir</code> vuelve con él</td>
+<td><code>engine/executors.py</code> (<code>_apply_far</code>, <code>RayExecutor._finished</code>), <code>remote.py</code> (<code>RemoteExecutor._bring</code>)</td>
+<td>V6 lo usa tal cual</td>
+</tr>
+<tr>
+<td>Escritor de un job: <code>_Table.write(results)</code>, una transacción por grupo, elemento hecho cuando sus filas están</td>
+<td><code>engine/flow.py</code></td>
+<td>V2 convierte ahí los <code>Payload</code></td>
+</tr>
+<tr>
+<td><code>persist_output_spec</code> / <code>insert_graph</code></td>
+<td><code>core/database/project.py</code></td>
+<td>V2: las filas de <code>ms_payloads</code> entran en la misma transacción</td>
+</tr>
+<tr>
+<td>Tablas de <code>ms_flow</code> en <code>project.db</code> (<code>project_artifacts</code>...)</td>
+<td><code>core/database/project_models.py</code></td>
+<td>Ahí van <code>ms_volumes</code> y <code>ms_payloads</code></td>
+</tr>
+<tr>
+<td><code>project.db</code>: WAL, <code>synchronous=NORMAL</code>, <code>busy_timeout=30000</code></td>
+<td><code>core/database/base.py</code></td>
+<td>Fija la regla de durabilidad (I1)</td>
+</tr>
+</tbody>
+</table>
+<p>En AMDockVS (<code>src/amdockvs</code>), las columnas con rutas y cuántas veces aparecen (ficheros / usos):</p>
+<table>
+<thead>
+<tr>
+<th>Columna</th>
+<th>Tabla</th>
+<th>Ficheros</th>
+<th>Usos</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>stored_path</code>, <code>current_path</code></td>
+<td><code>molecules</code></td>
+<td>34 / 34</td>
+<td>112 / 117</td>
+</tr>
+<tr>
+<td><code>file_path</code></td>
+<td><code>molecule_models</code></td>
+<td>22</td>
+<td>128</td>
+</tr>
+<tr>
+<td><code>pose_path</code></td>
+<td><code>docking_results</code></td>
+<td>20</td>
+<td>89</td>
+</tr>
+<tr>
+<td><code>reference_receptor_path</code>, <code>reference_ligand_path</code></td>
+<td><code>complexes</code></td>
+<td>14 / 13</td>
+<td>45 / 43</td>
+</tr>
+<tr>
+<td><code>crystal_pose_path</code></td>
+<td><code>sets</code></td>
+<td>2</td>
+<td>4</td>
+</tr>
+<tr>
+<td><code>result_path</code></td>
+<td><code>screening_shard_runs</code></td>
+<td>6</td>
+<td>25</td>
+</tr>
+<tr>
+<td><code>"prepared": ruta</code> por motor, dentro de <code>metadata</code> JSON</td>
+<td><code>molecules</code></td>
+<td><code>docking/preparation/state.py</code></td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p>Además:</p>
+<ul>
+<li><code>molecules/storage.py</code>: <code>DbStore</code> (VS) y <code>ShardStore</code> (HTPVS).</li>
+<li><code>docking/shard_tasks.py:116</code>: un <code>TemporaryDirectory</code> con <code>extract_ligands</code> para los ligandos de un shard.</li>
+<li><code>docking/engines/vina.py:480</code>: <code>set_ligand_from_file</code>.</li>
+<li><code>project/deletion.py</code>: <code>delete_results_where</code>, <code>remove_unreferenced_files</code>.</li>
+<li><code>screening/materialize.py</code>: <code>ingest_hits</code> escribe con una sesión, no con un sink.</li>
+</ul>
+<p>Las columnas <code>model_path</code> (QSAR) y <code>snapshot_path</code> (clustering, parquet) son ficheros por ejecución, no por entidad: se quedan como ficheros (D4).</p>
+<h2 id="la-idea">La idea<a class="headerlink" href="#la-idea" title="Permanent link">&para;</a></h2>
+<p>Tres niveles, según cómo se accede a los datos:</p>
+<table>
+<thead>
+<tr>
+<th>Nivel</th>
+<th>Qué</th>
+<th>Cómo se accede</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Filas (SQLite)</td>
+<td>Una por entidad: propiedades, puntuaciones, estado, referencias</td>
+<td>Filtrar, ordenar, contar</td>
+</tr>
+<tr>
+<td>Volúmenes</td>
+<td>Los bytes de cada entidad: SDF, PDBQT, poses, PDB de receptores</td>
+<td>Por id, en lote ordenado por ubicación</td>
+</tr>
+<tr>
+<td>Ficheros de arrays</td>
+<td>Huellas, embeddings, índices ANN, snapshots</td>
+<td>Enteros y vectorizados (ya existe: <code>.npy</code>, parquet)</td>
+</tr>
+</tbody>
+</table>
+<p>Un volumen es un fichero al que solo se le añade al final. Una fila de <code>ms_payloads</code> dice dónde están los bytes de un payload: volumen, offset y longitud. Las tablas de la app guardan el <strong>id</strong> del payload, nunca la ubicación. Así compactar solo reescribe <code>ms_payloads</code> y nunca las tablas de la app. Es el patrón de Haystack, SeaweedFS, Bitcask y el BlobDB de RocksDB.</p>
+<div class="highlight"><pre><span></span><code>flowchart LR
+    subgraph W["Worker (loky, Ray, HPC)"]
+        T["task"] --&gt;|"filas con Payload(bytes)"| R[resultado]
+    end
+    R --&gt; D["Escritor del job (padre)"]
+    D --&gt;|"1. añadir bytes"| V["volumes/000000012.vol"]
+    D --&gt;|"2. fsync de los volúmenes tocados"| V
+    D --&gt;|"3. una transacción: ms_payloads + filas de la app"| P[(project.db)]
+</code></pre></div>
+<h3 id="por-ejecutor">Por ejecutor<a class="headerlink" href="#por-ejecutor" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Ejecutor</th>
+<th>Disco del proyecto</th>
+<th>Cómo llegan los bytes al padre</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pool local (loky) e hilos</td>
+<td>Compartido</td>
+<td>En el resultado, como hoy (V2). Con V6, un segmento en un <code>Dir</code></td>
+</tr>
+<tr>
+<td>Ray, en esta máquina o con disco compartido</td>
+<td>Compartido</td>
+<td>Igual</td>
+</tr>
+<tr>
+<td>Ray en las PC de la red (<code>shared=False</code>)</td>
+<td>No</td>
+<td>En el resultado, por el object store. Con V6, el segmento vuelve por <code>_apply_far</code></td>
+</tr>
+<tr>
+<td>HPC con <code>RemoteExecutor</code></td>
+<td>No</td>
+<td>En <code>results/part-*.bin</code> del job. Con V6, el segmento en <code>out/</code>, traído por <code>_bring</code></td>
+</tr>
+<tr>
+<td>Dentro del HPC: Ray en los nodos asignados</td>
+<td>Compartido entre nodos, no con la PC</td>
+<td>Lo mismo que el HPC: el runner escribe ficheros y el padre los lee</td>
+</tr>
+<tr>
+<td>Dentro del HPC: un solo programa (por ejemplo un modelo de IA)</td>
+<td>Igual</td>
+<td>Un solo escritor, el mismo contrato</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Ningún proceso remoto escribe en el proyecto.</strong> Un volumen persistente por worker (la variante VW del banco) solo funciona con disco compartido y no se construye: el contrato es el mismo en todas partes.</p>
+<p>Para leer, la fuente del job pone los bytes en el elemento, leídos en lote y en orden de ubicación. Funciona igual en todos los ejecutores. Lo grande y compartido (un receptor) se materializa una vez por job y viaja como <code>File</code>, que los ejecutores ya llevan una sola vez.</p>
+<h2 id="formato">Formato<a class="headerlink" href="#formato" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>&lt;proyecto&gt;/
+    project.db
+    volumes/
+        000000001.vol      sellado
+        000000002.vol      activo (lo escribe un solo escritor)
+        staging/           segmentos de tasks pendientes de adoptar (V6)
+        dicts/             diccionarios zstd (V5)
+</code></pre></div>
+<p><strong>Volumen.</strong> Una cabecera de 32 bytes: <code>MSVOL</code>, versión, id del volumen y serie. Después, agujas una tras otra. Cada aguja lleva una cabecera de 16 bytes, <code>&lt;IIIHH</code>: crc32 de los bytes guardados, longitud guardada, longitud original, codec y flags. Después van los bytes. La cabecera de cada aguja sirve para comprobar (I7) y para que <code>check</code> recorra un volumen sin la base de datos.</p>
+<p><strong>Tablas (<code>ms_flow</code>, en <code>project.db</code>):</strong></p>
+<div class="highlight"><pre><span></span><code>ms_volumes   id PK, series TEXT, state TEXT (active|sealed|trash), size INT, created_at
+ms_payloads  id PK, volume_id → ms_volumes.id (índice), offset INT, length INT,
+             raw_length INT, codec INT, crc32 INT, kind TEXT
+</code></pre></div>
+<p><strong>Referencias desde la app:</strong> columnas <code>&lt;rol&gt;_payload_id INTEGER REFERENCES ms_payloads(id)</code>, con índice. Son una FK de verdad: <code>check</code> y <code>release</code> descubren con <code>PRAGMA foreign_key_list</code> qué columnas apuntan a <code>ms_payloads</code>, sin ningún registro aparte.</p>
+<p><strong>Serie:</strong> la elige la app (<code>"ligands"</code>, <code>"poses"</code>, <code>"receptors"</code>). Cada escritor tiene un volumen activo por serie, así que las poses, que se borran al re-dockar, no comparten volumen con ligandos que casi nunca cambian.</p>
+<p><strong>Tamaño de un volumen:</strong> una constante de 1 GiB, que los tests bajan. Un payload mayor que esa constante va solo en su propio volumen.</p>
+<h2 id="invariantes">Invariantes<a class="headerlink" href="#invariantes" title="Permanent link">&para;</a></h2>
+<p>Cada una tiene al menos un test que falla si se rompe. Las pruebas de fallos de abajo dicen cuál.</p>
+<ul>
+<li><strong>I1.</strong> Una fila confirmada de <code>ms_payloads</code> apunta a bytes que están en disco: los volúmenes tocados en un grupo se sincronizan (<code>fdatasync</code>) antes de confirmar el grupo. Es más fuerte que <code>synchronous=NORMAL</code>, así que una confirmación que sobrevive a un corte de luz nunca apunta a bytes perdidos.</li>
+<li><strong>I2.</strong> Las filas de <code>ms_payloads</code> y las filas de la app que las referencian se confirman en la misma transacción.</li>
+<li><strong>I3.</strong> A un volumen lo escribe un solo escritor: el id sale de una fila nueva de <code>ms_volumes</code> y el fichero se abre con <code>O_EXCL</code>. Un volumen sellado no cambia nunca.</li>
+<li><strong>I4.</strong> Solo escribe el proceso dueño del proyecto (el hilo de entrega del motor o la app). Los workers producen bytes o segmentos.</li>
+<li><strong>I5.</strong> Bytes sin referencia son basura, nunca un error. Una referencia sin bytes válidos es un error, y <code>check</code> la nombra.</li>
+<li><strong>I6.</strong> Compactar cambia solo <code>ms_payloads.volume_id</code>/<code>offset</code>, con compare-and-set sobre la ubicación anterior. Los ids no cambian nunca.</li>
+<li><strong>I7.</strong> Un lector nunca devuelve bytes parciales o corruptos: comprueba la longitud y el crc32 de la cabecera de la aguja. Con una ubicación vieja (el volumen se compactó), vuelve a leer la ubicación una vez.</li>
+<li><strong>I8.</strong> La RAM queda acotada: sin mmap de volúmenes, cada <code>pread</code> lee solo la longitud de la aguja, los lotes tienen tope y hay un número máximo de descriptores abiertos.</li>
+</ul>
+<h2 id="api-ms_flow">API (<code>ms_flow</code>)<a class="headerlink" href="#api-ms_flow" title="Permanent link">&para;</a></h2>
+<p>Un borrador; los nombres dependen de D1.</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">ms_flow.payloads</span><span class="w"> </span><span class="kn">import</span> <span class="n">Payload</span><span class="p">,</span> <span class="n">PayloadStore</span>
+
+<span class="c1"># En una task: devolver los bytes en la fila. El escritor del job los guarda.</span>
+<span class="k">return</span> <span class="p">{</span><span class="s2">"name"</span><span class="p">:</span> <span class="n">name</span><span class="p">,</span> <span class="s2">"current_payload_id"</span><span class="p">:</span> <span class="n">Payload</span><span class="p">(</span><span class="n">sdf_bytes</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="s2">"sdf"</span><span class="p">,</span> <span class="n">series</span><span class="o">=</span><span class="s2">"ligands"</span><span class="p">)}</span>
+
+<span class="n">store</span> <span class="o">=</span> <span class="n">PayloadStore</span><span class="p">(</span><span class="n">project</span><span class="p">)</span>              <span class="c1"># volumes/ junto a project.db</span>
+<span class="n">store</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">pid</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span>
+<span class="n">store</span><span class="o">.</span><span class="n">get_many</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">]</span>    <span class="c1"># en orden (volumen, offset), lotes acotados</span>
+<span class="n">store</span><span class="o">.</span><span class="n">materialize</span><span class="p">(</span><span class="n">pid</span><span class="p">,</span> <span class="n">directory</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">File</span>  <span class="c1"># una vez por job: receptor, o un binario que pide fichero</span>
+<span class="n">store</span><span class="o">.</span><span class="n">put</span><span class="p">(</span><span class="n">session</span><span class="p">,</span> <span class="n">payloads</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span>  <span class="c1"># escrituras fuera de un job: UI, ingest_hits</span>
+<span class="n">store</span><span class="o">.</span><span class="n">iter_bytes</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span>                      <span class="c1"># para exportar; el formato lo pone la app</span>
+<span class="n">store</span><span class="o">.</span><span class="n">release</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span>                         <span class="c1"># tras borrar filas: quita las que nadie referencia</span>
+<span class="n">store</span><span class="o">.</span><span class="n">check</span><span class="p">(</span><span class="n">full</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Report</span>          <span class="c1"># full: crc32 de cada aguja</span>
+<span class="n">store</span><span class="o">.</span><span class="n">repair</span><span class="p">(</span><span class="n">report</span><span class="p">)</span>
+<span class="n">store</span><span class="o">.</span><span class="n">compact</span><span class="p">(</span><span class="n">min_dead</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span> <span class="n">order_by</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+
+<span class="c1"># Fuente de un job: añade los bytes a cada fila antes de que viaje</span>
+<span class="n">with_payloads</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="p">{</span><span class="s2">"current_payload_id"</span><span class="p">:</span> <span class="s2">"ligand"</span><span class="p">})</span>
+</code></pre></div>
+<h2 id="fallos-y-recuperacion">Fallos y recuperación<a class="headerlink" href="#fallos-y-recuperacion" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Fallo</th>
+<th>Qué queda</th>
+<th>Qué pasa después</th>
+<th>Test</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>F1</td>
+<td>La task falla</td>
+<td>Nada: los bytes no salieron del worker</td>
+<td>El elemento falla o se reintenta, como hoy</td>
+<td>V2-7</td>
+</tr>
+<tr>
+<td>F2</td>
+<td>El escritor falla a mitad de grupo (una restricción, un error de la app)</td>
+<td>Bytes añadidos a la cola del volumen</td>
+<td>Se trunca el volumen al offset del inicio del grupo y se hace rollback; no hay filas</td>
+<td>V2-8</td>
+</tr>
+<tr>
+<td>F3</td>
+<td><code>kill -9</code> tras añadir y antes del fsync</td>
+<td>Cola sin confirmar</td>
+<td>Al abrir, cada volumen <code>active</code> se trunca a <code>max(offset+length)</code> de sus filas</td>
+<td>V2-9</td>
+</tr>
+<tr>
+<td>F4</td>
+<td><code>kill -9</code> tras el fsync y antes de confirmar</td>
+<td>Igual que F3</td>
+<td>Igual que F3; al reanudar, el elemento se ejecuta de nuevo</td>
+<td>V2-9</td>
+</tr>
+<tr>
+<td>F5</td>
+<td><code>kill -9</code> tras confirmar</td>
+<td>Consistente</td>
+<td>Al reanudar se saltan los elementos hechos (contrato de idempotencia de AMDock)</td>
+<td>V2-9</td>
+</tr>
+<tr>
+<td>F6</td>
+<td>Corte de luz</td>
+<td>WAL <code>NORMAL</code> puede perder las últimas confirmaciones</td>
+<td>I1 garantiza que lo que quedó confirmado tiene sus bytes. No se puede simular en CI: un test comprueba el orden fsync → commit y otro hace <code>check(full)</code> tras F3-F5</td>
+<td>V2-10</td>
+</tr>
+<tr>
+<td>F7</td>
+<td>Disco lleno a mitad de añadir</td>
+<td>Como F2</td>
+<td>Como F2; el job falla con un mensaje claro. Se simula sin root con <code>RLIMIT_FSIZE</code></td>
+<td>V2-11</td>
+</tr>
+<tr>
+<td>F8</td>
+<td>Bytes corruptos (bit rot, aguja rota)</td>
+<td>—</td>
+<td><code>get</code> lanza <code>PayloadCorrupt</code> con el id; <code>check(full)</code> lo lista; la app decide si re-prepara o re-importa</td>
+<td>V4-6</td>
+</tr>
+<tr>
+<td>F9</td>
+<td>Falta un fichero de volumen (alguien lo borró)</td>
+<td>Referencias sin bytes</td>
+<td><code>check</code> lista los ids afectados; <code>repair</code> no borra filas referenciadas</td>
+<td>V4-6</td>
+</tr>
+<tr>
+<td>F10</td>
+<td>Compactación muerta tras copiar y antes de actualizar</td>
+<td>Copias sin referencia en el volumen nuevo; el viejo intacto</td>
+<td>Las copias son basura (I5); el siguiente <code>compact</code> las limpia</td>
+<td>V4-7</td>
+</tr>
+<tr>
+<td>F11</td>
+<td>Compactación muerta tras actualizar y antes de borrar el viejo</td>
+<td>Volumen viejo sin bytes vivos</td>
+<td><code>check</code> lo pasa a <code>trash</code> y se borra</td>
+<td>V4-7</td>
+</tr>
+<tr>
+<td>F12</td>
+<td>Un lector con una ubicación vieja durante la compactación</td>
+<td>El viejo sigue leyéndose mientras tenga el descriptor abierto (Linux)</td>
+<td>Si se abre después de borrado: <code>ENOENT</code> → vuelve a leer la ubicación una vez (I7)</td>
+<td>V4-8</td>
+</tr>
+<tr>
+<td>F13</td>
+<td>Adopción de un segmento muerta tras <code>rename</code> y antes de confirmar</td>
+<td>Volumen huérfano, sin filas</td>
+<td><code>check</code> lo borra; el elemento se ejecuta otra vez al reanudar</td>
+<td>V6-5</td>
+</tr>
+<tr>
+<td>F14</td>
+<td>Un nodo de Ray o un job del HPC se pierde</td>
+<td>Segmento a medias en <code>staging/</code> o en el remoto</td>
+<td>Estado <code>LOST</code> → reintento; <code>finalize</code> del job limpia <code>staging/</code></td>
+<td>V6-6</td>
+</tr>
+<tr>
+<td>F15</td>
+<td>Dos procesos de la app escriben en el mismo proyecto</td>
+<td>—</td>
+<td>Cada uno con su volumen activo (I3); SQLite serializa las confirmaciones</td>
+<td>V1-8</td>
+</tr>
+<tr>
+<td>F16</td>
+<td>Copiar el proyecto mientras corre un job</td>
+<td>Copia inconsistente</td>
+<td>Fuera de alcance: copiar con la app cerrada. Una API de copia de seguridad, más adelante</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h2 id="hitos-en-ms_flow">Hitos en <code>ms_flow</code><a class="headerlink" href="#hitos-en-ms_flow" title="Permanent link">&para;</a></h2>
+<p>Una casilla es una tarea; un hito está hecho cuando se cumple su línea «Hecho cuando». Las medidas van a <code>results/volumes_&lt;tarea&gt;.json</code> y al informe.</p>
+<h3 id="v0-banco-de-pruebas-y-linea-base">V0 — Banco de pruebas y línea base<a class="headerlink" href="#v0-banco-de-pruebas-y-linea-base" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>V0-1</strong> Traer <code>bench2.py</code> y <code>bench3.py</code> a <code>benchmarks/refactor_optimization/bench_volumes.py</code>. Variantes: SQLite blobs (afinado), volúmenes con escritura en el padre y volúmenes por segmento. LMDB y RocksDB quedan fuera.</li>
+<li>[x] <strong>V0-2</strong> Lecturas con la caché fría: <code>posix_fadvise(POSIX_FADV_DONTNEED)</code> sobre cada fichero antes de cada medida de lectura. No necesita sudo.</li>
+<li>[x] <strong>V0-3</strong> Línea base en el disco actual: <code>results/volumes_baseline.json</code>.</li>
+<li>[ ] <strong>V0-4</strong> Repetir V0-3 en el disco nuevo. Esa medida decide V6.</li>
+<li>[x] <strong>V0-5</strong> Sección «Volumes» en <code>report.py</code>.</li>
+</ul>
+<p>Hecho cuando: las medidas reproducen las del 2026-10-15 con un margen del 10 %, y las lecturas en frío están en el informe.</p>
+<p>Resultado (2026-10-16, <code>results/volumes_baseline.json</code>, mismo disco; los volúmenes con 13 GB libres, como el 2026-10-15, y RT con 21 GB): la importación de los volúmenes se reproduce (HT −3 %, H +8 %, VP −5 %); VC sale un 14 % y RT un 12 % (serie) y un 35 % (paralelo) más rápidos, RT probablemente por el disco menos lleno. Las lecturas «en caliente» del 2026-10-15 no se reproducen (leer todo: 5 s hoy contra 32-49 s), porque aquel día los datos estaban en parte fuera de la caché; las de frío son las que valen: leer todo 32-43 s en volúmenes contra 72 s en RT, una molécula (p50) 370-630 µs contra 410-730 µs. V0-4 queda pendiente del disco nuevo.</p>
+<h3 id="v1-formato-y-almacen-en-un-solo-proceso">V1 — Formato y almacén, en un solo proceso<a class="headerlink" href="#v1-formato-y-almacen-en-un-solo-proceso" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>V1-1</strong> Modelos <code>ms_volumes</code> y <code>ms_payloads</code> en <code>core/database/project_models.py</code>.</li>
+<li>[x] <strong>V1-2</strong> El módulo (D1) con el formato de aguja, el escritor de volumen (<code>O_EXCL</code>, cambio de volumen al llegar al tamaño, uno activo por serie) y la asignación de ids en <code>ms_volumes</code>.</li>
+<li>[x] <strong>V1-3</strong> Lector: <code>pread</code> de la longitud exacta, comprobación de la cabecera, caché LRU de descriptores (tope de 256), <code>get_many</code> ordenado por (volumen, offset) y en lotes.</li>
+<li>[x] <strong>V1-4</strong> <code>put(session, payloads)</code>: añadir, fsync y filas de <code>ms_payloads</code> dentro de la transacción de quien llama.</li>
+<li>[x] <strong>V1-5</strong> Truncado de la cola de los volúmenes <code>active</code> al abrir (F3).</li>
+<li>[x] <strong>V1-6</strong> Tests: ida y vuelta; payload de 0 bytes; payload justo en el límite y mayor que el volumen; cambio de volumen; tope de descriptores; <code>get_many</code> con ids repetidos y desordenados.</li>
+<li>[x] <strong>V1-7</strong> Test de crc32: cambiar un byte → <code>PayloadCorrupt</code> (I7).</li>
+<li>[x] <strong>V1-8</strong> Test con dos procesos que escriben a la vez (F15) y un tercero que lee: solo ve lo confirmado.</li>
+<li>[x] <strong>V1-9</strong> Banco: un escritor a 700k, igual o mejor que «volúmenes, sin fsync» con fsync por grupo.
+  Resultado (2026-10-16, <code>results/volumes_V1-9.json</code>, importación + <code>sync</code>): PS 261,8 s, PSN 243,2 s, HT 218,2 s. El fsync por grupo cuesta un 7,6 % (D3 se sostiene). PS queda un 20 % por encima de HT, pero no por el fsync: PSN ya está un 11 % por encima (project.db real y las filas de <code>ms_payloads</code>). Contando solo <code>import_s</code>, HT marca 121 s porque nunca hace <code>sync</code> y sus 9 GB se quedan en la caché de páginas.</li>
+</ul>
+<p>Hecho cuando: V1-6 a V1-8 pasan, V1-9 está en el informe y el coste del fsync por grupo es como mucho un 10 % del tiempo de importación (si no, se revisa D3).</p>
+<h3 id="v2-escribir-desde-jobs-bytes-en-el-resultado">V2 — Escribir desde jobs (bytes en el resultado)<a class="headerlink" href="#v2-escribir-desde-jobs-bytes-en-el-resultado" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>V2-1</strong> Tipo <code>Payload(data, kind, series)</code>: se serializa con pickle sin copias extra.</li>
+<li>[x] <strong>V2-2</strong> <code>_Table.write</code> (<code>engine/flow.py</code>) cambia cada <code>Payload</code> de las filas por un id, en tablas y grafos.</li>
+<li>[x] <strong>V2-3</strong> <code>persist_output_spec</code> recibe las filas de <code>ms_payloads</code> y las inserta en la misma transacción que las de la app (I2).</li>
+<li>[x] <strong>V2-4</strong> Un fsync de los volúmenes tocados antes de confirmar el grupo (I1), y truncado al inicio del grupo si <code>write</code> falla (F2).</li>
+<li>[x] <strong>V2-5</strong> Mismo job de prueba en los ejecutores de proceso, hilo, Ray con <code>shared=False</code> (en local) y <code>RemoteExecutor</code> con <code>Remote(host=None)</code>: <code>project.db</code> y los bytes, idénticos en los cuatro.</li>
+<li>[x] <strong>V2-6</strong> Reanudar: un job muerto a mitad que se reanuda deja el mismo número de payloads que entidades; <code>check</code> limpio.</li>
+<li>[x] <strong>V2-7</strong> F1: una task que falla no deja nada.</li>
+<li>[x] <strong>V2-8</strong> F2: un <code>write</code> que falla deja el volumen del tamaño anterior y ninguna fila.</li>
+<li>[x] <strong>V2-9</strong> F3-F5: puntos de inyección (<code>MSFLOW_PAYLOADS_FAULT=&lt;punto&gt;</code> → <code>os._exit(137)</code>), un subproceso por punto; después, abrir, <code>check</code> y reanudar.</li>
+<li>[x] <strong>V2-10</strong> F6: el orden fsync → commit queda comprobado (los dos se registran con monkeypatch).</li>
+<li>[x] <strong>V2-11</strong> F7: <code>RLIMIT_FSIZE</code> y <code>SIGXFSZ</code> ignorada → el job falla con un mensaje claro y nada a medias.</li>
+<li>[x] <strong>V2-12</strong> Banco: 14 workers a 700k, comparado con los 134 s de «volúmenes, escribe el padre».
+  Resultado (2026-10-16, <code>results/volumes_V2-12.json</code>, variante PJ: <code>Flow</code> + <code>ProcessExecutor(14)</code> + <code>table_sink</code> con <code>Payload</code>): PJ 215,8 s de importación (215,8 s con <code>sync</code>). VP de la misma corrida: 117,6 s de importación, 220,8 s con <code>sync</code>. En disco, PJ queda un 2,3 % por debajo de VP; contando solo <code>import_s</code>, queda un 61 % por encima de los 134 s, porque VP nunca hace fsync y sus 9 GB se quedan en la caché de páginas (lo mismo que HT en V1-9). El criterio literal no se cumple; el de tiempo a disco, sí. Mario acepta el tiempo a disco como criterio (2026-10-16).
+  Desvíos: el cambio de <code>Payload</code> por id vive en <code>bulk_insert_rows</code> / <code>insert_graph</code> (donde está la transacción), no en <code>_Table.write</code>. El diario del motor escribe cada 50 ms: un proceso muerto antes pierde el registro del job y no hay nada que reanudar (el test de V2-9 mata en la 4.ª escritura).</li>
+</ul>
+<p>Hecho cuando: V2-5 a V2-11 pasan y V2-12 queda dentro del 10 % de 134 s en el disco actual.</p>
+<h3 id="v3-leer-en-jobs-y-en-la-ui">V3 — Leer en jobs y en la UI<a class="headerlink" href="#v3-leer-en-jobs-y-en-la-ui" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>V3-1</strong> <code>with_payloads(rows, campos)</code>: la fuente lee en lotes ordenados y pone los bytes en el elemento, con una ventana acotada (por defecto el tamaño de lote del motor).</li>
+<li>[x] <strong>V3-2</strong> <code>materialize(pid, dir) -&gt; File</code>: un fichero por payload y por job. En Ray y en el HPC viaja una vez.</li>
+<li>[x] <strong>V3-3</strong> Ayuda para binarios que piden un fichero: un temporal en <code>/dev/shm</code> si existe y cabe, y en el temporal del sistema si no. Se borra al salir.</li>
+<li>[x] <strong>V3-4</strong> <code>iter_bytes(ids)</code> en orden de ubicación, para exportar.</li>
+<li>[x] <strong>V3-5</strong> Test de RAM: recorrer 100 000 payloads mantiene el RSS por debajo de un tope fijo (I8).
+  El pico sale de <code>VmHWM</code> tras ponerlo a cero (<code>/proc/self/clear_refs</code>), no de <code>ru_maxrss</code>, que llega ya alto desde pytest y no ve nada. El test comprueba también que una ventana que lo guarda todo sí se ve (&gt; 300 MB); con la de 500, &lt; 64 MB.</li>
+<li>[x] <strong>V3-6</strong> Test en Ray con <code>shared=False</code> y en <code>RemoteExecutor</code>: la task recibe bytes y no rutas, y el receptor materializado se carga una vez por job.</li>
+</ul>
+<p>Hecho cuando: V3-5 y V3-6 pasan, y el banco «leer todo» en frío queda medido en el informe.</p>
+<p>Resultado (2026-10-16, <code>results/volumes_V3.json</code>, 700k, 14 workers, lectura en frío tras desalojar la caché): leer todos los <code>current</code> como fuente de un job (<code>with_payloads</code> sobre <code>Rows</code>) tarda 24,9 s; como exportación (<code>iter_bytes</code>), 19,6 s. El lector propio del banco en VP, de la misma corrida, 29,2 s. PJ lee del disco 6,3 GB frente a 8,8 GB de VP, porque sus poses van en su propia serie y no se cruzan con los ligandos. La importación PJ de esta corrida: 232,1 s a disco, frente a 224,0 s de VP (+3,6 %; en V2-12 fue −2,3 %).
+Desvíos: la ventana de <code>with_payloads</code> es fija (<code>READ_WINDOW = 500</code>), no el tamaño de lote del motor, que la fuente no conoce. <code>materialize</code> escribe a un nombre parcial y renombra, así que dos tasks que lo piden a la vez no ven medio fichero.</p>
+<h3 id="v4-mantenimiento-comprobar-reparar-liberar-y-compactar">V4 — Mantenimiento: comprobar, reparar, liberar y compactar<a class="headerlink" href="#v4-mantenimiento-comprobar-reparar-liberar-y-compactar" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>V4-1</strong> <code>check(full)</code>: volúmenes que faltan, referencias fuera de rango, crc32 (con <code>full</code>), volúmenes sin filas, proporción de bytes muertos por volumen, filas de <code>ms_payloads</code> sin referencia.</li>
+<li>[x] <strong>V4-2</strong> <code>release(ids)</code>: borra las filas que ninguna FK referencia (descubiertas con <code>PRAGMA foreign_key_list</code>). Un volumen sellado sin bytes vivos pasa a <code>trash</code> y se borra sin copiar nada.</li>
+<li>[x] <strong>V4-3</strong> <code>compact</code>: elige volúmenes sellados con al menos un 50 % de bytes muertos, o pequeños; copia las agujas vivas a uno nuevo; actualiza con compare-and-set (I6); pasa los viejos a <code>trash</code>. Nunca toca un volumen activo. <code>order_by</code> opcional (puntuación o cluster).</li>
+<li>[x] <strong>V4-4</strong> La compactación es un job de <code>ms_flow</code> que declara las tablas que escribe, así que los jobs se ordenan con ella como con cualquier otro.</li>
+<li>[x] <strong>V4-5</strong> <code>repair</code>: trunca colas, borra volúmenes huérfanos y filas sin referencia. Nunca borra una fila referenciada.</li>
+<li>[x] <strong>V4-6</strong> Tests F8 y F9.</li>
+<li>[x] <strong>V4-7</strong> Tests F10 y F11, con los puntos de inyección de V2-9.</li>
+<li>[x] <strong>V4-8</strong> Test F12: un proceso lee en bucle mientras otro compacta; ningún error, todos los bytes iguales.</li>
+<li>[x] <strong>V4-9</strong> Test aleatorio con estado: 1000 secuencias con semilla de añadir, borrar, compactar y matar en un punto al azar; al final, <code>check</code> limpio y cada payload vivo idéntico byte a byte. Solo <code>random</code>, sin dependencias.</li>
+<li>[x] <strong>V4-10</strong> Banco: velocidad de compactación (MB/s) y <code>check(full)</code> a 700k.</li>
+</ul>
+<p>Hecho cuando: V4-6 a V4-9 pasan.</p>
+<p>Resultado (2026-10-16, <code>results/volumes_V4-10.json</code>, 100k con registros reales, 14 workers, zstd en volúmenes de 64 MB para que se sellen varios; <code>check</code> y <code>compact</code> empiezan con la caché desalojada):</p>
+<table>
+<thead>
+<tr>
+<th><code>check(full)</code> en frío</th>
+<th>Liberar</th>
+<th><code>compact</code> en frío</th>
+<th>Volúmenes</th>
+<th>MB vivos leídos / escritos</th>
+<th>MB leídos del disco</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>4,28 s (255 MB del disco, 160k agujas descomprimidas)</td>
+<td>160 000 payloads en 0,69 s</td>
+<td>3,35 s</td>
+<td>5</td>
+<td>115 / 115</td>
+<td>247</td>
+</tr>
+</tbody>
+</table>
+<p>La compactación va a 34 MB/s de datos vivos; lee los volúmenes enteros (las agujas muertas van intercaladas con las vivas y el read-ahead las trae igual), así que es el disco: 247 MB leídos más 115 escritos con fsync en 3,35 s. Los tests F8 a F12 y el aleatorio de V4-9 (1000 secuencias, unos 70 s) pasan en la suite.</p>
+<p>Desvíos frente a lo escrito arriba:
+- A 100k y no a 700k, como V5-8.
+- Un lector que se encuentra el volumen borrado vuelve a leer la ubicación hasta 3 veces, no una: entre dos lecturas la aguja puede moverse otra vez.
+- La compactación como job es <code>payloads.compaction(min_dead, order_by)</code>: una task vacía y un escritor que declara <code>ms_payloads</code> y <code>ms_volumes</code> y compacta en su <code>finish</code>. Para que se ordene con los jobs que añaden payloads, todo escritor <code>_Table</code> declara también <code>ms_payloads</code>.
+- Un fichero de volumen sin fila solo es huérfano si nadie tiene su flock y tiene más de <code>ORPHAN_GRACE</code> (60 s): así <code>repair</code> no borra el volumen que otro proceso acaba de crear.
+- V5-7: recomprimir lleva a zstd con el diccionario activo de la serie (si lo hay); las agujas con <code>none</code> se copian tal cual, porque <code>none</code> lo pide el <code>Payload</code> (ya venía comprimido).
+- Una aguja corrupta no se copia: se queda en el volumen viejo, que no se borra mientras tenga filas, y <code>check(full)</code> la sigue listando.</p>
+<h3 id="v5-compresion-varios-codecs">V5 — Compresión (varios codecs)<a class="headerlink" href="#v5-compresion-varios-codecs" title="Permanent link">&para;</a></h3>
+<p>Cada serie elige su codec; cada aguja dice con cuál se guardó (el campo <code>codec</code> de su cabecera y de <code>ms_payloads</code>), así que en un mismo volumen pueden convivir varios y cambiar de codec no obliga a reescribir nada. Se comprime en el worker, cuando el <code>Payload</code> se serializa para volver al padre: el padre solo escribe bytes.</p>
+<ul>
+<li>[x] <strong>V5-1</strong> Medir con una muestra de la librería de 33M (SDF) y con PDBQT de AMDockVS: ratio y velocidad por aguja con zstd sin diccionario, con diccionario entrenado por serie (10 000 muestras) y con zlib (biblioteca estándar) como referencia.
+  Resultado (2026-10-16, un núcleo; datos y scripts en <code>.bench_runs/codecs_V5-1/</code> (fuera de git: muestras de la librería; el informe recoge V5-8, que los usa), mejor de 3; zstandard 0.25 / libzstd 1.5.7, lz4 4.4.5 en un <code>site</code> temporal, nada instalado en MSDD_312):</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Datos</th>
+<th>zlib-6</th>
+<th>zstd-3</th>
+<th>zstd-3 + diccionario</th>
+<th>lz4</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SDF eMolecules (2,9 KB)</td>
+<td>5,5× · 76 / 368 MB/s</td>
+<td>5,3× · 303 / 678</td>
+<td><strong>7,9×</strong> (9,1× con muestra repartida) · 480 / 1180</td>
+<td>3,6× · 923 / 2556</td>
+</tr>
+<tr>
+<td>PDBQT ligando meeko (3,0 KB)</td>
+<td>3,5× · 54 / 275</td>
+<td>3,4× · 225 / 564</td>
+<td><strong>4,7×</strong> · 294 / 811</td>
+<td>2,2× · 663 / 2176</td>
+</tr>
+<tr>
+<td>Poses Vina reales (5,6 KB)</td>
+<td>4,3× · 67 / 350</td>
+<td>4,3× · 293 / 816</td>
+<td><strong>5,2×</strong> · 330 / 997</td>
+<td>2,7× · 772 / 2725</td>
+</tr>
+</tbody>
+</table>
+<p>(ratio · compresión / descompresión por núcleo). Leer una aguja de 3 KB con zstd + diccionario cuesta 2-4 µs. El diccionario es lo que cuenta: más ratio y además más rápido que zstd solo. zlib con diccionario precargado (<code>zdict</code>) queda peor que zstd sin él. lz4 pierde un 40 % de ratio y no hace falta: zstd ya va 7× por encima de lo que escribe el disco (42 MB/s). Entrenar con las primeras agujas de una serie da un 15 % menos que con una muestra repartida (las cabezas de un SDF no son representativas). Los PDBQT y la mayoría de las poses son generados (ETKDG + meeko, Vina con exhaustiveness 1); las 100 reales confirman el diccionario entrenado con ellos.
+- [x] <strong>V5-2</strong> Cerrar D7 con esos números (ver la tabla de decisiones).
+- [x] <strong>V5-3</strong> Registro de codecs en <code>payloads.py</code>: <code>0 none</code>, <code>1 zlib</code> (biblioteca estándar, siempre), <code>2 zstd</code>, <code>3 zstd-dict</code>. Cada uno es una pareja comprimir/descomprimir y un nivel; añadir otro (lz4) es una entrada más, no se construye hasta que haga falta. Leer una aguja con un codec que el proceso no tiene da un error claro que dice qué instalar.
+- [x] <strong>V5-4</strong> Elección por serie: <code>PayloadStore(codecs={"ligands": "zstd-dict", "poses": "zstd"}, default=...)</code>, guardada en el proyecto (tabla <code>ms_payload_series</code>: serie, codec, nivel, diccionario activo). Por defecto <code>zstd</code> si está y <code>zlib</code> si no. Un <code>Payload</code> puede forzar el suyo (<code>Payload(..., codec="none")</code> para lo que ya viene comprimido).
+- [x] <strong>V5-5</strong> Comprimir en el worker: <code>Payload.__reduce__</code> comprime con el codec de su serie antes de cruzar el proceso, y el padre escribe los bytes tal cual. El job lleva al worker la configuración de codecs y, si hay, el diccionario como <code>File</code> (una vez por job, como el receptor de V3).
+- [x] <strong>V5-6</strong> Diccionarios: <code>volumes/dicts/&lt;dict_id&gt;.zdict</code> + tabla <code>ms_payload_dicts</code> (id, serie, creado, muestras). Se entrenan con una muestra repartida de la serie (10 000 agujas) cuando la serie las tiene; antes, sus agujas van con <code>zstd</code> sin diccionario. El id del diccionario va dentro del marco zstd, así que leer no necesita la tabla. Un diccionario se borra solo cuando ninguna aguja lo usa.
+- [x] <strong>V5-7</strong> Recomprimir al compactar (V4): las agujas que copia la compactación pasan al codec y al diccionario activos de su serie.
+- [x] <strong>V5-8</strong> Tests: ida y vuelta con cada codec y mezcla de codecs en un volumen; un proceso sin <code>zstandard</code> lee zlib y falla claro con zstd; un diccionario que falta → error claro en <code>check</code>; la compresión ocurre en el worker (el padre recibe bytes ya comprimidos); el banco PJ de 700k con <code>zstd-dict</code> y con SDF reales queda en el informe frente a <code>none</code>.</p>
+<p>Hecho cuando: V5-8 pasa y el banco PJ con compresión queda medido frente al de V2-12.</p>
+<p>Resultado (2026-10-16, <code>results/volumes_V5-8.json</code>, 100k con registros reales de V5-1 en cada worker, 14 workers, lectura en frío tras desalojar la caché; diccionarios entrenados con registros aparte de los guardados):</p>
+<table>
+<thead>
+<tr>
+<th>Variante</th>
+<th>Codec</th>
+<th>Importar + sync</th>
+<th>Guardado</th>
+<th>Ratio</th>
+<th>Fuente de job en frío</th>
+<th>Exportar en frío</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PJ</td>
+<td>none</td>
+<td>7,10 s</td>
+<td>974 MB</td>
+<td>1,0×</td>
+<td>11,46 s</td>
+<td>2,44 s</td>
+</tr>
+<tr>
+<td>PJZ</td>
+<td>zstd</td>
+<td>4,30 s (−39 %)</td>
+<td>225 MB</td>
+<td>4,3×</td>
+<td>3,29 s (−71 %)</td>
+<td>1,21 s</td>
+</tr>
+<tr>
+<td>PJD</td>
+<td>zstd + diccionario</td>
+<td>4,27 s (−40 %)</td>
+<td>166 MB</td>
+<td>5,9×</td>
+<td>2,91 s (−75 %)</td>
+<td>0,97 s</td>
+</tr>
+</tbody>
+</table>
+<p>Comprimir en los workers sale gratis: el padre escribe 6 veces menos y la importación a disco baja un 40 %. Leer en frío baja en proporción a lo que se lee del disco (179 MB frente a 910 MB). Los dos diccionarios ocupan 0,2 MB; las agujas de entrenamiento (15 MB) se guardan aparte, como haría la app. A 100k y no a 700k por lo que pidió Mario (bancos más cortos, siempre a disco); V2-12 a 700k fue PJ none.</p>
+<p>Desvíos frente a lo escrito arriba:
+- El codec lo elige cada <code>Payload</code> (<code>Payload(..., codec="zstd")</code>, por defecto <code>zstd</code>), no una configuración <code>codecs={}</code> del almacén guardada en una tabla <code>ms_payload_series</code>: la app construye los <code>Payload</code> y ya sabe la serie, y así no hay estado que sincronizar entre el padre y los workers. Para usar el diccionario, el job pasa <code>store.dictionary(serie)</code> (un <code>File</code>) a sus tasks, que lo ponen en <code>Payload(..., dictionary=...)</code>.
+- <code>zstd-dict</code> no es un codec 3 aparte: es el codec 2 con el id del diccionario dentro del marco zstd, que es lo que lee el lector.
+- <code>zstandard</code> es dependencia del núcleo, no opcional (Mario: «no importa si hay que tener una dependencia más si tiene valor real»). Por eso no hay test de «un proceso sin <code>zstandard</code>»; si falta, <code>_zstd()</code> da un error que dice qué instalar.
+- El diccionario que falta da <code>PayloadCorrupt</code> al leer; en <code>check</code> entra con V4-1.
+- V5-7 (recomprimir al compactar) se hizo con V4-3.</p>
+<h3 id="v6-segmentos-que-escribe-la-task-condicional">V6 — Segmentos que escribe la task (condicional)<a class="headerlink" href="#v6-segmentos-que-escribe-la-task-condicional" title="Permanent link">&para;</a></h3>
+<p><strong>Se construye solo si</strong> V0-4 muestra que, en el disco nuevo, el padre se queda por debajo del 70 % de lo que da el disco con 14 workers. Si no, se cierra sin código.</p>
+<ul>
+<li>[ ] <strong>V6-1</strong> Un escritor de segmentos para una task: escribe las agujas en un <code>Dir</code> que crea la fuente bajo <code>volumes/staging/</code> y devuelve referencias al segmento.</li>
+<li>[ ] <strong>V6-2</strong> Adopción en el escritor del job: <code>rename</code> dentro del mismo sistema de ficheros, fsync del directorio, filas en la transacción del grupo.</li>
+<li>[ ] <strong>V6-3</strong> <code>finalize</code> del job limpia <code>staging/</code>.</li>
+<li>[ ] <strong>V6-4</strong> Los segmentos pequeños se fusionan al compactar (V4-3).</li>
+<li>[ ] <strong>V6-5</strong> Test F13.</li>
+<li>[ ] <strong>V6-6</strong> Test F14, y los cuatro ejecutores de V2-5 con segmentos.</li>
+</ul>
+<h3 id="v7-escala-y-documentacion">V7 — Escala y documentación<a class="headerlink" href="#v7-escala-y-documentacion" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[ ] <strong>V7-1</strong> 10M en el disco nuevo: importar, ordenar con índice, paginar por clave, contar con filtro, <code>check</code>, compactar y RSS máximo.</li>
+<li>[x] <strong>V7-2</strong> Guía y referencia de la API en la documentación de <code>ms_flow</code> (en inglés).
+  <code>docs/payloads.md</code>: esquema con FK, escribir desde un job, diccionarios, leer (<code>with_payloads</code>, <code>materialize</code>, <code>scratch_file</code>), borrar y mantenimiento, con la referencia de <code>ms_flow.payloads</code> al final. Página aparte de la guía porque estas ramas no tienen todavía la guía del motor nuevo de <code>main</code> (#3, #4); al fusionar, solo choca la línea de <code>nav</code>. El <code>zensical build</code> de estas ramas falla en <code>api_reference.md</code> (<code>ms_flow.main.MolSuite</code>, que ya no existe), no en esta página; en <code>main</code> está corregido.</li>
+<li>[ ] <strong>V7-3</strong> Publicación.</li>
+</ul>
+<p>Hecho cuando: los números de 10M están en el informe y la guía está publicada.</p>
+<h2 id="hitos-en-amdockvs">Hitos en AMDockVS<a class="headerlink" href="#hitos-en-amdockvs" title="Permanent link">&para;</a></h2>
+<p>Empiezan cuando V3 está hecho; A7 necesita V4. Las columnas con <code>_payload_id</code> sustituyen a las rutas. No hay migración: un proyecto anterior se rechaza con un mensaje (D9).</p>
+<h3 id="a0-esquema">A0 — Esquema<a class="headerlink" href="#a0-esquema" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A0-1</strong> Cambiar las rutas por FK: <code>molecules.stored_payload_id</code>, <code>current_payload_id</code>; <code>molecule_models.payload_id</code>; <code>docking_results.pose_payload_id</code>; <code>complexes.reference_receptor_payload_id</code>, <code>reference_ligand_payload_id</code>; <code>sets.crystal_pose_payload_id</code>. Todas con índice. <em>Desviación:</em> <code>sets.crystal_pose_path</code> no lo usaba nadie y se borró en vez de cambiarlo; <code>molecule_models.files</code> (PAE de ESMFold) pasa a <code>pae_payload_id</code>.</li>
+<li>[x] <strong>A0-2</strong> Formas preparadas por motor: sacar <code>"prepared"</code> del <code>metadata</code> JSON a una tabla <code>prepared_inputs(molecule_id, engine, payload_id)</code> con FK (D10). <em>Desviación:</em> columna <code>EngineState.prepared_payload_id</code>; <code>EngineState</code> ya es una fila por (molécula, rol, motor).</li>
+<li>[x] <strong>A0-3</strong> Versión de formato del proyecto; abrir uno anterior da un error claro. <em>Desviación:</em> sin número de versión: la columna antigua <code>molecules.stored_path</code> marca el proyecto viejo; los <code>ALTER TABLE</code> aditivos desaparecen con ello.</li>
+<li>[x] <strong>A0-4</strong> Decidir qué se queda como fichero por ejecución (mapas de autogrid, parquet de clustering, modelos de QSAR) y documentarlo (D4). En <code>AMDockVS/docs/volumes_contract.md</code>; se añaden los <code>.mshard</code>, las exportaciones y las imágenes de diagramas (caché por id de resultado).</li>
+</ul>
+<h3 id="a1-importar">A1 — Importar<a class="headerlink" href="#a1-importar" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A1-1</strong> Las tasks de importación devuelven <code>Payload</code> en vez de escribir ficheros (<code>io/transformers/*</code>, grafo de importación con escritura al final).</li>
+<li>[x] <strong>A1-2</strong> Original como SMILES o como la entrada tal cual, sin duplicar si coincide con la forma actual (D11). <em>Desviación:</em> el original de un SDF es el bloque mol ya leído, no el registro crudo; cuando coincide con la forma actual, <code>share_current</code> pone el mismo objeto <code>Payload</code> en las dos columnas y el sink de <code>ms_flow</code> lo guarda una vez (b05282a, deduplicación por identidad en <code>_put_payloads</code>).</li>
+<li>[x] <strong>A1-3</strong> Receptores: el PDB/CIF importado como payload de la serie <code>receptors</code>. Las referencias van a la serie <code>references</code>; la copia PDBQT preparada, a <code>prepared</code> (copia propia, no compartida).</li>
+<li>[x] <strong>A1-4</strong> Tests de importación actualizados; banco de 700k dentro de la app. <em>700k SMILES de ChEMBL importados en la app con el pool de procesos: 365 s (<code>test/benchmarks/bench_700k_files.py</code>).</em></li>
+</ul>
+<h3 id="a2-build-protonar-3d-minimizar-y-modelos">A2 — Build (protonar, 3D, minimizar) y modelos<a class="headerlink" href="#a2-build-protonar-3d-minimizar-y-modelos" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A2-1</strong> <code>chemistry/</code> lee los bytes de la fila y devuelve <code>Payload</code>; <code>molecule_models</code> con <code>payload_id</code>. <em>Desviación:</em> el feed de descriptores de QSAR también pasa a bytes (llama al mismo cálculo). La forma actual y su modelo comparten un objeto <code>Payload</code>: se guarda una vez.</li>
+<li>[x] <strong>A2-2</strong> Herramientas externas (pkasso, openbabel) con los temporales de V3-3.</li>
+<li>[x] <strong>A2-3</strong> Editar una molécula (copiar o sustituir, Ketcher) con <code>store.put</code>. Sustituir una edición anterior libera su payload.</li>
+<li>[x] <strong>A2-4</strong> (añadida) Diversidad, QSAR, predicción de bolsillos (p2rank) y la caja desde un ligando de referencia leen el payload; nadie las tenía en el plan.</li>
+</ul>
+<h3 id="a3-preparacion">A3 — Preparación<a class="headerlink" href="#a3-preparacion" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A3-1</strong> meeko devuelve el PDBQT como <code>Payload</code> en <code>prepared_inputs</code>. <em>Desviación:</em> <code>EngineState.prepared_payload_id</code> (y <code>flex_payload_id</code> para las cadenas laterales flexibles) en vez de una tabla aparte; un PDBQT ya importado reutiliza su propio id.</li>
+<li>[x] <strong>A3-2</strong> Preparación de receptores (reduce, pdb2pqr, pdbfixer): materializar, ejecutar y guardar el resultado como <code>Payload</code>. pdb2pqr: se guarda su PDB, no el <code>.pqr</code>.</li>
+<li>[x] <strong>A3-3</strong> Mapas de autogrid: caché por receptor en disco, que se puede regenerar (D4). Se quedan como estaban: ya eran caché regenerable.</li>
+</ul>
+<h3 id="a4-docking-interacciones-y-diagramas">A4 — Docking, interacciones y diagramas<a class="headerlink" href="#a4-docking-interacciones-y-diagramas" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A4-1</strong> La fuente del docking usa <code>with_payloads</code>: el ligando viaja en el elemento y el receptor se materializa una vez por job.</li>
+<li>[x] <strong>A4-2</strong> Vina dentro del proceso con <code>set_ligand_from_string</code>; QuickVina, gnina y AutoDock-GPU con temporales. <em>Desviación:</em> todos los motores usan temporales de <code>scratch_file</code>; los ficheros nacen y mueren dentro del chunk.</li>
+<li>[x] <strong>A4-3</strong> Las poses se guardan como <code>Payload</code> en la serie <code>poses</code>. Un SDF de un solo registro por fila de resultado (su rango); <code>metrics.receptor_payload_id</code> guarda el receptor dockado.</li>
+<li>[x] <strong>A4-4</strong> Interacciones y diagramas leen la pose desde los bytes. <em>Desviación:</em> los diagramas tras un docking los dibuja un job dependiente; su caché va en <code>cache/payloads/&lt;id&gt;.sdf.rankN.diagram.*</code>, con la clave del id de la pose.</li>
+<li>[x] <strong>A4-5</strong> Saltar lo ya dockado y el re-dock forzado (<code>supersede_results</code>) con <code>release</code> de las poses sustituidas. <code>delete_results_where</code> libera las poses y borra su caché; un hit promovido conserva su pose.</li>
+<li>[x] <strong>A4-6</strong> Tests de docking en proceso, hilo y Ray con <code>shared=False</code>. Vina real en un pool de procesos y en Ray.</li>
+</ul>
+<h3 id="a5-htpvs">A5 — HTPVS<a class="headerlink" href="#a5-htpvs" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A5-1</strong> Los <code>.mshard</code> y <code>ShardEngineState.files</code> no cambian.</li>
+<li>[x] <strong>A5-2</strong> <code>ingest_hits</code> promueve a filas y payloads con <code>store.put</code> (pose y ligando). La molécula promovida y su resultado de docking comparten el id de la pose.</li>
+<li>[x] <strong>A5-3</strong> <code>docking/shard_tasks.py</code>: el staging de <code>extract_ligands</code> sigue igual; las poses de los hits van a payloads.</li>
+</ul>
+<h3 id="a6-ui-y-exportar">A6 — UI y exportar<a class="headerlink" href="#a6-ui-y-exportar" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A6-1</strong> Visor: PyMOL carga desde bytes (<code>cmd.load_raw</code>, <code>read_molstr</code>, <code>read_pdbstr</code>). Lecturas fuera del hilo de la GUI; gana el último clic.</li>
+<li>[x] <strong>A6-2</strong> Vistas previas 2D y tablas sin rutas.</li>
+<li>[x] <strong>A6-3</strong> Exportar: SDF de poses con puntuaciones como propiedades, PDBQT, receptores y ZIP de una selección, con <code>iter_bytes</code>. Lecturas fuera del hilo de la GUI (<code>run_async</code>). <em>Desviación:</em> el «PDBQT» es la exportación genérica de estructuras: escribe el formato que tenga el payload.</li>
+<li>[x] <strong>A6-4</strong> Panel de almacenamiento del proyecto: tamaño, bytes muertos, «Comprobar» y «Compactar». <em>Desviación:</em> va en el diálogo de información del proyecto, no en una vista nueva.</li>
+</ul>
+<h3 id="a7-borrar-y-compactar">A7 — Borrar y compactar<a class="headerlink" href="#a7-borrar-y-compactar" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A7-1</strong> <code>project/deletion.py</code>: <code>delete_molecules</code>, <code>delete_results_where</code> y <code>clear_derived</code> llaman a <code>release</code>. <code>remove_unreferenced_files</code> y <code>_remove_result_files</code> desaparecen. <code>release(project_db, ids)</code> público; borra también la caché <code>cache/payloads/&lt;id&gt;.*</code>.</li>
+<li>[x] <strong>A7-2</strong> Compactación automática cuando no hay jobs y los bytes muertos pasan del 50 % (D6). <em>Desviación:</em> la dispara el controlador de la UI al terminar el último job; desde la API o un notebook, <code>runtime.compact_storage_if_due()</code>. Sin fusionar volúmenes pequeños (<code>small=0</code>).</li>
+<li>[x] <strong>A7-3</strong> <code>check</code> rápido al abrir el proyecto: el resultado va al registro de notificaciones y no bloquea. Solo los avisos y errores llegan al registro; una comprobación sana no.</li>
+</ul>
+<h3 id="a8-limpieza-y-extremo-a-extremo">A8 — Limpieza y extremo a extremo<a class="headerlink" href="#a8-limpieza-y-extremo-a-extremo" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] <strong>A8-1</strong> Borrar las ayudas de rutas (<code>absolutize_pose_paths</code>, <code>resolve_storage_dir</code>, <code>resolve_docking_output_dir</code>...) y los directorios de almacenamiento por entidad. Queda <code>resolve_docking_output_dir</code> (carpeta de trabajo por corrida y la de cribado de shards, D4) y la carpeta de importación, que solo guarda el parquet de propiedades SDF y las estadísticas.</li>
+<li>[x] <strong>A8-2</strong> <code>grep</code> de las columnas de ruta = 0 fuera de los ficheros por ejecución de D4. Solo queda la comprobación de A0 que rechaza proyectos antiguos (<code>runtime.py</code>).</li>
+<li>[x] <strong>A8-3</strong> E2E del pipeline completo (importar → build → preparar → dockar → interacciones → exportar) en proceso, hilo y Ray con <code>shared=False</code>. <em>Hecho con <code>test/e2e/smoke_full_pipeline.py</code> y <code>AMDOCK_SMOKE_EXECUTOR=thread|compute|ray</code>: 24 de 25 etapas pasan en los tres (p2rank no instalado). VS y HTPVS exportan poses a SDF y ZIP. Al hacer el inventario aparecieron dos fugas de ficheros por elemento, ya quitadas: un JSON de interacciones por pose (nadie lo leía, las filas están en <code>interaction_results</code>) y un JSON de recuento por lote de importación (ahora una línea en un único <code>import_stats.jsonl</code>).</em></li>
+<li>[x] <strong>A8-4</strong> Recuento de ficheros: un proyecto de 700k moléculas dockadas tiene menos de 100 ficheros. <em>9 ficheros, 1,2 GB (3 volúmenes). Desviación: las 700k poses se escriben por el sink del job de docking con bytes sintéticos (la estructura del ligando ×9 modos), no con Vina, que tardaría días y no deja más ficheros. Las etiquetas SDF van ahora a un payload parquet por lote en los volúmenes (<code>molecules.properties_payload_id</code>, serie <code>properties</code>), sin fichero propio. Con Enamine 100k SDF (<code>bench_project_files.py</code>): 10 ficheros, 183 MB, 102 payloads de propiedades, importación 64 s.</em></li>
+<li>[x] <strong>A8-5</strong> Documentación de usuario (en inglés): dónde están los datos y cómo exportar. <em><code>docs/data_and_export.md</code>, en la navegación de zensical.</em></li>
+</ul>
+<h2 id="orden">Orden<a class="headerlink" href="#orden" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>flowchart LR
+    V0 --&gt; V1 --&gt; V2 --&gt; V3 --&gt; V4 --&gt; V7
+    V1 --&gt; V5
+    V0 -. "si el disco nuevo lo pide" .-&gt; V6
+    V3 --&gt; A0 --&gt; A1 --&gt; A2 --&gt; A3 --&gt; A4 --&gt; A6 --&gt; A8
+    A1 --&gt; A5
+    V4 --&gt; A7 --&gt; A8
+</code></pre></div>
+<h2 id="seguimiento">Seguimiento<a class="headerlink" href="#seguimiento" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Hito</th>
+<th>Estado</th>
+<th>Rama / PR</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>V0 Banco y línea base</td>
+<td>◐ (falta V0-4, disco nuevo)</td>
+<td><code>feat/payload-volumes</code></td>
+</tr>
+<tr>
+<td>V1 Formato y almacén</td>
+<td>☑ (PS +20 % frente a HT en disco, ver V1-9)</td>
+<td><code>feat/payload-volumes-v1</code></td>
+</tr>
+<tr>
+<td>V2 Escribir desde jobs</td>
+<td>☑ (V2-12 se mide en tiempo a disco: −2 % frente a VP)</td>
+<td><code>feat/payload-volumes-v2</code> / #7</td>
+</tr>
+<tr>
+<td>V3 Leer</td>
+<td>☑ (todo en frío: fuente de job 24,9 s, exportar 19,6 s, VP 29,2 s)</td>
+<td><code>feat/payload-volumes-v3</code></td>
+</tr>
+<tr>
+<td>V4 Mantenimiento</td>
+<td>☑ (100k: <code>check(full)</code> en frío 4,3 s, compactar 34 MB/s vivos, limitado por el disco)</td>
+<td><code>feat/payload-volumes-v4</code></td>
+</tr>
+<tr>
+<td>V5 Compresión</td>
+<td>☑ (V5-7 con V4; 100k: 5,9× con diccionario, importar a disco −40 %, leer en frío −75 %)</td>
+<td><code>feat/payload-volumes-v5</code></td>
+</tr>
+<tr>
+<td>V6 Segmentos (condicional)</td>
+<td>☐ (espera a V0-4, disco nuevo)</td>
+<td></td>
+</tr>
+<tr>
+<td>V7 Escala y docs</td>
+<td>◐ (V7-2 hecho; V7-1 necesita el disco nuevo, V7-3 a Mario)</td>
+<td><code>feat/payload-volumes-v7</code></td>
+</tr>
+<tr>
+<td>A0 Esquema</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a0</code></td>
+</tr>
+<tr>
+<td>A1 Importar</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a1-import</code></td>
+</tr>
+<tr>
+<td>A2 Build y modelos</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a2-chemistry</code></td>
+</tr>
+<tr>
+<td>A3 Preparación</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a34-docking</code> (A3-2 en <code>feat/volumes-a2-chemistry</code>)</td>
+</tr>
+<tr>
+<td>A4 Docking</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a34-docking</code></td>
+</tr>
+<tr>
+<td>A5 HTPVS</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a57-htp-delete</code></td>
+</tr>
+<tr>
+<td>A6 UI y exportar</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a6-ui</code></td>
+</tr>
+<tr>
+<td>A7 Borrar y compactar</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-a57-htp-delete</code></td>
+</tr>
+<tr>
+<td>A8 Limpieza y E2E</td>
+<td>☑</td>
+<td>AMDockVS <code>feat/volumes-integration</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="decisiones">Decisiones<a class="headerlink" href="#decisiones" title="Permanent link">&para;</a></h2>
+<p>Cerradas por Mario (2026-10-15):</p>
+<ul>
+<li>Volúmenes en <code>ms_flow</code>, como infraestructura que no sabe de química.</li>
+<li>Filas y volúmenes hasta unos 100M; más allá, <code>.mshard</code> sin cambios; lo que sobrevive se promueve.</li>
+<li>Sin migración. La API de exportación es obligatoria.</li>
+<li>LMDB, RocksDB BlobDB y Parquet+DuckDB, descartados.</li>
+</ul>
+<p>Abiertas, con lo que se propone:</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Qué</th>
+<th>Propuesta</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D1</td>
+<td>Nombre (<strong>aceptada 2026-10-16</strong>)</td>
+<td>Módulo <code>ms_flow.payloads</code>, clase <code>PayloadStore</code>, ficheros <code>volumes/*.vol</code>. «vshard» choca con la biblioteca de Tarantool, pero solo importaría si fuera un nombre público</td>
+</tr>
+<tr>
+<td>D2</td>
+<td>Cómo referencia la app (<strong>aceptada 2026-10-16</strong>)</td>
+<td>FK <code>INTEGER</code> a <code>ms_payloads.id</code>; nunca la ubicación en la fila de la app</td>
+</tr>
+<tr>
+<td>D3</td>
+<td>Durabilidad (<strong>aceptada 2026-10-16</strong>)</td>
+<td>fsync por grupo antes de confirmar. Si V1-9 cuesta más del 10 %, se mide un modo de importación masiva sin fsync que, si se corta, pide reimportar</td>
+</tr>
+<tr>
+<td>D4</td>
+<td>Qué se queda como fichero</td>
+<td>Lo que es por ejecución y no por entidad: mapas de autogrid (caché), parquet de clustering, modelos de QSAR</td>
+</tr>
+<tr>
+<td>D5</td>
+<td>Receptores</td>
+<td>También en volúmenes (serie <code>receptors</code>); se materializan para las herramientas</td>
+</tr>
+<tr>
+<td>D6</td>
+<td>Cuándo se compacta</td>
+<td>Automático sin jobs activos con más del 50 % de bytes muertos, y un botón</td>
+</tr>
+<tr>
+<td>D7</td>
+<td>(<strong>cerrada 2026-10-16</strong>, V5-2) Varios codecs, elegido por <code>Payload</code>; por defecto zstd, con diccionario para las series de moléculas</td>
+<td>Medido en V5-1: zstd + diccionario da 7,9× en SDF y 4,7-5,2× en PDBQT, frente a 5,5× y 3,5-4,3× de zlib-6, y es más rápido. zlib queda siempre (biblioteca estándar) para quien no tenga zstd. En 3.12, zstd es el paquete <code>zstandard</code> (dependencia del núcleo desde V5, aceptado por Mario el 2026-10-16); en 3.14 está en la biblioteca estándar (<code>compression.zstd</code>). lz4 no: pierde un 40 % de ratio y la velocidad de zstd ya sobra</td>
+</tr>
+<tr>
+<td>D8</td>
+<td>Segmentos escritos por la task</td>
+<td>Solo si V0-4 lo pide</td>
+</tr>
+<tr>
+<td>D9</td>
+<td>Proyectos anteriores</td>
+<td>Se rechazan con un mensaje</td>
+</tr>
+<tr>
+<td>D10</td>
+<td>Formas preparadas</td>
+<td>Tabla <code>prepared_inputs(molecule_id, engine, payload_id)</code> en vez de rutas en <code>metadata</code></td>
+</tr>
+<tr>
+<td>D11</td>
+<td>Original</td>
+<td>Guardar la entrada tal cual solo si difiere de la forma actual</td>
+</tr>
+</tbody>
+</table>
+<h2 id="fuera-de-alcance">Fuera de alcance<a class="headerlink" href="#fuera-de-alcance" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Copia de seguridad en caliente y mover un proyecto con jobs vivos (F16).</li>
+<li>Reorganizar volúmenes por puntuación o cluster más allá de <code>order_by</code> en <code>compact</code>: se prueba cuando haya datos.</li>
+<li>Cambiar los <code>.mshard</code> o el ejecutor del HPC.</li>
+<li>Windows.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2026 AMDockVS authors
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../../..","features":["content.code.copy","navigation.expand","navigation.footer","navigation.path","navigation.sections","navigation.top","search.highlight","search.suggest"],"redirect":null,"search":"../../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+    
+  </body>
+</html>

@@ -29,7 +29,7 @@
       
       
       <link rel="icon" href="../images/favicon.svg">
-      <meta name="generator" content="zensical-0.1.4">
+      <meta name="generator" content="zensical-0.1.8">
     
     
       
@@ -40,7 +40,7 @@
       
         
       
-      <link rel="stylesheet" href="../assets/stylesheets/modern/main.5cb9f1ba.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.537d608f.min.css">
       
         
           
@@ -67,7 +67,7 @@
     
       <link rel="stylesheet" href="../stylesheets/extra.css">
     
-    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
     
       
 
@@ -911,10 +911,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-run-and-review" class="md-nav__link">
+  <a href="#4-compute-properties" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        4. Run and review
+        4. Compute properties
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-run-and-review" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        5. Run and review
       </span>
     </span>
   </a>
@@ -1475,10 +1486,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-run-and-review" class="md-nav__link">
+  <a href="#4-compute-properties" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        4. Run and review
+        4. Compute properties
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-run-and-review" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        5. Run and review
       </span>
     </span>
   </a>
@@ -1562,13 +1584,13 @@
   
 
 
-<h1 id="build"><span class="tool-heading-icon tool-heading-icon--build" aria-hidden="true"></span> Build<a class="headerlink" href="#build" title="Permanent link">&para;</a></h1>
-<p><strong>Build</strong> prepares small molecules and proteins already imported into the
-project. Open it from the left tool rail, choose a molecule type, and enable
+<h1 id="compute"><span class="tool-heading-icon tool-heading-icon--build" aria-hidden="true"></span> Compute<a class="headerlink" href="#compute" title="Permanent link">&para;</a></h1>
+<p><strong>Compute</strong> prepares small molecules and proteins already imported into the
+project, and computes small-molecule properties on demand. Open it from the left tool rail, choose a molecule type, and enable
 the operations you want to run. The central Molecules table shows the scope
 being prepared; table filters and the global ligand or receptor selection
 narrow that scope.</p>
-<p>Use Build to change molecular structures before docking or other analyses.
+<p>Use Compute to change molecular structures before docking or other analyses.
 Program-specific docking preparation is configured separately in
 <a href="../docking_studio/">Docking Studio</a>.</p>
 <h2 id="1-choose-the-molecules">1. Choose the molecules<a class="headerlink" href="#1-choose-the-molecules" title="Permanent link">&para;</a></h2>
@@ -1587,7 +1609,10 @@ after conformer generation when both are enabled.</p>
 <h3 id="protonation">Protonation<a class="headerlink" href="#protonation" title="Permanent link">&para;</a></h3>
 <p>Choose a method and, for methods that predict protonation states, a <strong>pH</strong>:</p>
 <ul>
-<li><strong>Dimorphite-DL</strong> assigns a single pH-dependent state using protonation rules.</li>
+<li><strong>Dimorphite-DL</strong> assigns a single pH-dependent state using protonation rules.
+  It is the fast choice for large libraries. Its rules treat each group on its
+  own, so it often deprotonates phenols and protonates both nitrogens of a
+  piperazine; check the molecules you keep with pKasso.</li>
 <li><strong>OpenBabel</strong> performs pH-dependent protonation through its command-line tool.</li>
 <li><strong>pKasso</strong> selects the most probable state at the chosen pH. Choose
   <strong>MolGpKa (fast)</strong> or <strong>MolGpKa + Uni-pKa (precise)</strong>, set the thread count,
@@ -1595,6 +1620,9 @@ after conformer generation when both are enabled.</p>
 <li><strong>Explicit Hs (RDKit)</strong> adds hydrogens while preserving the current charge
   states. The pH control is disabled for this method.</li>
 </ul>
+<p>A ligand that already has a 3D structure keeps its coordinates and its
+stereochemistry: protonation only adds hydrogens and changes charges. Enable
+3D generation to build new coordinates instead.</p>
 <p>These operations retain one state per molecule rather than adding separate
 records for alternative protonation microstates. OpenBabel and pKasso report
 their runtime availability in the panel; install missing runtimes through
@@ -1604,6 +1632,9 @@ their runtime availability in the panel; install missing runtimes through
 hydrogens are added during embedding. With multiple attempts, each candidate
 is optimized using MMFF, with UFF as a fallback, and the lowest-energy
 candidate is retained.</p>
+<p><strong>Time limit per ligand</strong> defaults to 30 seconds for all embedding strategies
+combined. A ligand that times out is excluded and the batch continues. Choose
+<strong>Unlimited</strong> to disable the embedding limit. Energy minimization runs separately.</p>
 <h3 id="conformer-ensemble">Conformer ensemble<a class="headerlink" href="#conformer-ensemble" title="Permanent link">&para;</a></h3>
 <p>Set <strong>Num conformers</strong> and <strong>Prune RMS</strong> to generate an ensemble and remove
 similar conformers. This step uses the random seed from <strong>Advanced</strong>. If
@@ -1636,7 +1667,7 @@ have 3D</strong> to replace an existing model with a new prediction. Below are t
 <p><a class="glightbox" data-title="Create a Biohub API key named AMDockVS" data-type="image" href="../images/AMDockVS_build_protein_APIkey.png"><img alt="Create a Biohub API key named AMDockVS" src="../images/AMDockVS_build_protein_APIkey.png" /></a></p>
 </li>
 <li>
-<p>In AMDockVS, open <strong>Build → Proteins → 3D generation → API token...</strong>,
+<p>In AMDockVS, open <strong>Compute → Proteins → 3D generation → API token...</strong>,
     paste the token, and select <strong>OK</strong>. Leave <strong>Remember</strong> unchecked to use
     it only for the current session. Enable <strong>Remember</strong> to save it in your
     shell profile (or user environment on Windows) for future sessions.</p>
@@ -1652,14 +1683,14 @@ residues and atoms, replace nonstandard residues, and remove heterogens.
 <strong>Keep water when removing heterogens</strong> controls whether waters survive that
 removal. Structure repair requires PDBFixer and OpenMM. Use <strong>Open External tools…</strong>
 to install them from <strong>Settings → External tools → Protein preparation</strong>.
-Installing <strong>PDBFixer</strong> also installs <strong>OpenMM</strong>. Build detects the installed
+Installing <strong>PDBFixer</strong> also installs <strong>OpenMM</strong>. Compute detects the installed
 packages without restarting the application.</p>
 <h3 id="protonation_1">Protonation<a class="headerlink" href="#protonation_1" title="Permanent link">&para;</a></h3>
 <p>Choose <strong>Reduce</strong> or <strong>PDB2PQR</strong>. The <strong>pH</strong> and <strong>Forcefield</strong> controls apply
 to PDB2PQR, with <strong>AMBER</strong>, <strong>CHARMM</strong>, and <strong>PARSE</strong> available as forcefields.
 Install the selected tool with <strong>Open External tools…</strong>, or from <strong>Settings →
 External tools → Protein preparation</strong>. Reduce and PDB2PQR use separate managed
-environments; Build detects them after installation without an application restart.
+environments; Compute detects them after installation without an application restart.
 AMDockVS requires Reduce <strong>4.15</strong> or PDB2PQR <strong>3.7.1</strong> for the respective method
 and does not automatically use copies found on the system <code>PATH</code>.
 PDB2PQR uses PROPKA to apply the selected pH. Reduce optimizes hydrogen placement
@@ -1670,7 +1701,15 @@ Protein preparation</strong> or the section's <strong>Open External tools…</st
 Choose the forcefield files, then set
 <strong>Max iterations</strong> and <strong>Tolerance (kJ/mol/nm)</strong>. This operation is optional
 and is off by default.</p>
-<h2 id="4-run-and-review">4. Run and review<a class="headerlink" href="#4-run-and-review" title="Permanent link">&para;</a></h2>
+<h2 id="4-compute-properties">4. Compute properties<a class="headerlink" href="#4-compute-properties" title="Permanent link">&para;</a></h2>
+<p>The <strong>Properties</strong> tab computes, for the small molecules in scope, any of
+<strong>InChIKey</strong>, <strong>Canonical SMILES</strong>, <strong>Descriptors</strong> and <strong>PAINS alerts</strong>. Each
+ticked property runs as its own job: an import computes none of them unless
+asked to (the import form offers InChIKey and canonical SMILES, off by default
+because they slow the import), and the Filter tool computes the ones its rules
+need. Values already stored are skipped unless <strong>Recompute values already
+stored</strong> is ticked under <strong>Advanced</strong>.</p>
+<h2 id="5-run-and-review">5. Run and review<a class="headerlink" href="#5-run-and-review" title="Permanent link">&para;</a></h2>
 <p>Under <strong>Advanced</strong>, set the batch size and, when multiple destinations are
 available, <strong>Run on</strong>. Small-molecule builds also expose a <strong>Random seed</strong>.
 Select <strong>Run</strong> to submit the enabled operations and follow their progress in
@@ -1790,7 +1829,7 @@ continuing to <a href="../docking_studio/">Docking Studio</a>.</p>
       <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["content.code.copy","navigation.expand","navigation.footer","navigation.path","navigation.sections","navigation.top","search.highlight","search.suggest"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
     
     
-      <script src="../assets/javascripts/bundle.ef37db6d.min.js"></script>
+      <script src="../assets/javascripts/bundle.3509a7a6.min.js"></script>
       
       
     

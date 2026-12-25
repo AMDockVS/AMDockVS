@@ -1,0 +1,2050 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Virtual screening, molecular preparation, QSAR, and docking with MolSuite.">
+      
+      
+        <meta name="author" content="AMDockVS authors">
+      
+      
+        <link rel="canonical" href="https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/02-diseno-motor/">
+      
+      
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../../images/favicon.svg">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>Diseño del motor de ms_flow - AMDockVS</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="AMDockVS" class="md-header__button md-logo" aria-label="AMDockVS" data-md-component="logo">
+      
+  <img src="../../../images/favicon.svg" alt="AMDockVS">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AMDockVS
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Diseño del motor de ms_flow
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/AMDockVS/AMDockVS" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    AMDockVS/AMDockVS
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="AMDockVS" class="md-nav__button md-logo" aria-label="AMDockVS" data-md-component="logo">
+      
+  <img src="../../../images/favicon.svg" alt="AMDockVS">
+
+    </a>
+    AMDockVS
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/AMDockVS/AMDockVS" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    AMDockVS/AMDockVS
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_1">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Home
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  AMDockVS
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  AMDockVS
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../overview/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-layout-dashboard" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Overview
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_2" id="__nav_2_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Top catalog
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Top catalog
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../receptors/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <path fill="currentColor" d="M 19.410305,0.64670845 18.593764,1.0136192 c 1.717698,1.3058355 1.14372,1.9516215 0.176765,3.9399658 l -1.527881,-0.046601 -0.06251,9.32814 -1.437357,0.132797 c -0.346571,0.29489 -0.157014,0.498035 -0.159514,0.902948 l 2.903125,4.445353 c 0.0017,1.97115 -1.937701,2.642705 -3.128592,2.689081 -1.190891,0.04638 -2.660444,-0.612315 -2.824721,-2.480913 l 0.957518,-0.107075 0.03233,-8.954111 1.900817,-0.107075 0.319032,-0.277779 -3.667749,-5.2093001 C 11.78372,1.8093189 9.7873701,0.74467458 6.9428282,0.78592855 4.0982864,0.82718252 2.2708791,0.82397699 1.106624,3.1803379 V 5.3334037 C 1.9401524,6.015406 3.264137,6.1971412 4.3200894,6.5141313 3.0790083,6.8527094 2.0985453,7.0229897 1.106624,7.6948589 V 9.6399762 C 1.9931747,10.799776 3.304353,10.84956 4.7984133,11.306872 3.1043961,11.888425 2.1230344,11.639503 1.106624,12.904379 v 1.875287 C 2.02373,15.479291 3.3477145,15.701338 4.4793809,16.030004 3.0511491,16.472335 1.866011,16.330913 1.106624,17.48851 v 1.944896 c 0.8688018,0.700286 2.1864955,0.835983 3.2929988,1.111339 1.3123891,0.07879 1.5414421,-0.46275 1.6679882,-0.228572 0.5855692,1.083625 -3.3593226,0.764875 -4.2969322,1.621032 -0.551859,0.503917 -0.6956393,1.450793 -0.3694718,1.4475 0.3261676,-0.0033 0.4342375,-0.313495 0.9517342,-0.809928 0.9274154,-0.889665 2.2521944,-0.109911 4.3301232,-1.554575 0,0 0.3393207,-0.836403 0.027141,-1.292723 C 6.3980252,19.271159 4.7570739,18.610642 3.6820245,18.32251 4.9812953,17.931284 5.8309999,17.840967 6.8395468,17.072172 V 15.127496 C 6.5526423,14.428311 5.7301228,14.116167 4.0805904,13.877158 L 3.7617826,13.599378 C 4.8458188,13.083911 6.2900022,13.16784 6.8397714,12.210261 V 10.334975 C 6.0399437,9.263729 4.9846653,9.2659321 3.6022664,8.8762474 4.61643,8.3526302 6.24372,8.2827995 6.8397714,7.4177402 V 5.6118439 C 5.6409285,4.4071052 3.6595574,4.2203035 1.9280201,3.7363373 1.853637,1.8942368 4.717256,1.5535844 6.9382817,1.5572153 c 2.2210258,0.00363 4.0136533,1.0607255 4.3046713,3.7120546 l -3.473961,5.1396901 0.079758,0.277999 2.1077574,0.06183 -0.194012,9.037041 1.5430106,0.100357 c 0.322133,2.433388 2.090756,3.307992 3.769035,3.267052 2.97381,-0.103797 4.008111,-0.727968 4.335764,-3.367409 l 3.428475,-4.79252 -0.23905,-0.625168 -1.437357,-0.08524 -0.06247,-9.2491001 -1.351157,-0.099735 C 20.888389,3.0661598 21.321333,2.2713574 19.410305,0.64670845 Z"/>
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Receptors
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ligands/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" id="amdockvs-nav-ligands-svg1" width="24" height="24" viewBox="0 0 6.3499694 6.3501312" version="1.1" fill="currentColor" aria-hidden="true" focusable="false"><defs id="amdockvs-nav-ligands-defs1" /><g id="amdockvs-nav-ligands-g80473" transform="matrix(0.13643042,0,0,0.13643042,-1.1239392,-2.2243619)"><g id="amdockvs-nav-ligands-g1" transform="matrix(0.97869159,0,0,0.97869159,0.59568186,0.6896466)"><circle id="amdockvs-nav-ligands-path80471" cx="43.412998" cy="23.153999" r="4.7620001" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-9" cx="47.646" cy="55.304001" r="4.7620001" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-9-9" cx="31.507" cy="38.844002" r="6.085" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-0" cx="17.313" cy="27.615999" r="4.0630002" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-0-9" cx="13.901" cy="48.870998" r="3.4119999" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472" d="M 16.717515,47.589178 22.207666,44.33192" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-4" d="m 20.401951,30.135129 3.264,2.795" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-5" d="m 38.51897,30.300031 2.586092,-3.381466" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-5-9" d="m 28.771534,39.24992 c 0.17,-1.313 0.875,-2.645 2.148,-3.175" style="fill:none;stroke:currentColor;stroke-width:1.93937;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-7" d="m 39.237534,46.895412 5.341644,5.340766" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /></g></g></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Ligands
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_3" id="__nav_2_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Main analysis tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Main analysis tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../docking_studio/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-target-icon lucide-target" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="2" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Docking Studio
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../qsar/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-brain-circuit-icon lucide-brain-circuit" version="1.1" id="amdockvs-nav-qsar-svg12" aria-hidden="true" focusable="false">
+  <defs id="amdockvs-nav-qsar-defs12" />
+  <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" id="amdockvs-nav-qsar-path1" />
+  <path d="M9 13a4.5 4.5 0 0 0 3-4" id="amdockvs-nav-qsar-path2" />
+  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" id="amdockvs-nav-qsar-path3" />
+  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" id="amdockvs-nav-qsar-path4" />
+  <path d="M6 18a4 4 0 0 1-1.967-.516" id="amdockvs-nav-qsar-path5" />
+  <path style="fill:none;stroke-width:1.99606" d="m 12.223603,7.515859 4.530687,-2.7431881 5.307891,3.4968118 0.03222,6.5715943 -5.391076,3.496811 -4.415275,-2.803479" id="amdockvs-nav-qsar-path12" />
+  <ellipse style="fill:none;fill-rule:evenodd;stroke-width:1.4;stroke-linecap:round;stroke-dasharray:none" id="amdockvs-nav-qsar-path6" cx="16.919256" cy="11.567701" rx="2.8472052" ry="3.3689442" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  QSAR
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_4" id="__nav_2_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Secondary analysis tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Secondary analysis tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../build/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-blocks-icon lucide-blocks" aria-hidden="true" focusable="false"><path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2" /><rect x="14" y="2" width="8" height="8" rx="1" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Build
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pocket_detection/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cloud-snow-icon lucide-cloud-snow" version="1.1" id="amdockvs-nav-binding_site-svg7" aria-hidden="true" focusable="false"><defs id="amdockvs-nav-binding_site-defs7" /><path d="m 3.4607209,11.11783 a 7,7 0 1 0 12.9516931,4.119938 l 1.74511,-0.398363 a 4.5,4.5 0 0 0 0.603059,-8.5916731" id="amdockvs-nav-binding_site-path1" /><g id="amdockvs-nav-binding_site-g8" transform="matrix(0.94570765,0,0,0.94570765,4.4410253,0.65192374)"><g style="fill:none;stroke:currentColor;stroke-width:2.62218817;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none" id="amdockvs-nav-binding_site-g1" transform="matrix(0.60488178,0,0,0.60488178,-1.0201706,-0.52161657)"><path d="m 20,10 c 0,4.993 -5.539,10.193 -7.399,11.799 a 1,1 0 0 1 -1.202,0 C 9.539,20.193 4,14.993 4,10 a 8,8 0 0 1 16,0" id="amdockvs-nav-binding_site-path1-3" style="stroke-width:2.62218817;stroke-dasharray:none" /><circle cx="12" cy="10" r="3" id="amdockvs-nav-binding_site-circle1" style="stroke-width:2.62218817;stroke-dasharray:none" /></g></g></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Pocket Detection
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../filter/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-funnel-icon lucide-funnel" aria-hidden="true" focusable="false"><path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Filter
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../diversity/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-funnel-x-icon lucide-funnel-x" version="1.1" id="amdockvs-nav-diversity-svg3" aria-hidden="true" focusable="false">
+  <defs id="amdockvs-nav-diversity-defs3" />
+  <path d="M12.531 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14v6a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341l.427-.473" id="amdockvs-nav-diversity-path1" />
+  <path d="M 15.613538,3.7986596 22.6846,3.7889196" id="amdockvs-nav-diversity-path2" />
+  <path d="M 17.097378,9.2946304 21.372441,1.6178628" id="amdockvs-nav-diversity-path2-7" style="stroke-width:2;stroke-dasharray:none" />
+  <path d="m 22.595115,7.4724945 -7.070974,0.036378" id="amdockvs-nav-diversity-path3" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Diversity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_5" id="__nav_2_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Visualization tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Visualization tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pymol/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <!-- Isolate gradient IDs: the active navigation item embeds this icon twice. -->
+  <image width="24" height="24" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9Ii04Ni41NzQgLTIwLjA0IDExMTAuNTg0IDExMTYuODciIGFyaWEtaGlkZGVuPSJ0cnVlIiBmb2N1c2FibGU9ImZhbHNlIj48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1jIj48c3RvcCBvZmZzZXQ9IjAiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLW9wYWNpdHk9IjAiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1iIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM1NjU2NTYiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjYTRhNGE0IiAvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtYSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjN2U3IiAvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzI3MiIgLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWEiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtdiIgeDE9Ijc4OC42OCIgeDI9IjkwNi4zNCIgeTE9IjcxMS40NyIgeTI9IjkwNC41IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgLz48bGluZWFyR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1hIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWoiIHgxPSI3NDguMjQiIHgyPSI4MzYuNDgiIHkxPSIzMTguMDUiIHkyPSI0NjguOCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYSIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC11IiB4MT0iMzAzLjM0IiB4Mj0iNDA4LjEzIiB5MT0iMjkuNDE1IiB5Mj0iMjA1LjkiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWEiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtZyIgeDE9IjE1Mi41OSIgeDI9IjI1MC4wMyIgeTE9IjcxMS40NyIgeTI9Ijg2Ny43MyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtcCIgeDE9IjQ2Mi43OSIgeDI9IjYxNi4xOCIgeTE9IjQwNy44MiIgeTI9IjYzNi42MSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ZmZiIgLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM3Mzg0OTQiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1iIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLXEiIHgxPSI0NDIiIHgyPSI0ODUuMTMiIHkxPSIzNDMuNzYiIHkyPSIzMjMuMDciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWIiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtciIgeDE9IjcwMy44MyIgeDI9IjczNy41OCIgeTE9IjcwNi43MyIgeTI9IjY3My41MSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYiIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1sIiB4MT0iNzQzLjgzIiB4Mj0iNzIyLjQiIHkxPSI0NjcuOCIgeTI9IjQzMi45OSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYiIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1rIiB4MT0iMzc5LjYiIHgyPSIzNTAuMTEiIHkxPSI3MjAuNDUiIHkyPSI2ODIuNjciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWgiIHgxPSI1MjYuOSIgeDI9IjU0MS4wMSIgeTE9Ii01LjQ4OSIgeTI9IjEwMTAuNyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ExYTFhMSIgLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMyZTJlNDQiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1pIiB4MT0iNTA1LjcxIiB4Mj0iNTE3LjQ5IiB5MT0iNi44NTciIHkyPSI5MTQuMjMiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM5ZDlkOWUiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjM2E1NjZmIiAvPjwvbGluZWFyR3JhZGllbnQ+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1tIiBjeD0iNTY1LjQ0MSIgY3k9IjU2My4xNTEiIHI9IjIzMy42NjQiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtbiIgeDE9IjI3Mi43NzkiIHgyPSIzNDUuMzc5IiB5MT0iNDkwLjg3OCIgeTI9IjQ5MC4zNjgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzcHJlYWRNZXRob2Q9InJlZmxlY3QiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1lIiB4MT0iNzg4LjQ4IiB4Mj0iODYxLjA4IiB5MT0iMTQ3LjE2IiB5Mj0iMTQ2LjY1IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgc3ByZWFkTWV0aG9kPSJyZWZsZWN0IiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtbyIgeDE9Ii0xNi4xNCIgeDI9IjU0LjI1IiB5MT0iMTAwNy4xOSIgeTI9IjEwMDYuNjEiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzcHJlYWRNZXRob2Q9InJlZmxlY3QiIC8+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1zIiBjeD0iNTYxLjQ2IiBjeT0iNTUxLjE3IiByPSIyMjIuNDEiIGdyYWRpZW50VHJhbnNmb3JtPSJtYXRyaXgoLjc2MDE0IDAgMCAuODEwNzUgNDI4LjE0IDM4OC43NCkiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxyYWRpYWxHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtdCIgY3g9IjM3My4zNDQiIGN5PSIxNTUuMzY2IiByPSIxNzUuNDA2IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgLz48cmFkaWFsR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1jIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWQiIGN4PSI4MDEuOTY5IiBjeT0iNDIzLjE3MSIgcj0iMTc1LjYxNSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1mIiBjeD0iMjI0LjI4MSIgY3k9IjgyNS45NTUiIHI9IjE4OC4xNjEiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxyZWN0IHdpZHRoPSI5MzguMiIgaGVpZ2h0PSI4NzUuOCIgeD0iNDYuNzk5IiB5PSI1MS45OTgiIGZpbGw9IiM1MTUxNTEiIHJ5PSIxODkuMzYiIC8+PHJlY3Qgd2lkdGg9Ijc5NC42NiIgaGVpZ2h0PSI2NjEuMjYiIHg9IjExNS4wNyIgeT0iMTg3LjUiIGZpbGw9IiMyYzJjMmMiIHJ5PSI3Ny4xMDgiIC8+PGNpcmNsZSBjeD0iODAxLjk3IiBjeT0iNDIzLjE3IiByPSIxNzUuNjIiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWQpIiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWUpIiBkPSJNNzE2LjM5IDI3LjI3N2gxNDQuOHYyMjguMjhoLTE0NC44eiIgdHJhbnNmb3JtPSJyb3RhdGUoNTIuMDk0KSIgLz48Y2lyY2xlIGN4PSIyMjQuMjgiIGN5PSI4MjUuOTYiIHI9IjE4OC4xNiIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtZikiIC8+PGNpcmNsZSBjeD0iMjIxLjQzIiBjeT0iODE0IiByPSIxMzAiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWcpIiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWgpIiBkPSJNMTg5LjM2IDBDODQuNDYgMCAwIDg0LjQ1MyAwIDE4OS4zNnY2NDUuMjljMCAxMDQuOSA4NC40NTMgMTg5LjM2IDE4OS4zNiAxODkuMzZoNjQ1LjI5YzEwNC45IDAgMTg5LjM2LTg0LjQ1MyAxODkuMzYtMTg5LjM2VjE4OS4zNkMxMDI0LjAxIDg0LjQ2IDkzOS41NTcgMCA4MzQuNjUgMHptMjMuODk4IDkxLjkyMmg1OTUuNjVjNjUuMTgzIDAgMTE3LjY2IDUyLjQ3NSAxMTcuNjYgMTE3LjY2djUwNy40YzAgNjUuMTgzLTUyLjQ3NyAxMTcuNjYtMTE3LjY2IDExNy42NmgtNTk1LjY1Yy02NS4xODMgMC0xMTcuNjYtNTIuNDc1LTExNy42Ni0xMTcuNjZ2LTUwNy40YzAtNjUuMTgzIDUyLjQ3NS0xMTcuNjYgMTE3LjY2LTExNy42NiIgLz48cGF0aCBmaWxsPSJ1cmwoI2FtZG9ja3ZzLW5hdi1weW1vbC1pKSIgZD0iTTE4OS4zNiAwQzg0LjQ2IDAgMCA4NC40NTQgMCAxODkuMzZ2NTQ3Ljg2YzAgMTA0LjkgODQuNDU0IDE4OS4zNiAxODkuMzYgMTg5LjM2aDY0NS4yOWMxMDQuOSAwIDE4OS4zNi04NC40NTMgMTg5LjM2LTE4OS4zNlYxODkuMzZDMTAyNC4wMSA4NC40NiA5MzkuNTU3IDAgODM0LjY1IDB6bTIzLjg5OCA5MS45MjJoNTk1LjY1YzY1LjE4MyAwIDExNy42NiA1Mi40NzUgMTE3LjY2IDExNy42NnY1MDcuNGMwIDY1LjE4My01Mi40NzcgMTE3LjY2LTExNy42NiAxMTcuNjZoLTU5NS42NWMtNjUuMTgzIDAtMTE3LjY2LTUyLjQ3NS0xMTcuNjYtMTE3LjY2di01MDcuNGMwLTY1LjE4MyA1Mi40NzUtMTE3LjY2IDExNy42Ni0xMTcuNjYiIC8+PGNpcmNsZSBjeD0iNzk5LjkiIGN5PSI0MTIuNjciIHI9IjExMS41MyIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtaikiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtaykiIGQ9Ik00MTEuODEgNjIwLjQ3IDI3OC45OCA3MjUuMjZjLTguMTU0IDIwLjI1IDIyLjgwNyA2NC40NjIgNDUuOTYgNTYuNTMxbDEzNi41LTEwOC45M3oiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbCkiIGQ9Im02NzguMzggNDUwLjQxIDU2Ljk5MS0zOC42MDdjMjcuMTE1IDEuMjA2IDQ2LjYzIDIyLjUyMiAzNi43NjggNTUuMTUzbC01OS43NDkgNDAuOTA1eiIgLz48Y2lyY2xlIGN4PSI1NjUuNDYiIGN5PSI1NjMuMTciIHI9IjIzMy42NyIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbSkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbikiIGQ9Ik0yMDAuNyAzNzFoMTQ0Ljh2MjI4LjI4SDIwMC43eiIgdHJhbnNmb3JtPSJyb3RhdGUoLTI0LjQzMSkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbykiIGQ9Ik0tODYuNTc0IDkyNy44NGgxMzkuMTR2MTY4Ljk5aC0xMzkuMTR6IiB0cmFuc2Zvcm09InJvdGF0ZSgtNDYuNTk2KSIgLz48Y2lyY2xlIGN4PSI1NjEuNDYiIGN5PSI1NTEuMTciIHI9IjE3NS43NSIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtcCkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtcSkiIGQ9Im0zODQuMjMgMjUzLjI0IDgxLjgxIDE3NC42NWMxOS42NTIgNi43MzcgNjEtMTEuMTIzIDU5LjI4OS0zMS4yNTNsLTkxLjQ2MS0yMDEuNzd6IiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXIpIiBkPSJNODAxLjU1IDcyMS41OCA2ODYuMTkgNjE0Ljk1Yy0yMi4zNjEtNi40NDMtNTguOTMxIDE3LjQ3OS01MC41NTcgNDcuNzk5bDExMy4wNiAxMDYuMTd6IiAvPjxlbGxpcHNlIGN4PSI4NTQuOTMiIGN5PSI4MzUuNjEiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXMpIiByeD0iMTY5LjA3IiByeT0iMTgwLjMyIiAvPjxjaXJjbGUgY3g9IjM3My4zNCIgY3k9IjE1NS4zNyIgcj0iMTc1LjQxIiBmaWxsPSJ1cmwoI2FtZG9ja3ZzLW5hdi1weW1vbC10KSIgLz48Y2lyY2xlIGN4PSIzNzEuNDMiIGN5PSIxNDEuMTQiIHI9IjEzNC4yOSIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtdSkiIC8+PGNpcmNsZSBjeD0iODYzLjQ3IiBjeT0iODI1LjQzIiByPSIxMzcuNzUiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXYpIiAvPjwvc3ZnPg==" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  PyMOL
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../interactions_2d/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-squares-unite-icon lucide-squares-unite" aria-hidden="true" focusable="false"><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3a1 1 0 0 0 1 1h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2v-3a1 1 0 0 0-1-1z" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  2D Interactions
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../jobs_monitor/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cpu-icon lucide-cpu" aria-hidden="true" focusable="false"><path d="M12 20v2" /><path d="M12 2v2" /><path d="M17 20v2" /><path d="M17 2v2" /><path d="M2 12h2" /><path d="M2 17h2" /><path d="M2 7h2" /><path d="M20 12h2" /><path d="M20 17h2" /><path d="M20 7h2" /><path d="M7 20v2" /><path d="M7 2v2" /><rect x="4" y="4" width="16" height="16" rx="2" /><rect x="8" y="8" width="8" height="8" rx="1" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Jobs monitor
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../data_and_export/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Data and export
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../examples/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-flask-conical" viewBox="0 0 24 24"><path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2M6.453 15h11.094M8.5 2h7"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Examples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../runtime_api/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  API guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../api_reference/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  API reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#resumen" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Resumen
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#que-se-pide-al-motor" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Qué se pide al motor
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#componentes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Componentes
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Componentes">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-motor-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        1. Motor (<code>Engine</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-estado-en-memoria" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        2. Estado en memoria
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-bucle-del-motor" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        3. Bucle del motor
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-alimentadores" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        4. Alimentadores
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#5-tokens-y-planificacion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        5. Tokens y planificación
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#6-ejecutores" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        6. Ejecutores
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#7-diario-journal" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        7. Diario (<code>Journal</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-donde-se-registra-cada-job" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        8. Dónde se registra cada job
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9-niveles-de-durabilidad" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        9. Niveles de durabilidad
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#10-resultados-y-sinks" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        10. Resultados y sinks
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#11-observacion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        11. Observación
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#vida-de-un-chunk" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Vida de un chunk
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#estados-de-un-job" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Estados de un job
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reanudacion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Reanudación
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#que-hilo-hace-que" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Qué hilo hace qué
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#frontera-con-ms_projects-y-ms_env" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Frontera con <code>ms_projects</code> y <code>ms_env</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cambios-en-el-orden-propuesto" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Cambios, en el orden propuesto
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decisiones-cerradas-2026-10-07" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Decisiones cerradas (2026-10-07)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decisiones-abiertas" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Decisiones abiertas
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="diseno-del-motor-de-ms_flow">Diseño del motor de ms_flow<a class="headerlink" href="#diseno-del-motor-de-ms_flow" title="Permanent link">&para;</a></h1>
+<p>Estado: construido. El motor nuevo es el único desde el 2026-10-08 (el anterior se borró en la rama <code>refactor/delete-old-engine</code>); lo que cambió al construir está en «Estado a 2026-10-08». Parte de los hallazgos de <a href="../01-auditoria/">01-auditoria.md</a> y de las decisiones del 2026-10-07. El flujo de trabajo por rama y PR está en el <a href="../../">README</a>.</p>
+<h2 id="resumen">Resumen<a class="headerlink" href="#resumen" title="Permanent link">&para;</a></h2>
+<p>El motor pasa a ser uno por proceso, sin proyecto, con su estado en memoria. SQLite deja de ser su memoria de trabajo y se convierte en un diario que un hilo aparte escribe por lotes. Cada job elige dónde se registra: en ningún sitio, en el <code>executor.db</code> de un proyecto o en un diario de la aplicación.</p>
+<p>Lo que se conserva: la interfaz pública de <code>ExecutorManager</code> que usa AMDockVS (<code>submit_job</code>, <code>cancel_job</code>, <code>get_job</code>, <code>list_jobs</code>, <code>register_*_executor</code>), los adaptadores de ejecución, los manejadores de resultados, los sinks y la admisión por tokens de CPU y GPU. La capa de datos (<code>project.db</code>) no se toca.</p>
+<p>Lo que cambia, en una frase por pieza:</p>
+<table>
+<thead>
+<tr>
+<th>Pieza</th>
+<th>Hoy</th>
+<th>Después</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fuente de verdad</td>
+<td>Tablas de <code>executor.db</code>, releídas en cada tick</td>
+<td>Diccionarios en memoria del motor</td>
+</tr>
+<tr>
+<td><code>executor.db</code></td>
+<td>Memoria de trabajo: 12 a 16 sentencias y unos 3 commits por chunk</td>
+<td>Diario: una fila por chunk terminado, en un lote por intervalo</td>
+</tr>
+<tr>
+<td>Acceso a SQLite del motor</td>
+<td>SQLModel, una sesión por operación</td>
+<td><code>sqlite3</code> directo, un hilo escritor, <code>executemany</code></td>
+</tr>
+<tr>
+<td>Estado del job</td>
+<td>8 agregados sobre todos sus chunks, varias veces por tick</td>
+<td>Contadores que se suman al terminar cada chunk</td>
+</tr>
+<tr>
+<td>Bucle</td>
+<td>Sondeo cada 20 a 100 ms de todos los chunks en vuelo</td>
+<td>Se despierta cuando llega un evento</td>
+</tr>
+<tr>
+<td>Vida del motor</td>
+<td>Uno por proyecto; cambiar de proyecto lo para</td>
+<td>Uno por proceso; los proyectos conectan y desconectan su diario</td>
+</tr>
+<tr>
+<td>Job sin proyecto</td>
+<td>Imposible ("Activate a project first")</td>
+<td>Normal: diario <code>none</code> o el de la aplicación</td>
+</tr>
+<tr>
+<td>Job interrumpido</td>
+<td><code>failed</code>, sin reanudación</td>
+<td><code>interrupted</code>, se reanuda ejecutando solo lo que falta</td>
+</tr>
+</tbody>
+</table>
+<h2 id="que-se-pide-al-motor">Qué se pide al motor<a class="headerlink" href="#que-se-pide-al-motor" title="Permanent link">&para;</a></h2>
+<p>Un usuario, pocos jobs a la vez, cada uno con cientos a millones de chunks. De ahí salen los objetivos, que son las puertas de la fase 2 de la auditoría (objetivos, no medidas):</p>
+<ul>
+<li>0,2 ms o menos de orquestación por chunk con diario, 0,05 ms sin él. Hoy: 4,2 ms en hilos y 5,6 ms en procesos.</li>
+<li>Coste por chunk plano (±10 %) de 1.000 a 1.000.000 de chunks. Hoy crece 2,4 veces dentro de un job de 20.000.</li>
+<li>Menos de 0,3 KB en disco por chunk. Hoy: 1,44 KB.</li>
+<li>Tras <code>kill -9</code> y reabrir, el job se reanuda, termina con todos sus chunks y solo repite los del último lote sin registrar.</li>
+<li>La muerte de un worker afecta a un chunk, no al job ni a los siguientes.</li>
+</ul>
+<h2 id="componentes">Componentes<a class="headerlink" href="#componentes" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>flowchart TB
+    API["Llamador&lt;br/&gt;submit · cancel · status"]
+
+    subgraph ENGINE["Motor · dentro del proceso de la aplicación"]
+        direction TB
+        Q(["Cola de eventos"])
+        LOOP["Bucle del motor&lt;br/&gt;1 hilo, sin E/S"]
+        STATE[("Estado en memoria&lt;br/&gt;jobs · contadores · chunks en vuelo&lt;br/&gt;tokens CPU / GPU")]
+        FEED["Alimentadores&lt;br/&gt;generador → cola acotada"]
+    end
+
+    EXEC["Ejecutores&lt;br/&gt;hilos · procesos (loky) · HPC / Ray"]
+    SW["Escritores de sinks"]
+    JW["Escritor del diario&lt;br/&gt;1 hilo por fichero"]
+    PDB[("project.db")]
+    J1[("executor.db&lt;br/&gt;del proyecto")]
+    J2[("Diario de la aplicación&lt;br/&gt;~/.molsuite")]
+
+    API -- "orden" --&gt; Q
+    Q --&gt; LOOP
+    LOOP &lt;--&gt; STATE
+    FEED -- "chunks listos" --&gt; LOOP
+    LOOP -- "despacha" --&gt; EXEC
+    EXEC -- "terminado / fallo" --&gt; Q
+    LOOP -- "resultado" --&gt; SW
+    SW -- "escrito" --&gt; Q
+    SW --&gt; PDB
+    LOOP -- "registro, sin esperar" --&gt; JW
+    JW --&gt; J1
+    JW --&gt; J2
+</code></pre></div>
+<p>El bucle es el único que cambia el estado. Todo lo demás le habla por la cola de eventos, y el bucle nunca espera a que el disco responda. El llamador lee el estado como una instantánea, sin pasar por la cola.</p>
+<h3 id="1-motor-engine">1. Motor (<code>Engine</code>)<a class="headerlink" href="#1-motor-engine" title="Permanent link">&para;</a></h3>
+<p>Un objeto dentro del proceso de la aplicación (la app, un script o un notebook), en lugar de uno por proyecto como hoy. Los procesos worker no levantan motor ni monitoreo: ejecutan la función y devuelven el resultado. Solo un motor por usuario reparte los recursos locales: al crearse toma un bloqueo del sistema operativo sobre <code>engine.lock</code>, en la carpeta de estado que le pasa la aplicación. Un segundo proceso recibe un error con el pid del dueño, para que dos aplicaciones no compitan por CPU, GPU y memoria. Un script puede saltarse el bloqueo con <code>exclusive=False</code>, declarando sus CPUs, bajo su responsabilidad. Posee los ejecutores registrados, los tokens de CPU y GPU, el estado de los jobs y el hilo del bucle. Se crea al arrancar la aplicación o al primer uso, y no necesita proyecto.</p>
+<ul>
+<li><strong>Hoy.</strong> <code>ExecutorManager</code> se construye con el <code>executor.db</code> de un proyecto (<code>_create_executor_manager</code> en <code>project_runtime.py</code>) y <code>stop()</code> al cambiar de proyecto. Sin proyecto no existe, y por eso las instalaciones de herramientas corren fuera del orquestador.</li>
+<li><strong>Cambio.</strong> El motor no recibe ninguna base de datos al construirse. Recibe diarios después, con <code>attach</code> y <code>detach</code>, y cada job dice cuál usa.</li>
+<li><strong>Por qué.</strong> Es lo que permite los jobs de aplicación (<code>ms_env</code>), los scripts sin proyecto y que cambiar de proyecto no pare el motor, sus pools ni los jobs de aplicación.</li>
+</ul>
+<h3 id="2-estado-en-memoria">2. Estado en memoria<a class="headerlink" href="#2-estado-en-memoria" title="Permanent link">&para;</a></h3>
+<p>Dos estructuras, las dos propiedad exclusiva del bucle:</p>
+<ul>
+<li><strong>Job.</strong> Especificación (ejecutor, función, coste en CPU, GPU y memoria, ventana, nivel de durabilidad, reintentos), fase, contadores (<code>total</code>, <code>en vuelo</code>, <code>hechos</code>, <code>fallidos</code>, <code>cancelados</code>), posición del generador y dependencias.</li>
+<li><strong>Chunk en vuelo.</strong> Clave, número de orden local, intento, estado, asa del ejecutor y hora límite.</li>
+</ul>
+<p>Solo se guardan en memoria los chunks en vuelo. Uno terminado suma a un contador y desaparece. La memoria del motor es proporcional a la ventana, no al tamaño del job.</p>
+<ul>
+<li><strong>Hoy.</strong> El motor relee de SQLite en cada tick lo que ya sabe: ids activos, candidatos a despachar (filas ORM completas con su payload, <code>LIMIT 200</code>) y la fila del job. El estado del job sale de 8 agregados sobre todos sus chunks (<code>build_job_runtime_metrics</code>).</li>
+<li><strong>Cambio.</strong> Ningún <code>SELECT</code> en el bucle. El estado del job es <code>O(1)</code>: se lee de los contadores.</li>
+<li><strong>Por qué.</strong> Es la causa 1 y 3 del overhead y la causa de que el coste crezca con el tamaño del job.</li>
+</ul>
+<p><strong>Identidad del chunk.</strong> Un chunk se identifica por <code>(job, clave)</code>. La clave es un hash de 16 bytes (<code>blake2b</code>) del payload ya convertido a formato de transporte, que el alimentador calcula; un generador que conozca una clave mejor la entrega en <code>_key</code>, como hoy <code>_cpu_required</code>. Sustituye al <code>uuid4</code> actual, que no significa nada entre ejecuciones. La posición en la secuencia no sirve de identidad: el filtro <code>skip_existing</code> de docking desplaza todo el flujo al relanzar. Dos chunks con el mismo payload dentro de un job cuentan como uno al reanudar.</p>
+<h3 id="3-bucle-del-motor">3. Bucle del motor<a class="headerlink" href="#3-bucle-del-motor" title="Permanent link">&para;</a></h3>
+<p>Un hilo que espera en una cola y procesa eventos: orden recibida (envío, cancelación), chunk terminado, chunk fallido, resultado escrito, chunks listos, y un temporizador para tiempos límite y reintentos.</p>
+<p>En cada evento hace tres cosas: actualiza el estado, devuelve o toma tokens y decide qué chunks salen. No hace SQL, no escribe resultados, no ejecuta el generador del usuario y no llama a nada que pueda bloquear.</p>
+<ul>
+<li><strong>Hoy.</strong> <code>_run_loop</code> hace en cada tick: sondeo de todos los chunks en vuelo (<code>adapter.poll</code> uno a uno), finalización de despachos (2 sesiones, 2 <code>SELECT</code> y 2 commits por chunk), ciclo de staging, sinks, flush de persistencia, alimentación, despacho, progreso, eventos y latidos. Después duerme 20 a 100 ms.</li>
+<li><strong>Cambio.</strong> Los ejecutores avisan al terminar (<code>add_done_callback</code> pone un evento en la cola). El bucle no sondea ni duerme con tareas pendientes.</li>
+<li><strong>Cola y sondeo.</strong> No hay gestor de eventos propio: es una <code>queue.SimpleQueue</code> de la biblioteca estándar y un bucle que saca de ella. Los eventos nunca viajan a los workers; los emite, en el proceso principal, el hilo que vigila a cada ejecutor (ver «Ejecutores»). El sondeo queda solo donde la fuente no puede avisar: HPC, cuando exista, y los tiempos límite. <code>blinker</code> no interviene en el motor: <code>send</code> ejecuta los receptores en el hilo que emite, sin relevo entre hilos. Sigue para lo que ya hace (ajustes, proyecto abierto y cerrado).</li>
+<li><strong>Por qué.</strong> El tick añade unos 50 ms al arranque de cada job y hasta un tick por finalización. En procesos, el hilo está saturado de CPU haciendo SQL, y por eso ningún ajuste mueve su coste.</li>
+</ul>
+<h3 id="4-alimentadores">4. Alimentadores<a class="headerlink" href="#4-alimentadores" title="Permanent link">&para;</a></h3>
+<p>Un hilo por job activo con generador (o un pool pequeño). Ejecuta el generador del usuario, prepara el payload y lo deja en una cola acotada del tamaño de la ventana. Cuando la cola está llena, el generador se detiene solo.</p>
+<ul>
+<li><strong>Hoy.</strong> <code>feed_window</code> corre en el hilo del motor, inserta filas de chunk por ventana y cuenta los activos con otro <code>SELECT</code>.</li>
+<li><strong>Cambio.</strong> El generador sale del bucle. No se crean filas de chunk antes de ejecutar: el payload va del generador al ejecutor sin pasar por la base de datos.</li>
+<li><strong>Por qué.</strong> Un generador lento (lee de <code>project.db</code>) bloquea hoy a todos los jobs. Y es lo que elimina el payload de <code>executor.db</code>.</li>
+</ul>
+<p>La etapa por chunk (<code>stage_ref</code>) encaja aquí: generador → etapa → cola de listos. El estado <code>staging</code> deja de existir como estado persistido. Por verificar contra <code>lifecycle_controller.py</code> al implementarlo; <code>setup_ref</code> y <code>finalize_ref</code> siguen siendo fases del job.</p>
+<h3 id="5-tokens-y-planificacion">5. Tokens y planificación<a class="headerlink" href="#5-tokens-y-planificacion" title="Permanent link">&para;</a></h3>
+<p>Contadores de CPU, GPU y memoria libres. Un chunk sale si hay tokens para su coste en los tres, si su job no supera su <code>max_job_cpu</code> y si su ventana tiene hueco. Entre jobs se respeta prioridad y política de cola como hoy.</p>
+<ul>
+<li><strong>Hoy.</strong> La lógica está repartida en tres módulos (<code>local_scheduler.py</code>, <code>local_compute_scheduler.py</code>, <code>resource_manager.py</code>) más consultas a la base de datos para saber el uso por job.</li>
+<li><strong>Cambio.</strong> Un módulo, todo en memoria. La ventana por defecto pasa de 16 fijo a un múltiplo de los workers del ejecutor.</li>
+<li><strong>Por qué.</strong> Con 28 hilos o 14 procesos, 16 deja workers sin alimentar.</li>
+</ul>
+<p><strong>Memoria.</strong> Hoy la admisión solo mira CPU y GPU. <code>memory_gb</code> existe en los modelos de configuración y no lo usa nadie. Con Vina o GNINA por encima de 1 GB por docking, una máquina con tantos GB como núcleos se satura.</p>
+<p>Un tercer contador en el módulo de tokens.</p>
+<ul>
+<li><strong>Coste declarado por chunk</strong> (<code>mem_mb</code>), igual que <code>cpu_required</code>. Un job que no lo declara no cuenta memoria y se comporta como hoy. Lo declara quien conoce la herramienta (AMDock para docking), no el motor.</li>
+<li><strong>Presupuesto</strong> = RAM física menos una reserva: por defecto el 20 % con un mínimo de 2 GB, ajustable en configuración. La RAM total sale de <code>os.sysconf</code> (Windows necesita una llamada con <code>ctypes</code>); sin dependencia nueva.</li>
+<li><strong>Admisión</strong>: un chunk sale si hay CPU, GPU y memoria. La concurrencia efectiva pasa a ser el mínimo de núcleos y <code>presupuesto / mem_mb</code>.</li>
+<li><strong>El mismo dato sirve fuera</strong>: se pasa a Ray como <code>memory=</code> y a la plantilla de HPC como <code>--mem</code>.</li>
+<li><strong>Medición</strong>: el worker devuelve su pico de memoria (<code>resource.getrusage</code>, incluye subprocesos) y el job lo muestra, para corregir el valor declarado.</li>
+</ul>
+<p>Fuera de la primera versión: ajustar la reserva sola a partir del pico medido, y frenar el despacho según la memoria libre real del sistema (otras aplicaciones no cuentan en el presupuesto).</p>
+<h3 id="6-ejecutores">6. Ejecutores<a class="headerlink" href="#6-ejecutores" title="Permanent link">&para;</a></h3>
+<p>Los adaptadores de hilos, procesos, Ray y HPC se quedan. Cambian tres cosas:</p>
+<ul>
+<li><strong>Aviso en lugar de sondeo.</strong> Los locales notifican por callback. Los externos (HPC, Ray) se sondean en lote desde un hilo propio, no desde el bucle.</li>
+<li><strong>Pool que se recupera.</strong> Ante <code>BrokenProcessPool</code> el adaptador recrea el pool y devuelve al motor los chunks que no llegaron a ejecutarse para que los reencole. Hoy <code>_reset_pool_locked</code> solo se llama desde <code>cancel</code>.</li>
+<li><strong>Workers que mueren con el padre.</strong> Cada worker vigila al proceso principal y termina si desaparece.</li>
+</ul>
+<p><strong>Un contrato para todos.</strong> El adaptador recibe al registrarse una función <code>on_done(asa, estado, resultado, error)</code> y deja de exponer <code>poll</code>. Quién la llama depende del ejecutor; el bucle no distingue local de remoto.</p>
+<table>
+<thead>
+<tr>
+<th>Ejecutor</th>
+<th>Quién avisa</th>
+<th>Tokens locales</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Hilos, procesos (loky)</td>
+<td>El hilo del propio pool que recibe los resultados; <code>add_done_callback</code> solo le hace dejar el evento en la cola</td>
+<td>Por chunk (<code>dynamic</code>, como hoy)</td>
+</tr>
+<tr>
+<td>Ray local</td>
+<td>Un hilo vigía bloqueado en <code>ray.wait</code> sobre todas las referencias</td>
+<td>Una porción fija reservada al activar (<code>reserved</code>, como hoy); Ray reparte dentro de ella</td>
+</tr>
+<tr>
+<td>Ray remoto</td>
+<td>El mismo hilo vigía</td>
+<td>Ninguno</td>
+</tr>
+<tr>
+<td>HPC</td>
+<td>Un hilo que sondea: ficheros de estado primero, después una consulta al planificador para todos sus jobs</td>
+<td>Ninguno</td>
+</tr>
+</tbody>
+</table>
+<p>En los cuatro casos quien avisa es un hilo del proceso principal que espera a los workers. En loky ese hilo ya existe dentro del pool: es el que lee la tubería de resultados y completa el <code>Future</code>. El callback se registra en el proceso principal y no viaja al worker. Hoy el adaptador guarda los <code>Future</code> y el bucle pregunta <code>future.done()</code> uno a uno.</p>
+<p>Hoy <code>poll</code> de HPC lanza un <code>subprocess.run</code> por chunk dentro del hilo del motor, y <code>poll</code> de Ray hace un <code>ray.wait(timeout=0)</code> por referencia. La ventana de un ejecutor externo sale de la capacidad que declare el adaptador, no de los tokens locales. HPC y Ray siguen aplazados; lo que se fija ahora es el contrato.</p>
+<p>Agrupación automática: cuando la duración medida de los chunks es corta, el adaptador de procesos empaqueta varios en una tarea. El chunk sigue siendo la unidad de progreso, reintento y diario.</p>
+<h3 id="7-diario-journal">7. Diario (<code>Journal</code>)<a class="headerlink" href="#7-diario-journal" title="Permanent link">&para;</a></h3>
+<p>Una interfaz pequeña que el bucle llama para registrar, sin esperar respuesta:</p>
+<table>
+<thead>
+<tr>
+<th>Llamada</th>
+<th>Cuándo</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>job_created(job)</code></td>
+<td>Al aceptar el envío</td>
+</tr>
+<tr>
+<td><code>job_changed(job)</code></td>
+<td>Cambio de fase o de contadores, como mucho una vez por lote</td>
+</tr>
+<tr>
+<td><code>chunk_finished(job, clave, estado, intento, error)</code></td>
+<td>Chunk terminado (bien, mal, cancelado, tiempo agotado)</td>
+</tr>
+<tr>
+<td><code>event(job, tipo, datos)</code></td>
+<td>Eventos de job siempre; eventos por chunk solo en nivel <code>full</code></td>
+</tr>
+<tr>
+<td><code>flush()</code></td>
+<td>Barrera: al terminar un job y al cerrar</td>
+</tr>
+<tr>
+<td><code>load()</code></td>
+<td>Al conectar: jobs y chunks terminados, para reanudar</td>
+</tr>
+<tr>
+<td><code>compact(job)</code></td>
+<td>Al terminar un job</td>
+</tr>
+</tbody>
+</table>
+<p>Dos implementaciones: una nula (no hace nada) y una SQLite.</p>
+<p><strong>Diario SQLite.</strong> Un hilo escritor por fichero. Recibe registros por una cola acotada, los acumula y los escribe con <code>executemany</code> en una transacción por intervalo (valor inicial 50 ms, a ajustar midiendo) o al llegar a un tamaño de lote. <code>sqlite3</code> de la biblioteca estándar, WAL, <code>synchronous=NORMAL</code>, esquema por DDL y <code>PRAGMA user_version</code>. Si el disco va más lento que el motor, la cola llena frena el despacho en lugar de crecer.</p>
+<p>Esquema, tres tablas en lugar de las cinco actuales (<code>executor_jobs</code>, <code>executor_job_feeds</code>, <code>executor_job_chunks</code>, <code>executor_job_events</code>, <code>executor_heartbeats</code>):</p>
+<div class="highlight"><pre><span></span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">jobs</span><span class="w"> </span><span class="p">(</span>
+<span class="w">    </span><span class="n">n</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span><span class="w">           </span><span class="c1">-- número corto, clave de las otras tablas</span>
+<span class="w">    </span><span class="n">job_id</span><span class="w"> </span><span class="nb">TEXT</span><span class="w"> </span><span class="k">UNIQUE</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">    </span><span class="n">status</span><span class="w"> </span><span class="nb">TEXT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">    </span><span class="n">spec</span><span class="w"> </span><span class="nb">TEXT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span><span class="w">              </span><span class="c1">-- JSON: ejecutor, función, generador, opciones</span>
+<span class="w">    </span><span class="n">total</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span><span class="w"> </span><span class="n">done</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span><span class="w"> </span><span class="n">failed</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span><span class="w"> </span><span class="n">canceled</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span>
+<span class="w">    </span><span class="n">error</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">,</span><span class="w"> </span><span class="k">owner</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">,</span>
+<span class="w">    </span><span class="n">created_at</span><span class="w"> </span><span class="nb">REAL</span><span class="p">,</span><span class="w"> </span><span class="n">started_at</span><span class="w"> </span><span class="nb">REAL</span><span class="p">,</span><span class="w"> </span><span class="n">finished_at</span><span class="w"> </span><span class="nb">REAL</span>
+<span class="p">);</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">chunks</span><span class="w"> </span><span class="p">(</span>
+<span class="w">    </span><span class="n">job</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span><span class="w"> </span><span class="k">key</span><span class="w"> </span><span class="nb">BLOB</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span><span class="w">     </span><span class="c1">-- 16 bytes</span>
+<span class="w">    </span><span class="n">status</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span><span class="w"> </span><span class="n">attempt</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span><span class="w"> </span><span class="n">error</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">,</span>
+<span class="w">    </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="w"> </span><span class="p">(</span><span class="n">job</span><span class="p">,</span><span class="w"> </span><span class="k">key</span><span class="p">)</span>
+<span class="p">)</span><span class="w"> </span><span class="k">WITHOUT</span><span class="w"> </span><span class="n">ROWID</span><span class="p">;</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span><span class="w"> </span><span class="p">(</span><span class="n">job</span><span class="w"> </span><span class="nb">INTEGER</span><span class="p">,</span><span class="w"> </span><span class="n">ts</span><span class="w"> </span><span class="nb">REAL</span><span class="p">,</span><span class="w"> </span><span class="n">kind</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">,</span><span class="w"> </span><span class="k">data</span><span class="w"> </span><span class="nb">TEXT</span><span class="p">);</span>
+</code></pre></div>
+<ul>
+<li><strong>Hoy.</strong> Fila de chunk de 22 columnas con 7 índices de una columna, el único de <code>chunk_id</code> y la clave primaria UUID; payload dentro de la fila; 2 eventos por chunk; latidos cada 0,5 s; motivo del planificador persistido.</li>
+<li><strong>Cambio.</strong> La fila de chunk son la clave, tres enteros y un error opcional, con un solo índice (la clave). Se escribe una vez, al terminar. El payload no se registra nunca: lo regenera el generador. Al terminar el job, <code>compact</code> borra las filas de chunks terminados bien y deja los contadores en la fila del job; las de fallos se quedan, con su error.</li>
+<li><strong>Por qué.</strong> En el microbenchmark de la auditoría, las tres transiciones de un chunk cuestan 738 µs con el ORM y 99 µs con <code>sqlite3</code> directo y despacho agrupado. El diario hace una sola escritura por chunk, y por lotes. Y es la respuesta al tamaño de <code>executor.db</code>: un job terminado ocupa una fila más sus fallos.</li>
+</ul>
+<p><strong>Qué se puede perder.</strong> En una caída se pierde como mucho el último lote sin escribir. Esos chunks constan como no terminados y se vuelven a ejecutar al reanudar. La garantía es "al menos una vez". Un chunk se registra como hecho después de que su sink confirme la escritura, así que el caso malo es: resultado escrito, registro perdido, chunk repetido. El contrato que ya existe para AMDockVS (escrituras idempotentes: upsert o saltar lo existente) lo cubre y sigue siendo obligatorio.</p>
+<h3 id="8-donde-se-registra-cada-job">8. Dónde se registra cada job<a class="headerlink" href="#8-donde-se-registra-cada-job" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Destino</th>
+<th>Qué es</th>
+<th>Para qué</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>none</code></td>
+<td>Sin diario. Ni fichero ni SQLite en memoria</td>
+<td><code>map</code> en scripts y notebooks, tareas desechables</td>
+</tr>
+<tr>
+<td>Proyecto</td>
+<td>El <code>executor.db</code> del proyecto</td>
+<td>Campañas. El historial viaja con los datos</td>
+</tr>
+<tr>
+<td>Aplicación</td>
+<td>Un diario en <code>~/.molsuite</code></td>
+<td>Jobs sin proyecto: instalación de herramientas y entornos de <code>ms_env</code></td>
+</tr>
+</tbody>
+</table>
+<p>Como mucho hay dos diarios abiertos: el del proyecto activo y el de la aplicación. Cerrar un proyecto interrumpe sus jobs (quedan <code>interrupted</code>, reanudables), espera a que sinks y diario terminen de escribir y desconecta el diario. Del proyecto no queda nada en el motor; el motor, sus pools y los jobs de aplicación siguen. Seguir ejecutando jobs de un proyecto cerrado queda descartado: obligaría a mantener por job sus conexiones a <code>project.db</code> y a aislar esas piezas por proyecto dentro del motor.</p>
+<p><code>project.db</code> y <code>executor.db</code> son del proyecto y cambian con él. El motor no guarda ninguna conexión propia a <code>project.db</code>: cada job trae sus destinos. Los workers nunca abren la base de datos (SQLite no admite escritores concurrentes): reciben el payload y devuelven el resultado; leen el generador y la etapa, y escriben los sinks, todos en el proceso principal. Por eso el pool de workers no guarda nada del proyecto y sigue vivo al cambiar. Al cerrar el proyecto A se cierran sus conexiones en el proceso principal, y eso incluye una cosa que hoy no se hace: vaciar la caché de conexiones por ruta (<code>dispose_cached_engines</code> en <code>core/database/base.py</code> no tiene ningún llamador). Lo que sobrevive al cambio no es de ningún proyecto: el objeto motor, sus pools, los tokens y el diario de la aplicación.</p>
+<p>Las dependencias entre jobs (<code>depends_on</code>) se resuelven en memoria, entre jobs de cualquier diario. Un job de docking de un proyecto puede esperar a un job de instalación registrado en el diario de la aplicación. La puerta <code>tool:&lt;nombre&gt;@&lt;destino&gt;</code> sigue consultando el estado de la herramienta, como hoy.</p>
+<p><strong>Propietario.</strong> Cada fichero de diario tiene un dueño: un bloqueo del sistema operativo sobre <code>executor.db.lock</code> (<code>fcntl.flock</code> en POSIX, <code>msvcrt.locking</code> en Windows). El kernel lo libera al morir el proceso, así que no quedan bloqueos huérfanos ni hay confusión por reutilización de pid; pid, máquina y arranque se escriben solo para el mensaje. Un segundo proceso abre el proyecto sin motor para él: ve datos y monitor (diario en solo lectura), no lanza jobs ni toca su estado. Hoy el segundo proceso marca como fallidos los jobs vivos del primero. Techo: sistemas de ficheros en red donde <code>flock</code> no es fiable.</p>
+<h3 id="9-niveles-de-durabilidad">9. Niveles de durabilidad<a class="headerlink" href="#9-niveles-de-durabilidad" title="Permanent link">&para;</a></h3>
+<p>Un parámetro por job. Decide qué llamadas llegan al diario.</p>
+<table>
+<thead>
+<tr>
+<th>Nivel</th>
+<th>Se registra</th>
+<th>Sobrevive a una caída</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>none</code></td>
+<td>Nada</td>
+<td>Nada</td>
+</tr>
+<tr>
+<td><code>journal</code> (por defecto)</td>
+<td>Jobs, estado final de cada chunk, errores, eventos de job</td>
+<td>Todo salvo el último lote, que se reejecuta</td>
+</tr>
+<tr>
+<td><code>full</code></td>
+<td>Lo anterior más eventos por chunk y tiempos</td>
+<td>Igual, con traza completa</td>
+</tr>
+</tbody>
+</table>
+<p><code>none</code> con un destino de proyecto no tiene sentido y se rechaza al enviar.</p>
+<h3 id="10-resultados-y-sinks">10. Resultados y sinks<a class="headerlink" href="#10-resultados-y-sinks" title="Permanent link">&para;</a></h3>
+<p>Sin cambios de concepto. El bucle entrega el resultado al manejador o al pool de escritores de sinks, que escribe en <code>project.db</code> fuera del bucle y avisa por la cola. El chunk cuenta como hecho al confirmarse la escritura. Si los sinks se atrasan, el job deja de despachar (la presión por cuota que ya existe).</p>
+<h3 id="11-observacion">11. Observación<a class="headerlink" href="#11-observacion" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Dentro del proceso.</strong> <code>status(job)</code> devuelve una instantánea de los contadores en memoria. El monitor mantiene su temporizador (<code>ms_monitor/polling.py</code>), pero lee instantáneas en memoria en lugar de consultas SQL: observar no cuesta nada al motor. Señales de <code>blinker</code> para jobs solo si un consumidor llega a necesitar aviso en lugar de pregunta.</li>
+<li>
+<p><strong>Desde otro proceso</strong> (línea de comandos, otro monitor). Lee el diario en solo lectura. Ve los contadores con el retraso de un lote. En nivel <code>journal</code> no hay detalle de chunks en ejecución; en <code>full</code>, sí.</p>
+</li>
+<li>
+<p><strong>Hoy.</strong> <code>get_job</code> y el monitor consultan la base de datos, y <code>refresh_job_status</code> cuesta 11 ms por llamada.</p>
+</li>
+</ul>
+<h2 id="vida-de-un-chunk">Vida de un chunk<a class="headerlink" href="#vida-de-un-chunk" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>sequenceDiagram
+    participant F as Alimentador
+    participant L as Bucle
+    participant E as Ejecutor
+    participant S as Sink
+    participant J as Escritor del diario
+
+    F-&gt;&gt;L: chunk listo (clave, payload)
+    Note over L: toma tokens, anota "en vuelo"
+    L-&gt;&gt;E: submit(payload)
+    E--&gt;&gt;L: evento: terminado (resultado)
+    Note over L: devuelve tokens
+    L-&gt;&gt;S: escribir resultado
+    S--&gt;&gt;L: evento: escrito
+    Note over L: contador "hechos" +1, olvida el chunk
+    L-)J: chunk_finished(job, clave, hecho)
+    Note over J: lo acumula y lo escribe con el lote
+</code></pre></div>
+<p>Coste para el motor: dos pasos por la cola y unas operaciones de diccionario. El disco lo toca otro hilo, una vez por lote.</p>
+<p>Con fallo: el ejecutor avisa del error; si quedan intentos, el chunk vuelve a la cola de listos con el intento siguiente tras la espera; si no, suma a <code>fallidos</code> y se registra con su error. Con tiempo agotado: el temporizador avisa, el motor cancela el asa (en procesos, mata al worker y el pool se recupera) y lo trata como un fallo de infraestructura.</p>
+<h2 id="estados-de-un-job">Estados de un job<a class="headerlink" href="#estados-de-un-job" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>stateDiagram-v2
+    [*] --&gt; waiting: con dependencias
+    [*] --&gt; running: sin dependencias
+    waiting --&gt; running: dependencias listas
+    waiting --&gt; failed: dependencia fallida
+    running --&gt; completed: todos hechos
+    running --&gt; completed_with_errors: con fallos
+    running --&gt; failed: corte por fallos
+    running --&gt; canceled: cancelación
+    running --&gt; interrupted: caída o cierre
+    interrupted --&gt; running: reanudar
+    completed --&gt; [*]
+    completed_with_errors --&gt; [*]
+    failed --&gt; [*]
+    canceled --&gt; [*]
+</code></pre></div>
+<p><code>failed</code> queda para el job que no llegó a arrancar o que se cortó por ratio de fallos. Dos estados nuevos: <code>interrupted</code> (reanudable, distinto de <code>failed</code>) y <code>completed_with_errors</code> (hoy un job con el 90 % correcto es <code>failed</code> y sin mensaje). <code>job.error</code> lleva un resumen de los errores más frecuentes.</p>
+<h2 id="reanudacion">Reanudación<a class="headerlink" href="#reanudacion" title="Permanent link">&para;</a></h2>
+<ol>
+<li>Al conectar un diario, el motor carga los jobs no terminados y los deja en <code>interrupted</code>. Nunca relanza nada solo: reanudar es una acción explícita.</li>
+<li>Reanudar necesita otra vez la fuente de chunks:</li>
+<li>Si el job se envió con un generador importable, su referencia está en <code>spec</code> y el motor lo reanuda solo.</li>
+<li>Si se envió con una lista o un iterador en memoria, quien lo envió lo vuelve a enviar con la misma clave de job. El motor reconoce el job y continúa.</li>
+<li>El motor carga del diario el conjunto de claves terminadas, vuelve a recorrer el generador y salta los chunks cuya clave está en él. Ejecuta solo lo que falta.</li>
+</ol>
+<p>La regla es: ante la duda se repite; nunca se salta algo que no esté probado como hecho. Si el flujo cambia entre ejecuciones (filas nuevas, límites de chunk desplazados), las claves dejan de coincidir y esos chunks se repiten. Repetir es seguro porque la escritura idempotente en los sinks es contrato.</p>
+<p>Dos condiciones y un límite:</p>
+<ul>
+<li>El payload debe ser reproducible: sin rutas temporales, horas ni identificadores aleatorios. Si al reanudar la fuente no trae los chunks hechos, el motor no avisa (decidido el 2026-10-08): quien envía puede haberlos excluido a propósito. Lo que el job tenía hecho cuenta igual, y el total es hechos + pendientes.</li>
+<li>La garantía sigue siendo «al menos una vez». Un chunk escrito cuyo registro se perdió con el último lote se repite; con un sink que no sea idempotente, se duplica.</li>
+<li>Un job que ya filtra lo hecho en su fuente de datos (<code>skip_existing</code> en docking) no necesita las claves: su flujo ya solo trae lo que falta. Las dos cosas conviven.</li>
+</ul>
+<p>Contrastado con las dos fuentes reales de AMDockVS:</p>
+<ul>
+<li><strong>Base de datos.</strong> <code>db_pages</code> pagina con <code>ORDER BY key</code>: mismo orden y mismos lotes mientras no cambien las filas.</li>
+<li><strong>Fichero.</strong> El proceso principal lee el fichero en secuencia y corta por bytes y registros (<code>stream_import_payload_batches</code>); el worker no elige su trozo. El payload lleva <code>file_path</code>, <code>span_offset</code>, <code>span_end</code> y <code>span_first_index</code>, así que la clave identifica un tramo exacto del fichero. Guarda necesaria: el job anota tamaño y fecha del fichero, y si cambian al reanudar se descartan las claves hechas.</li>
+</ul>
+<p>Hoy <code>resubmit_job</code> exige un generador persistido y empieza desde el cursor 0.</p>
+<h2 id="que-hilo-hace-que">Qué hilo hace qué<a class="headerlink" href="#que-hilo-hace-que" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Hilo</th>
+<th>Cuántos</th>
+<th>Hace</th>
+<th>No hace</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Llamador</td>
+<td>Los del usuario</td>
+<td>Deja órdenes en la cola, lee instantáneas</td>
+<td>Tocar el estado</td>
+</tr>
+<tr>
+<td>Bucle</td>
+<td>1</td>
+<td>Transiciones, tokens, elegir qué sale</td>
+<td>E/S, SQL, código del usuario</td>
+</tr>
+<tr>
+<td>Alimentador</td>
+<td>1 por job con generador</td>
+<td>Generador, etapa, payload</td>
+<td>Decidir cuándo se despacha</td>
+</tr>
+<tr>
+<td>Workers</td>
+<td>Los del pool</td>
+<td>La función del chunk</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Escritor del diario</td>
+<td>1 por fichero abierto</td>
+<td>Lotes a SQLite</td>
+<td>Leer para el motor</td>
+</tr>
+<tr>
+<td>Escritores de sinks</td>
+<td>El pool actual</td>
+<td>Resultados a <code>project.db</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>Sondeo externo</td>
+<td>1, solo si hay HPC o Ray</td>
+<td>Estado de tareas remotas, en lote</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h2 id="frontera-con-ms_projects-y-ms_env">Frontera con <code>ms_projects</code> y <code>ms_env</code><a class="headerlink" href="#frontera-con-ms_projects-y-ms_env" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong><code>ms_flow</code></strong> se queda con el motor, los ejecutores y la capa de datos (sinks, consultas). No sabe qué es un proyecto: recibe la ruta de un diario y los destinos de los sinks.</li>
+<li><strong><code>ms_projects</code></strong> recibe proyectos y ajustes (<code>core/project</code>, <code>core/settings</code>, el registro de <code>~/.molsuite</code>). Al abrir un proyecto llama a <code>attach</code> con su <code>executor.db</code>; al cerrarlo, a <code>detach</code>.</li>
+<li><strong><code>ms_env</code></strong> (nuevo) recibe las recetas de herramientas y la creación y gestión de entornos (<code>core/executor/tools.py</code>, <code>provisioning.py</code>). Envía sus instalaciones al motor como jobs con el diario de la aplicación y publica el estado que consulta la puerta <code>tool:</code>.</li>
+</ul>
+<p>El orden importa: el motor sin proyecto (el núcleo, B1 de la lista siguiente) es el requisito de los dos traslados. Su planificación va en documentos aparte.</p>
+<h2 id="cambios-en-el-orden-propuesto">Cambios, en el orden propuesto<a class="headerlink" href="#cambios-en-el-orden-propuesto" title="Permanent link">&para;</a></h2>
+<p>El motor nuevo se construye entero en <code>ms_flow/engine/</code>, al lado del actual, que no se toca hasta el relevo. Cada pieza es una rama local con su test y su paso en <a href="../03-impacto.html">03-impacto.html</a>, medido con el mismo banco de pruebas contra la línea base y contra los objetivos. Si los números y las comprobaciones acompañan, la fachada pasa al motor nuevo y el anterior se borra.</p>
+<table>
+<thead>
+<tr>
+<th>N.º</th>
+<th>Cambio</th>
+<th>Tareas que absorbe</th>
+<th>Qué debería mover en el informe</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>Banco de pruebas, línea base y estos documentos</td>
+<td>—</td>
+<td>Columna <code>baseline</code></td>
+</tr>
+<tr>
+<td>B1</td>
+<td>Núcleo: estado en memoria, tokens de CPU, GPU y memoria, bucle por cola, contrato <code>on_done</code> con hilos y loky, pool que se recupera, workers que mueren con el padre</td>
+<td>F0-1, F0-3, F1-4, F2-1, F2-4, F2-5</td>
+<td><code>thread</code>, <code>process</code>, <code>large job</code>, <code>growth</code>; muerte de worker y <code>kill -9</code></td>
+</tr>
+<tr>
+<td>B2</td>
+<td>Alimentadores fuera del bucle; clave de contenido; coste y clave por chunk (<code>_cpu_required</code>, <code>_key</code>)</td>
+<td>F2-1</td>
+<td><code>process</code>, <code>large job</code></td>
+</tr>
+<tr>
+<td>B3</td>
+<td>Diario con <code>sqlite3</code> directo, hilo escritor, esquema compacto y compactación; dueño por fichero y un solo motor local por usuario</td>
+<td>F2-3, F2-8, F1-3</td>
+<td><code>state</code>; segundo motor</td>
+</tr>
+<tr>
+<td>B4</td>
+<td>Reanudación por clave, <code>interrupted</code>, dependencias entre jobs, niveles de durabilidad, cierre de proyecto que interrumpe</td>
+<td>F2-7, F1-5, F1-6, F3-2</td>
+<td>Comprobación nueva de reanudación</td>
+</tr>
+<tr>
+<td>B5</td>
+<td>Reintentos y tiempo máximo por chunk; matar un chunk en ejecución (también al cancelar)</td>
+<td>F1-1, F1-2</td>
+<td>Comprobaciones nuevas</td>
+</tr>
+<tr>
+<td>B6</td>
+<td>Agrupación automática</td>
+<td>F2-6</td>
+<td><code>process</code></td>
+</tr>
+<tr>
+<td>C1</td>
+<td>Relevo: <code>job_api.py</code>, <code>tasking.py</code> y <code>project_runtime.py</code> pasan al motor nuevo, con sinks, etapas, <code>setup</code> y <code>finalize</code></td>
+<td>F2-2</td>
+<td>Ninguna métrica; se acepta con los flujos de AMDockVS de punta a punta</td>
+</tr>
+<tr>
+<td>C2</td>
+<td>Borrar el motor anterior y SQLModel del motor</td>
+<td>F2-9, F2-10</td>
+<td><code>import</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>C1 y C2, hechos el 2026-10-08.</strong> La fachada (<code>MolSuite.submit</code>, <code>MolSuite.engine</code>) corre solo sobre el motor nuevo y el diario del proyecto es su <code>executor.db</code>. C1 no se aceptó con los flujos de AMDockVS: se decidió borrar primero y portar AMDockVS después, así que queda roto hasta entonces. <code>setup</code>, <code>finalize</code> y los sinks a fichero no se han construido. La lista de lo borrado y de los huecos está en <a href="../05-diseno-tasks-jobs/">05-diseno-tasks-jobs.md</a>, «Hecho: borrado del motor anterior». <code>import ms_flow.api</code> pasa de unos 370 a unos 300 ms (5 repeticiones, máquina ocupada; falta el registro oficial).</p>
+<p>Lo que desaparece respecto al plan de la auditoría: F0-2 (índice <code>(job_id, status)</code>) y F0-4 (eventos por chunk), porque la tabla y los eventos que arreglaban no existen en el motor nuevo. F0-5, F0-6 y F0-7 no tocan el motor y pueden ir en cualquier momento.</p>
+<p><strong>Estado a 2026-10-08.</strong> Hechos y medidos B1 a B6 (el bloque B entero), más un paso fuera de la tabla: el paquete <code>ms_flow</code> carga sus nombres al primer uso, para que un worker no importe toda la API (primer job de 563 a 80 ms). Cada uno es una rama local <code>refactor/*</code> y una columna del informe. Lo que cambió al construir:</p>
+<ul>
+<li><strong>Sin <code>exclusive=False</code>.</strong> El motor toma <code>engine.lock</code> solo si recibe <code>state_dir</code>. Un script que no la pasa no bloquea ni es bloqueado; la aplicación la pasa siempre.</li>
+<li><strong>Nivel de durabilidad = <code>journal=</code> del job.</strong> Sin diario es <code>none</code>; con diario es <code>journal</code>. El nivel <code>full</code> (eventos y tiempos por chunk) y la tabla <code>events</code> no se han construido: no hay todavía quien los lea.</li>
+<li><strong>Reanudar es volver a enviar con la misma <code>key</code>.</strong> Continúa un job <code>interrupted</code> o <code>canceled</code>; uno que terminó de otra forma se rechaza. <code>discard(journal, key)</code> lo da por perdido: borra su fila y sus chunks hechos y deja libre la clave. Al continuar, sus chunks fallidos se repiten. Reanudar solo desde un generador importable guardado en <code>spec</code> queda para el relevo (C1), que es donde existen esos generadores.</li>
+<li><strong>Dependencias.</strong> <code>after=[ids]</code>. Vale como terminado <code>completed</code> y <code>completed_with_errors</code>; <code>failed</code>, <code>canceled</code> e <code>interrupted</code> hacen fallar al que espera. La fuente de chunks del que espera no se lee hasta que arranca.</li>
+<li><strong>Agrupación (B6).</strong> La hace el motor, no el adaptador: es quien reparte las fichas, y un paquete de chunks ocupa las de uno solo porque corren uno tras otro en un worker. El adaptador solo ofrece <code>submit_many</code>; el de hilos no lo ofrece. La duración se mide desde el motor, ida y vuelta incluidas, así un payload caro de enviar nunca cuenta como chunk corto. Objetivo de 10 ms por tarea, máximo 64 chunks. Si el job no fija <code>window</code>, crece con el paquete. Tras la muerte de un worker, los chunks del paquete se repiten de uno en uno.</li>
+<li><strong>Reintentos y tiempo máximo (B5).</strong> <code>retries</code>, <code>retry_wait</code> y <code>timeout</code> por job. Gasta un intento lanzar una excepción, pasarse del tiempo o matar al propio worker; caer por culpa de otro chunk no gasta nada. La espera se duplica en cada intento. <code>on_error</code> solo se entera del fallo definitivo; <code>chunks_retried</code> cuenta los reintentos del job. Cortar un chunk es matar el pool entero, porque loky da por perdido el pool cuando muere un worker: los demás chunks en vuelo vuelven a la cola sin coste para sus intentos, pero pierden lo que llevaban hecho. Cancelar un job hace lo mismo. El ejecutor de hilos no puede matar: no admite <code>timeout</code> y sus chunks en marcha terminan solos.</li>
+<li><strong>Memoria.</strong> Al reanudar, cada clave se busca en el fichero del diario en lugar de cargar todas las hechas: con 1,8 millones de chunks hechos el pico baja de 232 a 35 MB, a cambio de 5 a 7 µs por chunk de la fuente. Un payload igual a otro ya hecho en la misma ejecución también se salta. Un job terminado se suelta del motor (función y callbacks incluidos); queda su última foto, para los 1.000 jobs terminados más recientes.</li>
+<li><strong>Ventana elástica, medida.</strong> Con 14 workers y una fuente que no espera (payloads con <code>_key</code>, sin calcular la clave): payloads de 10 KB, 52 MB de pico frente a 26 con ventana fija de 28, y el doble de rápido; de 100 KB, 87 MB frente a 45, sin ganancia de tiempo; de 1 MB, igual en ambos (el paquete baja a 1 o 2). Con la clave calculada por el motor la fuente va más lenta que el pool y la ventana no llega a llenarse: de 1 KB a 1 MB la diferencia es de 0 a 4 MB. No se limita. Si hiciera falta, el límite sería un presupuesto en bytes de lo leído por adelantado.</li>
+<li><strong>Pendiente para más adelante.</strong></li>
+<li>Un <code>executor.db</code> de formato antiguo da error y pide apartar el fichero. Como su contenido es efímero, la sustitución podrá hacerse conciliada con el usuario cuando haya usuarios con ficheros viejos.</li>
+<li><strong>Pool de procesos propio</strong>, aplazado el 2026-10-08 hasta que los fallos de loky aprieten. Un proceso por worker con su canal: el motor sabe qué chunk lleva cada uno, corta solo el que se pasa de tiempo y la muerte de un worker cuesta un chunk, sin repetir en serie los demás. Hoy, con loky, matar un worker (a mano o por falta de RAM) tira el pool: 24 chunks de 1 s en 8 workers pasan de 3,1 a 10,6 s, sin perder ninguno. No rompe nada hacia fuera: queda detrás del contrato del ejecutor (<code>submit</code>, <code>submit_many</code>, <code>kill</code>), con el mismo nombre <code>ProcessExecutor</code>, y permite borrar del motor los sospechosos y el rearranque en serie. Debe seguir enviando las funciones con <code>cloudpickle</code>, como hace loky.</li>
+<li><strong>Compactación.</strong> Al terminar un job, salvo interrumpido o cancelado, se borran sus chunks hechos y se devuelven las páginas al sistema (<code>auto_vacuum=INCREMENTAL</code>). Cuesta unos 2,5 s por millón de chunks, una vez, al final.</li>
+</ul>
+<p><strong>Objetivos con los que se compara.</strong> Orquestación por chunk ≤ 0,05 ms sin diario y ≤ 0,2 ms con él; coste plano (±10 %) de 1.000 a 1.000.000 de chunks; menos de 0,3 KB por chunk en disco; tras un <code>kill -9</code> el job se reanuda y solo repite el último lote sin registrar; la muerte de un worker cuesta un chunk.</p>
+<h2 id="decisiones-cerradas-2026-10-07">Decisiones cerradas (2026-10-07)<a class="headerlink" href="#decisiones-cerradas-2026-10-07" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Historial de los <code>executor.db</code> actuales.</strong> No se migra nada. El proyecto está en desarrollo activo y los cambios de esquema son esperados: el esquema nuevo sustituye al anterior.</li>
+<li><strong>Ruta del diario de la aplicación.</strong> La fija la aplicación que invoca <code>ms_flow</code>; el motor solo recibe una ruta.</li>
+<li><strong>Reintentos y tiempo máximo por chunk (F1-1, F1-2).</strong> Van detrás del estado en memoria (B5).</li>
+<li><strong>Identidad del chunk.</strong> Clave por contenido, no índice. Ver «Estado en memoria» y «Reanudación».</li>
+<li><strong>Cerrar un proyecto con jobs activos.</strong> Los interrumpe y deja el motor limpio para el siguiente proyecto. No hay jobs en segundo plano de proyectos cerrados. Ver «Dónde se registra cada job».</li>
+<li><strong>Memoria como tercer recurso.</strong> Aprobada. Entra con el núcleo (B1). Ver «Tokens y planificación».</li>
+<li><strong>Dos aplicaciones a la vez.</strong> No comparten recursos: un solo motor local por usuario, con bloqueo. Sin reparto entre procesos ni servicio.</li>
+<li><strong>Eventos.</strong> Cola estándar dentro del motor; <code>blinker</code> fuera de él; sondeo solo para HPC y tiempos límite.</li>
+<li><strong>Método (2026-10-08).</strong> Motor nuevo al lado del actual, comparado con la línea base y con los objetivos; si va bien, se muda todo a él. No se arregla antes el motor actual.</li>
+</ul>
+<h2 id="decisiones-abiertas">Decisiones abiertas<a class="headerlink" href="#decisiones-abiertas" title="Permanent link">&para;</a></h2>
+<p>Ninguna.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2026 AMDockVS authors
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../../..","features":["content.code.copy","navigation.expand","navigation.footer","navigation.path","navigation.sections","navigation.top","search.highlight","search.suggest"],"redirect":null,"search":"../../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+    
+  </body>
+</html>

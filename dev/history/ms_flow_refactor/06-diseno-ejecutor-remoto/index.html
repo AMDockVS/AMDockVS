@@ -1,0 +1,1974 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Virtual screening, molecular preparation, QSAR, and docking with MolSuite.">
+      
+      
+        <meta name="author" content="AMDockVS authors">
+      
+      
+        <link rel="canonical" href="https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/06-diseno-ejecutor-remoto/">
+      
+      
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../../images/favicon.svg">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>06 — Diseño del ejecutor remoto (HPC y Ray) - AMDockVS</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="AMDockVS" class="md-header__button md-logo" aria-label="AMDockVS" data-md-component="logo">
+      
+  <img src="../../../images/favicon.svg" alt="AMDockVS">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            AMDockVS
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              06 — Diseño del ejecutor remoto (HPC y Ray)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/AMDockVS/AMDockVS" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    AMDockVS/AMDockVS
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="AMDockVS" class="md-nav__button md-logo" aria-label="AMDockVS" data-md-component="logo">
+      
+  <img src="../../../images/favicon.svg" alt="AMDockVS">
+
+    </a>
+    AMDockVS
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/AMDockVS/AMDockVS" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    AMDockVS/AMDockVS
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_1">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Home
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  AMDockVS
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  AMDockVS
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../overview/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-layout-dashboard" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Overview
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_2" id="__nav_2_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Top catalog
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Top catalog
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../receptors/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <path fill="currentColor" d="M 19.410305,0.64670845 18.593764,1.0136192 c 1.717698,1.3058355 1.14372,1.9516215 0.176765,3.9399658 l -1.527881,-0.046601 -0.06251,9.32814 -1.437357,0.132797 c -0.346571,0.29489 -0.157014,0.498035 -0.159514,0.902948 l 2.903125,4.445353 c 0.0017,1.97115 -1.937701,2.642705 -3.128592,2.689081 -1.190891,0.04638 -2.660444,-0.612315 -2.824721,-2.480913 l 0.957518,-0.107075 0.03233,-8.954111 1.900817,-0.107075 0.319032,-0.277779 -3.667749,-5.2093001 C 11.78372,1.8093189 9.7873701,0.74467458 6.9428282,0.78592855 4.0982864,0.82718252 2.2708791,0.82397699 1.106624,3.1803379 V 5.3334037 C 1.9401524,6.015406 3.264137,6.1971412 4.3200894,6.5141313 3.0790083,6.8527094 2.0985453,7.0229897 1.106624,7.6948589 V 9.6399762 C 1.9931747,10.799776 3.304353,10.84956 4.7984133,11.306872 3.1043961,11.888425 2.1230344,11.639503 1.106624,12.904379 v 1.875287 C 2.02373,15.479291 3.3477145,15.701338 4.4793809,16.030004 3.0511491,16.472335 1.866011,16.330913 1.106624,17.48851 v 1.944896 c 0.8688018,0.700286 2.1864955,0.835983 3.2929988,1.111339 1.3123891,0.07879 1.5414421,-0.46275 1.6679882,-0.228572 0.5855692,1.083625 -3.3593226,0.764875 -4.2969322,1.621032 -0.551859,0.503917 -0.6956393,1.450793 -0.3694718,1.4475 0.3261676,-0.0033 0.4342375,-0.313495 0.9517342,-0.809928 0.9274154,-0.889665 2.2521944,-0.109911 4.3301232,-1.554575 0,0 0.3393207,-0.836403 0.027141,-1.292723 C 6.3980252,19.271159 4.7570739,18.610642 3.6820245,18.32251 4.9812953,17.931284 5.8309999,17.840967 6.8395468,17.072172 V 15.127496 C 6.5526423,14.428311 5.7301228,14.116167 4.0805904,13.877158 L 3.7617826,13.599378 C 4.8458188,13.083911 6.2900022,13.16784 6.8397714,12.210261 V 10.334975 C 6.0399437,9.263729 4.9846653,9.2659321 3.6022664,8.8762474 4.61643,8.3526302 6.24372,8.2827995 6.8397714,7.4177402 V 5.6118439 C 5.6409285,4.4071052 3.6595574,4.2203035 1.9280201,3.7363373 1.853637,1.8942368 4.717256,1.5535844 6.9382817,1.5572153 c 2.2210258,0.00363 4.0136533,1.0607255 4.3046713,3.7120546 l -3.473961,5.1396901 0.079758,0.277999 2.1077574,0.06183 -0.194012,9.037041 1.5430106,0.100357 c 0.322133,2.433388 2.090756,3.307992 3.769035,3.267052 2.97381,-0.103797 4.008111,-0.727968 4.335764,-3.367409 l 3.428475,-4.79252 -0.23905,-0.625168 -1.437357,-0.08524 -0.06247,-9.2491001 -1.351157,-0.099735 C 20.888389,3.0661598 21.321333,2.2713574 19.410305,0.64670845 Z"/>
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Receptors
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ligands/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" id="amdockvs-nav-ligands-svg1" width="24" height="24" viewBox="0 0 6.3499694 6.3501312" version="1.1" fill="currentColor" aria-hidden="true" focusable="false"><defs id="amdockvs-nav-ligands-defs1" /><g id="amdockvs-nav-ligands-g80473" transform="matrix(0.13643042,0,0,0.13643042,-1.1239392,-2.2243619)"><g id="amdockvs-nav-ligands-g1" transform="matrix(0.97869159,0,0,0.97869159,0.59568186,0.6896466)"><circle id="amdockvs-nav-ligands-path80471" cx="43.412998" cy="23.153999" r="4.7620001" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-9" cx="47.646" cy="55.304001" r="4.7620001" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-9-9" cx="31.507" cy="38.844002" r="6.085" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-0" cx="17.313" cy="27.615999" r="4.0630002" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><circle id="amdockvs-nav-ligands-path80471-0-9" cx="13.901" cy="48.870998" r="3.4119999" style="fill:none;fill-opacity:1;fill-rule:evenodd;stroke:currentColor;stroke-width:3.49086;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:8.2;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472" d="M 16.717515,47.589178 22.207666,44.33192" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-4" d="m 20.401951,30.135129 3.264,2.795" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-5" d="m 38.51897,30.300031 2.586092,-3.381466" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-5-9" d="m 28.771534,39.24992 c 0.17,-1.313 0.875,-2.645 2.148,-3.175" style="fill:none;stroke:currentColor;stroke-width:1.93937;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /><path id="amdockvs-nav-ligands-path80472-7" d="m 39.237534,46.895412 5.341644,5.340766" style="fill:none;stroke:currentColor;stroke-width:2.71512;stroke-linecap:round;stroke-linejoin:miter;stroke-dasharray:none;stroke-opacity:1" /></g></g></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Ligands
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_3" id="__nav_2_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Main analysis tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Main analysis tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../docking_studio/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-target-icon lucide-target" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="2" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Docking Studio
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../qsar/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-brain-circuit-icon lucide-brain-circuit" version="1.1" id="amdockvs-nav-qsar-svg12" aria-hidden="true" focusable="false">
+  <defs id="amdockvs-nav-qsar-defs12" />
+  <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" id="amdockvs-nav-qsar-path1" />
+  <path d="M9 13a4.5 4.5 0 0 0 3-4" id="amdockvs-nav-qsar-path2" />
+  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" id="amdockvs-nav-qsar-path3" />
+  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" id="amdockvs-nav-qsar-path4" />
+  <path d="M6 18a4 4 0 0 1-1.967-.516" id="amdockvs-nav-qsar-path5" />
+  <path style="fill:none;stroke-width:1.99606" d="m 12.223603,7.515859 4.530687,-2.7431881 5.307891,3.4968118 0.03222,6.5715943 -5.391076,3.496811 -4.415275,-2.803479" id="amdockvs-nav-qsar-path12" />
+  <ellipse style="fill:none;fill-rule:evenodd;stroke-width:1.4;stroke-linecap:round;stroke-dasharray:none" id="amdockvs-nav-qsar-path6" cx="16.919256" cy="11.567701" rx="2.8472052" ry="3.3689442" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  QSAR
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_4" id="__nav_2_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Secondary analysis tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Secondary analysis tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../build/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-blocks-icon lucide-blocks" aria-hidden="true" focusable="false"><path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2" /><rect x="14" y="2" width="8" height="8" rx="1" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Build
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pocket_detection/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cloud-snow-icon lucide-cloud-snow" version="1.1" id="amdockvs-nav-binding_site-svg7" aria-hidden="true" focusable="false"><defs id="amdockvs-nav-binding_site-defs7" /><path d="m 3.4607209,11.11783 a 7,7 0 1 0 12.9516931,4.119938 l 1.74511,-0.398363 a 4.5,4.5 0 0 0 0.603059,-8.5916731" id="amdockvs-nav-binding_site-path1" /><g id="amdockvs-nav-binding_site-g8" transform="matrix(0.94570765,0,0,0.94570765,4.4410253,0.65192374)"><g style="fill:none;stroke:currentColor;stroke-width:2.62218817;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none" id="amdockvs-nav-binding_site-g1" transform="matrix(0.60488178,0,0,0.60488178,-1.0201706,-0.52161657)"><path d="m 20,10 c 0,4.993 -5.539,10.193 -7.399,11.799 a 1,1 0 0 1 -1.202,0 C 9.539,20.193 4,14.993 4,10 a 8,8 0 0 1 16,0" id="amdockvs-nav-binding_site-path1-3" style="stroke-width:2.62218817;stroke-dasharray:none" /><circle cx="12" cy="10" r="3" id="amdockvs-nav-binding_site-circle1" style="stroke-width:2.62218817;stroke-dasharray:none" /></g></g></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Pocket Detection
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../filter/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-funnel-icon lucide-funnel" aria-hidden="true" focusable="false"><path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Filter
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../diversity/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-funnel-x-icon lucide-funnel-x" version="1.1" id="amdockvs-nav-diversity-svg3" aria-hidden="true" focusable="false">
+  <defs id="amdockvs-nav-diversity-defs3" />
+  <path d="M12.531 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14v6a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341l.427-.473" id="amdockvs-nav-diversity-path1" />
+  <path d="M 15.613538,3.7986596 22.6846,3.7889196" id="amdockvs-nav-diversity-path2" />
+  <path d="M 17.097378,9.2946304 21.372441,1.6178628" id="amdockvs-nav-diversity-path2-7" style="stroke-width:2;stroke-dasharray:none" />
+  <path d="m 22.595115,7.4724945 -7.070974,0.036378" id="amdockvs-nav-diversity-path3" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Diversity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_2_5" id="__nav_2_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Visualization tools
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Visualization tools
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pymol/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <!-- Isolate gradient IDs: the active navigation item embeds this icon twice. -->
+  <image width="24" height="24" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9Ii04Ni41NzQgLTIwLjA0IDExMTAuNTg0IDExMTYuODciIGFyaWEtaGlkZGVuPSJ0cnVlIiBmb2N1c2FibGU9ImZhbHNlIj48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1jIj48c3RvcCBvZmZzZXQ9IjAiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLW9wYWNpdHk9IjAiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1iIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM1NjU2NTYiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjYTRhNGE0IiAvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtYSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjN2U3IiAvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzI3MiIgLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWEiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtdiIgeDE9Ijc4OC42OCIgeDI9IjkwNi4zNCIgeTE9IjcxMS40NyIgeTI9IjkwNC41IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgLz48bGluZWFyR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1hIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWoiIHgxPSI3NDguMjQiIHgyPSI4MzYuNDgiIHkxPSIzMTguMDUiIHkyPSI0NjguOCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYSIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC11IiB4MT0iMzAzLjM0IiB4Mj0iNDA4LjEzIiB5MT0iMjkuNDE1IiB5Mj0iMjA1LjkiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWEiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtZyIgeDE9IjE1Mi41OSIgeDI9IjI1MC4wMyIgeTE9IjcxMS40NyIgeTI9Ijg2Ny43MyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtcCIgeDE9IjQ2Mi43OSIgeDI9IjYxNi4xOCIgeTE9IjQwNy44MiIgeTI9IjYzNi42MSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ZmZiIgLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM3Mzg0OTQiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1iIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLXEiIHgxPSI0NDIiIHgyPSI0ODUuMTMiIHkxPSIzNDMuNzYiIHkyPSIzMjMuMDciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWIiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtciIgeDE9IjcwMy44MyIgeDI9IjczNy41OCIgeTE9IjcwNi43MyIgeTI9IjY3My41MSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYiIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1sIiB4MT0iNzQzLjgzIiB4Mj0iNzIyLjQiIHkxPSI0NjcuOCIgeTI9IjQzMi45OSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYiIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1rIiB4MT0iMzc5LjYiIHgyPSIzNTAuMTEiIHkxPSI3MjAuNDUiIHkyPSI2ODIuNjciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWgiIHgxPSI1MjYuOSIgeDI9IjU0MS4wMSIgeTE9Ii01LjQ4OSIgeTI9IjEwMTAuNyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ExYTFhMSIgLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMyZTJlNDQiIC8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1pIiB4MT0iNTA1LjcxIiB4Mj0iNTE3LjQ5IiB5MT0iNi44NTciIHkyPSI5MTQuMjMiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM5ZDlkOWUiIC8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjM2E1NjZmIiAvPjwvbGluZWFyR3JhZGllbnQ+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1tIiBjeD0iNTY1LjQ0MSIgY3k9IjU2My4xNTEiIHI9IjIzMy42NjQiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtbiIgeDE9IjI3Mi43NzkiIHgyPSIzNDUuMzc5IiB5MT0iNDkwLjg3OCIgeTI9IjQ5MC4zNjgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzcHJlYWRNZXRob2Q9InJlZmxlY3QiIC8+PGxpbmVhckdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1lIiB4MT0iNzg4LjQ4IiB4Mj0iODYxLjA4IiB5MT0iMTQ3LjE2IiB5Mj0iMTQ2LjY1IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgc3ByZWFkTWV0aG9kPSJyZWZsZWN0IiAvPjxsaW5lYXJHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtbyIgeDE9Ii0xNi4xNCIgeDI9IjU0LjI1IiB5MT0iMTAwNy4xOSIgeTI9IjEwMDYuNjEiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBzcHJlYWRNZXRob2Q9InJlZmxlY3QiIC8+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1zIiBjeD0iNTYxLjQ2IiBjeT0iNTUxLjE3IiByPSIyMjIuNDEiIGdyYWRpZW50VHJhbnNmb3JtPSJtYXRyaXgoLjc2MDE0IDAgMCAuODEwNzUgNDI4LjE0IDM4OC43NCkiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxyYWRpYWxHcmFkaWVudCB4bGluazpocmVmPSIjYW1kb2NrdnMtbmF2LXB5bW9sLWMiIGlkPSJhbWRvY2t2cy1uYXYtcHltb2wtdCIgY3g9IjM3My4zNDQiIGN5PSIxNTUuMzY2IiByPSIxNzUuNDA2IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgLz48cmFkaWFsR3JhZGllbnQgeGxpbms6aHJlZj0iI2FtZG9ja3ZzLW5hdi1weW1vbC1jIiBpZD0iYW1kb2NrdnMtbmF2LXB5bW9sLWQiIGN4PSI4MDEuOTY5IiBjeT0iNDIzLjE3MSIgcj0iMTc1LjYxNSIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIC8+PHJhZGlhbEdyYWRpZW50IHhsaW5rOmhyZWY9IiNhbWRvY2t2cy1uYXYtcHltb2wtYyIgaWQ9ImFtZG9ja3ZzLW5hdi1weW1vbC1mIiBjeD0iMjI0LjI4MSIgY3k9IjgyNS45NTUiIHI9IjE4OC4xNjEiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiAvPjxyZWN0IHdpZHRoPSI5MzguMiIgaGVpZ2h0PSI4NzUuOCIgeD0iNDYuNzk5IiB5PSI1MS45OTgiIGZpbGw9IiM1MTUxNTEiIHJ5PSIxODkuMzYiIC8+PHJlY3Qgd2lkdGg9Ijc5NC42NiIgaGVpZ2h0PSI2NjEuMjYiIHg9IjExNS4wNyIgeT0iMTg3LjUiIGZpbGw9IiMyYzJjMmMiIHJ5PSI3Ny4xMDgiIC8+PGNpcmNsZSBjeD0iODAxLjk3IiBjeT0iNDIzLjE3IiByPSIxNzUuNjIiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWQpIiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWUpIiBkPSJNNzE2LjM5IDI3LjI3N2gxNDQuOHYyMjguMjhoLTE0NC44eiIgdHJhbnNmb3JtPSJyb3RhdGUoNTIuMDk0KSIgLz48Y2lyY2xlIGN4PSIyMjQuMjgiIGN5PSI4MjUuOTYiIHI9IjE4OC4xNiIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtZikiIC8+PGNpcmNsZSBjeD0iMjIxLjQzIiBjeT0iODE0IiByPSIxMzAiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWcpIiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLWgpIiBkPSJNMTg5LjM2IDBDODQuNDYgMCAwIDg0LjQ1MyAwIDE4OS4zNnY2NDUuMjljMCAxMDQuOSA4NC40NTMgMTg5LjM2IDE4OS4zNiAxODkuMzZoNjQ1LjI5YzEwNC45IDAgMTg5LjM2LTg0LjQ1MyAxODkuMzYtMTg5LjM2VjE4OS4zNkMxMDI0LjAxIDg0LjQ2IDkzOS41NTcgMCA4MzQuNjUgMHptMjMuODk4IDkxLjkyMmg1OTUuNjVjNjUuMTgzIDAgMTE3LjY2IDUyLjQ3NSAxMTcuNjYgMTE3LjY2djUwNy40YzAgNjUuMTgzLTUyLjQ3NyAxMTcuNjYtMTE3LjY2IDExNy42NmgtNTk1LjY1Yy02NS4xODMgMC0xMTcuNjYtNTIuNDc1LTExNy42Ni0xMTcuNjZ2LTUwNy40YzAtNjUuMTgzIDUyLjQ3NS0xMTcuNjYgMTE3LjY2LTExNy42NiIgLz48cGF0aCBmaWxsPSJ1cmwoI2FtZG9ja3ZzLW5hdi1weW1vbC1pKSIgZD0iTTE4OS4zNiAwQzg0LjQ2IDAgMCA4NC40NTQgMCAxODkuMzZ2NTQ3Ljg2YzAgMTA0LjkgODQuNDU0IDE4OS4zNiAxODkuMzYgMTg5LjM2aDY0NS4yOWMxMDQuOSAwIDE4OS4zNi04NC40NTMgMTg5LjM2LTE4OS4zNlYxODkuMzZDMTAyNC4wMSA4NC40NiA5MzkuNTU3IDAgODM0LjY1IDB6bTIzLjg5OCA5MS45MjJoNTk1LjY1YzY1LjE4MyAwIDExNy42NiA1Mi40NzUgMTE3LjY2IDExNy42NnY1MDcuNGMwIDY1LjE4My01Mi40NzcgMTE3LjY2LTExNy42NiAxMTcuNjZoLTU5NS42NWMtNjUuMTgzIDAtMTE3LjY2LTUyLjQ3NS0xMTcuNjYtMTE3LjY2di01MDcuNGMwLTY1LjE4MyA1Mi40NzUtMTE3LjY2IDExNy42Ni0xMTcuNjYiIC8+PGNpcmNsZSBjeD0iNzk5LjkiIGN5PSI0MTIuNjciIHI9IjExMS41MyIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtaikiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtaykiIGQ9Ik00MTEuODEgNjIwLjQ3IDI3OC45OCA3MjUuMjZjLTguMTU0IDIwLjI1IDIyLjgwNyA2NC40NjIgNDUuOTYgNTYuNTMxbDEzNi41LTEwOC45M3oiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbCkiIGQ9Im02NzguMzggNDUwLjQxIDU2Ljk5MS0zOC42MDdjMjcuMTE1IDEuMjA2IDQ2LjYzIDIyLjUyMiAzNi43NjggNTUuMTUzbC01OS43NDkgNDAuOTA1eiIgLz48Y2lyY2xlIGN4PSI1NjUuNDYiIGN5PSI1NjMuMTciIHI9IjIzMy42NyIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbSkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbikiIGQ9Ik0yMDAuNyAzNzFoMTQ0Ljh2MjI4LjI4SDIwMC43eiIgdHJhbnNmb3JtPSJyb3RhdGUoLTI0LjQzMSkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtbykiIGQ9Ik0tODYuNTc0IDkyNy44NGgxMzkuMTR2MTY4Ljk5aC0xMzkuMTR6IiB0cmFuc2Zvcm09InJvdGF0ZSgtNDYuNTk2KSIgLz48Y2lyY2xlIGN4PSI1NjEuNDYiIGN5PSI1NTEuMTciIHI9IjE3NS43NSIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtcCkiIC8+PHBhdGggZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtcSkiIGQ9Im0zODQuMjMgMjUzLjI0IDgxLjgxIDE3NC42NWMxOS42NTIgNi43MzcgNjEtMTEuMTIzIDU5LjI4OS0zMS4yNTNsLTkxLjQ2MS0yMDEuNzd6IiAvPjxwYXRoIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXIpIiBkPSJNODAxLjU1IDcyMS41OCA2ODYuMTkgNjE0Ljk1Yy0yMi4zNjEtNi40NDMtNTguOTMxIDE3LjQ3OS01MC41NTcgNDcuNzk5bDExMy4wNiAxMDYuMTd6IiAvPjxlbGxpcHNlIGN4PSI4NTQuOTMiIGN5PSI4MzUuNjEiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXMpIiByeD0iMTY5LjA3IiByeT0iMTgwLjMyIiAvPjxjaXJjbGUgY3g9IjM3My4zNCIgY3k9IjE1NS4zNyIgcj0iMTc1LjQxIiBmaWxsPSJ1cmwoI2FtZG9ja3ZzLW5hdi1weW1vbC10KSIgLz48Y2lyY2xlIGN4PSIzNzEuNDMiIGN5PSIxNDEuMTQiIHI9IjEzNC4yOSIgZmlsbD0idXJsKCNhbWRvY2t2cy1uYXYtcHltb2wtdSkiIC8+PGNpcmNsZSBjeD0iODYzLjQ3IiBjeT0iODI1LjQzIiByPSIxMzcuNzUiIGZpbGw9InVybCgjYW1kb2NrdnMtbmF2LXB5bW9sLXYpIiAvPjwvc3ZnPg==" />
+</svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  PyMOL
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../interactions_2d/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-squares-unite-icon lucide-squares-unite" aria-hidden="true" focusable="false"><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3a1 1 0 0 0 1 1h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2v-3a1 1 0 0 0-1-1z" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  2D Interactions
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../jobs_monitor/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cpu-icon lucide-cpu" aria-hidden="true" focusable="false"><path d="M12 20v2" /><path d="M12 2v2" /><path d="M17 20v2" /><path d="M17 2v2" /><path d="M2 12h2" /><path d="M2 17h2" /><path d="M2 7h2" /><path d="M20 12h2" /><path d="M20 17h2" /><path d="M20 7h2" /><path d="M7 20v2" /><path d="M7 2v2" /><rect x="4" y="4" width="16" height="16" rx="2" /><rect x="8" y="8" width="8" height="8" rx="1" /></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Jobs monitor
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../data_and_export/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Data and export
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../examples/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-flask-conical" viewBox="0 0 24 24"><path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2M6.453 15h11.094M8.5 2h7"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  Examples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../runtime_api/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  API guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../api_reference/" class="md-nav__link">
+        
+  
+  
+    <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+  
+  <span class="md-ellipsis">
+    
+  
+  API reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#lo-que-dijo-mario" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lo que dijo Mario
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#la-idea" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        La idea
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#piezas" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Piezas
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Piezas">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#que-viaja-y-que-queda-en-el-hpc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Qué viaja y qué queda en el HPC
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#el-runner" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        El runner
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#el-ejecutor-remoto-visto-desde-el-motor-de-la-pc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        El ejecutor remoto, visto desde el motor de la PC
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#adaptarse-a-cada-cluster" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Adaptarse a cada cluster
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sin-servicios-en-el-hpc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sin servicios en el HPC
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#payloads-en-el-fichero-o-generados-al-vuelo" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Payloads en el fichero o generados al vuelo
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#que-se-ve-en-el-monitor" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Qué se ve en el monitor
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#entorno-en-el-hpc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Entorno en el HPC
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quien-hace-de-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Quién hace de <code>process</code>
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Quién hace de process">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ms_flow-dentro-del-hpc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        <code>ms_flow</code> dentro del HPC
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ficheros-declarados" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Ficheros declarados
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#orden-de-construccion" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Orden de construcción
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#r6-continuar-tras-cerrar-la-aplicacion-construido-2026-10-09" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        R6: continuar tras cerrar la aplicación (construido, 2026-10-09)
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="R6: continuar tras cerrar la aplicación (construido, 2026-10-09)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#estado-2026-10-09" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Estado (2026-10-09)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#para-el-articulo" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Para el artículo
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decisiones" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Decisiones
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="06-diseno-del-ejecutor-remoto-hpc-y-ray">06 — Diseño del ejecutor remoto (HPC y Ray)<a class="headerlink" href="#06-diseno-del-ejecutor-remoto-hpc-y-ray" title="Permanent link">&para;</a></h1>
+<p>Estado: <strong>diseño acordado, 2026-10-09</strong>. Recoge lo que Mario explicó ese día y lo aterriza sobre el motor nuevo. Las decisiones están al final: tres las cerró Mario y cuatro quedan con el valor propuesto, que se puede cambiar sin rehacer nada. Se construye en el orden R1-R6; R1 a R4 y R6 están construidos, R5 espera a un cluster.</p>
+<h2 id="lo-que-dijo-mario">Lo que dijo Mario<a class="headerlink" href="#lo-que-dijo-mario" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Hay dos tipos de trabajo en un HPC: el vergonzosamente paralelizable y el trabajo grande que pide muchos recursos para un solo cálculo. Casi todo lo nuestro es del primero.</li>
+<li>No se escribe otro motor de distribución: <strong>dentro del job del HPC se usa Ray</strong>. Se reservan, por ejemplo, 4 nodos de 20 CPUs; una plantilla de <code>sh</code> lanza un runner, que levanta el cluster de Ray sobre esos nodos igual que se levanta en las PC de una red, y lo alimenta.</li>
+<li>El runner es parte de <code>ms_flow</code>: se importa y se ejecuta dentro del script de bash del job. Lee un fichero con la lista de tareas individuales, no la base de datos.</li>
+<li>Tiene que dejar a la vista lo que va terminando, de forma que el sondeo desde la PC sepa el progreso, los fallos y los resultados parciales.</li>
+<li>Cada job del HPC es independiente, así que su configuración puede cambiar de uno a otro.</li>
+<li>Para el segundo tipo de trabajo, cuando haga falta, no se levanta Ray.</li>
+<li>En teoría es lo mismo que ejecutar en Ray sobre las PC de la red; cambia que en local <code>ms_flow</code> habla con el cliente de Ray directamente y en el HPC no.</li>
+<li>Por discutir: si el fichero lleva los payloads o si se generan al vuelo como en local.</li>
+</ul>
+<p>Y al responder a las preguntas de este documento:</p>
+<ul>
+<li><strong>Cada cluster es distinto y hay que adaptarse a todos.</strong> No se diseña para uno.</li>
+<li>La PC entra por <code>ssh</code> al <strong>nodo de login</strong>. Desde ahí pregunta al gestor de colas por el estado de los jobs y lee <strong>ficheros de estado</strong> para saber cómo avanza cada uno en tiempo real.</li>
+<li><strong>Nada de servicios en el HPC.</strong> Se podría levantar un servidor, pero muchos clusters los bloquean, y más en el nodo de login.</li>
+<li>Que él sepa no hay doble factor. Los nodos de cómputo deberían verse entre sí, igual que hace falta para MPI. No hay disco compartido con la PC.</li>
+<li>Un job del HPC por job de <code>ms_flow</code> es lo normal, pero <strong>no se limita</strong>: el cluster deja encolar cientos y cada uno calcula cuando le toca en su cola.</li>
+<li>Transporte: usaba <code>paramiko</code> por ser fácil de configurar; deja la elección abierta.</li>
+</ul>
+<h2 id="la-idea">La idea<a class="headerlink" href="#la-idea" title="Permanent link">&para;</a></h2>
+<p><strong>El mismo motor en los dos lados, y ficheros entre ellos.</strong> El runner del HPC no es un programa aparte con su lógica: es un <code>Engine</code> de <code>ms_flow</code> con un ejecutor de Ray, que lee los elementos de un fichero y escribe los resultados en ficheros. En la PC, el motor de siempre ve el HPC como un ejecutor más, cuyas tareas son jobs del gestor de colas.</p>
+<div class="highlight"><pre><span></span><code>flowchart LR
+    subgraph PC["PC (proceso de la aplicación)"]
+        S[Fuente: lee la DB] --&gt; E[Engine]
+        E --&gt;|lote de elementos| R[RemoteExecutor]
+        R --&gt;|resultados por elemento| E
+        E --&gt; K[Sinks: project.db]
+        E --&gt; J[Diario: executor.db]
+    end
+    subgraph HPC["HPC (un job del gestor de colas)"]
+        T[job.sh de la plantilla] --&gt; U[python -m ms_flow.runner]
+        U --&gt; E2[Engine]
+        E2 --&gt; X[RayExecutor]
+        X --&gt; N1[nodo 1] &amp; N2[nodo 2] &amp; N3[nodo 3] &amp; N4[nodo 4]
+        E2 --&gt; P[results/part-*.bin, progress.json, errors.jsonl]
+        E2 --&gt; J2[Diario del job, en su directorio]
+    end
+    R -- "ssh: elements.bin, spec.json, job.sh; sbatch" --&gt; T
+    P -- "ssh, al sondear: partes cerradas y progreso" --&gt; R
+</code></pre></div>
+<p>Con esto no se reinventa nada: Ray reparte entre nodos; el <code>Engine</code> del runner pone lo que Ray no da y ya tenemos (clave por elemento, reintentos, diario para continuar un job que la cola mató, lotes de elementos cortos, coste por elemento); y la PC conserva sus reglas (la base de datos solo se toca en el proceso que lanza; un elemento está hecho cuando sus filas están escritas).</p>
+<h2 id="piezas">Piezas<a class="headerlink" href="#piezas" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Pieza</th>
+<th>Dónde corre</th>
+<th>Qué hace</th>
+<th>Tamaño estimado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>RayExecutor</code></td>
+<td>PC o runner</td>
+<td>El contrato de <code>executors.py</code> sobre <code>ray.remote</code>. Sirve tal cual para las PC de la red (<code>ray.init(address=...)</code> desde el escritorio) y dentro del runner</td>
+<td>pequeño</td>
+</tr>
+<tr>
+<td><code>ms_flow.runner</code></td>
+<td>HPC</td>
+<td><code>python -m ms_flow.runner &lt;dir&gt;</code>: se une a Ray si hay, crea el <code>Engine</code>, lee <code>elements.bin</code>, ejecuta, escribe partes de resultados, progreso y errores</td>
+<td>pequeño</td>
+</tr>
+<tr>
+<td><code>Remote</code></td>
+<td>PC</td>
+<td>Hablar con el nodo de login: ejecutar una orden con entrada y salida. Los ficheros viajan como un <code>tar</code> por esa misma orden. <code>ssh</code> del sistema</td>
+<td>pequeño</td>
+</tr>
+<tr>
+<td>Gestor de colas</td>
+<td>PC</td>
+<td>Una entrada por gestor: las tres órdenes (enviar, estado, cancelar) y cómo leer su salida. Slurm primero; <code>none</code> (un <code>nohup</code> por ssh) para una estación sin cola</td>
+<td>pequeño</td>
+</tr>
+<tr>
+<td><code>RemoteExecutor</code></td>
+<td>PC</td>
+<td>Junta elementos en un job del HPC, lo prepara y envía, sondea, trae partes y entrega cada elemento al motor</td>
+<td>mediano</td>
+</tr>
+<tr>
+<td>Ajustes</td>
+<td>PC</td>
+<td>Definición de cada ejecutor remoto: máquina, directorio, plantilla, recursos, lote, entorno</td>
+<td>pequeño</td>
+</tr>
+</tbody>
+</table>
+<h3 id="que-viaja-y-que-queda-en-el-hpc">Qué viaja y qué queda en el HPC<a class="headerlink" href="#que-viaja-y-que-queda-en-el-hpc" title="Permanent link">&para;</a></h3>
+<p>Un directorio por job del gestor de colas, bajo el directorio de trabajo configurado:</p>
+<div class="highlight"><pre><span></span><code>&lt;workdir&gt;/&lt;12 hex al azar&gt;/
+    fn.bin           la función, en pickle (puede ser un partial con los parámetros del job)
+    spec.json        total, recursos por elemento, versión de Python, segundos por parte
+    elements.bin     los payloads de este job del HPC, uno tras otro; el elemento es su posición
+    job.sh           la plantilla rellenada
+    results/         part-00001.bin, part-00002.bin...: (posición, resultado); una parte cerrada no cambia
+    progress.json    {total, done, failed, running, status, error, at}
+    errors.jsonl     {index, error} por elemento que falla del todo
+    journal.db       el diario del Engine del runner
+    runner.log       la salida del runner (con el gestor `none`; con Slurm, la que diga la plantilla)
+</code></pre></div>
+<p>Sin construir: <code>files/</code> (ficheros de entrada copiados una vez aunque varios elementos los compartan).</p>
+<h3 id="el-runner">El runner<a class="headerlink" href="#el-runner" title="Permanent link">&para;</a></h3>
+<ol>
+<li>Lee <code>spec.json</code> y carga la función de <code>fn.bin</code>. La función tiene que poder importarse en el entorno del HPC (paquete instalado); la versión de Python tiene que ser la misma que la de la PC, y si no lo es falla con un mensaje claro.</li>
+<li>Ray, según <code>--ray</code>: una dirección se une al cluster que la plantilla ya levantó (la cabeza en el primer nodo y un worker en cada uno de los demás, con <code>srun</code> en Slurm); <code>none</code> no usa Ray y corre con el pool de procesos en un nodo. Este último es también el camino del "otro tipo de trabajo": un job que es un solo cálculo grande no levanta cluster.</li>
+<li>Crea el <code>Engine</code> con el diario en <code>journal.db</code> y la clave del job. Si la cola mata el job y se reenvía, continúa: no repite los elementos hechos.</li>
+<li>Fuente: <code>elements.bin</code>, leído de uno en uno. Destino: una parte de resultados que se cierra cada N elementos o T segundos (renombrado atómico), para que desde fuera solo se vean partes completas.</li>
+<li>Escribe <code>progress.json</code> cada pocos segundos y una línea en <code>errors.jsonl</code> por elemento que falla del todo.</li>
+</ol>
+<h3 id="el-ejecutor-remoto-visto-desde-el-motor-de-la-pc">El ejecutor remoto, visto desde el motor de la PC<a class="headerlink" href="#el-ejecutor-remoto-visto-desde-el-motor-de-la-pc" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Una "tarea" del ejecutor es un job del gestor de colas. <code>capacity</code> es cuántos jobs del HPC puede tener a la vez; el lote (cuántos elementos por job del HPC) sale de la configuración del ejecutor, que es la regla 2 de lotes del documento 05.</li>
+<li>No gasta tokens locales de CPU ni memoria.</li>
+<li>Sondea cada 30-60 s con <strong>una</strong> conexión para todos sus jobs: estado en la cola, <code>progress.json</code> y las partes nuevas. Cada elemento de una parte se entrega al motor en ese momento: el sink lo escribe en <code>project.db</code> y el diario local lo da por hecho. Los resultados parciales llegan mientras el job del HPC sigue corriendo.</li>
+<li><strong>Cerrar la aplicación no para el HPC.</strong> El job local queda <code>interrupted</code>; al continuarlo (misma clave) el ejecutor encuentra sus directorios en el HPC, no reenvía nada y recoge lo que haya. Lo que ya estaba entregado no se repite, por la clave del elemento.</li>
+<li>Cancelar: <code>scancel</code> y se recoge lo terminado.</li>
+</ul>
+<p>Esto pide <strong>un cambio en el contrato de ejecutores</strong>: hoy una tarea de varios elementos devuelve todos sus resultados al acabar. Hace falta que el ejecutor pueda dar por terminado cada elemento de una tarea cuando lo sabe, no al final. Es el único cambio en el <code>Engine</code>; el resto son piezas nuevas alrededor.</p>
+<h3 id="adaptarse-a-cada-cluster">Adaptarse a cada cluster<a class="headerlink" href="#adaptarse-a-cada-cluster" title="Permanent link">&para;</a></h3>
+<p>Lo que cambia de un cluster a otro queda en tres sitios, y los tres son datos del ejecutor en los ajustes, no código:</p>
+<table>
+<thead>
+<tr>
+<th>Qué cambia</th>
+<th>Dónde se pone</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cómo se entra (usuario, salto por otra máquina, clave)</td>
+<td>el <code>~/.ssh/config</code> del usuario; el ejecutor solo guarda el nombre de la máquina</td>
+</tr>
+<tr>
+<td>El gestor de colas (Slurm, PBS, SGE, LSF)</td>
+<td>una entrada con tres órdenes y la forma de leer el identificador y el estado. Se entrega la de Slurm; otra es añadir una entrada</td>
+</tr>
+<tr>
+<td>Cómo se piden recursos, se activa el entorno y se levanta Ray</td>
+<td>la plantilla de <code>job.sh</code>, que es un fichero de texto del usuario. Se entrega una para Slurm</td>
+</tr>
+</tbody>
+</table>
+<p>Un cluster cuyos nodos no se vean entre sí, o que no deje a Ray abrir sus puertos, no rompe el diseño: se usa <code>--ray none</code> con jobs de un nodo. Como no hay límite de jobs encolados, <strong>muchos jobs de un nodo sin Ray</strong> es una forma tan válida de repartir como un job de muchos nodos con Ray, y la más simple. Ray hace falta solo cuando se reserva más de un nodo por job.</p>
+<h3 id="sin-servicios-en-el-hpc">Sin servicios en el HPC<a class="headerlink" href="#sin-servicios-en-el-hpc" title="Permanent link">&para;</a></h3>
+<p>Nada queda escuchando. Ray, cuando se usa, vive dentro de la reserva del job, en los nodos de cómputo, y muere con él; nunca en el nodo de login. Todo lo que la PC sabe lo saca de una orden por <code>ssh</code> que termina:</p>
+<ul>
+<li><strong>Enviar</strong>: una conexión. Por la entrada de la orden va un <code>tar</code> con <code>spec.json</code>, <code>elements.bin</code>, <code>job.sh</code> y los ficheros de entrada; la orden lo desempaqueta y llama al gestor de colas.</li>
+<li><strong>Sondear</strong>: una conexión para todos los jobs del ejecutor. Devuelve el estado en la cola, cada <code>progress.json</code> y, en un <code>tar</code> por la salida, las partes de resultados cerradas que la PC aún no tiene.</li>
+<li><strong>Cancelar</strong>: una conexión.</li>
+</ul>
+<p>Con un sondeo cada 30 s son dos conexiones por minuto al nodo de login, hagan falta uno o cien jobs.</p>
+<h2 id="payloads-en-el-fichero-o-generados-al-vuelo">Payloads en el fichero o generados al vuelo<a class="headerlink" href="#payloads-en-el-fichero-o-generados-al-vuelo" title="Permanent link">&para;</a></h2>
+<p>Propuesta: <strong>las dos cosas, cada una en su lado.</strong></p>
+<ul>
+<li>En la PC se generan al vuelo, como hoy: la fuente lee la base de datos de uno en uno y el motor pide por adelantado solo una ventana (lote × jobs simultáneos). Nunca se materializa el job entero ni se guarda en la base de datos, que fue lo que Mario probó y descartó.</li>
+<li>Lo que viaja a cada job del HPC es un fichero con <strong>sus</strong> elementos. Es transporte, no almacén: equivale a lo que en local se serializa hacia un worker, y se borra con el directorio del job.</li>
+<li>Para que ese fichero sea pequeño, la regla que ya existe: un elemento lleva datos planos y rutas. En cribado masivo el elemento es un shard (<code>.mshard</code> con ~1000 ligandos preparados), de modo que un job del HPC de un millón de ligandos son mil elementos y mil ficheros, no un millón de payloads.</li>
+<li>Generar en el HPC (mandar la función fuente y que itere allí) solo tiene sentido si la fuente no toca la base de datos, es decir, si lee ficheros. Con shards eso ya es el caso anterior. No se construye.</li>
+</ul>
+<h2 id="que-se-ve-en-el-monitor">Qué se ve en el monitor<a class="headerlink" href="#que-se-ve-en-el-monitor" title="Permanent link">&para;</a></h2>
+<p>Lo acordado en el documento 05 más lo propio del remoto: nombre del ejecutor, fase (<code>preparing</code>, <code>queued</code>, <code>running</code>, <code>collecting</code>), identificador en la cola, y el progreso contado en elementos hechos leídos al sondear. Los pasos <code>setup</code> (subir entradas, comprobar el entorno) se construyen aquí, con el primer ejecutor remoto, como estaba previsto.</p>
+<h2 id="entorno-en-el-hpc">Entorno en el HPC<a class="headerlink" href="#entorno-en-el-hpc" title="Permanent link">&para;</a></h2>
+<p>Primera versión: el usuario indica en los ajustes del ejecutor las líneas que activan el entorno (<code>module load</code>, <code>conda activate</code>), y un paso <code>setup</code> comprueba que <code>ms_flow</code>, el paquete de la aplicación y las herramientas están y en qué versión. Crear e instalar entornos remotos es de <code>ms_env</code>, aplazado.</p>
+<h2 id="quien-hace-de-process">Quién hace de <code>process</code><a class="headerlink" href="#quien-hace-de-process" title="Permanent link">&para;</a></h2>
+<p>Decidido con Mario el 2026-10-09. Los jobs piden su ejecutor por nombre y casi todos piden <code>process</code>. Lo que cambia de una instalación a otra es <strong>quién está registrado con ese nombre</strong>, y es uno solo cada vez:</p>
+<table>
+<thead>
+<tr>
+<th>Ajuste</th>
+<th>Quién hace de <code>process</code></th>
+<th>Para qué</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>process</code> (por defecto en una PC)</td>
+<td>loky</td>
+<td>la PC sola</td>
+</tr>
+<tr>
+<td><code>ray</code> + dirección</td>
+<td><code>RayExecutor</code></td>
+<td>la PC más las PC de la red (la PC es un nodo más), un cluster de Ray ajeno a la PC, o los nodos reservados de un HPC</td>
+</tr>
+<tr>
+<td><code>queue</code> + gestor + plantilla (+ máquina)</td>
+<td><code>RemoteExecutor</code></td>
+<td>con máquina, el HPC por <code>ssh</code>; sin máquina, la cola del HPC en el que ya se está</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Ray en local es una sustitución, nunca un segundo ejecutor.</strong> Con loky y Ray a la vez en la misma PC habría dos contables de los mismos núcleos (el motor y Ray). Sustituyendo, solo cuenta Ray, que ya sabe qué tiene cada nodo, la PC incluida. Se descarta la reserva de recursos locales que se llegó a proponer.</li>
+<li><strong>Se cambia sin jobs activos.</strong> El motor se niega a cambiar el ejecutor de un nombre mientras tenga tareas suyas.</li>
+<li><strong>Todo job vale con el ejecutor que haya.</strong> Es la regla del documento 05 (un worker recibe datos y ficheros declarados, y devuelve filas): un job que la cumple corre igual en loky, en Ray o en una cola. No se construye la forma de fijar un job a un nodo. Lo que sí se exige es el mismo entorno (Python, paquetes, herramientas) en todos los nodos.</li>
+<li><code>thread</code> sigue en local para lo ligero. Con Ray sustituyendo hay que darle lo que hoy solo tiene loky: límite de tiempo por elemento y progreso dentro de un elemento.</li>
+</ul>
+<h3 id="ms_flow-dentro-del-hpc"><code>ms_flow</code> dentro del HPC<a class="headerlink" href="#ms_flow-dentro-del-hpc" title="Permanent link">&para;</a></h3>
+<p>Quien abre una notebook en el HPC ya está "en local" allí: no hay <code>ssh</code> ni copia de ficheros, y el disco es compartido.</p>
+<table>
+<thead>
+<tr>
+<th>Dónde se está</th>
+<th>Quién hace de <code>process</code></th>
+<th>Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Nodo de login</td>
+<td><code>queue</code> sin máquina: <code>RemoteExecutor(host=None, scheduler="slurm")</code></td>
+<td>Construido (es el camino de los tests de R4); falta ejecutar la entrada de Slurm</td>
+</tr>
+<tr>
+<td>Nodos reservados (<code>salloc</code>, o dentro de un job)</td>
+<td><code>ray</code> sobre esos nodos, con el disco compartido</td>
+<td><code>RayExecutor</code> existe; falta la receta que levanta Ray en los nodos, la misma de la plantilla de R5</td>
+</tr>
+<tr>
+<td>Un nodo de cómputo libre</td>
+<td><code>process</code> (loky)</td>
+<td>Funciona; el motor tiene que contar los núcleos que dio la cola (<code>sched_getaffinity</code>) y no los del nodo</td>
+</tr>
+</tbody>
+</table>
+<p><strong>En un nodo de login no corre loky.</strong> Se reconoce sin configurar nada en Slurm (existe <code>sbatch</code> y no hay <code>SLURM_JOB_ID</code>): ahí el workspace no registra loky y pide elegir <code>queue</code> o <code>ray</code>. Forzarlo es una opción explícita.</p>
+<h2 id="ficheros-declarados">Ficheros declarados<a class="headerlink" href="#ficheros-declarados" title="Permanent link">&para;</a></h2>
+<p>Una ruta en un elemento solo vale donde existe el fichero. AMDockVS ya lo declara (<code>core/worker_io.py</code>: <code>worker_file</code>, <code>worker_output_dir</code>); con el motor nuevo son dos marcas, las dos <code>str</code>, así que donde el disco es el mismo no hay nada que hacer y la task las usa como rutas:</p>
+<table>
+<thead>
+<tr>
+<th>Marca</th>
+<th>Qué declara</th>
+<th>Donde el disco no es el mismo</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>File(ruta)</code></td>
+<td>un fichero que la task lee</td>
+<td>el ejecutor lo lleva, una vez aunque lo compartan muchos elementos, y la task recibe la ruta que tiene allí</td>
+</tr>
+<tr>
+<td><code>Dir(ruta)</code></td>
+<td>un directorio donde la task deja ficheros</td>
+<td>la task recibe un directorio de allí; <strong>vuelve a <code>ruta</code> lo que su resultado nombra</strong> (un fichero, o un directorio entero), y esas rutas llegan cambiadas por las de aquí. Lo que deja y no nombra se queda allí y se borra</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Ejecutor</th>
+<th>Entradas (<code>File</code>)</th>
+<th>Salidas (<code>Dir</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>loky, <code>thread</code></td>
+<td>la ruta tal cual</td>
+<td>la ruta tal cual</td>
+</tr>
+<tr>
+<td>Ray o cola con disco compartido (<code>shared=True</code>; por defecto en la cola sin máquina y en el Ray que arranca el propio ejecutor)</td>
+<td>la ruta tal cual</td>
+<td>la ruta tal cual</td>
+</tr>
+<tr>
+<td>Ray sin disco compartido</td>
+<td>los bytes van una vez al almacén de objetos; cada nodo los deja en un temporal la primera vez que los necesita</td>
+<td>los bytes vuelven con el resultado</td>
+</tr>
+<tr>
+<td>Cola por <code>ssh</code></td>
+<td>van en el <code>tar</code> del job, bajo <code>files/</code></td>
+<td>vuelven en el <code>tar</code> del sondeo, antes que los resultados que los nombran</td>
+</tr>
+</tbody>
+</table>
+<p>Solo los ejecutores que llevan ficheros recorren el elemento buscando marcas: el camino local no paga nada.</p>
+<h2 id="orden-de-construccion">Orden de construcción<a class="headerlink" href="#orden-de-construccion" title="Permanent link">&para;</a></h2>
+<p>Cada paso se prueba solo y deja algo utilizable.</p>
+<table>
+<thead>
+<tr>
+<th>Paso</th>
+<th>Qué</th>
+<th>Cómo se comprueba</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R1</td>
+<td>Elementos de una tarea que terminan de uno en uno (contrato de ejecutores)</td>
+<td>tests del motor; el banco no se mueve</td>
+</tr>
+<tr>
+<td>R2</td>
+<td><code>RayExecutor</code></td>
+<td>los tests de ejecutores, contra un Ray local; mismo job en <code>process</code> y en <code>ray</code></td>
+</tr>
+<tr>
+<td>R3</td>
+<td><code>ms_flow.runner</code> con <code>--ray none</code> y con Ray local</td>
+<td>un directorio de job preparado a mano, en la PC</td>
+</tr>
+<tr>
+<td>R4</td>
+<td><code>Remote</code> + gestor <code>none</code> + <code>RemoteExecutor</code></td>
+<td>de punta a punta contra <code>localhost</code> por ssh</td>
+</tr>
+<tr>
+<td>R5</td>
+<td>Slurm, y la plantilla que levanta Ray en varios nodos</td>
+<td>en el cluster de verdad</td>
+</tr>
+<tr>
+<td>R6 ✔</td>
+<td>Continuar tras cerrar la aplicación (<code>setup</code> y monitor salieron de aquí)</td>
+<td>cerrar con un job en cola y reabrir: se recoge sin enviar nada otra vez</td>
+</tr>
+</tbody>
+</table>
+<p>R1 a R4 no necesitan cluster. R5 necesita acceso a uno.</p>
+<p>Añadido el 2026-10-09, antes de R6 y en este orden:</p>
+<table>
+<thead>
+<tr>
+<th>Paso</th>
+<th>Qué</th>
+<th>Cómo se comprueba</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>F1 ✔</td>
+<td>Las marcas <code>File</code> y <code>Dir</code></td>
+<td>tests: en local son rutas</td>
+</tr>
+<tr>
+<td>F2 ✔</td>
+<td><code>File</code> en la cola por <code>ssh</code> y en el runner</td>
+<td>test de R4 con un fichero que solo existe "aquí"</td>
+</tr>
+<tr>
+<td>F3 ✔</td>
+<td><code>File</code> en Ray sin disco compartido</td>
+<td>Ray local con <code>shared=False</code>: la task lee una copia fuera de la carpeta de aquí</td>
+</tr>
+<tr>
+<td>F4 ✔</td>
+<td><code>Dir</code> en los dos</td>
+<td>lo que la task deja aparece en la ruta de aquí</td>
+</tr>
+<tr>
+<td>S1 ✔</td>
+<td>El ajuste de quién hace de <code>process</code>, el cambio sin jobs activos y el bloqueo de loky en el nodo de login</td>
+<td>tests del workspace</td>
+</tr>
+<tr>
+<td>S2 ✔</td>
+<td>Límite de tiempo y progreso por elemento en Ray</td>
+<td>los tests que ya pasan con loky</td>
+</tr>
+</tbody>
+</table>
+<p>F1 a F4 están construidos (<code>engine/files.py</code>, <code>remote.py</code>, <code>runner.py</code>, <code>RayExecutor</code>; tests en <code>tests/test_files.py</code> y <code>tests/test_remote.py</code>), con estos techos, anotados en el código:</p>
+<ul>
+<li><strong>Qué hay en memoria a la vez.</strong> El motor entrega a un ejecutor tantas tareas como su <code>capacity</code> (en Ray, los núcleos del cluster) y lee por delante el doble; nunca el job entero. Es el esquema de joblib con una diferencia: lo adelantado (2 × núcleos) espera dentro del motor, ya leído, y el ejecutor tiene solo lo que puede correr; cuando una tarea termina, el motor entrega la siguiente en ese momento. Para que sea Ray quien tenga cola propia, <code>RayExecutor(capacity=)</code> por encima de sus núcleos (el límite de tiempo cuenta entonces esa espera). En Ray un fichero está en el almacén de objetos mientras alguna tarea en vuelo lo lee, y se suelta con la última: con 5 000 receptores viven los de las tareas que están corriendo. La copia de cada nodo en su temporal sí se queda hasta que lo limpie el sistema (disco, no memoria).</li>
+<li>En la cola el job sale de un <code>tar</code> en disco, del tamaño que sea. Vuelven en memoria el <code>tar</code> de cada sondeo y, en Ray, los bytes de lo que un resultado nombra: lo producido por las tareas de un sondeo o de una tarea, no más.</li>
+<li>En la cola un job de <code>ms_flow</code> es un job del HPC con <strong>todos</strong> sus elementos, salvo que <code>elements_per_job</code> diga otra cosa: ahí sí se materializa el job entero en la PC antes de enviarlo.</li>
+<li>Las marcas se buscan en diccionarios, listas y tuplas del elemento; dentro de otros objetos no se miran.</li>
+<li>Sin cluster, "otro disco" se ha probado como otra carpeta de esta máquina.</li>
+</ul>
+<p>S1 está construido (<code>tests/test_process_role.py</code>):</p>
+<ul>
+<li>El ajuste es <code>resources.process</code>: <code>kind</code> (<code>process</code> | <code>ray</code> | <code>queue</code>), <code>on_login_node</code>, y dentro <code>ray</code> (<code>address</code>, <code>shared_disk</code>) y <code>queue</code> (<code>host</code>, <code>scheduler</code>, <code>workdir</code>, <code>python</code>, <code>setup</code>, <code>runner</code>, <code>template</code>, <code>elements_per_job</code>, <code>max_jobs</code>, <code>poll_seconds</code>, <code>shared_disk</code>).</li>
+<li>El workspace lo lee al construir el motor. Tras cambiarlo se llama a <code>ms.reload_executors()</code>, que falla con <code>ValueError</code> mientras un job de <code>process</code> no haya terminado. En el motor es <code>Engine.unregister(nombre)</code>, y <code>register</code> sobre un nombre ocupado sustituye con la misma regla.</li>
+<li>En un nodo de login (<code>sbatch</code> en el <code>PATH</code> y sin <code>SLURM_JOB_ID</code>) no se registra <code>process</code>; <code>ms.submit</code> lo dice y nombra los dos ajustes. <code>thread</code> sigue disponible.</li>
+<li>El motor, el runner y los ajustes cuentan los núcleos con <code>sched_getaffinity</code>: dentro de un job de la cola son los que dio la cola.</li>
+<li>Sin construir: que la interfaz de ajustes llame a <code>reload_executors()</code> al guardar. Y un resto que estorba aquí: <code>_HARDCODED_LOCAL_CPU_LIMIT = 14</code> en los ajustes limita <code>resources.local.cpus</code> a 14 en cualquier máquina.</li>
+</ul>
+<p>S2 está construido (en <code>test_the_same_jobs_on_ray</code>):</p>
+<ul>
+<li><strong>Límite de tiempo</strong>: <code>kill()</code> cancela a la fuerza todo lo que Ray tiene del ejecutor, que es lo que el motor pide a cualquier ejecutor; el elemento que se pasó falla con "timed out" y los demás vuelven a la cola sin cargo. El límite cuenta desde que Ray recibe la tarea: si los elementos piden más núcleos de los que Ray tiene libres, parte del límite se va esperando en Ray.</li>
+<li><strong>Progreso</strong>: lo que la task dice con <code>report()</code> va, como mucho dos veces por segundo, a un actor del ejecutor; <code>progress()</code> responde con lo último que trajo y pide lo nuevo, así que va una consulta por detrás.</li>
+</ul>
+<h2 id="r6-continuar-tras-cerrar-la-aplicacion-construido-2026-10-09">R6: continuar tras cerrar la aplicación (construido, 2026-10-09)<a class="headerlink" href="#r6-continuar-tras-cerrar-la-aplicacion-construido-2026-10-09" title="Permanent link">&para;</a></h2>
+<p>Mario aprobó las tres decisiones (A, B y C) y está construido, cada parte en su rama local con sus tests.</p>
+<p><strong>Cómo queda</strong></p>
+<ul>
+<li><strong>Cerrar no para nada (B).</strong> Un job con clave sigue en la cola al cerrar la aplicación o el proyecto. Cancelar lo saca de la cola y borra lo suyo, lo haya enviado esta sesión o una anterior. Un job sin clave no tiene con qué continuar: al cerrar se cancela y se borra, como antes.</li>
+<li><strong>Continuar es reenviar con la misma clave.</strong> El motor entrega los elementos que el diario no da por hechos. El ejecutor mira qué hay de esa clave en la otra máquina (una orden, la primera vez que ve la clave) y cada elemento que ya está allí <strong>no se envía</strong>: se espera de donde está. Lo que terminó con la aplicación cerrada llega en el primer sondeo. Lo que no está en ningún sitio va en un job nuevo de la cola. Se puede continuar desde otra PC: el registro está en la otra máquina, no en esta.</li>
+<li><strong><code>ms.resume(clave)</code> (A).</strong> <code>Flow.submit</code> da clave a todo job que va a un diario y apunta en él con qué se lanzó: la función por su nombre (<code>módulo:nombre</code>), los parámetros y las opciones. <code>Flow.resume(clave, journal=...)</code> y <code>Workspace.resume(clave)</code> lo vuelven a lanzar; lo que no se puede escribir (<code>on_terminal</code>, <code>after</code>) se pasa de nuevo. Sirve igual para loky. Un job cuya función no es importable o cuyos parámetros no son JSON no se puede continuar así, y lo dice.</li>
+<li><strong><code>ms.remote_jobs()</code> y <code>ms.remove_remote_job(dir)</code> (C).</strong> Lo que la cuenta tiene en la otra máquina, lo enviara la sesión o el proyecto que fuera y sin proyecto abierto: clave del job, función, total, hechos, estado, si sigue en la cola y si esta sesión lo está esperando. Borrar uno que esta sesión espera se rechaza: eso es cancelar el job.</li>
+</ul>
+<p><strong>Qué quedó distinto de la propuesta</strong></p>
+<table>
+<thead>
+<tr>
+<th>Propuesta</th>
+<th>Construido</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>El motor no cancela las tareas al interrumpir</td>
+<td>El motor cancela igual (así recupera sus huecos), pero <code>cancel</code> sobre una tarea de un job con clave no para nada en la cola. Lo que decide es <code>ended(clave, kept)</code>, que el motor dice al terminar el job: con <code>kept</code> (interrumpido) lo de la otra máquina sigue; sin él, se para y se borra</td>
+</tr>
+<tr>
+<td>Directorio <code>&lt;clave del job&gt;-&lt;n&gt;</code></td>
+<td><code>&lt;hash de la clave&gt;-&lt;n&gt;</code>: la clave es texto libre y el nombre entra en órdenes de shell. La clave va dentro, en <code>record.json</code>, con las claves de los elementos en orden, los directorios de salida y la hora de envío; <code>queue.id</code> guarda el identificador de la cola</td>
+</tr>
+<tr>
+<td>El directorio se borra cuando termina el job de la cola</td>
+<td><strong>Lo de un job con clave se queda hasta que el job termina para el motor.</strong> Un resultado recogido y aún no escrito no se pierde si la aplicación muere: se vuelve a leer. Cuesta disco en la otra máquina mientras dura el job</td>
+</tr>
+<tr>
+<td>(no estaba)</td>
+<td>Un elemento que falló allí no se espera: al continuar se ejecuta otra vez, como en loky. Un job de la cola que se da por perdido queda marcado (<code>failed</code>) para que ninguna sesión posterior lo espere, y su directorio se conserva para mirarlo</td>
+</tr>
+<tr>
+<td>(no estaba)</td>
+<td>Con el gestor <code>none</code> los identificadores son pids, que el sistema reutiliza: un pid solo cuenta mientras sea el job (se mira su línea de órdenes antes de darlo por vivo o de matarlo)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Techos</strong></p>
+<ul>
+<li>Al recoger un job tras reabrir se leen otra vez <strong>todos</strong> sus resultados, también los que ya se escribieron antes de cerrar (y los ficheros que nombren bajo un <code>Dir</code> se traen de nuevo). Los que nadie reclama se guardan en memoria hasta que el job termina. Para resultados pesados, lo siguiente es dejarlos allí y leerlos al reclamarlos.</li>
+<li>Si la red falla justo al terminar o cancelar un job cuya clave esta sesión no había visto, lo suyo se queda en la otra máquina: aparece en <code>ms.remote_jobs()</code>.</li>
+<li>El botón "Continuar" del monitor y la vista de <code>remote_jobs</code> van en <code>ms_components</code>, sin hacer.</li>
+<li>Sigue probado contra esta máquina con <code>sh</code>, no por <code>ssh</code> ni con Slurm.</li>
+</ul>
+<p><code>setup</code>, los campos del monitor y el log por job van después, cada uno por su lado.</p>
+<h3 id="estado-2026-10-09">Estado (2026-10-09)<a class="headerlink" href="#estado-2026-10-09" title="Permanent link">&para;</a></h3>
+<p>R1 a R4 están construidos, cada uno en su rama local, con sus tests:</p>
+<table>
+<thead>
+<tr>
+<th>Paso</th>
+<th>Dónde</th>
+<th>Qué quedó distinto del diseño</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R1</td>
+<td><code>engine.py</code>, contrato en <code>executors.py</code> (<code>bind_parts</code>)</td>
+<td>Nada. Además un ejecutor puede pedir el coste declarado del job (<code>wants_cost</code>) y decir cuántos elementos quiere por tarea (<code>batch</code>, la regla 2 de lotes)</td>
+</tr>
+<tr>
+<td>R2</td>
+<td><code>RayExecutor</code> en <code>executors.py</code></td>
+<td>Límite de tiempo y progreso dentro de un elemento llegaron con S2</td>
+</tr>
+<tr>
+<td>R3</td>
+<td><code>ms_flow/runner.py</code> (<code>stage</code> y <code>python -m ms_flow.runner &lt;dir&gt; [--ray DIRECCIÓN] [--cpus N]</code>)</td>
+<td>La función viaja en pickle (<code>fn.bin</code>), no por nombre. Sin <code>--ray</code> usa el pool de procesos. Probado con pool, con un Ray local (<code>--ray auto</code>), con <code>SIGTERM</code> y con <code>SIGKILL</code>; tras un <code>SIGKILL</code> un elemento puede salir dos veces en las partes y quien lee ignora la repetición</td>
+</tr>
+<tr>
+<td>R4</td>
+<td><code>ms_flow/remote.py</code> (<code>Remote</code>, <code>SCHEDULERS</code>, <code>JOB_SH</code>, <code>RemoteExecutor</code>)</td>
+<td><strong>Probado contra esta máquina con <code>sh</code>, no por <code>ssh</code></strong>: <code>Remote(host=None)</code> ejecuta las mismas órdenes en local. El camino <code>ssh</code> es el mismo código con otro <code>argv</code>, y no se ha ejecutado: en la PC de desarrollo <code>ssh localhost</code> no entra por clave. La entrada de Slurm está escrita del manual y sin ejecutar</td>
+</tr>
+</tbody>
+</table>
+<p>Cómo se comporta lo construido:</p>
+<ul>
+<li>Un hilo del ejecutor habla con la otra máquina; el motor nunca espera por ella. Enviar es una orden (<code>mkdir</code>, <code>tar xf -</code>, la del gestor); sondear es otra para todos los jobs (quién sigue en la cola y un <code>tar</code> con el progreso, los errores y las partes nuevas).</li>
+<li>Un job que sale de la cola sin haber terminado y <strong>más lejos de donde estaba</strong> al enviarlo (se le acabó el tiempo) se envía otra vez sobre el mismo directorio y el runner continúa. Si sale sin haber avanzado, el job falla con lo que dijo el runner y su directorio se queda en la otra máquina para mirarlo.</li>
+<li>Lo que termina bien no deja nada en la otra máquina. Cancelar para el job en la cola y borra su directorio. Cerrar la aplicación o el proyecto deja corriendo el job que tiene clave y cancela y borra el que no la tiene (R6, más arriba).</li>
+<li>Un elemento que falla y se reintenta desde la PC va en un job del HPC propio. Los reintentos dentro del mismo job del HPC no están: <code>stage</code> los admite, el ejecutor no los pasa.</li>
+</ul>
+<p>Falta, además de R5: el log por job, <code>setup</code> y lo del monitor. Los ficheros de entrada y el registro desde los ajustes llegaron con F1-F4 y S1.</p>
+<h2 id="para-el-articulo">Para el artículo<a class="headerlink" href="#para-el-articulo" title="Permanent link">&para;</a></h2>
+<p>Usar Ray por dentro cambia cómo se cuenta: <code>ms_flow</code> no compite con Ray como planificador distribuido, lo usa. Lo que aporta encima es el diario y la continuación, los sinks, los tokens locales, la aplicación de escritorio que se cierra y vuelve, y una sola forma de escribir el job para la PC y el HPC. Las medidas externas quedan en dos: el coste de orquestar en local frente a joblib/loky, Dask y Ray local; y el coste de <code>ms_flow</code> sobre Ray frente a Ray solo.</p>
+<h2 id="decisiones">Decisiones<a class="headerlink" href="#decisiones" title="Permanent link">&para;</a></h2>
+<p>Cerradas por Mario (2026-10-09):</p>
+<ol>
+<li><strong>Jobs del HPC por job de <code>ms_flow</code>.</strong> Por defecto uno. Dos ajustes del ejecutor lo cambian: cuántos elementos lleva cada job del HPC (por defecto, todos) y cuántos jobs puede tener a la vez en la cola (por defecto, <strong>sin límite</strong>).</li>
+<li><strong>Transporte: <code>ssh</code> del sistema</strong>, y nada más. Usa las claves, el agente y el <code>~/.ssh/config</code> que el usuario ya tiene, saltos incluidos; no añade dependencias; existe en Linux, macOS y Windows 10 en adelante. Los ficheros van como <code>tar</code> por la misma conexión (<code>tarfile</code> en la PC, <code>tar</code> en el HPC), así que no hace falta <code>rsync</code> ni <code>scp</code>. Pide acceso por clave: sin terminal no se puede escribir una contraseña, y el ejecutor lo dice claro si la máquina la pide. Un cluster que solo admita contraseña sería el motivo para añadir <code>paramiko</code>; <code>Remote</code> son dos funciones, se cambia ahí.</li>
+<li><strong>El cluster.</strong> No se asume ninguno: entrada por <code>ssh</code> al nodo de login, sondeo con órdenes del gestor de colas y ficheros de estado, ningún servicio, ningún disco compartido con la PC. Que los nodos se vean entre sí se comprueba al levantar Ray; si no, jobs de un nodo.</li>
+</ol>
+<p>Tomadas con el valor propuesto, a falta de que Mario diga otra cosa:</p>
+<ol>
+<li><strong>Formato de <code>elements.bin</code> y de las partes: pickle</strong>, como hacia un worker local. <code>spec.json</code> lleva la versión de Python y el runner se niega a arrancar si no coincide; la de <code>ms_flow</code> no se comprueba todavía.</li>
+<li><strong>Cadencia: 30 s</strong> para cerrar una parte de resultados y para sondear, configurables por ejecutor.</li>
+<li><strong>Ray lo levanta la plantilla</strong>, no el runner. La de Slurm que se entrega lo hace con <code>srun</code>; el runner recibe la dirección o <code>--ray none</code>.</li>
+<li><strong>Payloads</strong>: un fichero de elementos por job del HPC, generado al vuelo en la PC y borrado con su directorio.</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2026 AMDockVS authors
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../../..","features":["content.code.copy","navigation.expand","navigation.footer","navigation.path","navigation.sections","navigation.top","search.highlight","search.suggest"],"redirect":null,"search":"../../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+    
+  </body>
+</html>

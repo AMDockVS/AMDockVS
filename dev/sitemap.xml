@@ -31,6 +31,27 @@
         <loc>https://amdockvs.github.io/AMDockVS/latest/filter/</loc>
       </url>
       <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/01-auditoria/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/02-diseno-motor/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/04-auditoria-tasks-jobs/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/05-diseno-tasks-jobs/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/06-diseno-ejecutor-remoto/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/07-diseno-ms-env/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/history/ms_flow_refactor/08-plan-volumenes/</loc>
+      </url>
+      <url>
         <loc>https://amdockvs.github.io/AMDockVS/latest/interactions_2d/</loc>
       </url>
       <url>
@@ -46,6 +67,30 @@
         <loc>https://amdockvs.github.io/AMDockVS/latest/papers/readme/</loc>
       </url>
       <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_data_requests_via_msflow_2026-12-05/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_idsets_column_groups_2026-12-04/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_molsuite_strata/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_one_granular_mode_2026-12-02/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_shard_files_2026-11-18/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_strata_hardening_2026-12-01/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_strata_portability_2026-12-02/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/plan_table_protocol_filter_2026-12-09/</loc>
+      </url>
+      <url>
         <loc>https://amdockvs.github.io/AMDockVS/latest/pocket_detection/</loc>
       </url>
       <url>
@@ -59,5 +104,11 @@
       </url>
       <url>
         <loc>https://amdockvs.github.io/AMDockVS/latest/runtime_api/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/strata-layout/</loc>
+      </url>
+      <url>
+        <loc>https://amdockvs.github.io/AMDockVS/latest/strata-ranges/</loc>
       </url>
 </urlset>
