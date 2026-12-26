@@ -141,6 +141,14 @@ def _engine_fields(resolved: dict[str, Any], knobs: dict[str, Any]) -> dict[str,
     return {name: cast(resolved.get(name, knobs[name])) for name, cast in _ENGINE_FIELDS.items()}
 
 
+def _scope_asks_prepared(filters: Mapping[str, Any], engine: str) -> bool:
+    """Whether a scope already filters by "prepared", so it holds no unprepared molecule.
+    Asking anyway would replace its flag (a scope keeps one preparation flag) and count the
+    whole library instead of nothing."""
+    engine_key = str(engine).strip().lower()
+    return any(filters.get(key) for key in ("prepared", "prepared_engine", f"prepared_{engine_key}"))
+
+
 def _requirements_message(program: str, check: Mapping[str, Any]) -> str:
     """What blocks a docking run, in words: how many of what, and which ids (a sample)."""
     counts, missing = dict(check.get("counts") or {}), dict(check.get("missing") or {})
@@ -155,7 +163,8 @@ def _requirements_message(program: str, check: Mapping[str, Any]) -> str:
         ("receptors_missing", "receptors_total", "receptors are not prepared", "receptors_prepared"),
         ("receptor_grids_missing", "receptors_total", "receptors have no grid box", "receptor_binding_sites"),
     ):
-        if counts.get(count):
+        if counts.get(count) and not (count == "ligands_missing" and counts.get("ligands_ready")):
+            # Unprepared ligands are named only when none is ready: otherwise they do not block.
             ids = ", ".join(str(i) for i in missing.get(sample) or [])
             more = ", …" if counts[count] > len(missing.get(sample) or []) else ""
             lines.append(f"{counts[count]} of {counts[total]} {what} (ids {ids}{more})")
@@ -377,7 +386,11 @@ class DockingAPI:
         # SMILES. Asking anyway would block a program on a precondition it does not have.
         missing_has_3d: list[int] = []
         missing_total = 0
-        if program_spec.requires_ligand_3d:
+        # A scope that already asks for 3D (or for prepared ligands, which implies it) holds no
+        # ligand without coordinates: flipping the flag would replace the scope's own filter.
+        scope_has_3d = bool(ligand_filters.get("has_3d")) or (
+            not force and _scope_asks_prepared(ligand_filters, prep_engine))
+        if program_spec.requires_ligand_3d and not scope_has_3d:
             missing_filters = unprepared_filters(
                 {**ligand_filters, "has_3d": False}, entity_kind="ligand", engine=prep_engine, force=force,
             )
@@ -779,9 +792,10 @@ class DockingAPI:
         )
         ligands_total = count_entity_rows(project_db, **ligand_scope, filters=ligand_filters)
         unprepared_filters = {**ligand_filters, "prepared_engine": False}
+        asks_prepared = _scope_asks_prepared(ligand_filters, program_spec.preparation_engine)
         missing_ligands = (
             entity_ids(project_db, **ligand_scope, filters=unprepared_filters, limit=MISSING_SAMPLE_SIZE + 1)
-            if program_spec.requires_ligand_preparation
+            if program_spec.requires_ligand_preparation and not asks_prepared
             else []
         )
         ligands_missing = (
@@ -1116,9 +1130,18 @@ class DockingAPI:
             ligand_set=ligand_set if is_molecule_scope(ligand_set) else ligand_set_ref,
             receptor_set=receptor_set if is_molecule_scope(receptor_set) else receptor_set_ref,
         )
-        if check_required and not bool(requirement_check.get("ready")):
-            raise RuntimeError(_requirements_message(program_spec.key, requirement_check))
         run_counts = dict(requirement_check.get("counts") or {})
+        # Unprepared ligands do not block: the feed pairs only the prepared ones, so a run over a
+        # library still being prepared docks what is ready. Receptors do - they are a handful, and
+        # one without a prepared file or a box docks nothing.
+        blocked = (
+            not run_counts.get("ligands_ready")
+            or not run_counts.get("receptors_ready")
+            or run_counts.get("receptors_missing")
+            or run_counts.get("receptor_grids_missing")
+        )
+        if check_required and blocked:
+            raise RuntimeError(_requirements_message(program_spec.key, requirement_check))
         # The docking feed pairs every prepared ligand with every prepared receptor
         # (receptors without a grid still emit a failed-pair chunk), batched by batch_size.
         total_pairs = int(run_counts.get("ligands_ready") or 0) * int(run_counts.get("receptors_ready") or 0)

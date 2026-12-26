@@ -73,3 +73,33 @@ def test_prepare_ligands_builds_3d_and_hs_in_the_same_job(tmp_path, monkeypatch)
         assert runtime.docking.prepare_ligands(skip_empty=True) is None
     finally:
         runtime.close_project()
+
+
+def test_a_scope_of_prepared_ligands_reports_none_missing(tmp_path, monkeypatch):
+    """A run scope that already filters by "prepared" (the catalog's own filter) holds no
+    unprepared ligand: the check must not drop that filter and count the whole library."""
+    pytest.importorskip("ms_adtools")
+    _patch_fake_home(monkeypatch, tmp_path)
+    runtime = AMDockVSRuntime()
+    try:
+        runtime.create_project(name="scoped", folder=tmp_path / "scoped")
+        ligands = tmp_path / "ligands.smi"
+        _make_smiles_file(ligands, count=4)
+        _wait_completed(runtime, runtime.loader.load_ligands([ligands], batch_size=4, executor_name="thread"))
+        ids = sorted(row.id for row in runtime.molecules.stream(runtime.molecules.select(role="ligand")))
+        half = runtime.molecules.filter(runtime.molecules.select(role="ligand"), filters={"id__in": ids[:2]})
+        _wait_completed(runtime, [runtime.docking.prepare_ligands(ligand_set=half, executor_name="thread")])
+
+        whole = runtime.docking.check_required()["counts"]
+        assert (whole["ligands_total"], whole["ligands_ready"], whole["ligands_missing"]) == (4, 2, 2)
+        prepared = runtime.molecules.filter(runtime.molecules.select(role="ligand"), filters={"prepared": True})
+        scoped = runtime.docking.check_required(ligand_set=prepared)["counts"]
+        assert (scoped["ligands_total"], scoped["ligands_ready"], scoped["ligands_missing"]) == (2, 2, 0)
+
+        # Same for the 3D precondition: a prepared ligand has coordinates.
+        whole_3d = runtime.docking.check_ligand_preparation_required()["counts"]
+        assert (whole_3d["ligands_total"], whole_3d["ligands_missing_has_3d"]) == (4, 2)
+        scoped_3d = runtime.docking.check_ligand_preparation_required(ligand_set=prepared)["counts"]
+        assert (scoped_3d["ligands_total"], scoped_3d["ligands_missing_has_3d"]) == (2, 0)
+    finally:
+        runtime.close_project()
